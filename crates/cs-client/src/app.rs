@@ -2137,6 +2137,8 @@ impl Cs16App {
         let in_game = self.session.in_game();
         let connected = self.session.remote_udp_addr().filter(|_| in_game);
         self.menu_ui.server_browser.set_connected(connected);
+        let master = self.cvars.get_str("cl_masterserver");
+        self.menu_ui.server_browser.set_master(master);
         if self.menu_ui.server_browser.take_page_shown() {
             self.menu_ui.server_browser.refresh_shown_page();
         }
@@ -5799,7 +5801,7 @@ impl Cs16App {
         if self.vfs.is_none() && !self.session.is_active() {
             let pal = self.palette;
             let logo_tex = rt.brand_logo.as_ref();
-            let resp = egui::Window::new("cs16-rs — Mount Half-Life Assets")
+            let resp = egui::Window::new("ReStrike — Mount Half-Life Assets")
                 .id(egui::Id::unique("cs16_pre_vfs_setup"))
                 .title_bar(false)
                 .collapsible(false)
@@ -5824,7 +5826,7 @@ impl Cs16App {
                         ui.vertical(|ui| {
                             fallback_text::label(
                                 ui,
-                                "cs16-rs — Half-Life / CS 1.6 Asset Setup",
+                                "ReStrike — Half-Life / CS 1.6 Asset Setup",
                                 15.0,
                                 pal.bright_control_text,
                             );
@@ -6717,7 +6719,7 @@ impl Cs16App {
         self.active_backend_cvar = self.cvars.get_str("r_refdll").to_ascii_lowercase();
         let (egui_ctx, menu_background, brand_logo, hud_sprites, vgui_bank) =
             self.init_egui_context();
-        info!(gpu = %renderer.adapter_name, "Counter-Strike 1.6 (Rust) headless runtime ready");
+        info!(gpu = %renderer.adapter_name, "ReStrike is ready without a window");
         self.runtime = Some(WindowRuntime {
             window: None,
             renderer,
@@ -6839,7 +6841,7 @@ impl ApplicationHandler for Cs16App {
             None,
         );
 
-        info!(gpu = %renderer.adapter_name, "Counter-Strike 1.6 (Rust) window ready");
+        info!(gpu = %renderer.adapter_name, "ReStrike is ready");
 
         self.runtime = Some(WindowRuntime {
             window: Some(window),
@@ -7141,7 +7143,7 @@ fn open_external_url(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// Legacy pre-v1.0 `cs16-rs` and Xash3D/GoldSrc configs archived `r_refdll "gl"` as the default
+/// Legacy pre-v1.0 `rs16` and Xash3D/GoldSrc configs archived `r_refdll "gl"` as the default
 /// hardware renderer (before `r_refdll` became the wgpu backend selector with default `"auto"`).
 /// Migrate those legacy configs to `"auto"` so desktop GPUs prefer Vulkan/DX12/Metal, while
 /// preserving an explicit `r_refdll "gl"` saved by v1.0+ Video Options.

@@ -4,7 +4,7 @@ Decision recorded: 2026-11-21 (project owner's decision).
 
 ## Project licence
 
-`cs16-rs` is licensed under the **GNU General Public License, version 3 or later**
+`rs16` is licensed under the **GNU General Public License, version 3 or later**
 (`license = "GPL-3.0-or-later"` in the root `Cargo.toml`). The full licence text is in
 `LICENSE` at the repository root.
 
@@ -116,7 +116,7 @@ Code copied from the Valve Half-Life SDK headers stays excluded; see
 ## Copyright notice
 
 ```
-Copyright (C) 2026 cs16-rs contributors
+Copyright (C) 2026 ReStrike contributors
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by

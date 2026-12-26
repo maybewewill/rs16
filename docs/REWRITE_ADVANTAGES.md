@@ -28,7 +28,7 @@ about the inside.
 
 ## Plugins
 
-| | AMX Mod X with Metamod | cs16-rs |
+| | AMX Mod X with Metamod | ReStrike |
 |---|---|---|
 | Languages | Pawn, C++ as `.dll` or `.so` | Python, Rust, C++, Go, and compiled Pawn (`.amxx`) |
 | To see a change | Compile, then change the map | Save the Python file |

@@ -128,7 +128,7 @@ report(const what[]) {
 }
 
 public plugin_init() {
-	register_plugin("Checks", "1.0", "cs16-rs")
+	register_plugin("Checks", "1.0", "ReStrike")
 	register_cvar("check_cvar", "1")
 	register_srvcmd("check_entities", "cmd_entities")
 	register_srvcmd("check_player", "cmd_player")

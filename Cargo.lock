@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "cs-amxx"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "cs-arena"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-assets",
  "cs-bot",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "cs-assets"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "cs-vfs",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "cs-bot"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-assets",
  "cs-pm",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "cs-client"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "cs-clientcore"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "bzip2-rs",
  "cs-assets",
@@ -764,11 +764,11 @@ dependencies = [
 
 [[package]]
 name = "cs-cvar"
-version = "2.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "cs-engine"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "cs-game"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-amxx",
  "cs-assets",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "cs-hltv"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-clientcore",
  "cs-cvar",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "cs-local"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-assets",
  "cs-clientcore",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "cs-master"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "cs-mod-api"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "cs-mod-host"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-amxx",
  "cs-assets",
@@ -892,11 +892,11 @@ dependencies = [
 
 [[package]]
 name = "cs-mod-macros"
-version = "2.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "cs-mod-py"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-amxx",
  "cs-assets",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "cs-mod-sdk"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-mod-api",
  "cs-mod-macros",
@@ -928,14 +928,14 @@ dependencies = [
 
 [[package]]
 name = "cs-platform"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "web-sys",
 ]
 
 [[package]]
 name = "cs-pm"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-assets",
  "cs-vfs",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "cs-probe"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-clientcore",
  "cs-platform",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "cs-proto48"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "bzip2",
  "bzip2-rs",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "cs-relay"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-clientcore",
  "cs-cvar",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "cs-server"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "crc32fast",
  "cs-amxx",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "cs-transport"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-proto48",
  "thiserror 2.0.21",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "cs-vfs"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-platform",
  "thiserror 2.0.21",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "cs-web"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-assets",
  "cs-client",
@@ -5268,7 +5268,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "2.0.0"
+version = "1.0.1"
 dependencies = [
  "cs-assets",
  "cs-client",

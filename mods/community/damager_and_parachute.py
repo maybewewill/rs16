@@ -1,4 +1,4 @@
-# cs16-rs Community Plugin: Hit Damager + Smooth +use Parachute
+# ReStrike Community Plugin: Hit Damager + Smooth +use Parachute
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from cs16 import mod, Button, HookAction
@@ -8,7 +8,7 @@ from cs16 import mod, Button, HookAction
     id="damager_and_parachute",
     name="Damager & Parachute",
     version="1.0.0",
-    author="cs16-rs",
+    author="ReStrike",
     description="Toggleable crosshair hit-damage indicator (/damager) and smooth +use air parachute",
     permissions=["entities", "messages", "commands"],
 )

@@ -1,4 +1,4 @@
-# cs16-rs Unified Polyglot Plugin Configuration (`configs/plugins.toml`)
+# ReStrike Unified Polyglot Plugin Configuration (`configs/plugins.toml`)
 # Supports Rust/C++/Go WASM packages, zero-compile Python (.py) scripts, and legacy .amxx plugins
 # running side-by-side on one deterministic server sharing MenuManager, LangCatalog, AdminRegistry,
 # NVault/Leaderboard stores, and cross-plugin RPC.

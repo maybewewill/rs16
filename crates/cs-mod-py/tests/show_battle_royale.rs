@@ -61,6 +61,18 @@ deaths = []
 def killed(ev):
     deaths.append(ev.weapon_name or "world")
 
+ends = []
+
+@mod.hook("round_end", phase="post")
+def ended(ev):
+    ends.append(f"{ev.reason}:{ev.winner}")
+
+def ended_by():
+    return " ".join(ends) or "nobody"
+
+def vip():
+    return " ".join(p.name for p in mod.players() if p.vip) or "nobody"
+
 def forget():
     deaths.clear()
     return "yes"
@@ -128,7 +140,7 @@ def step_on(name, item):
 def guns(name):
     return " ".join(str(id) for id in range(1, 31) if named(name).weapon(id))
 
-WORDS = {"ask": ask, "where": where, "put": put, "props": props, "to_the_plane": to_the_plane, "fit": fit, "die": die, "alive": alive, "landings": landings, "stuck": stuck, "died": died, "forget": forget, "in_the_air": in_the_air, "on_the_ground": on_the_ground, "hit_in_the_air": hit_in_the_air, "hands": hands, "step_on": step_on, "guns": guns}
+WORDS = {"ended_by": ended_by, "vip": vip, "ask": ask, "where": where, "put": put, "props": props, "to_the_plane": to_the_plane, "fit": fit, "die": die, "alive": alive, "landings": landings, "stuck": stuck, "died": died, "forget": forget, "in_the_air": in_the_air, "on_the_ground": on_the_ground, "hit_in_the_air": hit_in_the_air, "hands": hands, "step_on": step_on, "guns": guns}
 
 @mod.console_command("see")
 def run(player, words):
@@ -140,6 +152,11 @@ const LOOKS: f64 = 10.0;
 
 /// A floor with walls around it, and the sky open.
 fn field() -> ServerMap {
+    field_with(&[])
+}
+
+/// The same with these things on it: class and place.
+fn field_with(things: &[(&str, &str)]) -> ServerMap {
     let entity = |pairs: &[(&str, &str)]| {
         let pair = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
         Entity {
@@ -147,6 +164,9 @@ fn field() -> ServerMap {
         }
     };
     let mut all = vec![entity(&[("classname", "worldspawn")])];
+    for (class, origin) in things {
+        all.push(entity(&[("classname", class), ("origin", origin)]));
+    }
     for y in (-630..=630).step_by(180) {
         for (class, x) in [
             ("info_player_start", -900),
@@ -346,6 +366,35 @@ fn from_the_jump_to_the_last_one_alive() {
     assert_eq!(told(&mut b, "on_the_ground"), "0");
     assert_ne!(told(&mut b, "guns Ann"), "29");
     assert!(beams(&b, all[1]).is_empty());
+    b.finish();
+}
+
+#[test]
+fn a_dead_vip_does_not_decide_who_wins() {
+    let map = field_with(&[
+        ("info_vip_start", "0 0 37"),
+        ("func_vip_safetyzone", "1100 1100 37"),
+    ]);
+    let mut b = server_on(map, CsGame::new(), &[PLUGIN]);
+    b.run(LOOKS);
+    for (name, team) in [("Ann", 1), ("Bob", 2), ("Cid", 2)] {
+        b.join(name, team, false);
+    }
+    let _ = b.server.console_command("battle_royale 1");
+    begin(&mut b);
+    b.run(15.0);
+    let vip = told(&mut b, "vip");
+    assert!(["Bob", "Cid"].contains(&vip.as_str()), "{vip}");
+    told(&mut b, &format!("die {vip}"));
+    b.run(1.0);
+    assert_eq!(told(&mut b, "alive"), "2");
+    let before = told(&mut b, "ended_by");
+    told(&mut b, "die Ann");
+    b.run(1.0);
+    assert_eq!(told(&mut b, "alive"), "1");
+    // The counter-terrorists win, by the plugin (0), not the terrorists by the dead VIP (3:1).
+    let after = told(&mut b, "ended_by");
+    assert_eq!(after.strip_prefix(&before).map(str::trim), Some("0:2"));
     b.finish();
 }
 

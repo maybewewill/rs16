@@ -1,4 +1,4 @@
-//! Static GitHub Pages `/mods/` Plugin Hub generator for `cs16-rs`.
+//! Static GitHub Pages `/mods/` Plugin Hub generator for `rs16`.
 //!
 //! Dynamically scans `mods/std/`, `mods/community/`, and `mods/gamemodes/` on disk so all
 //! built-in Standard, Community, and Gamemode plugins (including future plugins merged into
@@ -498,7 +498,7 @@ fn infer_summary_from_source(id: &str, name: &str, src: &str) -> String {
             return comment.to_string();
         }
     }
-    format!("Built-in cs16-rs ABI v2 plugin `{name}` (`{id}`).")
+    format!("Built-in ReStrike ABI v2 plugin `{name}` (`{id}`).")
 }
 
 fn starter_python_equivalent(id: &str, name: &str) -> String {
@@ -820,8 +820,8 @@ fn render_mods_index_html(plugins: &[DiscoveredPlugin], plugins_json: &str) -> S
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Plugin Hub ({total} Built-in Mods) — cs16-rs</title>
-  <meta name="description" content="Browse, inspect source, download .py/.csmod bundles, and launch built-in cs16-rs plugins in the live browser Playground.">
+  <title>Plugin Hub ({total} Built-in Mods) — ReStrike</title>
+  <meta name="description" content="Browse, inspect source, download .py/.csmod bundles, and launch built-in ReStrike plugins in the live browser Playground.">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="../icons/favicon-32.png">
   <link rel="apple-touch-icon" href="../icons/apple-touch-icon.png">
@@ -832,7 +832,7 @@ fn render_mods_index_html(plugins: &[DiscoveredPlugin], plugins_json: &str) -> S
   <main class="mods-container">
     <section class="hero-panel">
       <div class="hero-kicker">POLYGLOT MODDING SHOWCASE &middot; PYTHON 3 · RUST · C++20 · GO</div>
-      <h1>cs16-rs Built-in Plugin Hub</h1>
+      <h1>ReStrike Built-in Plugin Hub</h1>
       <p class="hero-lead">Every Standard AMXX+ replacement, Community script, and competitive Gamemode plugin shipped in the repository — inspect full syntax-highlighted source, download ready-to-run <code>.py</code> / <code>.csmod</code> packages, or launch straight into the live browser Playground in 1 click.</p>
       <div class="stat-strip">
         <div class="stat-tile"><span class="stat-num">{total}</span><span class="stat-label">Total Plugins</span></div>

@@ -28,7 +28,7 @@ use crate::lifecycle::PINGS_INTERVAL_SECS;
 use crate::server::{Server, ServerConfig};
 use crate::unlag::userinfo_lw;
 use crate::world::LinkSnapshot;
-use crate::world::consts::EF_NODRAW;
+use crate::world::consts::{EF_NODRAW, FL_PROXY};
 
 /// `IN_SCORE` (`in_buttons.h` / ReHLDS `SV_ShouldUpdatePing`, `sv_main.cpp`, read 2026-11-25):
 /// client scoreboard button (`+showscores` / `TAB`).
@@ -1143,7 +1143,12 @@ impl<G: GameDll> Server<G> {
         let mut candidates = std::mem::take(&mut self.world.frame_scratch.pvs_candidates);
         candidates.clear();
         {
-            let pvs = self.map.viewer_pvs_row(eye);
+            // An HLTV proxy sees the whole map (mp.dll `0x10068560`, `FL_PROXY`).
+            let sees_all = self
+                .edicts
+                .get(viewer)
+                .is_some_and(|e| e.vars.flags & FL_PROXY != 0);
+            let pvs = (!sees_all).then(|| self.map.viewer_pvs_row(eye)).flatten();
             for &(id, nodraw) in &self.world.frame_scratch.live_edicts {
                 if nodraw && id != viewer && id != view_ent {
                     continue;

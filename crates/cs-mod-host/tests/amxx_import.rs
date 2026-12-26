@@ -599,7 +599,7 @@ fn gap_204_import_amxx_roundtrip_loads_only_enabled_native_mods_and_skips_gamemo
     let custom_bytes = build_greeter_amxx("Custom Ext", "GAP_204_AMXX_OK");
     fs::write(amxx_plugins.join("custom_ext.amxx"), &custom_bytes).unwrap();
 
-    // 2. Native cs16-rs distribution bundle with std/*, community/*.py, configs/lang/*.toml, AND
+    // 2. Native ReStrike distribution bundle with std/*, community/*.py, configs/lang/*.toml, AND
     // conflicting overhaul gamemodes (`csdm`, `gungame`, `zombie_plague`).
     let write_wat_mod = |dir: &Path, id: &str| {
         fs::create_dir_all(dir).unwrap();

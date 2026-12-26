@@ -1,5 +1,5 @@
 //! Zero-dependency pure-`proc_macro` attribute macros (`#![forbid(unsafe_code)]`) for
-//! `cs16-rs` ABI v2 WASM mod authors.
+//! `rs16` ABI v2 WASM mod authors.
 //!
 //! Supported attributes:
 //! - `#[cs_mod_init]`

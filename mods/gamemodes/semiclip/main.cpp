@@ -1,4 +1,4 @@
-// cs16-rs Teammate Semiclip (`semiclip`) — C++20 -> WASM
+// ReStrike Teammate Semiclip (`semiclip`) — C++20 -> WASM
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Features:

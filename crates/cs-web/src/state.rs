@@ -5435,6 +5435,7 @@ impl WebClientState {
                     watched: target.is_some(),
                     target,
                     money,
+                    hltv_spectators: None,
                     sidebar_players: &sidebar_players,
                     local_team: local_team_owned.as_deref(),
                     hud_sprites: r.hud_sprites,

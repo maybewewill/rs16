@@ -1,6 +1,6 @@
 /*
- * cs16-rs ABI v2 C99 WebAssembly Plugin SDK Header
- * Copyright (C) 2026 cs16-rs contributors
+ * ReStrike ABI v2 C99 WebAssembly Plugin SDK Header
+ * Copyright (C) 2026 ReStrike contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Standalone zero-dependency C99 header declaring every "cs16_mod" host import

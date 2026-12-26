@@ -33,6 +33,11 @@ impl Unseen {
         *self = Self::default();
     }
 
+    /// The HLTV proxy of `slot` hears and sees the effects of the whole map.
+    pub fn proxy_joined(&mut self, slot: u8) {
+        self.everywhere |= 1 << slot;
+    }
+
     /// Whoever takes `slot` next sees everything and is seen.
     pub fn client_left(&mut self, slot: u8) {
         self.everywhere &= !(1 << slot);

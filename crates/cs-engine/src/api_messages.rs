@@ -20,6 +20,7 @@ use crate::edict::EdictId;
 use crate::game::EngineApi;
 use crate::signon::{INIT_BUFFER_BUDGET, MAX_LIGHTSTYLES, default_light_styles};
 use crate::unlag::userinfo_lw;
+use crate::world::consts::FL_PROXY;
 
 /// Bytes of text `client_print`, `print_all`, `center_print` and `stufftext` send at most.
 pub const MAX_MESSAGE_TEXT: usize = 1024;
@@ -457,8 +458,8 @@ impl EngineApi<'_> {
         true
     }
 
-    /// Encodes `msg` with the id the game registered for its name and records it solely into
-    /// the server's round `.dem` replay stream (never sent to live client connections).
+    /// Encodes `msg` with the id the game registered for its name for those who only watch the
+    /// match: the server's round `.dem` replay stream and the HLTV proxies (`MSG_SPEC`).
     pub fn send_replay_usermsg(&mut self, msg: &CsUserMsg) -> bool {
         let mut w = MsgWriter::new();
         if !write_svc_usermsg(&mut w, self.usermsgs, msg) {
@@ -467,6 +468,12 @@ impl EngineApi<'_> {
         let bytes = w.as_slice();
         if !bytes.is_empty() && bytes.len() <= MAX_SEND_BYTES {
             self.outbox.push_replay_reliable(bytes);
+            for slot in 0..self.clients.len() as u8 {
+                let edict = self.edicts.get(self.edicts.client(slot));
+                if edict.is_some_and(|e| e.vars.flags & FL_PROXY != 0) {
+                    self.send(MsgDest::One(slot), bytes);
+                }
+            }
         }
         true
     }

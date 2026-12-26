@@ -7,7 +7,7 @@ window, 4x MSAA, 16x anisotropic filtering, `hl.exe -noforcemparms`.
 The recordings, films and packet captures are not in the repository, because they contain files of Valve.
 
 The versions measured: pictures `c45486ab`, speed `340a5a22`, server load `4d47948f`, all shortly before the release
-2.0.0. Movement, keys, joining and the server were measured in the days before. The tests that belong to them ran
+1.0.1. Movement, keys, joining and the server were measured in the days before. The tests that belong to them ran
 again on the release.
 
 ## Picture
@@ -23,38 +23,37 @@ they are.
 Some wall tiles are also random at every start of the original. The rewrite was given the tiles of the
 original's run for the films.
 
-### All 26 maps
+### All 25 original maps
 
 A tour through each map.
 
 | Map | Pictures | Median difference | Under 0.05 | Under 0.5 | Median with random parts | Random area |
 |---|---:|---:|---:|---:|---:|---:|
-| as_oilrig | 567 | 0.006 | 97 % | 99 % | 0.006 | 0.0 % |
-| cs_747 | 566 | 0.004 | 98 % | 98 % | 0.004 | 0.3 % |
-| cs_assault | 566 | 0.006 | 97 % | 99 % | 0.006 | 1.4 % |
-| cs_backalley | 566 | 0.005 | 97 % | 99 % | 0.005 | 0.2 % |
-| cs_estate | 565 | 0.004 | 97 % | 99 % | 0.004 | 0.1 % |
+| as_oilrig | 569 | 0.006 | 97 % | 99 % | 0.006 | 0.0 % |
+| cs_747 | 565 | 0.004 | 98 % | 98 % | 0.004 | 4.2 % |
+| cs_assault | 563 | 0.006 | 97 % | 99 % | 0.006 | 1.2 % |
+| cs_backalley | 559 | 0.005 | 98 % | 99 % | 0.005 | 0.2 % |
+| cs_estate | 569 | 0.004 | 97 % | 99 % | 0.004 | 0.1 % |
 | cs_havana | 564 | 0.006 | 97 % | 99 % | 0.006 | 0.1 % |
-| cs_italy | 569 | 0.008 | 97 % | 99 % | 0.008 | 3.2 % |
-| cs_militia | 565 | 0.004 | 97 % | 99 % | 0.004 | 7.2 % |
-| cs_office | 568 | 0.004 | 97 % | 99 % | 0.004 | 0.3 % |
-| cs_siege | 562 | 0.007 | 97 % | 98 % | 0.007 | 0.5 % |
-| de_airstrip | 562 | 0.014 | 98 % | 99 % | 0.014 | 5.1 % |
-| de_aztec | 567 | 0.131 | 37 % | 71 % | 0.692 | 5.9 % |
-| de_cbble | 559 | 0.011 | 95 % | 98 % | 0.012 | 8.6 % |
-| de_chateau | 570 | 0.011 | 96 % | 99 % | 0.011 | 0.1 % |
-| de_chekhov | 565 | 0.015 | 97 % | 99 % | 0.015 | 0.0 % |
-| de_dust | 569 | 0.011 | 97 % | 99 % | 0.012 | 10.6 % |
-| de_dust2 | 560 | 0.007 | 97 % | 99 % | 0.008 | 13.7 % |
-| de_inferno | 570 | 0.008 | 97 % | 99 % | 0.008 | 0.1 % |
-| de_nuke | 568 | 0.005 | 97 % | 99 % | 0.005 | 7.2 % |
-| de_piranesi | 563 | 0.010 | 98 % | 99 % | 0.010 | 0.1 % |
-| de_prodigy | 573 | 0.005 | 95 % | 98 % | 0.005 | 0.4 % |
-| de_storm | 565 | 0.007 | 97 % | 99 % | 0.007 | 0.1 % |
-| de_survivor | 564 | 0.006 | 97 % | 99 % | 0.006 | 0.1 % |
+| cs_italy | 570 | 0.008 | 97 % | 99 % | 0.008 | 2.7 % |
+| cs_militia | 566 | 0.004 | 97 % | 99 % | 0.004 | 9.5 % |
+| cs_office | 569 | 0.004 | 97 % | 99 % | 0.004 | 0.6 % |
+| cs_siege | 561 | 0.007 | 97 % | 98 % | 0.007 | 0.5 % |
+| de_airstrip | 561 | 0.014 | 98 % | 99 % | 0.015 | 6.7 % |
+| de_aztec | 561 | 0.069 | 45 % | 69 % | 0.595 | 8.1 % |
+| de_cbble | 564 | 0.011 | 95 % | 99 % | 0.012 | 13.9 % |
+| de_chateau | 569 | 0.011 | 97 % | 99 % | 0.011 | 0.2 % |
+| de_dust | 565 | 0.011 | 97 % | 99 % | 0.012 | 12.7 % |
+| de_dust2 | 562 | 0.007 | 96 % | 99 % | 0.008 | 12.7 % |
+| de_inferno | 566 | 0.008 | 97 % | 99 % | 0.008 | 0.1 % |
+| de_nuke | 560 | 0.005 | 99 % | 99 % | 0.005 | 2.4 % |
+| de_piranesi | 564 | 0.010 | 98 % | 99 % | 0.010 | 0.1 % |
+| de_prodigy | 570 | 0.005 | 95 % | 98 % | 0.005 | 0.4 % |
+| de_storm | 564 | 0.007 | 97 % | 99 % | 0.007 | 0.1 % |
+| de_survivor | 563 | 0.006 | 97 % | 99 % | 0.006 | 0.2 % |
 | de_torn | 565 | 0.010 | 97 % | 99 % | 0.010 | 0.1 % |
-| de_train | 559 | 0.007 | 98 % | 99 % | 0.007 | 0.1 % |
-| de_vertigo | 572 | 0.009 | 95 % | 99 % | 0.009 | 0.0 % |
+| de_train | 564 | 0.007 | 97 % | 99 % | 0.007 | 0.1 % |
+| de_vertigo | 566 | 0.008 | 96 % | 99 % | 0.008 | 0.0 % |
 
 de_aztec has rain and de_survivor has snow. Both fall at random over the whole picture.
 
@@ -62,35 +61,35 @@ de_aztec has rain and de_survivor has snow. Both fall at random over the whole p
 
 | Scene | Pictures | Median difference | Under 0.05 | Under 0.5 | Median with random parts | Random area |
 |---|---:|---:|---:|---:|---:|---:|
-| Bomb planted and exploding | 427 | 0.017 | 79 % | 87 % | 0.020 | 13.0 % |
-| Doors with bullet marks | 451 | 0.004 | 96 % | 99 % | 0.004 | 18.3 % |
-| Oil rig lift | 465 | 0.004 | 97 % | 99 % | 0.004 | 0.0 % |
-| Falling | 299 | 0.007 | 94 % | 98 % | 0.009 | 18.4 % |
-| Night vision | 348 | 0.108 | 34 % | 87 % | 0.147 | 0.1 % |
-| Death | 467 | 0.009 | 94 % | 99 % | 0.013 | 21.6 % |
-| Ladder | 382 | 0.004 | 96 % | 99 % | 0.004 | 0.0 % |
-| cs_siege lift | 305 | 0.004 | 97 % | 99 % | 0.004 | 0.1 % |
-| Flashlight | 372 | 0.003 | 86 % | 98 % | 0.003 | 14.0 % |
-| Team-mates | 265 | 0.006 | 91 % | 98 % | 0.006 | 0.1 % |
-| Sky, de_dust2 | 127 | 0.006 | 88 % | 97 % | 0.007 | 20.4 % |
-| Sky, cs_estate | 124 | 0.006 | 90 % | 97 % | 0.006 | 0.0 % |
-| Garage door | 488 | 0.004 | 96 % | 99 % | 0.004 | 0.4 % |
-| Swimming | 405 | 0.004 | 94 % | 99 % | 0.004 | 0.2 % |
-| Another player shooting | 539 | 0.006 | 96 % | 99 % | 0.009 | 13.3 % |
-| Breaking glass | 344 | 0.011 | 83 % | 86 % | 0.577 | 5.3 % |
-| Hostage, shots at it | 365 | 0.008 | 93 % | 98 % | 0.012 | 1.6 % |
-| Players turning on the spot | 545 | 0.006 | 95 % | 99 % | 0.007 | 9.1 % |
-| HE grenade, flashbang, smoke grenade | 489 | 0.006 | 95 % | 99 % | 0.059 | 13.6 % |
-| Glock, USP, P228, Deagle | 524 | 0.006 | 93 % | 97 % | 0.007 | 28.2 % |
-| Dual Elites, Five-SeveN, knife | 389 | 0.007 | 92 % | 98 % | 0.007 | 11.8 % |
-| AK-47, M4A1, FAMAS | 486 | 0.007 | 91 % | 97 % | 0.008 | 27.7 % |
-| Galil, SG-552, AUG, P90 | 546 | 0.007 | 86 % | 93 % | 0.008 | 0.9 % |
-| M3, XM1014 | 345 | 0.006 | 83 % | 92 % | 0.015 | 0.0 % |
-| MP5, TMP, MAC-10, UMP45 | 481 | 0.006 | 92 % | 96 % | 0.008 | 29.8 % |
-| Four smoke clouds at once | 485 | 3.926 | 22 % | 25 % | 3.926 | 3.8 % |
-| AWP, Scout | 360 | 0.006 | 91 % | 93 % | 0.007 | 25.6 % |
-| G3SG1, SG-550, M249 | 505 | 0.007 | 79 % | 97 % | 0.007 | 2.3 % |
-| Flight through walls | 561 | 0.005 | 98 % | 99 % | 0.007 | 17.8 % |
+| Bomb planted and exploding | 430 | 0.013 | 87 % | 91 % | 0.020 | 9.3 % |
+| Doors with bullet marks | 444 | 0.004 | 93 % | 99 % | 0.004 | 21.7 % |
+| Oil rig lift | 474 | 0.004 | 95 % | 99 % | 0.004 | 0.0 % |
+| Falling | 304 | 0.009 | 91 % | 99 % | 0.009 | 6.4 % |
+| Night vision | 344 | 0.162 | 22 % | 87 % | 0.164 | 0.1 % |
+| Death | 468 | 0.009 | 94 % | 99 % | 0.013 | 20.4 % |
+| Ladder | 390 | 0.004 | 94 % | 99 % | 0.004 | 0.0 % |
+| cs_siege lift | 305 | 0.004 | 97 % | 99 % | 0.004 | 0.4 % |
+| Flashlight | 369 | 0.003 | 89 % | 98 % | 0.003 | 0.7 % |
+| Team-mates | 268 | 0.006 | 90 % | 98 % | 0.006 | 0.1 % |
+| Sky, de_dust2 | 127 | 0.006 | 88 % | 97 % | 0.007 | 11.7 % |
+| Sky, cs_estate | 122 | 0.006 | 91 % | 97 % | 0.006 | 0.0 % |
+| Garage door | 482 | 0.004 | 97 % | 99 % | 0.004 | 0.5 % |
+| Swimming | 404 | 0.004 | 94 % | 99 % | 0.004 | 0.4 % |
+| Another player shooting | 544 | 0.007 | 95 % | 99 % | 0.010 | 0.0 % |
+| Breaking glass | 348 | 0.008 | 82 % | 85 % | 0.513 | 5.3 % |
+| Hostage, shots at it | 365 | 0.008 | 88 % | 96 % | 0.015 | 1.6 % |
+| Players turning on the spot | 548 | 0.007 | 95 % | 99 % | 0.007 | 10.6 % |
+| HE grenade, flashbang, smoke grenade | 485 | 0.007 | 96 % | 99 % | 0.040 | 19.9 % |
+| Glock, USP, P228, Deagle | 520 | 0.005 | 95 % | 97 % | 0.007 | 22.9 % |
+| Dual Elites, Five-SeveN, knife | 381 | 0.007 | 93 % | 98 % | 0.007 | 32.2 % |
+| AK-47, M4A1, FAMAS | 483 | 0.007 | 97 % | 98 % | 0.008 | 15.1 % |
+| Galil, SG-552, AUG, P90 | 545 | 0.007 | 85 % | 94 % | 0.007 | 24.8 % |
+| M3, XM1014 | 349 | 0.006 | 77 % | 87 % | 0.015 | 0.3 % |
+| MP5, TMP, MAC-10, UMP45 | 488 | 0.007 | 90 % | 96 % | 0.008 | 0.1 % |
+| Four smoke clouds at once | 483 | 2.812 | 22 % | 25 % | 2.812 | 0.0 % |
+| AWP, Scout | 368 | 0.006 | 77 % | 99 % | 0.007 | 7.4 % |
+| G3SG1, SG-550, M249 | 505 | 0.006 | 80 % | 96 % | 0.007 | 8.2 % |
+| Flight through walls | 566 | 0.005 | 96 % | 99 % | 0.007 | 9.2 % |
 
 Clouds of several smoke grenades take a random shape, so these pictures cannot match one by one. Growth, size,
 colour and duration of a cloud were compared on their own and are equal.
@@ -127,12 +126,20 @@ The same scripted players on `hlds.exe` and on `cs-server`.
 
 | Test | Equal |
 |---|---:|
+| 76 scripted games: walking, every weapon, wounds, grenades, bomb, hostages, VIP, money, rounds; 118,872 moments of the same tick on both sides | position, speed, health, ammunition, weapon timers and messages equal, except what the original itself does differently every time: spread of shots, sounds of steps and deaths, sparks, where a body falls, where a player starts |
 | Doors, lifts and buttons, also over a new round | 338 of 339 events |
+| What a joining player is told of the 25 original maps | 4,439 of 4,439 objects and the same files; only the pose of waiting hostages is random in both |
 | Nine maps left alone for a minute | all map objects and ambient sounds |
 | Messages while joining | same order and content |
 | Join data in packets | 96 of 96 and 104 of 104 pieces |
 | Time between updates when a player asks for 20, 30, 60 or 100 a second | same number of server frames: 5, 4, 2, 1 |
 | Crate pushed, pulled and jumped on (the original's commands replayed in our server) | 37 of 37 updates |
+| Thrown grenades: flight, bounces and the rhythm of their tumbling | equal; the tumbling was missing until this comparison |
+| Server log of a whole session with one player | 47 of 47 lines in the same order, apart from names, times and our own settings |
+| Notices to players about changed server settings | 26 of 26 |
+| Speakers of a test map, heard at eight places | equal |
+
+With 31 bots and one original client, `cs-server` kept 100 frames a second and the client lost no packet (45 seconds of de_dust2).
 
 ## Voice
 
@@ -148,12 +155,26 @@ microphone.
 | 161 lines sent to the server's console and over rcon | 124 answers equal to the letter |
 | Console window, player list, message, team, class, buy and help windows, spectator menu, scoreboard, `net_graph`, game menu | photographed at the same step in both games and laid over each other |
 | Our plugins (Retakes, 1v1 arenas, GunGame, deathmatch, zombie plague, VIP, statistics) on our server | menus, texts and effects seen in the original client |
-| AMX Mod X 1.10 (build 5484) | 25 of its 26 plugins run, 845 of its 929 functions exist |
+| AMX Mod X 1.10 (build 5484) | 25 of its 26 plugins run, all of its 929 functions exist |
 
 The other answers differ on purpose: names and versions of this project, settings of features the original does
 not have, and passwords, which are not shown here.
 
 ## Speed
+
+### Frame rate limit
+
+Window in front, no vertical synchronisation, four seconds for each setting.
+
+| `fps_max` | Original | ReStrike |
+|---:|---:|---:|
+| 100 | 99.7 and 100.2 | 100.5 and 100.5 |
+| 72 | 72.2 | 72.4 |
+| 60 | 60.3 | 60.2 |
+| 30 | 30.4 | 30.5 |
+| 250 | 100.2 | 100.5 |
+
+### Recordings played as fast as possible
 
 Every run of the table in the README, which shows the middle values of them. Each number is the mean of
 pictures per second over the same stretch of the recording. Both games had the focus, nothing was being
@@ -161,31 +182,47 @@ built or tested beside them, and they took turns. Something else on the PC distu
 games, for example the original's first one on de_aztec; they are left in. In two runs the original did
 not start de_aztec and de_inferno, so those two were run again later in both games.
 
-| Recording | Original, runs 1 to 4 | cs16-rs, runs 1 to 4 |
+| Recording | Original, runs 1 to 4 | ReStrike, runs 1 to 4 |
 |---|---|---|
-| de_dust2 | 2356, 2299, 2354, 2392 | 3821, 3717, 3421, 3950 |
-| de_aztec, rain | 1322, 2018, 1913, 1620 | 3004, 3081, 3143, 2995 |
-| de_inferno | 1925, 2208, 2159, 2105 | 3170, 3294, 3333, 3350 |
-| Rifles | 1875, 1815, 1843, 1711 | 3273, 3337, 3363, 3404 |
-| Pistols | 2082, 2022, 2096, 1891 | 3519, 3538, 3626, 3610 |
-| Grenades | 1913, 1979, 1845, 1862 | 2948, 3392, 3415, 3414 |
-| Bomb | 1427, 1731, 1762, 1775 | 2960, 3083, 3129, 3156 |
+| de_dust2 | 2396, 2327, 2371, 2314 | 3466, 3671, 3647, 3655 |
+| de_aztec, rain | 1904, 1864, 1950, 1811 | 2865, 3049, 3020, 3129 |
+| de_inferno | 2174, 2287, 2340, 2257 | 3325, 3358, 3347, 3314 |
+| Rifles | 1697, 1716, 1864, 1796 | 3189, 3193, 3266, 3238 |
+| Pistols | 1618, 2059, 2055, 2027 | 3380, 3239, 3401, 3428 |
+| Grenades | 1666, 1953, 2018, 1979 | 3341, 3308, 3388, 3365 |
+| Bomb | 1643, 2155, 2136, 2113 | 3507, 3309, 3369, 3466 |
 
 Measured in a window with NVIDIA's driver only. Real full screen, other cards and other drivers were not
 measured.
 
 ## Joining and server load
 
-| | Original | cs16-rs |
+| | Original | ReStrike |
 |---|---:|---:|
 | Client: from the command to the game | 1.56 s | 1.30 s |
-| Server: start until it answers | 332 ms | 191 ms |
-| Server: memory, empty / 10 players | 98 / 311 MB | 73 / 78 MB |
-| Server: one processor core at 100 frames a second, empty / 10 players | 4.3 / 7.0 % | 0.7 / 5.0 % |
-| Server: the same at 1000 frames a second | 5.8 / 8.4 % | 6.5 / 11.1 % |
-| Server: frames really made of 100 / 1000 | 91 to 100 / 564 to 662 | 100 / 995 to 998 |
+| Server: start until it answers | 322 ms | 224 ms |
+| Server: memory, empty / 10 players | 98 / 311 MB | 74 / 80 MB |
+| Server: one processor core at 100 frames a second, empty / 10 players | 4.3 / 7.0 % | 1.5 / 4.7 % |
+| Server: the same at 1000 frames a second | 5.8 / 8.4 % | 6.2 / 11.3 % |
+| Server: frames really made of 100 / 1000 | 91 to 100 / 564 to 662 | 100 / 995 to 997 |
 
 de_dust2, 32 slots, ten walking players sent by a test program, middle value of three runs.
+
+## Bots
+
+Steam's Counter-Strike 1.6 has no bots, so this compares our two kinds with each other: the bots that play as a team
+(the default) against the simpler ones that `bot_brain 0` brings back. All 25 original maps, 40 rounds each, five against
+five, sides swapped halfway, the same level on both sides.
+
+| Level | Rounds won by the team bots | Weakest map | Time stuck, team / simple | Seconds until an enemy is dead, team / simple |
+|---|---:|---|---:|---:|
+| Easy | 83 % | de_chateau, 68 % | 0.6 / 23 % | 1.2 / 1.2 |
+| Normal | 71 % | cs_militia, 56 % | 0.7 / 16 % | 0.9 / 0.9 |
+| Hard | 75 % | de_chateau, 54 % | 0.8 / 16 % | 1.0 / 0.8 |
+| Expert | 94 % | de_chateau, 78 % | 0.7 / 16 % | 0.7 / 0.8 |
+
+The last column is one bot with a rifle against somebody who strafes in the open, average of 150, 400 and 800 units, for each
+the middle of 27 to 45 deaths. A difference of 0.1 or 0.2 s there means nothing.
 
 ## Not compared
 

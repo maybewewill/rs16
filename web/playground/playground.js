@@ -20,7 +20,7 @@ from cs16 import mod, vfx, Color, HookAction, Armor
     id="vampire_shockwave",
     name="Vampire Shockwave",
     version="1.0.0",
-    author="cs16-rs Playground",
+    author="ReStrike Playground",
     description="Heal on kill (+15 HP / +35 HP headshot), crimson/gold shockwave ring, aura & screen flash",
     permissions=["entities", "messages", "vfx", "storage", "commands"],
 )
@@ -90,7 +90,7 @@ from cs16 import mod, vfx, Color, HookAction, WeaponId, Armor
     id="golden_ak_damager",
     name="Golden AK-47 & Damager",
     version="1.0.0",
-    author="cs16-rs Playground",
+    author="ReStrike Playground",
     description="1.35x Golden AK-47 damage boost, gold laser bullet tracers, and floating hit damager HUD",
     permissions=["entities", "messages", "vfx", "weapons", "commands"],
 )
@@ -177,7 +177,7 @@ from cs16 import mod, vfx, Button, Color, HookAction
     id="moon_gravity_parachute",
     name="Moon Gravity & Parachute",
     version="1.0.0",
-    author="cs16-rs Playground",
+    author="ReStrike Playground",
     description="0.38x low-gravity bhop boosts, hold-E (+use) parachute glide, and live u/s speedometer HUD",
     permissions=["entities", "messages", "vfx", "cvars", "commands"],
 )
@@ -255,7 +255,7 @@ from cs16 import mod, vfx, Color, HookAction, Armor, Team, Menu, RenderFx, Rende
     id="vip_menu",
     name="Interactive VIP Menu",
     version="1.0.0",
-    author="cs16-rs Playground",
+    author="ReStrike Playground",
     description="GoldSrc \\\\yVIP Menu on /vip, !vip, or spawn: +HP/Armor, Deagle+Nades, $16000, Golden Glow",
     permissions=["entities", "messages", "menus", "vfx", "weapons", "commands"],
 )

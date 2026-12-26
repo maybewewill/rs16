@@ -1133,7 +1133,7 @@ pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
     v.angles = angles;
     // The camera's `v_angle` is its angles; the spawn point's path leaves it zero.
     v.v_angle = if intro_view { angles } else { Vec3::ZERO };
-    v.flags = FL_CLIENT | FL_SPECTATOR;
+    v.flags = v.flags & FL_PROXY | FL_CLIENT | FL_SPECTATOR;
     v.solid = SOLID_NOT;
     v.movetype = MOVETYPE_NOCLIP;
     v.effects = EF_NODRAW | EF_NOINTERP;
@@ -3982,7 +3982,7 @@ fn killed(
     });
 }
 
-/// Prints `[cs16-rs] Damage Given / Taken` summary to `slot`'s console (`svc_print`).
+/// Prints `[ReStrike] Damage Given / Taken` summary to `slot`'s console (`svc_print`).
 pub(crate) fn print_round_damage_summary(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let idx = usize::from(slot);
     if idx >= MAX_PLAYERS || g.damage_printed[idx] {
@@ -4011,7 +4011,7 @@ pub(crate) fn print_round_damage_summary(g: &mut GameState, eng: &mut EngineApi<
             ""
         };
         let line = format!(
-            "* [cs16-rs] Damage Given to \"{name}\" - {} in {} {g_word} | Damage Taken - {} in {} {t_word}{hs}\n",
+            "* [ReStrike] Damage Given to \"{name}\" - {} in {} {g_word} | Damage Taken - {} in {} {t_word}{hs}\n",
             given.damage, given.hits, taken.damage, taken.hits
         );
         eng.client_print(slot, &line);

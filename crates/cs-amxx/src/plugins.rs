@@ -1180,7 +1180,7 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
             return Ok(-1);
         };
         put(vm, p, 2, title)?;
-        put(vm, p, 4, "cs16-rs")?;
+        put(vm, p, 4, "ReStrike")?;
         put(vm, p, 6, env!("CARGO_PKG_VERSION"))?;
         let out = vm.param(p, 8)?;
         vm.write_cell(out, LOADED)?;

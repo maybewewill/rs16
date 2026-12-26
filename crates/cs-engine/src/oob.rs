@@ -583,7 +583,7 @@ mod tests {
     }
 
     fn query() -> ServerQueryInfo {
-        cs16_server_query_info("cs16-rs test", "de_dust2", 3, 32, 0)
+        cs16_server_query_info("ReStrike test", "de_dust2", 3, 32, 0)
     }
 
     fn players() -> Vec<PlayerQueryEntry> {

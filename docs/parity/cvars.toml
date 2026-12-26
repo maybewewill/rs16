@@ -4437,6 +4437,11 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
+id = "cl_masterserver"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/screens/server_browser.rs::the_master_server_has_a_name_or_an_address"
+
+[[item]]
 id = "cl_radar_scale_alternate"
 status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"

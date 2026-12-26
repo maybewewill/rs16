@@ -645,8 +645,8 @@ mod tests {
                 format!(
                     "module {id}\n\n\
                      go 1.24\n\n\
-                     require github.com/cs16-rs/cs16-rs/sdk/go/cs16mod v0.0.0\n\n\
-                     replace github.com/cs16-rs/cs16-rs/sdk/go/cs16mod => {sdk_go}\n"
+                     require github.com/maybewewill/rs16/sdk/go/cs16mod v0.0.0\n\n\
+                     replace github.com/maybewewill/rs16/sdk/go/cs16mod => {sdk_go}\n"
                 ),
             );
             files.insert(
@@ -658,7 +658,7 @@ package main
 import (
 	_ "embed"
 
-	"github.com/cs16-rs/cs16-rs/sdk/go/cs16mod"
+	"github.com/maybewewill/rs16/sdk/go/cs16mod"
 )
 
 //go:embed lang.toml

@@ -1,5 +1,5 @@
 //! Deterministic, `#![forbid(unsafe_code)]`, zero-dependency 9-language syntax highlighter
-//! for the `cs16-rs` `/docs/` Developer Portal and `/mods/` Plugin Hub.
+//! for the `rs16` `/docs/` Developer Portal and `/mods/` Plugin Hub.
 //!
 //! Covers all 5 Modding SDK languages (`Python 3`, `Rust`, `C++20`, `Go`, `AMX Mod X Pawn`)
 //! plus 4 Config & Tooling languages (`TOML`, `Bash / Shell`, `JSON`, `GoldSrc Console / CFG`).

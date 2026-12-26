@@ -1,4 +1,4 @@
-//! Static GitHub Pages `/docs/` Modding & Engine Developer Portal generator for `cs16-rs`.
+//! Static GitHub Pages `/docs/` Modding & Engine Developer Portal generator for `rs16`.
 //!
 //! Invoked automatically by `cargo xtask web-build` (and standalone `cargo xtask docs-build`)
 //! so `dist/web/docs/` deploys directly to GitHub Pages AND serves cleanly from
@@ -285,8 +285,8 @@ pub(crate) fn render_top_navbar(active: &str, subtitle: &str, has_search: bool) 
   <div class="navbar-left">
     {drawer_btn}
     <a class="brand-home" href="../">
-      <img class="brand-logo" src="../icons/icon-192.png" alt="cs16-rs" width="24" height="24">
-      <span class="brand-name">cs16-rs</span>
+      <img class="brand-logo" src="../icons/icon-192.png" alt="ReStrike" width="24" height="24">
+      <span class="brand-name">ReStrike</span>
       <span class="brand-sub">{sub}</span>
     </a>
   </div>
@@ -294,7 +294,7 @@ pub(crate) fn render_top_navbar(active: &str, subtitle: &str, has_search: bool) 
   <div class="navbar-right">
     {search_btn}
     <button type="button" class="vgui-btn theme-toggle-btn" id="btn-toggle-theme" title="Toggle dark/light IDE theme" aria-label="Toggle dark/light IDE theme">Theme: Dark</button>
-    <a class="vgui-btn" href="https://github.com/maybewewill/cs16-rs" target="_blank" rel="noopener">GitHub</a>
+    <a class="vgui-btn" href="https://github.com/maybewewill/rs16" target="_blank" rel="noopener">GitHub</a>
   </div>
 </header>"#,
         sub = html_escape(subtitle),
@@ -414,7 +414,7 @@ pub(crate) fn render_docs_shell(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{title} — cs16-rs Developer Portal</title>
+  <title>{title} — ReStrike Developer Portal</title>
   <meta name="description" content="{desc}">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="../icons/favicon-32.png">
@@ -460,7 +460,7 @@ pub(crate) fn render_docs_shell(
       </div>
       {body_html}
       <footer class="portal-footer">
-        <div>cs16-rs v{VERSION} &middot; ABI v{abi} &middot; <code>#![forbid(unsafe_code)]</code> &middot; Auto-verified from workspace sources</div>
+        <div>ReStrike v{VERSION} &middot; ABI v{abi} &middot; <code>#![forbid(unsafe_code)]</code> &middot; Auto-verified from workspace sources</div>
         <div class="footer-nav">
           <a href="../">Play Web Client</a> &middot;
           <a href="../playground/">Playground</a> &middot;
@@ -4449,7 +4449,7 @@ fn introspect_cvars(workspace_root: &Path) -> Result<Vec<CVarDoc>, String> {
                 category: categorize_cvar(lower),
                 status: "implemented",
                 description: if cv.description.trim().is_empty() {
-                    format!("cs16-rs CVar `{}`.", cv.name)
+                    format!("ReStrike CVar `{}`.", cv.name)
                 } else {
                     cv.description.clone()
                 },
@@ -4856,7 +4856,7 @@ CS16_EXPORT_PLUGIN()"#,
             r#"//go:build wasm
 package main
 
-import "github.com/cs16-rs/cs16-rs/sdk/go/cs16mod"
+import "github.com/maybewewill/rs16/sdk/go/cs16mod"
 
 func init() {
     cs16mod.OnPlayerSpawn(cs16mod.PhasePost, func(p cs16mod.Player) cs16mod.HookAction {
@@ -4896,7 +4896,7 @@ func main() {}"#,
 #include <hamsandwich>
 
 public plugin_init() {
-    register_plugin("Vampire VIP", "1.0.0", "cs16-rs");
+    register_plugin("Vampire VIP", "1.0.0", "ReStrike");
     RegisterHam(Ham_Spawn, "player", "fw_Spawn", 1);
     RegisterHam(Ham_Killed, "player", "fw_Killed", 1);
 }
@@ -4979,7 +4979,7 @@ cs16mod.NewPlayer(slot).GiveCustomWeapon("golden_ak47")"#,
             "AMXX .sma",
             r#"// In legacy AMXX, custom weapons required hooking Ham_Item_Deploy,
 // Ham_TakeDamage, CurWeapon, and FM_EmitSound manually.
-// cs16-rs replaces all 4 hooks with 1 declarative CustomWeaponSpec!"#,
+// ReStrike replaces all 4 hooks with 1 declarative CustomWeaponSpec!"#,
         ),
     ]);
 
@@ -5089,8 +5089,8 @@ public plugin_natives() {
 
     let body = format!(
         r#"<section class="hero-panel">
-  <div class="hero-kicker">cs16-rs v{VERSION} &middot; ABI v{abi} &middot; SAFE RUST</div>
-  <h1>cs16-rs Developer &amp; Engine Portal</h1>
+  <div class="hero-kicker">ReStrike v{VERSION} &middot; ABI v{abi} &middot; SAFE RUST</div>
+  <h1>ReStrike Developer &amp; Engine Portal</h1>
   <p class="hero-lead">Reference for the Counter-Strike 1.6 Protocol 48 engine and sandboxed modding platform (Python 3, Rust, C++20, Go/WASI, and AMX Mod X <code>.amxx</code>) with <code>#![forbid(unsafe_code)]</code>.</p>
   <div class="stat-strip">
     <div class="stat-tile"><span class="stat-num">27</span><span class="stat-label">Crates</span></div>
@@ -5251,7 +5251,7 @@ public plugin_natives() {
     render_docs_shell(
         "index",
         "Overview & 60-Second Quickstart",
-        "Complete cs16-rs polyglot modding and engine developer documentation portal.",
+        "Complete ReStrike polyglot modding and engine developer documentation portal.",
         &toc,
         &body,
         &[],
@@ -5523,7 +5523,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
     render_docs_shell(
         "hooks",
         "All 78 Hooks Encyclopedia",
-        "Complete ABI v2 Pre & Post hooks encyclopedia for cs16-rs with Mintlify/Rustdoc cards and 5-language syntax-highlighted examples.",
+        "Complete ABI v2 Pre & Post hooks encyclopedia for ReStrike with Mintlify/Rustdoc cards and 5-language syntax-highlighted examples.",
         &toc,
         &body,
         &[],
@@ -5638,7 +5638,7 @@ fn amxx_usage_for_api(m: &ApiMethodDoc) -> String {
         "get_bpammo" => "new ammo = cs_get_user_bpammo(id, CSW_AK47);".to_string(),
         "set_defuser" => "cs_set_user_defuse(id, 1);".to_string(),
         "set_nvg" => "cs_set_user_nvg(id, 1);".to_string(),
-        "chat" => "client_print(id, print_chat, \"[cs16-rs] Hello!\");".to_string(),
+        "chat" => "client_print(id, print_chat, \"[ReStrike] Hello!\");".to_string(),
         "center_print" => "client_print(id, print_center, \"Round Live!\");".to_string(),
         "hud" => {
             "set_hudmessage(255, 176, 0, -1.0, 0.35); show_hudmessage(id, \"HUD\");".to_string()
@@ -5665,7 +5665,7 @@ fn amxx_usage_for_api(m: &ApiMethodDoc) -> String {
         "steamid" => "get_user_authid(id, authid, charsmax(authid));".to_string(),
         "ip" => "get_user_ip(id, ip, charsmax(ip), 1);".to_string(),
         _ => format!(
-            "// cs16-rs ABI v2 native `{}` (bridges cleanly to AMXX via cs-amxx)\n// {}",
+            "// ReStrike ABI v2 native `{}` (bridges cleanly to AMXX via cs-amxx)\n// {}",
             m.name, m.summary
         ),
     }
@@ -5818,7 +5818,7 @@ fn render_api_page(groups: &[ApiGroupDoc], py_stub: &PyStubInfo) -> String {
     render_docs_shell(
         "api",
         "Host & SDK API Reference",
-        "Complete cs16-rs polyglot HostBridge, EngineApi, GameApi, and CustomWeaponBuilder reference cards with mod.toml capabilities.",
+        "Complete ReStrike polyglot HostBridge, EngineApi, GameApi, and CustomWeaponBuilder reference cards with mod.toml capabilities.",
         &toc,
         &body,
         &[],
@@ -6131,7 +6131,7 @@ fn render_amxx_page(natives: &[AmxxNativeDoc]) -> String {
 
     let init_converted_py = syntax_hl::highlight(
         Lang::Python,
-        "# Auto-converted from AMX Mod X (.sma) -> cs16-rs Python 3 ABI v2\nfrom cs16 import mod, Color, HookAction, Armor, Menu\n\n@mod.hook(\"player_spawn\", phase=\"post\")\ndef fw_Spawn(ev):\n    if ev.player.has_flag(\"t\"):\n        ev.player.set_armor(100, Armor.VESTHELM)",
+        "# Auto-converted from AMX Mod X (.sma) -> ReStrike Python 3 ABI v2\nfrom cs16 import mod, Color, HookAction, Armor, Menu\n\n@mod.hook(\"player_spawn\", phase=\"post\")\ndef fw_Spawn(ev):\n    if ev.player.has_flag(\"t\"):\n        ev.player.set_armor(100, Armor.VESTHELM)",
     );
 
     let body = format!(
@@ -6184,14 +6184,14 @@ fn render_amxx_page(natives: &[AmxxNativeDoc]) -> String {
   <p>Introspected directly from <code>cs_mod_host::amxx_import::STOCK_AMXX_PLUGINS</code>:</p>
   <div class="table-wrap">
     <table class="vgui-table compact">
-      <thead><tr><th>Legacy AMXX Plugin</th><th>Native <code>cs16-rs</code> Replacement</th><th>Migration Note</th></tr></thead>
+      <thead><tr><th>Legacy AMXX Plugin</th><th>Native <code>ReStrike</code> Replacement</th><th>Migration Note</th></tr></thead>
       <tbody>{stock_rows}</tbody>
     </table>
   </div>
 </section>
 
 <section class="doc-section" id="natives-table">
-  <h2>4. AMXX Native &rarr; <code>cs16-rs</code> ABI v2 Mapping ({native_count} Natives)</h2>
+  <h2>4. AMXX Native &rarr; <code>ReStrike</code> ABI v2 Mapping ({native_count} Natives)</h2>
   <p>Introspected directly from <code>crates/cs-amxx/src/natives.rs</code>:</p>
   <div class="filter-bar">
     <input type="search" id="amxx-search" class="vgui-input" placeholder="Search AMXX natives (e.g. RegisterHam, cs_set_user_money, nvault, rg_give_item)...">
@@ -6491,9 +6491,9 @@ fn render_cvars_deployment_page(cvars: &[CVarDoc]) -> String {
   </div>
   <h3>Cross-Platform Half-Life Asset Discovery</h3>
   <ul class="vgui-list">
-    <li><strong>Linux (XDG):</strong> <code>$XDG_CONFIG_HOME/cs16-rs</code>, auto-scans Steam &amp; Flatpak <code>libraryfolders.vdf</code>.</li>
+    <li><strong>Linux (XDG):</strong> <code>$XDG_CONFIG_HOME/rs16</code>, auto-scans Steam &amp; Flatpak <code>libraryfolders.vdf</code>.</li>
     <li><strong>Steam Deck / SteamOS:</strong> Auto-detects <code>gamescope</code> / SteamOS and microSD mounts under <code>/run/media/mmcblk0p1/SteamLibrary</code>.</li>
-    <li><strong>macOS:</strong> <code>~/Library/Application Support/cs16-rs</code> &amp; Steam <code>libraryfolders.vdf</code>.</li>
+    <li><strong>macOS:</strong> <code>~/Library/Application Support/rs16</code> &amp; Steam <code>libraryfolders.vdf</code>.</li>
     <li><strong>Override anywhere:</strong> Set <code>CS16_GAMEDIR=/path/to/Half-Life</code> or pass <code>--gamedir</code>.</li>
   </ul>
 </section>"#,
@@ -6501,7 +6501,7 @@ fn render_cvars_deployment_page(cvars: &[CVarDoc]) -> String {
         server_cli = render_single_code(
             Lang::Bash,
             "Single-Binary Production Launch",
-            "cargo build --release -p cs-server --features mod-py --bin cs-server\n./target/release/cs-server \\\n  --gamedir /srv/steam/Half-Life \\\n  --port 27015 \\\n  --web-port 27016 \\\n  --web-dir ./dist/web \\\n  --webtransport-port 27017 \\\n  --wt-cert /etc/ssl/fullchain.pem \\\n  --wt-key /etc/ssl/privkey.pem \\\n  --plugins-toml configs/plugins.toml \\\n  --admin \\\n  --map de_dust2 --maxplayers 16 --bots 4 \\\n  --hostname \"cs16-rs 100Hz Dedicated\"",
+            "cargo build --release -p cs-server --features mod-py --bin cs-server\n./target/release/cs-server \\\n  --gamedir /srv/steam/Half-Life \\\n  --port 27015 \\\n  --web-port 27016 \\\n  --web-dir ./dist/web \\\n  --webtransport-port 27017 \\\n  --wt-cert /etc/ssl/fullchain.pem \\\n  --wt-key /etc/ssl/privkey.pem \\\n  --plugins-toml configs/plugins.toml \\\n  --admin \\\n  --map de_dust2 --maxplayers 16 --bots 4 \\\n  --hostname \"ReStrike 100Hz Dedicated\"",
         ),
         tls_code = render_single_code(
             Lang::Bash,
@@ -6511,7 +6511,7 @@ fn render_cvars_deployment_page(cvars: &[CVarDoc]) -> String {
         docker_code = render_single_code(
             Lang::Bash,
             "Docker Compose & GHCR",
-            "export CS16_GAMEDIR=/srv/steam/Half-Life\nexport CS16_MAP=de_dust2\ndocker compose up -d --build\n\n# Or run directly:\ndocker run -d --name cs16-server \\\n  -p 27015:27015/udp -p 27016:27016/tcp -p 27017:27017/udp \\\n  -v /srv/steam/Half-Life:/gamedir:ro \\\n  ghcr.io/maybewewill/cs16-rs:latest \\\n  --gamedir /gamedir --port 27015 --web-port 27016 --web-dir /app/web --map de_dust2 --admin",
+            "export CS16_GAMEDIR=/srv/steam/Half-Life\nexport CS16_MAP=de_dust2\ndocker compose up -d --build\n\n# Or run directly:\ndocker run -d --name cs16-server \\\n  -p 27015:27015/udp -p 27016:27016/tcp -p 27017:27017/udp \\\n  -v /srv/steam/Half-Life:/gamedir:ro \\\n  ghcr.io/maybewewill/rs16:latest \\\n  --gamedir /gamedir --port 27015 --web-port 27016 --web-dir /app/web --map de_dust2 --admin",
         ),
     );
 
@@ -8878,7 +8878,7 @@ public cmd_heal(id) {
   function buildPython(src, info) {
     const permsList = Array.from(info.perms).map((p) => `"${p}"`).join(", ");
     const out = [
-      `# Auto-converted from AMX Mod X (.sma) -> cs16-rs Python 3 ABI v2`,
+      `# Auto-converted from AMX Mod X (.sma) -> ReStrike Python 3 ABI v2`,
       `from cs16 import mod, Color, HookAction, Armor, Menu`,
       "",
       `@mod.info(`,
@@ -8934,7 +8934,7 @@ public cmd_heal(id) {
 
   function buildRust(src, info) {
     const out = [
-      `// Auto-converted from AMX Mod X (.sma) -> cs16-rs Rust WASM SDK (#![forbid(unsafe_code)])`,
+      `// Auto-converted from AMX Mod X (.sma) -> ReStrike Rust WASM SDK (#![forbid(unsafe_code)])`,
       `use cs_mod_sdk::{ArmorKind, HookAction, HookId, HookPhase, HostBridge, Player, cs_mod_hook, cs_mod_init};`,
       "",
       `cs_mod_sdk::cs16_wasm_host_bridge!();`,

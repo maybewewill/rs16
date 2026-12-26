@@ -698,7 +698,7 @@ mod imp {
 
         let host_header = format_host_header(&item.parsed);
         let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cs16-rs-mod-host/2.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{}",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rs16-mod-host/2.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{}",
             item.parsed.path_and_query,
             host_header,
             item.body.len(),

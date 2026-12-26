@@ -1,4 +1,4 @@
-# cs16-rs Community Plugin: ResetScore (`/rs`, `/resetscore`, `!rs`)
+# ReStrike Community Plugin: ResetScore (`/rs`, `/resetscore`, `!rs`)
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from cs16 import mod, Color, HookAction
@@ -8,7 +8,7 @@ from cs16 import mod, Color, HookAction
     id="resetscore",
     name="ResetScore",
     version="1.0.0",
-    author="cs16-rs",
+    author="ReStrike",
     description="Zeroes frags and deaths via /rs, /resetscore, or !rs with per-player EN/RU chat confirmation",
     permissions=["entities", "messages", "commands"],
 )

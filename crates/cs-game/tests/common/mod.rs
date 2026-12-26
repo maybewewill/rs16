@@ -64,6 +64,9 @@ impl GameDll for Rig {
     fn client_disconnect(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
         self.game.client_disconnect(eng, slot);
     }
+    fn recording_started(&mut self, eng: &mut EngineApi<'_>) {
+        self.game.recording_started(eng);
+    }
     fn client_command(&mut self, eng: &mut EngineApi<'_>, slot: u8, argv: &[String]) {
         self.game.client_command(eng, slot, argv);
     }
@@ -294,6 +297,15 @@ impl Bench {
     /// game. The bench's own `step` pumps only the first probe: use
     /// [`step_both`](Self::step_both) from then on.
     pub fn add_probe(&mut self, name: &str) -> ProbeClient<LoopbackEndpoint> {
+        self.add_probe_with(name, &[])
+    }
+
+    /// [`add_probe`](Self::add_probe) with `userinfo` in place of the defaults.
+    pub fn add_probe_with(
+        &mut self,
+        name: &str,
+        userinfo: &[(&str, &str)],
+    ) -> ProbeClient<LoopbackEndpoint> {
         let endpoint = self.hub.connect();
         let cfg = ProbeConfig {
             name: name.to_string(),
@@ -301,6 +313,9 @@ impl Bench {
             cdkey_md5_hex: md5_hex(name.as_bytes()),
         };
         let mut probe = ProbeClient::new(endpoint, PeerAddr::Loopback(0), cfg);
+        for (key, value) in userinfo {
+            probe.set_userinfo(key, value);
+        }
         probe.connect();
         for _ in 0..400 {
             self.step_both(&mut probe, 1);

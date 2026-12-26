@@ -1,4 +1,4 @@
-# cs16-rs Community Plugin: AFK Control (15s C4 Transfer, 45s Spec Move, Full-Server Spec Kick)
+# ReStrike Community Plugin: AFK Control (15s C4 Transfer, 45s Spec Move, Full-Server Spec Kick)
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import math
@@ -9,7 +9,7 @@ from cs16 import mod, Team, WeaponId
     id="afk_control",
     name="AFK Control",
     version="1.0.0",
-    author="cs16-rs",
+    author="ReStrike",
     description="Transfers C4 after 15s idle, moves 45s AFK players to Spectator, kicks idle specs when full",
     permissions=["entities", "messages", "timers", "weapons", "admins"],
 )

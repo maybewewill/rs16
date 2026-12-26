@@ -73,7 +73,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            hostname: "Counter-Strike 1.6 Rust".to_string(),
+            hostname: "ReStrike".to_string(),
             max_clients: 16,
             game_dir: "cstrike".to_string(),
             build: 10210,
@@ -2165,6 +2165,12 @@ impl<G: GameDll> Server<G> {
                 client.state = ClientState::Active;
                 client.set_piece_size(self.views[usize::from(slot)].userinfo.get("cl_dlmax"));
                 self.replay_customizations_to(slot);
+                if self.is_proxy(slot) {
+                    // `SV_ValidClientMulticast` holds for a proxy wherever the effect is. Whoever
+                    // watches through it later hears from it how the match stands.
+                    self.outbox.unseen.proxy_joined(slot);
+                    self.call_game(|game, eng| game.recording_started(eng));
+                }
             }
             _ if is_stage_cmd => return,
             ("setinfo", _) => {
@@ -2788,7 +2794,7 @@ mod tests {
     #[test]
     fn default_config_matches_brief() {
         let cfg = ServerConfig::default();
-        assert_eq!(cfg.hostname, "Counter-Strike 1.6 Rust");
+        assert_eq!(cfg.hostname, "ReStrike");
         assert_eq!(cfg.max_clients, 16);
         assert_eq!(cfg.game_dir, "cstrike");
         assert_eq!(cfg.build, 10210);

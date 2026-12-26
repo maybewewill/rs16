@@ -1,4 +1,4 @@
-//! What the launcher (`cs16-launcher`) knows apart from its window: it checks the folder of the
+//! What the launcher (`restrike`) knows apart from its window: it checks the folder of the
 //! original, builds the client's argument list, keeps its settings and watches the started client.
 
 use std::ffi::OsString;
@@ -436,8 +436,8 @@ mod tests {
 
     impl TestDir {
         fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("cs16_launcher_{name}_{}", std::process::id()));
+            let dir = std::env::temp_dir()
+                .join(format!("restrike_launcher_{name}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)

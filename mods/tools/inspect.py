@@ -11,7 +11,7 @@ from cs16 import mod, vfx, HookAction, Hud
     id="inspect",
     name="Inspector",
     version="1.0.0",
-    author="cs16-rs",
+    author="ReStrike",
     description="Describes what an admin looks at (/inspect) and measures the plugins (/inspect hooks)",
     permissions=["entities", "traces", "messages", "commands", "timers", "admins",
                  "vfx", "cvars"],

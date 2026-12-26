@@ -1,4 +1,4 @@
-//! Safe high-level Rust SDK (`#![forbid(unsafe_code)]`) for authoring `cs16-rs` ABI v2 server
+//! Safe high-level Rust SDK (`#![forbid(unsafe_code)]`) for authoring `rs16` ABI v2 server
 //! and client WASM mods.
 //!
 //! - On native targets (`#[cfg(not(target_arch = "wasm32"))]`), [`MockHostBridge`] lets every

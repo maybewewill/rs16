@@ -1,5 +1,5 @@
 //! Pure-Rust, zero-`unsafe`, `wasm32`-compatible, fuel-metered Python 3 plugin runtime for
-//! `cs16-rs` (`mods/*.py` and `mods/<dir>/main.py`).
+//! `rs16` (`mods/*.py` and `mods/<dir>/main.py`).
 //!
 //! Server owners can drop a `.py` file directly into `mods/`, edit it live, and hot-reload in
 //! milliseconds while preserving `mod.storage` — with zero external Python installation, zero C

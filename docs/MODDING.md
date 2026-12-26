@@ -1,8 +1,8 @@
 # Modding Guide (ABI v2)
 
-Online portals: [Docs & API (`/docs/`)](https://maybewewill.github.io/cs16-rs/docs/) · [Python Playground (`/playground/`)](https://maybewewill.github.io/cs16-rs/playground/) · [Plugin Hub (`/mods/`)](https://maybewewill.github.io/cs16-rs/mods/)
+Online portals: [Docs & API (`/docs/`)](https://maybewewill.github.io/rs16/docs/) · [Python Playground (`/playground/`)](https://maybewewill.github.io/rs16/playground/) · [Plugin Hub (`/mods/`)](https://maybewewill.github.io/rs16/mods/)
 
-`cs16-rs` runs **Python 3**, **Rust**, **C++20**, **Go/WASI**, and legacy **AMX Mod X (`.amxx`)** plugins side-by-side on `cs-server`, `cs-local`, and `cs-web`. Each plugin is sandboxed with fuel and memory caps (`.amxx`: fuel, and the limits of section 6); a fault isolates only that plugin and writes a replayable dump to `logs/mod_faults/`.
+`rs16` runs **Python 3**, **Rust**, **C++20**, **Go/WASI**, and legacy **AMX Mod X (`.amxx`)** plugins side-by-side on `cs-server`, `cs-local`, and `cs-web`. Each plugin is sandboxed with fuel and memory caps (`.amxx`: fuel, and the limits of section 6); a fault isolates only that plugin and writes a replayable dump to `logs/mod_faults/`.
 
 Do you come from AMX Mod X? Leaving out other games, its include files offer 1405 functions, events and helpers. 1173 of them are here for Python, Rust, C++ and Go, under other names or as part of the language, 115 are done in another way or have no use here, and 117 are missing, 67 of those for databases, sockets and countries. [The comparison](dev/plugin-core.md) names what to use instead of each.
 

@@ -838,12 +838,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
 
     // Server / Physics (exact CS 1.6 defaults; engine `swds.dll:0x103133a4` `sv_accelerate` is "10",
     // overridden to "5" by `cs-game` `RestartRound`/`Think`)
-    reg.register(
-        "hostname",
-        "Counter-Strike 1.6 Rust",
-        CVarFlags::NONE,
-        "Server name",
-    );
+    reg.register("hostname", "ReStrike", CVarFlags::NONE, "Server name");
     reg.register(
         "sv_contact",
         "",
@@ -3240,6 +3235,11 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
             "cl_teammate_colors_show",
             "1",
             "Custom radar: 0 = one color for the team, 1 = one for each player, 2 = also letters for the first five",
+        ),
+        (
+            "cl_masterserver",
+            "127.0.0.1:27010",
+            "Server browser: the master server that knows the internet servers, name or address with a port",
         ),
         (
             "cl_buymenu_style",

@@ -1,4 +1,4 @@
-"""PEP 484 type stubs for the `cs16-rs` pure-Rust zero-compile Python 3 plugin API.
+"""PEP 484 type stubs for the `rs16` pure-Rust zero-compile Python 3 plugin API.
 
 Place `sdk/python` on your editor's `python.analysis.extraPaths` (VS Code / Pylance) or
 mark it as a Sources Root in PyCharm for full IntelliSense and static type checking.

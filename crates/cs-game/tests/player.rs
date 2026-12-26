@@ -1007,10 +1007,10 @@ fn engine_cheats_do_nothing_and_mirrordamage_and_motd() {
     // motd_write updates MOTD and motd prints it cleanly.
     let _ = b
         .server
-        .console_command("motd_write \"Welcome to cs16-rs\"");
+        .console_command("motd_write \"Welcome to ReStrike\"");
     let motd_out = b.server.console_command("motd");
     assert!(
-        matches!(motd_out, cs_engine::ConsoleOutcome::Output(ref s) if s.contains("Welcome to cs16-rs")),
+        matches!(motd_out, cs_engine::ConsoleOutcome::Output(ref s) if s.contains("Welcome to ReStrike")),
         "{motd_out:?}"
     );
 }

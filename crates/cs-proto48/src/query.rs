@@ -543,13 +543,13 @@ mod tests {
 
     #[test]
     fn a2s_info_src_encodes_and_decodes_cleanly() {
-        let info = cs16_server_query_info("cs16-rs Dedicated", "de_dust2", 10, 32, 9);
+        let info = cs16_server_query_info("ReStrike Dedicated", "de_dust2", 10, 32, 9);
         let wire = encode_s2a_info_src(&info);
         let reply = decode_a2s_info_reply(&wire, "127.0.0.1:27015", 3).unwrap();
         match reply {
             A2sInfoReply::Info(decoded) => {
                 assert_eq!(decoded.protocol, 48);
-                assert_eq!(decoded.name, "cs16-rs Dedicated");
+                assert_eq!(decoded.name, "ReStrike Dedicated");
                 assert_eq!(decoded.map, "de_dust2");
                 assert_eq!(decoded.folder, "cstrike");
                 assert_eq!(decoded.app_id, 10);

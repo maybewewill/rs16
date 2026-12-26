@@ -471,7 +471,9 @@ pub struct ServerBrowserUi {
     pub history: Vec<ServerBrowserEntry>,
     pub spectate: Vec<ServerBrowserEntry>,
     pub lan: Vec<ServerBrowserEntry>,
-    pub master_addr: String,
+    /// The server that is asked for the internet servers (`cl_masterserver`): a name or an
+    /// address, 27010 is the port of one without.
+    master: String,
     /// The rows of the open page.
     pub rows: Vec<Vec<String>>,
     /// The address of the selected server on each page.
@@ -528,7 +530,7 @@ impl Default for ServerBrowserUi {
             history: Vec::new(),
             spectate: Vec::new(),
             lan: Vec::new(),
-            master_addr: "127.0.0.1:27010".to_string(),
+            master: String::new(),
             rows: Vec::new(),
             selected: Default::default(),
             empty_text: [
@@ -1063,6 +1065,12 @@ impl ServerBrowserUi {
         self.sync_rows();
     }
 
+    pub fn set_master(&mut self, master: &str) {
+        if self.master != master {
+            self.master = master.to_string();
+        }
+    }
+
     pub fn refresh_from_master(&mut self, spectate_only: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1072,13 +1080,13 @@ impl ServerBrowserUi {
             } else {
                 (RefreshTarget::Internet, "\\gamedir\\cstrike")
             };
-            let master = self.master_addr.parse::<SocketAddr>();
+            let master = self.master.trim().to_string();
             self.start_refresh_job(target, move |tx, _| {
                 let wait = Duration::from_millis(500);
                 let ask = |master| {
                     cs_master::client::query_master_servers(master, 0xFF, filter, wait).ok()
                 };
-                let why = match master.ok().and_then(ask) {
+                let why = match find_master(&master).and_then(ask) {
                     None => "#ServerBrowser_MasterServerNotResponsive",
                     Some(list) if list.is_empty() => {
                         "#ServerBrowser_MasterServerHasNoServersListed"
@@ -1159,6 +1167,21 @@ impl ServerBrowserUi {
 const ASKED_AT_ONCE: usize = 16;
 
 /// Asks servers for what the lists show, until nobody waits for the answers any more.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_master(name: &str) -> Option<SocketAddr> {
+    const PORT: u16 = 27010;
+    // Windows takes a name without letters for this computer.
+    if name.is_empty() || name.starts_with(':') {
+        return None;
+    }
+    let mut found = if name.contains(':') {
+        name.to_socket_addrs().ok()?
+    } else {
+        (name, PORT).to_socket_addrs().ok()?
+    };
+    found.find(SocketAddr::is_ipv4)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn ask_servers(places: &[String], spectate: bool, tx: &mpsc::Sender<RefreshMsg>) {
     let ask = |place: &String| {
@@ -1260,6 +1283,18 @@ mod tests {
             password: false,
             vac,
             spectate_port: false,
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_master_server_has_a_name_or_an_address() {
+        let found = |name| find_master(name).map(|a| a.to_string());
+        assert_eq!(found("127.0.0.1").as_deref(), Some("127.0.0.1:27010"));
+        assert_eq!(found("127.0.0.1:27011").as_deref(), Some("127.0.0.1:27011"));
+        assert_eq!(found("localhost").as_deref(), Some("127.0.0.1:27010"));
+        for nobody in ["", ":", ":27010", "127.0.0.1:port"] {
+            assert_eq!(found(nobody), None, "{nobody}");
         }
     }
 

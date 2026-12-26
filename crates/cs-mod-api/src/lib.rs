@@ -1,5 +1,5 @@
 //! Versioned modding ABI, manifest format, capability permissions, SHA-256 verification,
-//! `.csmod` package archive codec, and ABI v2 ReAPI hook/op types for `cs16-rs`.
+//! `.csmod` package archive codec, and ABI v2 ReAPI hook/op types for `rs16`.
 //!
 //! Shared identically across native servers, native clients, `wasm32` web builds, and WASM
 //! guest modules compiled against the `cs16_mod` host import namespace.

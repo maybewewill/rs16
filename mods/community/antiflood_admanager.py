@@ -1,4 +1,4 @@
-# cs16-rs Community Plugin: AntiFlood, Rotating Localized AdManager & /report
+# ReStrike Community Plugin: AntiFlood, Rotating Localized AdManager & /report
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from cs16 import mod, HookAction
@@ -8,7 +8,7 @@ from cs16 import mod, HookAction
     id="antiflood_admanager",
     name="AntiFlood & AdManager",
     version="1.0.0",
-    author="cs16-rs",
+    author="ReStrike",
     description="0.75s chat flood guard, rotating localized EN/RU server tips, and /report to the log and the admins",
     permissions=["entities", "messages", "timers", "commands", "cvars", "admins"],
 )

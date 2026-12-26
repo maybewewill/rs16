@@ -2,7 +2,7 @@
 //! hook chains, sandboxed server/client host natives (ABI v1 & v2), WASI preview1 shims,
 //! paginated `MenuManager`, multilingual `LangCatalog`, RBAC `AdminRegistry`, polyglot `RpcBus`,
 //! `nvault` + $O(\log N)$ `LeaderboardStore`, capability-gated webhooks, `.csmod` package loader,
-//! and SHA-256 verified auto-download for `cs16-rs`.
+//! and SHA-256 verified auto-download for `rs16`.
 //!
 //! Zero `unsafe`: works identically on native server/client builds and `wasm32-unknown-unknown`.
 

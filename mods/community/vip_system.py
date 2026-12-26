@@ -1,4 +1,4 @@
-# cs16-rs Community Plugin: VIP System (`/vip`, `/vipmenu`)
+# ReStrike Community Plugin: VIP System (`/vip`, `/vipmenu`)
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from cs16 import mod, vfx, Color, HookAction, Armor, Team, Menu
@@ -8,7 +8,7 @@ from cs16 import mod, vfx, Color, HookAction, Armor, Team, Menu
     id="vip_system",
     name="VIP System",
     version="1.0.0",
-    author="cs16-rs",
+    author="ReStrike",
     description="Round 2+ VIP weapon menu, spawn armor/nades, kill/HS vampire bonus, [VIP] chat tag & RPC",
     permissions=["entities", "messages", "menus", "vfx", "weapons", "admins", "rpc", "storage", "commands"],
 )

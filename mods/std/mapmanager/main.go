@@ -12,7 +12,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/cs16-rs/cs16-rs/sdk/go/cs16mod"
+	"github.com/maybewewill/rs16/sdk/go/cs16mod"
 )
 
 //go:wasmimport cs16_mod hook_arg_str

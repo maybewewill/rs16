@@ -11,7 +11,9 @@ use cs_clientcore::DemoRecorder;
 use cs_cvar::{CVarFlags, CVarRegistry};
 use cs_proto48::bitbuf::{MsgWriter, ProtoError};
 use cs_proto48::crypto::{com_munge2, md5_hex};
-use cs_proto48::delta::{DeltaRecord, DeltaRegistry, DeltaSchema, GoldSrcEntityState};
+use cs_proto48::delta::{
+    DeltaRecord, DeltaRegistry, DeltaSchema, GoldSrcClientData, GoldSrcEntityState,
+};
 use cs_proto48::demo::DemoNetMsgInfo;
 use cs_proto48::event::{write_svc_event, write_svc_event_reliable};
 use cs_proto48::handshake::{
@@ -21,24 +23,24 @@ use cs_proto48::handshake::{
 };
 use cs_proto48::info::InfoString;
 use cs_proto48::messages::{
-    ClcMessage, ServerInfoMsg, SvcMessage, SvcParseContext, WeaponDelta, WeaponRecords, drc,
-    entity_schema_name, parse_clc_stream, parse_svc_stream_partial, svc, wire_entity_type,
-    write_clc_cvarvalue, write_clc_cvarvalue2, write_clc_delta, write_clc_fileconsistency,
-    write_clc_hltv, write_clc_nop, write_clc_resourcelist, write_clc_stringcmd, write_svc_addangle,
-    write_svc_cdtrack, write_svc_centerprint, write_svc_choke, write_svc_clientdata_with_weapons,
+    ClcMessage, ServerInfoMsg, SvcMessage, SvcParseContext, drc, entity_schema_name,
+    parse_clc_stream, parse_svc_stream_partial, svc, wire_entity_type, write_clc_cvarvalue,
+    write_clc_cvarvalue2, write_clc_delta, write_clc_fileconsistency, write_clc_hltv,
+    write_clc_nop, write_clc_resourcelist, write_clc_stringcmd, write_svc_addangle,
+    write_svc_cdtrack, write_svc_centerprint, write_svc_choke, write_svc_clientdata,
     write_svc_crosshairangle, write_svc_customization, write_svc_cutscene, write_svc_damage,
-    write_svc_deltadescriptions, write_svc_director, write_svc_disconnect, write_svc_exec,
-    write_svc_filetxferfailed, write_svc_finale, write_svc_foundsecret, write_svc_hltv,
-    write_svc_intermission, write_svc_killedmonster, write_svc_lightstyle, write_svc_newmovevars,
-    write_svc_nop, write_svc_packetentities_delta, write_svc_packetentities_full,
-    write_svc_particle, write_svc_pings, write_svc_print, write_svc_resourcelist_with_consistency,
-    write_svc_resourcelocation, write_svc_resourcerequest, write_svc_restore, write_svc_roomtype,
-    write_svc_sendcvarvalue, write_svc_sendcvarvalue2, write_svc_sendextrainfo,
-    write_svc_serverinfo, write_svc_setangle, write_svc_setpause, write_svc_setview,
-    write_svc_signonnum, write_svc_sound, write_svc_soundfade, write_svc_spawnstatic,
-    write_svc_spawnstaticsound, write_svc_stufftext, write_svc_temp_entity, write_svc_time,
-    write_svc_timescale, write_svc_updateuserinfo, write_svc_usermsg, write_svc_version,
-    write_svc_voicedata, write_svc_voiceinit,
+    write_svc_deltadescriptions, write_svc_director, write_svc_director_event,
+    write_svc_disconnect, write_svc_exec, write_svc_filetxferfailed, write_svc_finale,
+    write_svc_foundsecret, write_svc_hltv, write_svc_intermission, write_svc_killedmonster,
+    write_svc_lightstyle, write_svc_newmovevars, write_svc_nop, write_svc_packetentities_delta,
+    write_svc_packetentities_full, write_svc_particle, write_svc_pings, write_svc_print,
+    write_svc_resourcelist_with_consistency, write_svc_resourcelocation, write_svc_resourcerequest,
+    write_svc_restore, write_svc_roomtype, write_svc_sendcvarvalue, write_svc_sendcvarvalue2,
+    write_svc_sendextrainfo, write_svc_serverinfo, write_svc_setangle, write_svc_setpause,
+    write_svc_setview, write_svc_signonnum, write_svc_sound, write_svc_soundfade,
+    write_svc_spawnstatic, write_svc_spawnstaticsound, write_svc_stufftext, write_svc_temp_entity,
+    write_svc_time, write_svc_timescale, write_svc_updateuserinfo, write_svc_usermsg,
+    write_svc_version, write_svc_voicedata, write_svc_voiceinit,
 };
 use cs_proto48::netchan::{
     FRAGMENT_C2S_SIZE, FRAGMENT_S2C_MAX_SIZE, NetChan, SplitPacketAssembler,
@@ -51,7 +53,7 @@ use cs_proto48::usermsg::{CsUserMsg, UserMsgRegistry};
 use cs_proto48::{CONNECTIONLESS_HEADER, PROTOCOL_VERSION};
 use cs_transport::{PacketTransport, PeerAddr, TransportError};
 use glam::Vec3;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(not(target_arch = "wasm32"))]
 use cs_transport::UdpTransport;
@@ -67,7 +69,11 @@ const MAX_DATAGRAMS_PER_STEP: usize = 2048;
 const MAX_SPECTATOR_DELTA_HISTORY: usize = 64;
 const MAX_INFO_STRING_LEN: usize = 256;
 const MAX_UNRELIABLE_DATAGRAM: usize = 3800;
-const DEFAULT_DIRECTOR_INTERVAL_SECS: f64 = 5.0;
+/// A spectator for whom more is waiting than this does not keep up, and is dropped.
+const MAX_SPECTATOR_BACKLOG: usize = 1 << 20;
+
+/// How long the director looks at a player who died.
+const DEATH_VIEW_SECS: f64 = 2.0;
 
 /// Errors returned by HLTV proxy setup or persistence operations.
 #[derive(Debug, thiserror::Error)]
@@ -105,7 +111,7 @@ impl Default for HltvConfig {
     fn default() -> Self {
         Self {
             name: "HLTV Proxy".to_string(),
-            hostname: "cs16-rs HLTV Proxy".to_string(),
+            hostname: "ReStrike HLTV Proxy".to_string(),
             delay_secs: DEFAULT_TV_DELAY_SECS,
             max_spectators: 64,
             password: None,
@@ -150,56 +156,52 @@ pub struct HltvStats {
     pub spectators_joined: u64,
 }
 
-/// Automatic HLTV director emitting `svc_director` (`drc::CMD_*`) cues from
-/// delayed game events and active player positions.
+/// Whether entity `number` is a player who is alive: a dead one is not solid (client.dll
+/// `0x100575d0`).
+fn plays(entities: &[GoldSrcEntityState], max_clients: u8, number: u16) -> bool {
+    (1..=u16::from(max_clients)).contains(&number)
+        && entities
+            .iter()
+            .any(|e| e.number == number && e.modelindex != 0 && e.solid != 0)
+}
+
+/// The next player who is alive after `last`, or the one before it.
+fn next_player(
+    entities: &[GoldSrcEntityState],
+    max_clients: u8,
+    last: u16,
+    back: bool,
+) -> Option<u16> {
+    let players = u16::from(max_clients);
+    let alive = |n: &u16| plays(entities, max_clients, *n);
+    if back {
+        let before = (1..last).rev();
+        before.chain((last..=players).rev()).find(alive)
+    } else {
+        (last + 1..=players).chain(1..=last).find(alive)
+    }
+}
+
+/// Automatic HLTV director: tells the spectators whom to look at (`svc_director`). It stays with
+/// a player until they die, then goes on to who killed them.
 #[derive(Debug, Clone)]
 pub struct AutoDirector {
     pub banner_text: String,
-    pub switch_interval_secs: f64,
     pub current_target: u16,
     pub events_emitted: u64,
-    next_switch_at: f64,
+    killer: u16,
+    lost_at: Option<f64>,
 }
 
 impl AutoDirector {
     pub fn new(banner_text: impl Into<String>) -> Self {
         Self {
             banner_text: banner_text.into(),
-            switch_interval_secs: DEFAULT_DIRECTOR_INTERVAL_SECS,
             current_target: 0,
             events_emitted: 0,
-            next_switch_at: 0.0,
+            killer: 0,
+            lost_at: None,
         }
-    }
-
-    /// Encodes a `drc::CMD_EVENT` director cue (`ent1`, `ent2`, `DRC_FLAG_*`).
-    pub fn encode_director_event(ent1: u16, ent2: u16, flags: u32) -> Vec<u8> {
-        let mut w = MsgWriter::with_capacity(10);
-        w.write_u8(drc::CMD_EVENT);
-        w.write_u16(ent1);
-        w.write_u16(ent2);
-        w.write_u32(flags);
-        w.into_bytes()
-    }
-
-    /// Encodes a `drc::CMD_CAMERA` director cue (`position`, `angles`, `fov`, `target`).
-    pub fn encode_director_camera(
-        position: Vec3,
-        angles: Vec3,
-        fov: u8,
-        target_entity: u16,
-    ) -> Vec<u8> {
-        let mut w = MsgWriter::with_capacity(16);
-        w.write_u8(drc::CMD_CAMERA);
-        w.write_coord(position.x);
-        w.write_coord(position.y);
-        w.write_coord(position.z);
-        w.write_coord(angles.x);
-        w.write_coord(angles.y);
-        w.write_coord(angles.z);
-        w.write_u8(fov);
-        w.write_u16(target_entity);
-        w.into_bytes()
     }
 
     /// Encodes a `drc::CMD_MESSAGE` banner/HUD text cue (clamped to `<= 255` bytes).
@@ -240,91 +242,96 @@ impl AutoDirector {
         )
     }
 
-    /// Inspects delayed messages and entities to produce any due `svc_director` payloads.
+    /// Whom to look at from now on, if that changes with these delayed messages and entities.
     pub fn observe(
         &mut self,
         now: f64,
         max_clients: u8,
         msgs: &[SvcMessage],
         entities: &[GoldSrcEntityState],
-    ) -> Vec<Vec<u8>> {
-        let mut cues = Vec::new();
-        let mut focused_this_tick = false;
-
+    ) -> Option<u16> {
+        let last = self.current_target;
         for msg in msgs {
-            if let SvcMessage::UserMsg { decoded, .. } = msg {
-                match decoded {
-                    CsUserMsg::DeathMsg {
-                        killer_id,
-                        victim_id,
-                        headshot,
-                        ..
-                    } => {
-                        let flags = if *headshot { 0x40 | 0x100 } else { 0x40 };
-                        cues.push(Self::encode_director_event(
-                            u16::from(*killer_id),
-                            u16::from(*victim_id),
-                            flags,
-                        ));
-                        let target = if *killer_id != 0 {
-                            u16::from(*killer_id)
-                        } else {
-                            u16::from(*victim_id)
-                        };
-                        if target != 0
-                            && let Some(ent) = entities.iter().find(|e| e.number == target)
-                        {
-                            self.current_target = target;
-                            cues.push(Self::encode_director_camera(
-                                ent.origin + Vec3::new(0.0, 0.0, 48.0),
-                                ent.angles,
-                                90,
-                                target,
-                            ));
-                            focused_this_tick = true;
-                            self.next_switch_at = now + self.switch_interval_secs;
-                        }
-                    }
-                    CsUserMsg::BombDrop { origin, .. } => {
-                        cues.push(Self::encode_director_event(0, 0, 0x40));
-                        cues.push(Self::encode_director_camera(
-                            *origin + Vec3::new(0.0, 0.0, 64.0),
-                            Vec3::new(25.0, 0.0, 0.0),
-                            90,
-                            0,
-                        ));
-                        focused_this_tick = true;
-                        self.next_switch_at = now + self.switch_interval_secs;
-                    }
-                    _ => {}
+            if let SvcMessage::UserMsg { decoded, .. } = msg
+                && let CsUserMsg::DeathMsg {
+                    killer_id,
+                    victim_id,
+                    ..
+                } = decoded
+                && u16::from(*victim_id) == last
+            {
+                self.killer = u16::from(*killer_id);
+            }
+        }
+        if plays(entities, max_clients, last) {
+            self.lost_at = None;
+            return None;
+        }
+        if last != 0 && now - *self.lost_at.get_or_insert(now) < DEATH_VIEW_SECS {
+            return None;
+        }
+        let killer = Some(self.killer).filter(|&n| plays(entities, max_clients, n));
+        let next = killer.or_else(|| next_player(entities, max_clients, last, false))?;
+        self.current_target = next;
+        self.events_emitted += 1;
+        (self.killer, self.lost_at) = (0, None);
+        Some(next)
+    }
+}
+
+/// `DRC_CMD_STATUS`: the places, the spectators and the relays, which the original writes above
+/// the picture.
+fn encode_director_status(slots: u8, spectators: usize) -> Vec<u8> {
+    let mut w = MsgWriter::with_capacity(11);
+    w.write_u8(drc::CMD_STATUS);
+    w.write_u32(u32::from(slots));
+    w.write_u32(spectators as u32);
+    w.write_u16(1);
+    w.into_bytes()
+}
+
+/// The camera of a spectator who gets `svc_clientdata` like a dead player of a game server.
+#[derive(Debug, Clone, Copy)]
+struct Camera {
+    /// `OBS_*`.
+    mode: i32,
+    target: u16,
+    /// Whether the director still chooses the target: until the spectator does.
+    directed: bool,
+}
+
+impl Camera {
+    /// `specmode N` and `follownext [1]`, which a game server would answer.
+    fn command(&mut self, argv: &[String], entities: &[GoldSrcEntityState], max_clients: u8) {
+        let number = argv.get(1).and_then(|a| a.parse::<i32>().ok());
+        match argv[0].as_str() {
+            // The free look needs the movement of the spectator, which nobody works out here.
+            "specmode" => {
+                if let Some(mode @ (1 | 2 | 4..=6)) = number {
+                    self.mode = mode;
                 }
             }
-        }
-
-        if !focused_this_tick && (self.current_target == 0 || now >= self.next_switch_at) {
-            let players: Vec<&GoldSrcEntityState> = entities
-                .iter()
-                .filter(|e| (1..=u16::from(max_clients)).contains(&e.number) && e.modelindex != 0)
-                .collect();
-            if !players.is_empty() {
-                let next = players
-                    .iter()
-                    .find(|e| e.number > self.current_target)
-                    .copied()
-                    .unwrap_or(players[0]);
-                self.current_target = next.number;
-                self.next_switch_at = now + self.switch_interval_secs;
-                cues.push(Self::encode_director_camera(
-                    next.origin + Vec3::new(0.0, 0.0, 48.0),
-                    next.angles,
-                    90,
-                    next.number,
-                ));
+            "follownext" => {
+                let back = number.unwrap_or(0) != 0;
+                if let Some(next) = next_player(entities, max_clients, self.target, back) {
+                    (self.target, self.directed) = (next, false);
+                }
             }
+            _ => {}
         }
+    }
 
-        self.events_emitted = self.events_emitted.saturating_add(cues.len() as u64);
-        cues
+    fn client_data(self, entities: &[GoldSrcEntityState]) -> GoldSrcClientData {
+        let watched = entities.iter().find(|e| e.number == self.target);
+        GoldSrcClientData {
+            iuser1: self.mode,
+            iuser2: i32::from(self.target),
+            origin: watched.map_or(Vec3::ZERO, |e| e.origin),
+            view_ofs: Vec3::new(0.0, 0.0, 17.0),
+            fov: 90.0,
+            maxspeed: 320.0,
+            ..Default::default()
+        }
     }
 }
 
@@ -347,10 +354,24 @@ pub struct SpectatorSlot {
     sent_frames: BTreeMap<u8, (u32, DeltaFrameEntities)>,
     pending_new: bool,
     next_retransmit_at: f64,
+    /// Whether something came from the spectator since the last packet to them. The original's
+    /// client sends its next reliable message only when the last one is acknowledged, and
+    /// leaves a server that it does not hear.
+    unanswered: bool,
+    /// `None` for a client that knows HLTV: its camera is its own affair.
+    camera: Option<Camera>,
 }
 
 impl SpectatorSlot {
-    fn new(slot: u8, userid: i32, addr: PeerAddr, name: String, is_hltv: bool, now: f64) -> Self {
+    fn new(
+        slot: u8,
+        userid: i32,
+        addr: PeerAddr,
+        name: String,
+        is_hltv: bool,
+        camera: Option<Camera>,
+        now: f64,
+    ) -> Self {
         Self {
             slot,
             userid,
@@ -366,7 +387,50 @@ impl SpectatorSlot {
             sent_frames: BTreeMap::new(),
             pending_new: false,
             next_retransmit_at: now,
+            unanswered: false,
+            camera,
         }
+    }
+
+    /// The next packet to the spectator.
+    fn packet(&mut self, unreliable: &[u8], now: f64) -> Vec<u8> {
+        self.next_retransmit_at = now + SPECTATOR_RETRANSMIT_SECS;
+        self.unanswered = false;
+        self.chan.build_packet(unreliable)
+    }
+
+    /// The answer to `new`. HLTV says what it is before everything else (`Core.dll`
+    /// `0x100176b0`): the client then expects no data in `svc_clientdata`.
+    fn begin_signon(&mut self, snap: &SignonSnapshot, hostname: &str) {
+        let Some(bytes) = snap.encode_new_stage(None, Some(hostname)) else {
+            return;
+        };
+        let mut w = MsgWriter::with_capacity(bytes.len() + 2);
+        if self.camera.is_none() {
+            write_svc_hltv(&mut w, drc::HLTV_ACTIVE);
+        }
+        w.write_bytes(&bytes);
+        self.chan.write_reliable(w.as_slice());
+        self.stage = SpectatorStage::AwaitSendRes;
+        self.pending_new = false;
+    }
+
+    /// `svc_clientdata`, which begins the frame of the client. A spectator of HLTV has none, so
+    /// it is the number of the message alone.
+    fn client_data(
+        &self,
+        snap: &SignonSnapshot,
+        time: f64,
+        seen: &[GoldSrcEntityState],
+    ) -> Vec<u8> {
+        let mut w = MsgWriter::new();
+        match (self.camera, snap.deltas.get("clientdata_t")) {
+            (Some(camera), Some(schema)) => {
+                write_svc_clientdata(&mut w, schema, None, &camera.client_data(seen), time);
+            }
+            _ => w.write_u8(svc::CLIENTDATA),
+        }
+        w.into_bytes()
     }
 
     pub fn outgoing_sequence(&self) -> u32 {
@@ -514,6 +578,8 @@ pub struct HltvProxy<U: PacketTransport, D: PacketTransport> {
     usercmd_schema: DeltaSchema,
     require_a2s_challenge: bool,
     last_upstream_spawn_count: Option<u32>,
+    /// How many watch, as they were told; `None` when someone does not know it yet.
+    told_spectators: Option<usize>,
     stats: HltvStats,
 }
 
@@ -589,6 +655,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
             usercmd_schema,
             require_a2s_challenge: false,
             last_upstream_spawn_count: None,
+            told_spectators: None,
             stats: HltvStats::default(),
         }
     }
@@ -605,12 +672,6 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
 
     pub fn set_banner(&mut self, text: impl Into<String>) {
         self.director.banner_text = text.into();
-    }
-
-    pub fn set_director_interval(&mut self, secs: f64) {
-        if secs.is_finite() && secs > 0.0 {
-            self.director.switch_interval_secs = secs;
-        }
     }
 
     pub fn set_require_a2s_challenge(&mut self, required: bool) {
@@ -838,9 +899,15 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                     let pkt = if self.upstream_client.state == UpstreamState::AwaitChallenge {
                         encode_getchallenge(true)
                     } else {
-                        let prot = default_cs16_protinfo(&self.upstream_client.cdkey_md5_hex);
+                        // Signs in as HLTV does, by a hashed key and without Steam, which the
+                        // original allows to a proxy only (hw.dll `0x10207b50`).
+                        let key = &self.upstream_client.cdkey_md5_hex;
+                        let mut prot = default_cs16_protinfo(key);
+                        prot.set("prot", "2");
+                        prot.set("raw", key);
                         let mut user = default_cs16_userinfo(&self.config.name);
-                        user.set("hltv", "1");
+                        // `*hltv` makes a proxy of the client (hw.dll `0x102085a2`).
+                        user.set("*hltv", "1");
                         user.set("rate", "100000");
                         user.set("cl_updaterate", "101");
                         encode_connect_48(
@@ -948,6 +1015,11 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
         } else {
             self.upstream_client.ctx.last_incoming_seq =
                 self.upstream_client.ctx.last_incoming_seq.wrapping_add(1);
+        }
+
+        if is_signon && reads_as_watched(raw_svc, &self.upstream_client.ctx) {
+            self.upstream_client.ctx.set_watching();
+            self.delay.set_watching();
         }
 
         if let Some(rec) = self.recorder.as_mut() {
@@ -1171,6 +1243,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                 challenge,
                 userinfo,
                 userinfo_raw,
+                auth_ticket,
                 ..
             } => Some(self.handle_spectator_connect(
                 from,
@@ -1178,6 +1251,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                 challenge,
                 &userinfo,
                 &userinfo_raw,
+                &auth_ticket,
                 now,
             )),
             _ => None,
@@ -1187,6 +1261,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // the fields of the connect packet
     fn handle_spectator_connect(
         &mut self,
         from: PeerAddr,
@@ -1194,6 +1269,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
         challenge: u32,
         userinfo: &InfoString,
         userinfo_raw: &str,
+        auth_ticket: &[u8],
         now: f64,
     ) -> Vec<u8> {
         if !self.challenges.check(&from, challenge, now) {
@@ -1229,13 +1305,21 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
             .unwrap_or("Spectator")
             .to_string();
         let is_hltv = userinfo
-            .get("hltv")
+            .get("*hltv")
             .is_some_and(|v| !v.is_empty() && v != "0");
+        // Our own client, which signs in without Steam, does not know a live HLTV yet and wants
+        // the client data of a game server.
+        let ours = auth_ticket.len() == lan_steam_auth_ticket(0).len();
+        let camera = (ours && !is_hltv).then_some(Camera {
+            mode: OBS_IN_EYE,
+            target: self.director.current_target,
+            directed: true,
+        });
         let slot_num = self.next_free_spectator_slot();
         let userid = self.next_userid;
         self.next_userid = self.next_userid.wrapping_add(1);
 
-        let slot = SpectatorSlot::new(slot_num, userid, from, name.clone(), is_hltv, now);
+        let slot = SpectatorSlot::new(slot_num, userid, from, name.clone(), is_hltv, camera, now);
         let idx = self.spectators.len();
         self.spectators.push(slot);
         self.spectator_by_addr.insert(from, idx);
@@ -1266,18 +1350,27 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
     }
 
     fn handle_spectator_netchan(&mut self, idx: usize, data: &[u8], now: f64) {
-        let Ok(Some(incoming)) = self.spectators[idx].chan.process_packet(data) else {
-            return;
+        let incoming = match self.spectators[idx].chan.process_packet(data) {
+            Ok(Some(incoming)) => incoming,
+            Ok(None) => return,
+            Err(err) => {
+                debug!(slot = self.spectators[idx].slot, %err, "bad packet from a spectator");
+                return;
+            }
         };
         self.spectators[idx].last_received = now;
+        self.spectators[idx].unanswered = true;
         self.spectators[idx].delta_seq = None;
 
         let mut disconnect = false;
         let payloads = std::iter::once(incoming.payload).chain(incoming.completed_normal_stream);
         for payload in payloads {
-            let Ok(msgs) = parse_clc_stream(&payload, &self.usercmd_schema, incoming.sequence)
-            else {
-                continue;
+            let msgs = match parse_clc_stream(&payload, &self.usercmd_schema, incoming.sequence) {
+                Ok(msgs) => msgs,
+                Err(err) => {
+                    debug!(slot = self.spectators[idx].slot, %err, "unreadable message from a spectator");
+                    continue;
+                }
             };
             for msg in msgs {
                 match msg {
@@ -1342,21 +1435,17 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
         let Some(cmd) = argv.first().map(String::as_str) else {
             return false;
         };
+        debug!(slot = self.spectators[idx].slot, stage = ?self.spectators[idx].stage, cmd, "spectator command");
         match cmd {
             "disconnect" | "dropclient" => return true,
             "new" => {
+                // Answered in this step, or when the sign-on of the server is here to its end.
                 let spec = &mut self.spectators[idx];
                 spec.stage = SpectatorStage::AwaitNew;
                 spec.sent_frames.clear();
                 spec.delta_seq = None;
-                let snap = self.delay.snapshot_at(now);
-                if let Some(bytes) = snap.encode_new_stage(None, Some(&self.config.hostname)) {
-                    spec.chan.write_reliable(&bytes);
-                    spec.stage = SpectatorStage::AwaitSendRes;
-                    spec.pending_new = false;
-                } else {
-                    spec.pending_new = true;
-                }
+                spec.pending_new = true;
+                self.flush_pending_new_spectators(now);
             }
             "sendres" if self.spectators[idx].stage == SpectatorStage::AwaitSendRes => {
                 let snap = self.delay.snapshot_at(now);
@@ -1368,54 +1457,50 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
             }
             "spawn" if self.spectators[idx].stage == SpectatorStage::AwaitSpawn => {
                 let snap = self.delay.snapshot_at(now);
-                if let Some(bytes) = snap.encode_spawn_stage(true) {
-                    let spec = &mut self.spectators[idx];
+                let spec = &mut self.spectators[idx];
+                if let Some(bytes) = snap.encode_spawn_stage(spec.camera.is_some()) {
                     spec.chan.write_reliable(&bytes);
                     spec.stage = SpectatorStage::AwaitSendEnts;
                 }
             }
             "sendents" if self.spectators[idx].stage == SpectatorStage::AwaitSendEnts => {
                 let snap = self.delay.snapshot_at(now);
-                let banner = self.director.welcome_banner();
                 let mut w = MsgWriter::new();
-                write_svc_hltv(&mut w, drc::HLTV_ACTIVE);
-                write_svc_director(&mut w, &banner);
-                if self.director.current_target != 0
-                    && let Some(ent) = snap
-                        .latest_entities
-                        .iter()
-                        .find(|e| e.number == self.director.current_target)
-                {
-                    let cam = AutoDirector::encode_director_camera(
-                        ent.origin + Vec3::new(0.0, 0.0, 48.0),
-                        ent.angles,
-                        90,
-                        ent.number,
-                    );
-                    write_svc_director(&mut w, &cam);
-                    self.stats.director_cmds_sent += 1;
+                // `DRC_CMD_START` empties the HUD of the original, so it comes first.
+                write_svc_director(&mut w, &[drc::CMD_START]);
+                snap.write_match_state(&mut w);
+                write_svc_director(&mut w, &self.director.welcome_banner());
+                if self.director.current_target != 0 {
+                    write_svc_director_event(&mut w, self.director.current_target);
                 }
-                self.stats.director_cmds_sent += 1;
+                self.stats.director_cmds_sent += 3;
+                self.told_spectators = None;
 
                 let spec = &mut self.spectators[idx];
                 spec.stage = SpectatorStage::Active;
                 spec.chan.write_reliable(w.as_slice());
 
                 // Send an immediate full entity snapshot so the spectator enters InGame right away.
-                if let Some(ent_bytes) = snap.encode_entities_full() {
+                let seen = &snap.latest_entities;
+                let cd = spec.client_data(&snap, f64::from(snap.server_time), seen);
+                if let Some(ent_bytes) = snap.encode_entities_full(&cd) {
                     let budget = MAX_UNRELIABLE_DATAGRAM
                         .saturating_sub(spec.chan.next_packet_reliable_len());
-                    if ent_bytes.len() <= budget {
+                    let pkt = if ent_bytes.len() <= budget {
                         let seq = spec.chan.outgoing_sequence;
-                        let ent_map = entity_record_map(&snap, &snap.latest_entities);
-                        spec.record_sent_entities(seq, ent_map);
-                        let pkt = spec.chan.build_packet(&ent_bytes);
-                        let _ = self.downstream.send(spec.addr, &pkt);
+                        spec.record_sent_entities(seq, entity_record_map(&snap, seen));
+                        spec.packet(&ent_bytes, now)
                     } else {
-                        let pkt = spec.chan.build_packet(&[]);
-                        let _ = self.downstream.send(spec.addr, &pkt);
-                    }
-                    spec.next_retransmit_at = now + SPECTATOR_RETRANSMIT_SECS;
+                        spec.packet(&[], now)
+                    };
+                    let _ = self.downstream.send(spec.addr, &pkt);
+                }
+            }
+            "specmode" | "follownext" => {
+                let snap = self.delay.delayed_snapshot();
+                let max_clients = snap.server_info.as_ref().map_or(32, |i| i.max_clients);
+                if let Some(camera) = self.spectators[idx].camera.as_mut() {
+                    camera.command(&argv, &snap.latest_entities, max_clients);
                 }
             }
             _ => {}
@@ -1432,14 +1517,12 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
             return;
         }
         let snap = self.delay.snapshot_at(now);
+        if !snap.complete {
+            return;
+        }
         for spec in &mut self.spectators {
-            if spec.pending_new
-                && spec.stage == SpectatorStage::AwaitNew
-                && let Some(bytes) = snap.encode_new_stage(None, Some(&self.config.hostname))
-            {
-                spec.chan.write_reliable(&bytes);
-                spec.stage = SpectatorStage::AwaitSendRes;
-                spec.pending_new = false;
+            if spec.pending_new && spec.stage == SpectatorStage::AwaitNew {
+                spec.begin_signon(&snap, &self.config.hostname);
             }
         }
     }
@@ -1468,7 +1551,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                     let mut w = MsgWriter::new();
                     write_svc_stufftext(&mut w, "reconnect\n");
                     for spec in &mut self.spectators {
-                        if spec.stage == SpectatorStage::Active {
+                        if spec.stage != SpectatorStage::AwaitNew {
                             spec.chan.write_reliable(w.as_slice());
                             spec.stage = SpectatorStage::AwaitNew;
                             spec.sent_frames.clear();
@@ -1492,22 +1575,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
             let mut non_entity_msgs: Vec<&SvcMessage> = Vec::with_capacity(msgs.len());
             for msg in &msgs {
                 if let SvcMessage::PacketEntities(pe) = msg {
-                    let decoded: Vec<GoldSrcEntityState> = pe
-                        .entities
-                        .iter()
-                        .filter_map(|(&number, (ent_type, rec))| {
-                            let wire_type = wire_entity_type(*ent_type);
-                            let schema = snap.deltas.get(entity_schema_name(
-                                number,
-                                wire_type,
-                                max_clients,
-                            ))?;
-                            Some(GoldSrcEntityState::from_delta(
-                                number, wire_type, rec, schema,
-                            ))
-                        })
-                        .collect();
-                    latest_pe_entities = Some(decoded);
+                    latest_pe_entities = Some(snap.entities_of(pe));
                 } else {
                     non_entity_msgs.push(msg);
                 }
@@ -1516,23 +1584,37 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
             let entity_slice = latest_pe_entities
                 .as_deref()
                 .unwrap_or(&snap.latest_entities);
-            let director_cues = self.director.observe(now, max_clients, &msgs, entity_slice);
+            // Several frames may be due at once: each has its own time.
+            let time = msgs.iter().find_map(|msg| match msg {
+                SvcMessage::Time(time) => Some(*time),
+                _ => None,
+            });
+            let server_time = f64::from(time.unwrap_or(snap.server_time));
 
-            let mut common_prefix = MsgWriter::with_capacity(frame.payload.len() + 64);
-            for msg in &non_entity_msgs {
-                write_svc_message(
-                    &mut common_prefix,
-                    msg,
-                    &snap.deltas,
-                    usermsgs,
-                    f64::from(snap.server_time),
-                );
+            let mut reliable = MsgWriter::new();
+            let mut effects = MsgWriter::new();
+            for msg in non_entity_msgs {
+                let w = match passes_on(msg) {
+                    PassOn::No => continue,
+                    PassOn::Reliable => &mut reliable,
+                    PassOn::Unreliable => &mut effects,
+                };
+                write_svc_message(w, msg, &snap.deltas, usermsgs, server_time);
             }
-            for cue in &director_cues {
-                write_svc_director(&mut common_prefix, cue);
+            let target = self.director.observe(now, max_clients, &msgs, entity_slice);
+            if let Some(target) = target {
+                write_svc_director_event(&mut reliable, target);
                 self.stats.director_cmds_sent += 1;
             }
-            let prefix_bytes = common_prefix.into_bytes();
+            let watching = self.spectators.iter();
+            let watching = watching.filter(|s| s.stage == SpectatorStage::Active);
+            let watching = watching.count();
+            if self.told_spectators != Some(watching) {
+                self.told_spectators = Some(watching);
+                let status = encode_director_status(self.config.max_spectators, watching);
+                write_svc_director(&mut reliable, &status);
+                self.stats.director_cmds_sent += 1;
+            }
 
             self.stats.frames_forwarded += 1;
 
@@ -1540,11 +1622,18 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                 if spec.stage != SpectatorStage::Active || !spec.listening {
                     continue;
                 }
-                let mut unreliable = MsgWriter::with_capacity(prefix_bytes.len() + 512);
-                unreliable.write_bytes(&prefix_bytes);
+                if let (Some(target), Some(camera)) = (target, spec.camera.as_mut())
+                    && camera.directed
+                {
+                    camera.target = target;
+                }
+                spec.chan.write_reliable(reliable.as_slice());
+                let mut unreliable = MsgWriter::with_capacity(effects.len() + 512);
+                write_svc_time(&mut unreliable, server_time as f32);
 
                 let mut sent_map = None;
                 if let Some(entities) = latest_pe_entities.as_deref() {
+                    unreliable.write_bytes(&spec.client_data(snap, server_time, entities));
                     let current_seq = spec.chan.outgoing_sequence;
                     if let Some((delta_seq, prev_map)) = spec.delta_base(current_seq) {
                         write_svc_packetentities_delta(
@@ -1555,7 +1644,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                             &snap.baselines,
                             prev_map,
                             entities,
-                            f64::from(snap.server_time),
+                            server_time,
                         );
                     } else {
                         write_svc_packetentities_full(
@@ -1564,15 +1653,18 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                             max_clients,
                             &snap.baselines,
                             entities,
-                            f64::from(snap.server_time),
+                            server_time,
                         );
                     }
                     sent_map = Some((current_seq, entity_record_map(snap, entities)));
                 }
 
-                let payload = unreliable.into_bytes();
                 let budget =
                     MAX_UNRELIABLE_DATAGRAM.saturating_sub(spec.chan.next_packet_reliable_len());
+                if unreliable.len() + effects.len() <= budget {
+                    unreliable.write_bytes(effects.as_slice());
+                }
+                let payload = unreliable.into_bytes();
                 let send_unreliable = if payload.len() <= budget {
                     if let Some((seq, map)) = sent_map {
                         spec.record_sent_entities(seq, map);
@@ -1582,9 +1674,8 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                     Vec::new()
                 };
 
-                let pkt = spec.chan.build_packet(&send_unreliable);
+                let pkt = spec.packet(&send_unreliable, now);
                 let _ = self.downstream.send(spec.addr, &pkt);
-                spec.next_retransmit_at = now + SPECTATOR_RETRANSMIT_SECS;
             }
         }
     }
@@ -1592,18 +1683,17 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
     fn send_spectator_reliable_if_due(&mut self, idx: usize, now: f64) {
         let spec = &mut self.spectators[idx];
         if spec.chan.has_pending_reliable() {
-            let pkt = spec.chan.build_packet(&[]);
+            let pkt = spec.packet(&[], now);
             let _ = self.downstream.send(spec.addr, &pkt);
-            spec.next_retransmit_at = now + SPECTATOR_RETRANSMIT_SECS;
         }
     }
 
     fn pump_spectator_transmits(&mut self, now: f64) {
         for spec in &mut self.spectators {
-            if spec.chan.has_pending_reliable() && now >= spec.next_retransmit_at {
-                let pkt = spec.chan.build_packet(&[]);
+            let due = spec.unanswered || spec.chan.has_pending_reliable();
+            if due && now >= spec.next_retransmit_at {
+                let pkt = spec.packet(&[], now);
                 let _ = self.downstream.send(spec.addr, &pkt);
-                spec.next_retransmit_at = now + SPECTATOR_RETRANSMIT_SECS;
             }
         }
     }
@@ -1611,7 +1701,10 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
     fn evict_timed_out_spectators(&mut self, now: f64) {
         let mut idx = 0;
         while idx < self.spectators.len() {
-            if now - self.spectators[idx].last_received > SPECTATOR_TIMEOUT_SECS {
+            let spec = &self.spectators[idx];
+            if now - spec.last_received > SPECTATOR_TIMEOUT_SECS
+                || spec.chan.pending_message_bytes() > MAX_SPECTATOR_BACKLOG
+            {
                 self.remove_spectator_at(idx);
             } else {
                 idx += 1;
@@ -1659,9 +1752,90 @@ fn entity_record_map(
 /// Engine build the proxy reports in its connection reply (retail Steam Build 10210).
 const HLTV_ENGINE_BUILD: i32 = 10210;
 
-/// `OBS_ROAMING` (`client.dll:0x100d0080`, `mp.dll:0x1008d572`): `3` (not `4`, which is
-/// `OBS_IN_EYE`); the spectator mode every spectator of the proxy starts in.
-const OBS_ROAMING: i32 = 3;
+/// `OBS_IN_EYE`: the spectator sees through the eyes of the player.
+const OBS_IN_EYE: i32 = 4;
+
+/// Whether `stream` of the sign-on makes sense only without the data of `svc_clientdata`. The
+/// original sends a proxy none (hw.dll `0x1020f940`), our server does.
+fn reads_as_watched(stream: &[u8], ctx: &SvcParseContext) -> bool {
+    if ctx.is_watching() {
+        return false;
+    }
+    let sound = |mut ctx: SvcParseContext| {
+        let (msgs, err) = parse_svc_stream_partial(stream, &mut ctx);
+        let has = |wanted: fn(&SvcMessage) -> bool| msgs.iter().any(wanted);
+        // The client data stands in the answer to `spawn`, which ends the sign-on.
+        err.is_none()
+            && (!has(|m| matches!(m, SvcMessage::ClientData { .. }))
+                || has(|m| matches!(m, SvcMessage::SignonNum(_))))
+    };
+    let mut watched = ctx.clone();
+    watched.set_watching();
+    !sound(ctx.clone()) && sound(watched)
+}
+
+/// What becomes of a message of the server on its way to the spectators.
+enum PassOn {
+    /// It is for the proxy alone, or written anew for every spectator.
+    No,
+    Reliable,
+    /// An effect of this moment: whoever loses the packet does without it.
+    Unreliable,
+}
+
+fn passes_on(msg: &SvcMessage) -> PassOn {
+    match msg {
+        SvcMessage::Nop
+        | SvcMessage::Time(_)
+        | SvcMessage::ClientData { .. }
+        | SvcMessage::Choke
+        | SvcMessage::SetView(_)
+        | SvcMessage::SetAngle(_)
+        | SvcMessage::AddAngle(_)
+        | SvcMessage::CrosshairAngle { .. }
+        | SvcMessage::WeaponAnim { .. }
+        | SvcMessage::Damage(_)
+        | SvcMessage::SendCvarValue(_)
+        | SvcMessage::SendCvarValue2 { .. }
+        | SvcMessage::Disconnect(_)
+        | SvcMessage::ServerInfo(_)
+        | SvcMessage::SignonNum(_)
+        | SvcMessage::ResourceRequest { .. }
+        | SvcMessage::ResourceList { .. }
+        | SvcMessage::Hltv(_)
+        | SvcMessage::Director(_)
+        | SvcMessage::UserMsg {
+            decoded:
+                CsUserMsg::VguiMenu { .. } | CsUserMsg::ShowMenu { .. } | CsUserMsg::Motd { .. },
+            ..
+        } => PassOn::No,
+        SvcMessage::StuffText(text) if !passes_command_on(text) => PassOn::No,
+        SvcMessage::Sound(_)
+        | SvcMessage::StopSound(_)
+        | SvcMessage::Pings(_)
+        | SvcMessage::TempEntity { .. }
+        | SvcMessage::Particle(_)
+        | SvcMessage::Event(_)
+        | SvcMessage::VoiceData { .. } => PassOn::Unreliable,
+        _ => PassOn::Reliable,
+    }
+}
+
+/// HLTV keeps the commands to itself that are about the connection (`Core.dll` `0x10011890`).
+fn passes_command_on(text: &str) -> bool {
+    const OWN: [&str; 8] = [
+        "fullserverinfo",
+        "reconnect",
+        "connect",
+        "rate",
+        "cl_updaterate",
+        "ex_interp",
+        "cl_cmdrate",
+        "cl_cmdbackup",
+    ];
+    let command = text.split_whitespace().next().unwrap_or("");
+    !OWN.iter().any(|own| command.eq_ignore_ascii_case(own))
+}
 
 /// The colour field of `drc::CMD_MESSAGE`: the client reads the 4 bytes as one little-endian
 /// long, `B | G << 8 | R << 16`, so the bytes go out as `[B, G, R, 0]`.
@@ -1697,34 +1871,6 @@ fn write_svc_message(
             cdkey_hash,
         } => write_svc_updateuserinfo(w, *slot, *userid, userinfo, cdkey_hash),
         SvcMessage::DeltaDescription(_) => write_svc_deltadescriptions(w, deltas),
-        SvcMessage::ClientData {
-            parsed,
-            weapon_deltas,
-            ..
-        } => {
-            if let Some(cd_schema) = deltas.get("clientdata_t") {
-                // The upstream clientdata is the proxy's own player slot: its `iuser1` (0)
-                // must not overwrite the spectator mode the spectator was put in.
-                let mut parsed = parsed.clone();
-                parsed.iuser1 = OBS_ROAMING;
-                let parsed = &parsed;
-                let weapons_map: WeaponRecords = weapon_deltas.iter().cloned().collect();
-                let empty_map = WeaponRecords::new();
-                let weapon_delta = deltas.get("weapon_data_t").map(|ws| WeaponDelta {
-                    schema: ws,
-                    from: &empty_map,
-                    to: &weapons_map,
-                });
-                write_svc_clientdata_with_weapons(
-                    w,
-                    cd_schema,
-                    None,
-                    parsed,
-                    weapon_delta,
-                    server_time,
-                );
-            }
-        }
         SvcMessage::StopSound(raw) => {
             w.write_u8(svc::STOPSOUND);
             w.write_u16(*raw);
@@ -1824,6 +1970,7 @@ fn write_svc_message(
         SvcMessage::Exec(cmd) => write_svc_exec(w, cmd),
         SvcMessage::SpawnBaseline { .. }
         | SvcMessage::PacketEntities(_)
+        | SvcMessage::ClientData { .. }
         | SvcMessage::Ignored(_) => {}
     }
 }
@@ -1833,7 +1980,9 @@ mod tests {
     use super::*;
     use cs_clientcore::{ConnState, Connection, ConnectionConfig};
     use cs_proto48::demo::parse_demo;
-    use cs_proto48::messages::{ENTITY_NORMAL, MoveVarsMsg, ResourceEntry, write_svc_userregs};
+    use cs_proto48::messages::{
+        ENTITY_NORMAL, MoveVarsMsg, ResourceEntry, parse_svc_stream, write_svc_userregs,
+    };
     use cs_proto48::query::{A2sInfoReply, decode_a2s_info_reply, encode_a2s_info_request};
     use cs_transport::{LoopbackEndpoint, LoopbackHub};
 
@@ -1852,37 +2001,392 @@ mod tests {
     }
 
     #[test]
-    fn gap_043_forwarded_clientdata_keeps_the_spectator_mode() {
-        use cs_proto48::messages::{SvcParseContext, parse_svc_stream};
-        let deltas = DeltaRegistry::cs16_default();
-        let usermsgs = UserMsgRegistry::cs16_default();
-        let mut w = MsgWriter::new();
-        write_svc_deltadescriptions(&mut w, &deltas);
-        let upstream = cs_proto48::delta::GoldSrcClientData {
-            fov: 90.0,
-            health: 77.0,
-            iuser1: 0, // the upstream proxy player's own value
-            ..Default::default()
-        };
-        let msg = SvcMessage::ClientData {
+    fn what_is_for_the_relay_alone_stays_with_it() {
+        let stays = |msg: SvcMessage| matches!(passes_on(&msg), PassOn::No);
+        let stuff = |text: &str| SvcMessage::StuffText(text.to_string());
+        assert!(stays(SvcMessage::ClientData {
             delta_seq: None,
             record: DeltaRecord::default(),
-            parsed: upstream,
+            parsed: GoldSrcClientData::default(),
             weapon_deltas: Vec::new(),
+        }));
+        assert!(stays(SvcMessage::SetView(1)));
+        assert!(stays(SvcMessage::SendCvarValue("rate".to_string())));
+        for own in [
+            "reconnect\n",
+            "Rate 9999",
+            "connect 10.0.0.1",
+            "ex_interp 0.1\n",
+        ] {
+            assert!(stays(stuff(own)), "{own}");
+        }
+        assert!(!stays(stuff("mp3 play sound/music/half-life01.mp3\n")));
+        assert!(!stays(SvcMessage::Print("text".to_string())));
+        // What is told once must arrive.
+        let time = SvcMessage::UserMsg {
+            id: 100,
+            name: "RoundTime".to_string(),
+            decoded: CsUserMsg::RoundTime(90),
         };
-        write_svc_message(&mut w, &msg, &deltas, &usermsgs, 1.0);
-        let mut ctx = SvcParseContext::new();
-        let out = parse_svc_stream(w.as_slice(), &mut ctx).expect("parse");
-        let cd = out
+        assert!(matches!(passes_on(&time), PassOn::Reliable));
+    }
+
+    #[test]
+    fn the_answer_to_spawn_shows_whether_client_data_has_a_body() {
+        let ctx = SvcParseContext::new();
+        let mut original = MsgWriter::new();
+        write_svc_time(&mut original, 1.0);
+        original.write_u8(svc::CLIENTDATA);
+        write_svc_signonnum(&mut original, 1);
+        assert!(reads_as_watched(original.as_slice(), &ctx));
+
+        let mut ours = MsgWriter::new();
+        write_svc_time(&mut ours, 1.0);
+        let schema = ctx.deltas.get("clientdata_t").unwrap();
+        let data = GoldSrcClientData {
+            health: 100.0,
+            fov: 90.0,
+            ..Default::default()
+        };
+        write_svc_clientdata(&mut ours, schema, None, &data, 1.0);
+        write_svc_signonnum(&mut ours, 1);
+        assert!(!reads_as_watched(ours.as_slice(), &ctx));
+    }
+
+    fn player(number: u16, x: f32) -> GoldSrcEntityState {
+        GoldSrcEntityState {
+            number,
+            entity_type: ENTITY_NORMAL,
+            origin: Vec3::new(x, 20.0, 30.0),
+            modelindex: 4,
+            solid: 3,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_director_stays_with_a_player_until_they_are_dead() {
+        let mut director = AutoDirector::new("");
+        let dead = |number| GoldSrcEntityState {
+            solid: 0,
+            ..player(number, 0.0)
+        };
+        let all = [player(2, 0.0), player(3, 0.0), player(5, 0.0)];
+        assert_eq!(director.observe(1.0, 16, &[], &all), Some(2));
+        assert_eq!(director.observe(60.0, 16, &[], &all), None);
+        let kill = SvcMessage::UserMsg {
+            id: 100,
+            name: "DeathMsg".to_string(),
+            decoded: CsUserMsg::DeathMsg {
+                killer_id: 5,
+                victim_id: 2,
+                headshot: false,
+                weapon: "ak47".to_string(),
+            },
+        };
+        let rest = [dead(2), player(3, 0.0), player(5, 0.0)];
+        assert_eq!(director.observe(61.0, 16, &[kill], &rest), None);
+        assert_eq!(director.observe(62.9, 16, &[], &rest), None);
+        assert_eq!(director.observe(63.1, 16, &[], &rest), Some(5));
+        // Nobody killed the next one: the one after them.
+        let rest = [player(3, 0.0), dead(5)];
+        assert_eq!(director.observe(70.0, 16, &[], &rest), None);
+        assert_eq!(director.observe(72.1, 16, &[], &rest), Some(3));
+        assert_eq!(next_player(&all, 16, 5, false), Some(2));
+        assert_eq!(next_player(&all, 16, 2, true), Some(5));
+        assert_eq!(next_player(&all, 16, 5, true), Some(3));
+        assert_eq!(next_player(&all[..1], 16, 2, true), Some(2));
+        assert_eq!(next_player(&[], 16, 2, false), None);
+    }
+
+    /// A spectator who signs on like the original's client: every step sends a packet, and the
+    /// `spawn` command goes out in fragments behind the reliable message before it.
+    struct Watcher {
+        ep: LoopbackEndpoint,
+        chan: NetChan,
+        ctx: SvcParseContext,
+        seen: Vec<SvcMessage>,
+        entities: BTreeMap<u16, f32>,
+        delta: Option<u8>,
+    }
+
+    impl Watcher {
+        fn join(proxy: &mut HltvProxy<LoopbackEndpoint, LoopbackHub>, now: f64) -> Self {
+            let mut ep = proxy.downstream_transport().connect();
+            let master = PeerAddr::Loopback(0);
+            ep.send(master, &encode_getchallenge(true)).unwrap();
+            proxy.step(now);
+            let (_, pkt) = ep.recv().unwrap();
+            let OobPacket::S2cChallenge { challenge, .. } = parse_oob_packet(&pkt).unwrap() else {
+                panic!("expected challenge");
+            };
+            // The ticket of Steam is longer than ours.
+            let connect = encode_connect_48(
+                challenge,
+                &default_cs16_protinfo("00"),
+                &default_cs16_userinfo("Watcher"),
+                &[7; 200],
+            );
+            ep.send(master, &connect).unwrap();
+            proxy.step(now);
+            let (_, pkt) = ep.recv().unwrap();
+            assert!(matches!(
+                parse_oob_packet(&pkt).unwrap(),
+                OobPacket::S2cConnection { .. }
+            ));
+            let mut watcher = Self {
+                ep,
+                chan: NetChan::new(FRAGMENT_C2S_SIZE),
+                ctx: SvcParseContext::new(),
+                seen: Vec::new(),
+                entities: BTreeMap::new(),
+                delta: None,
+            };
+            watcher.say("new");
+            watcher
+        }
+
+        fn say(&mut self, cmd: &str) {
+            let mut w = MsgWriter::new();
+            write_clc_stringcmd(&mut w, cmd);
+            self.chan.write_reliable(w.as_slice());
+        }
+
+        fn step(&mut self) {
+            while let Some((_, data)) = self.ep.recv() {
+                let Some(incoming) = self.chan.process_packet(&data).unwrap() else {
+                    continue;
+                };
+                let seq = (incoming.sequence & 0xFF) as u8;
+                self.ctx.last_incoming_seq = seq;
+                for stream in incoming
+                    .completed_normal_stream
+                    .iter()
+                    .chain([&incoming.payload])
+                {
+                    let msgs = parse_svc_stream(stream, &mut self.ctx).expect("readable");
+                    for msg in msgs {
+                        self.answer(&msg, seq);
+                        self.seen.push(msg);
+                    }
+                }
+            }
+            let mut w = MsgWriter::new();
+            match self.delta {
+                Some(seq) => write_clc_delta(&mut w, seq),
+                None => write_clc_nop(&mut w),
+            }
+            let pkt = self.chan.build_packet(w.as_slice());
+            self.ep.send(PeerAddr::Loopback(0), &pkt).unwrap();
+        }
+
+        fn answer(&mut self, msg: &SvcMessage, seq: u8) {
+            match msg {
+                SvcMessage::ServerInfo(_) => {
+                    self.delta = None;
+                    self.say("sendres");
+                }
+                SvcMessage::ResourceList { .. } => {
+                    let mut w = MsgWriter::new();
+                    write_clc_resourcelist(&mut w, &[]);
+                    self.chan.write_reliable(w.as_slice());
+                    let mut w = MsgWriter::new();
+                    write_clc_stringcmd(&mut w, "spawn 1 0");
+                    self.chan.create_fragments(w.as_slice());
+                }
+                SvcMessage::SignonNum(1) => self.say("sendents"),
+                SvcMessage::StuffText(text) if text.starts_with("reconnect") => {
+                    self.delta = None;
+                    self.say("new");
+                }
+                SvcMessage::PacketEntities(pe) => {
+                    let schema = |number| {
+                        let name = entity_schema_name(number, ENTITY_NORMAL, 16);
+                        self.ctx.deltas.get(name).unwrap()
+                    };
+                    let place = |(&n, (_, record)): (&u16, &(u8, DeltaRecord))| {
+                        let state =
+                            GoldSrcEntityState::from_delta(n, ENTITY_NORMAL, record, schema(n));
+                        (n, state.origin.x)
+                    };
+                    self.entities = pe.entities.iter().map(place).collect();
+                    self.delta = Some(seq);
+                }
+                _ => {}
+            }
+        }
+
+        fn place_of(&self, wanted: impl Fn(&SvcMessage) -> bool) -> Option<usize> {
+            self.seen.iter().position(wanted)
+        }
+    }
+
+    /// The relay in the game of `server`, with a delay of 5 seconds, and the time.
+    fn relay_in_game(
+        server: &mut MockUpstreamServer,
+    ) -> (HltvProxy<LoopbackEndpoint, LoopbackHub>, f64) {
+        let cfg = HltvConfig {
+            delay_secs: 5.0,
+            master_addr: Some(PeerAddr::Loopback(0)),
+            ..Default::default()
+        };
+        let mut proxy = HltvProxy::new(cfg, server.connect_endpoint(), LoopbackHub::new());
+        let mut now = 0.0;
+        while *proxy.upstream_state() != UpstreamState::InGame {
+            now += 0.05;
+            assert!(now < 5.0, "the relay does not join");
+            proxy.step(now);
+            server.step();
+        }
+        (proxy, now)
+    }
+
+    /// `secs` seconds of the match, in which player 2 walks.
+    fn play(
+        server: &mut MockUpstreamServer,
+        proxy: &mut HltvProxy<LoopbackEndpoint, LoopbackHub>,
+        watcher: &mut Watcher,
+        now: &mut f64,
+        secs: f64,
+    ) {
+        let end = *now + secs;
+        while *now < end {
+            *now += 0.05;
+            server.step();
+            if server.client_active {
+                let own = GoldSrcEntityState {
+                    solid: 0,
+                    ..player(1, 0.0)
+                };
+                let players = [own, player(2, *now as f32), player(3, 5.0)];
+                server.send_entities(*now as f32, &players, None);
+            }
+            proxy.step(*now);
+            watcher.step();
+        }
+    }
+
+    #[test]
+    fn a_client_like_the_originals_signs_on_and_watches() {
+        let mut server = MockUpstreamServer::new();
+        server.match_state = vec![
+            CsUserMsg::RoundTime(100),
+            CsUserMsg::TeamScore {
+                team_name: "CT".to_string(),
+                score: 3,
+            },
+            CsUserMsg::TeamInfo {
+                player_id: 2,
+                team_name: "CT".to_string(),
+            },
+            CsUserMsg::TeamInfo {
+                player_id: 3,
+                team_name: "TERRORIST".to_string(),
+            },
+        ];
+        let (mut proxy, mut now) = relay_in_game(&mut server);
+        let mut nobody = Watcher::join(&mut proxy, now);
+        play(&mut server, &mut proxy, &mut nobody, &mut now, 20.0);
+        let mut watcher = Watcher::join(&mut proxy, now);
+        play(&mut server, &mut proxy, &mut watcher, &mut now, 1.0);
+
+        // It hears first that this is HLTV, and is asked for nothing.
+        let hltv = watcher.place_of(|m| matches!(m, SvcMessage::Hltv(drc::HLTV_ACTIVE)));
+        let info = watcher.place_of(|m| matches!(m, SvcMessage::ServerInfo(_)));
+        assert!(hltv.is_some() && hltv < info, "{hltv:?} {info:?}");
+        let asked = |m: &SvcMessage| matches!(m, SvcMessage::ResourceRequest { .. });
+        assert_eq!(watcher.place_of(asked), None);
+        let data = |m: &SvcMessage| matches!(m, SvcMessage::ClientData { .. });
+        assert_eq!(watcher.place_of(data), None);
+
+        // Its HUD is emptied before it hears how the match stands and whom to look at.
+        let director = |cmd: u8| move |m: &SvcMessage| matches!(m, SvcMessage::Director(b) if b.first() == Some(&cmd));
+        let start = watcher.place_of(director(drc::CMD_START));
+        let event = watcher.place_of(director(drc::CMD_EVENT));
+        let told: Vec<_> = watcher.seen[start.expect("start")..event.expect("target")]
             .iter()
-            .find_map(|m| match m {
-                SvcMessage::ClientData { parsed, .. } => Some(parsed.clone()),
+            .filter_map(|m| match m {
+                SvcMessage::UserMsg { decoded, .. } => Some(decoded.clone()),
                 _ => None,
             })
-            .expect("clientdata forwarded");
-        assert_eq!(cd.iuser1, 3, "retail OBS_ROAMING is 3 (4 is OBS_IN_EYE)");
-        assert_eq!(cd.iuser1, OBS_ROAMING);
-        assert!((cd.health - 77.0).abs() < 0.5, "other fields pass through");
+            .collect();
+        for msg in &server.match_state[1..] {
+            assert!(told.contains(msg), "{msg:?} is not in {told:?}");
+        }
+        let left = told.iter().find_map(|m| match m {
+            CsUserMsg::RoundTime(left) => Some(*left),
+            _ => None,
+        });
+        let left = left.expect("the time of the round");
+        assert!((80..90).contains(&left), "{left}");
+        let target = &watcher.seen[event.unwrap()];
+        assert!(matches!(target, SvcMessage::Director(b) if b[1..3] == [2, 0]));
+        let status = watcher.place_of(director(drc::CMD_STATUS)).expect("status");
+        let two = |m: &SvcMessage| matches!(m, SvcMessage::Director(b) if b[5..9] == [2, 0, 0, 0]);
+        assert!(two(&watcher.seen[status]));
+
+        // It sees the players as they were 5 seconds ago, without the relay among them.
+        let shown: Vec<u16> = watcher.entities.keys().copied().collect();
+        assert_eq!(shown, [2, 3]);
+        play(&mut server, &mut proxy, &mut watcher, &mut now, 120.0);
+        assert_eq!(
+            proxy.spectator_count(),
+            1,
+            "the one who went silent is gone"
+        );
+        assert!((watcher.entities[&2] - (now - 5.0) as f32).abs() < 0.3);
+        assert!(!watcher.chan.has_pending_reliable());
+    }
+
+    #[test]
+    fn who_asks_again_and_again_and_acknowledges_nothing_is_dropped() {
+        let mut server = MockUpstreamServer::new();
+        let (mut proxy, mut now) = relay_in_game(&mut server);
+        let mut watcher = Watcher::join(&mut proxy, now);
+        let mut ask = MsgWriter::new();
+        write_clc_stringcmd(&mut ask, "new");
+        for _ in 0..2000 {
+            now += 0.01;
+            let pkt = watcher.chan.build_packet(ask.as_slice());
+            watcher.ep.send(PeerAddr::Loopback(0), &pkt).unwrap();
+            server.step();
+            proxy.step(now);
+        }
+        assert_eq!(proxy.spectator_count(), 0);
+    }
+
+    #[test]
+    fn a_change_of_the_map_takes_the_watcher_along() {
+        let mut server = MockUpstreamServer::new();
+        let (mut proxy, mut now) = relay_in_game(&mut server);
+        let mut watcher = Watcher::join(&mut proxy, now);
+        play(&mut server, &mut proxy, &mut watcher, &mut now, 8.0);
+        assert!(watcher.entities.contains_key(&2));
+
+        watcher.seen.clear();
+        server.change_map("maps/cs_office.bsp");
+        play(&mut server, &mut proxy, &mut watcher, &mut now, 4.0);
+        let again = |m: &SvcMessage| matches!(m, SvcMessage::StuffText(t) if t == "reconnect\n");
+        assert_eq!(watcher.place_of(again), None, "it still sees the old map");
+
+        play(&mut server, &mut proxy, &mut watcher, &mut now, 6.0);
+        let times = watcher.seen.iter().filter(|m| again(m)).count();
+        assert_eq!(times, 1);
+        let maps: Vec<_> = watcher
+            .seen
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::ServerInfo(info) => Some((info.map_path.as_str(), info.spawn_count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(maps, [("maps/cs_office.bsp", 2)]);
+        let files = watcher.seen.iter().find_map(|m| match m {
+            SvcMessage::ResourceList { resources, .. } => Some(resources[0].filename.clone()),
+            _ => None,
+        });
+        assert_eq!(files.as_deref(), Some("maps/cs_office.bsp"));
+        assert!((watcher.entities[&2] - (now - 5.0) as f32).abs() < 0.3);
     }
 
     struct MockUpstreamServer {
@@ -1900,6 +2404,8 @@ mod tests {
         client_active: bool,
         sent_frames: BTreeMap<u8, BTreeMap<u16, (u8, DeltaRecord)>>,
         client_delta_seq: Option<u8>,
+        map: String,
+        match_state: Vec<CsUserMsg>,
     }
 
     impl MockUpstreamServer {
@@ -1921,7 +2427,20 @@ mod tests {
                 client_active: false,
                 sent_frames: BTreeMap::new(),
                 client_delta_seq: None,
+                map: "maps/de_dust2.bsp".to_string(),
+                match_state: Vec::new(),
             }
+        }
+
+        fn change_map(&mut self, map: &str) {
+            self.map = map.to_string();
+            self.spawn_count += 1;
+            self.client_active = false;
+            self.client_delta_seq = None;
+            self.sent_frames.clear();
+            let mut w = MsgWriter::new();
+            write_svc_stufftext(&mut w, "reconnect\n");
+            self.chan.as_mut().unwrap().write_reliable(w.as_slice());
         }
 
         fn connect_endpoint(&self) -> LoopbackEndpoint {
@@ -1937,11 +2456,16 @@ mod tests {
                                 let reply = encode_s2c_challenge(self.challenge, 0, false);
                                 let _ = self.hub.send(from, &reply);
                             }
+                            // Only an HLTV proxy signs in without Steam.
                             OobPacket::Connect {
                                 challenge,
+                                protinfo,
                                 userinfo,
                                 ..
-                            } if challenge == self.challenge => {
+                            } if challenge == self.challenge
+                                && protinfo.get("prot") == Some("2")
+                                && userinfo.get("*hltv") == Some("1") =>
+                            {
                                 self.connect_userinfo = Some(userinfo);
                                 self.client_addr = Some(from);
                                 self.chan = Some(NetChan::new(FRAGMENT_S2C_MAX_SIZE));
@@ -1986,7 +2510,7 @@ mod tests {
                                                 is_deathmatch: true,
                                                 game_dir: "cstrike".to_string(),
                                                 hostname: "Mock Upstream".to_string(),
-                                                map_path: "maps/de_dust2.bsp".to_string(),
+                                                map_path: self.map.clone(),
                                                 map_cycle: String::new(),
                                                 vac_secure: false,
                                             };
@@ -2013,7 +2537,7 @@ mod tests {
                                                 &mut replies,
                                                 &[ResourceEntry {
                                                     res_type: 2,
-                                                    filename: "maps/de_dust2.bsp".to_string(),
+                                                    filename: self.map.clone(),
                                                     index: 1,
                                                     download_size: 0,
                                                     flags: 0,
@@ -2037,18 +2561,20 @@ mod tests {
                                                 1.0,
                                             );
                                             write_svc_hltv(&mut replies, drc::HLTV_ACTIVE);
+                                            replies.write_u8(svc::CLIENTDATA);
                                             write_svc_signonnum(&mut replies, 1);
                                         } else if cmd == "sendents" {
                                             self.client_active = true;
+                                            for msg in &self.match_state {
+                                                write_svc_usermsg(
+                                                    &mut replies,
+                                                    &self.usermsgs,
+                                                    msg,
+                                                );
+                                            }
                                             self.send_entities(
                                                 1.0,
-                                                &[GoldSrcEntityState {
-                                                    number: 2,
-                                                    entity_type: ENTITY_NORMAL,
-                                                    origin: Vec3::new(10.0, 20.0, 30.0),
-                                                    modelindex: 4,
-                                                    ..Default::default()
-                                                }],
+                                                &[player(2, 10.0), player(3, 5.0)],
                                                 None,
                                             );
                                         }
@@ -2085,6 +2611,8 @@ mod tests {
             };
             let mut w = MsgWriter::new();
             write_svc_time(&mut w, time);
+            // The original sends a proxy no client data, only the number of the message.
+            w.write_u8(svc::CLIENTDATA);
             if let Some(um) = extra {
                 assert!(write_svc_usermsg(&mut w, &self.usermsgs, um));
             }
@@ -2136,7 +2664,7 @@ mod tests {
 
         let cfg = HltvConfig {
             name: "TestProxy".to_string(),
-            hostname: "cs16-rs HLTV Live".to_string(),
+            hostname: "ReStrike HLTV Live".to_string(),
             delay_secs: 5.0,
             max_spectators: 32,
             password: None,
@@ -2163,7 +2691,7 @@ mod tests {
             upstream_srv
                 .connect_userinfo
                 .as_ref()
-                .and_then(|u| u.get("hltv")),
+                .and_then(|u| u.get("*hltv")),
             Some("1")
         );
         assert!(
@@ -2182,7 +2710,7 @@ mod tests {
         match decode_a2s_info_reply(&a2s_bytes, "127.0.0.1:27020", 1).unwrap() {
             A2sInfoReply::Info(info) => {
                 assert_eq!(info.server_type, b'p');
-                assert_eq!(info.name, "cs16-rs HLTV Live");
+                assert_eq!(info.name, "ReStrike HLTV Live");
                 assert_eq!(info.map, "de_dust2");
                 assert_eq!(info.players, 0);
                 assert_eq!(info.max_players, 32);
@@ -2242,20 +2770,14 @@ mod tests {
 
         // 4. Upstream emits a moved entity + DeathMsg at `capture_time = now`.
         let capture_t = now;
-        let moved_ent = GoldSrcEntityState {
-            number: 2,
-            entity_type: ENTITY_NORMAL,
-            origin: Vec3::new(450.0, -120.0, 64.0),
-            modelindex: 4,
-            ..Default::default()
-        };
+        let moved = [player(2, 450.0), player(3, 5.0)];
         let death = CsUserMsg::DeathMsg {
             killer_id: 2,
             victim_id: 1,
             headshot: true,
             weapon: "ak47".to_string(),
         };
-        upstream_srv.send_entities(capture_t as f32, &[moved_ent], Some(&death));
+        upstream_srv.send_entities(capture_t as f32, &moved, Some(&death));
 
         // Pump before delay expires: spectator MUST NOT see x = 450.0 yet!
         for _ in 0..20 {
@@ -2275,7 +2797,7 @@ mod tests {
             "frame released early before tv_delay! x={early_x}"
         );
 
-        // Advance past `capture_t + 5.0`: delayed frame + director CMD_EVENT + CMD_CAMERA arrive!
+        // Advance past `capture_t + 5.0`: the delayed frame arrives.
         while now < capture_t + 5.5 {
             now += 0.1;
             proxy.step(now);
@@ -2305,15 +2827,27 @@ mod tests {
                 m,
                 SvcMessage::Director(bytes) if bytes.first() == Some(&drc::CMD_EVENT)
             )),
-            "auto-director should emit CMD_EVENT on DeathMsg"
+            "the director says whom to look at"
         );
-        assert!(
-            spec_conn.messages().iter().any(|m| matches!(
-                m,
-                SvcMessage::Director(bytes) if bytes.first() == Some(&drc::CMD_CAMERA)
-            )),
-            "auto-director should emit CMD_CAMERA"
-        );
+
+        // Our own client gets the camera of a dead player: through the eyes of the one whom the
+        // director chose, until the spectator chooses.
+        let camera = |conn: &Connection<LoopbackEndpoint>| {
+            let cd = conn.client_data().expect("client data");
+            (cd.iuser1, cd.iuser2, cd.origin.x.round())
+        };
+        assert_eq!(camera(&spec_conn), (4, 2, 450.0));
+        spec_conn.send_stringcmd("follownext 0");
+        spec_conn.send_stringcmd("specmode 1");
+        upstream_srv.send_entities(now as f32, &moved, None);
+        for _ in 0..60 {
+            now += 0.1;
+            spec_conn.pump(now);
+            proxy.step(now);
+            upstream_srv.step();
+        }
+        spec_conn.pump(now);
+        assert_eq!(camera(&spec_conn), (1, 3, 5.0));
 
         // 5. Verify downstream clc_hltv (HLTV_STATUS & HLTV_LISTEN) handling.
         let mut spec2_chan = NetChan::new(FRAGMENT_C2S_SIZE);
@@ -2327,7 +2861,7 @@ mod tests {
             panic!("expected challenge");
         };
         let mut hltv_user = default_cs16_userinfo("ChildProxy");
-        hltv_user.set("hltv", "1");
+        hltv_user.set("*hltv", "1");
         let conn_pkt = encode_connect_48(
             challenge,
             &default_cs16_protinfo(&md5_hex(b"child")),

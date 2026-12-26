@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: cs16-rs/cs-server:latest
+    image: rs16/cs-server:latest
     container_name: cs16-server
     restart: unless-stopped
     ports:
@@ -37,7 +37,7 @@ services:
       - "--maxplayers"
       - "${CS16_MAXPLAYERS:-16}"
       - "--hostname"
-      - "${CS16_HOSTNAME:-Counter-Strike 1.6 Rust}"
+      - "${CS16_HOSTNAME:-ReStrike}"
     stdin_open: true
     tty: true
 

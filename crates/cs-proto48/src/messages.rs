@@ -714,8 +714,8 @@ pub struct SvcParseContext {
     /// How much of the message being read are the deltas of players.
     player_bits: u32,
     /// Whether the stream is one of HLTV, whose `svc_clientdata` is the number alone (hw.dll
-    /// `0x1019eb50`): what comes first of `svc_hltv` and `svc_serverinfo` decides. Our own proxy
-    /// says it late and writes the client data.
+    /// `0x1019eb50`): what comes first of `svc_hltv` and `svc_serverinfo` decides. To our own
+    /// client our proxy says it late, and writes the client data.
     watching: Option<bool>,
 }
 
@@ -791,6 +791,12 @@ impl SvcParseContext {
     /// Whether the stream is one of HLTV, so the client has no player in it.
     pub fn is_watching(&self) -> bool {
         self.watching == Some(true)
+    }
+
+    /// Reads the stream as one without client data whatever it says: a game server sends it that
+    /// way to an HLTV proxy too (hw.dll `0x1020f940`).
+    pub fn set_watching(&mut self) {
+        self.watching = Some(true);
     }
 
     pub fn new() -> Self {
@@ -3482,7 +3488,7 @@ mod tests {
                 player_slot: 0,
                 is_deathmatch: true,
                 game_dir: "cstrike".to_string(),
-                hostname: "cs16-rs Protocol 48".to_string(),
+                hostname: "ReStrike Protocol 48".to_string(),
                 map_path: "maps/de_dust2.bsp".to_string(),
                 map_cycle: "de_dust2\nde_inferno\n".to_string(),
                 vac_secure: false,

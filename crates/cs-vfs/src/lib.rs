@@ -1365,6 +1365,9 @@ fn candidate_game_dirs() -> Vec<PathBuf> {
     })
 }
 
+/// Names of the user's folders: today's, then the one used up to version 1.0.0.
+const APP_DIRS: [&str; 2] = ["rs16", "cs16-rs"];
+
 /// Returns candidate Half-Life / CS 1.6 install directories using XDG, Flatpak Steam, SteamOS/Deck
 /// microSD, macOS Application Support, and Windows Steam library discovery.
 pub fn candidate_game_dirs_with(
@@ -1372,23 +1375,25 @@ pub fn candidate_game_dirs_with(
     read_vdf: &dyn Fn(&Path) -> Option<String>,
 ) -> Vec<PathBuf> {
     let mut dirs = cs_platform::xdg::candidate_steam_half_life_dirs_with(env, read_vdf);
-    if let Some(data_dir) = cs_platform::xdg::data_dir_with(env, "cs16-rs") {
-        let candidate = data_dir.join("Half-Life");
-        if !dirs.contains(&candidate) {
-            dirs.push(candidate);
+    for app in APP_DIRS {
+        if let Some(data_dir) = cs_platform::xdg::data_dir_with(env, app) {
+            let candidate = data_dir.join("Half-Life");
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
         }
     }
     dirs
 }
 
-/// Returns the user configuration directory (`$XDG_CONFIG_HOME/cs16-rs` on Linux).
+/// Returns the user configuration directory (`$XDG_CONFIG_HOME/rs16` on Linux).
 pub fn xdg_config_dir() -> Option<PathBuf> {
-    cs_platform::xdg::config_dir("cs16-rs")
+    cs_platform::xdg::config_dir("rs16")
 }
 
-/// Returns the user data directory (`$XDG_DATA_HOME/cs16-rs` on Linux).
+/// Returns the user data directory (`$XDG_DATA_HOME/rs16` on Linux).
 pub fn xdg_data_dir() -> Option<PathBuf> {
-    cs_platform::xdg::data_dir("cs16-rs")
+    cs_platform::xdg::data_dir("rs16")
 }
 
 /// Resolves candidate paths for a user config file (such as `config.cfg`), checking the XDG/OS
@@ -1406,13 +1411,15 @@ pub fn candidate_user_config_paths_with(
         return Vec::new();
     }
     let mut paths = Vec::new();
-    if let Some(cfg) = cs_platform::xdg::config_dir_with(env, "cs16-rs") {
-        paths.push(cfg.join(filename));
-    }
-    if let Some(data) = cs_platform::xdg::data_dir_with(env, "cs16-rs") {
-        let p = data.join(filename);
-        if !paths.contains(&p) {
-            paths.push(p);
+    for app in APP_DIRS {
+        let dirs = [
+            cs_platform::xdg::config_dir_with(env, app),
+            cs_platform::xdg::data_dir_with(env, app),
+        ];
+        for path in dirs.into_iter().flatten().map(|dir| dir.join(filename)) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
         }
     }
     paths
@@ -1667,12 +1674,15 @@ mod tests {
         assert!(dirs.contains(&PathBuf::from(
             "/srv/xdg-data/Steam/steamapps/common/Half-Life"
         )));
+        assert!(dirs.contains(&PathBuf::from("/srv/xdg-data/rs16/Half-Life")));
         assert!(dirs.contains(&PathBuf::from("/srv/xdg-data/cs16-rs/Half-Life")));
 
         let cfg_paths = candidate_user_config_paths_with(&env, "config.cfg");
         assert_eq!(
             cfg_paths,
             vec![
+                PathBuf::from("/etc/xdg-custom/rs16/config.cfg"),
+                PathBuf::from("/srv/xdg-data/rs16/config.cfg"),
                 PathBuf::from("/etc/xdg-custom/cs16-rs/config.cfg"),
                 PathBuf::from("/srv/xdg-data/cs16-rs/config.cfg"),
             ]

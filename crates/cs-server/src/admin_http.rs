@@ -1516,7 +1516,7 @@ pub fn extract_json_string_field(body: &[u8], target_key: &str) -> Result<String
         .ok_or("unsupported JSON value")
 }
 
-const DEFAULT_ADMIN_FALLBACK_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>CS 1.6 Admin</title></head><body><p>Admin UI asset <code>web/admin.html</code> not loaded; use <code>--web-dir web</code>.</p></body></html>";
+const DEFAULT_ADMIN_FALLBACK_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>ReStrike Admin</title></head><body><p>Admin UI asset <code>web/admin.html</code> not loaded; use <code>--web-dir web</code>.</p></body></html>";
 
 #[cfg(test)]
 mod tests {

@@ -388,7 +388,7 @@ fn serve_static(
                 stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                b"<!doctype html><html><body>cs16-rs WebSocket host</body></html>",
+                b"<!doctype html><html><body>ReStrike WebSocket host</body></html>",
                 head_only,
             );
         } else {

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	sdk "github.com/cs16-rs/cs16-rs/sdk/go/cs16mod"
+	sdk "github.com/maybewewill/rs16/sdk/go/cs16mod"
 )
 
 func main() {}

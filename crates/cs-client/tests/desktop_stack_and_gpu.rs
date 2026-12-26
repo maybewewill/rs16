@@ -134,7 +134,7 @@ fn real_window_surface_auto_selects_vulkan_or_dx12_not_gl() {
                 return;
             }
             let attrs = Window::default_attributes()
-                .with_title("cs16-rs gpu backend probe")
+                .with_title("ReStrike gpu backend probe")
                 .with_visible(false)
                 .with_inner_size(PhysicalSize::new(320, 240));
             let window = match event_loop.create_window(attrs) {

@@ -125,14 +125,14 @@ pub fn handle_lang_chat_command(
             let custom = catalog.tr(Some(slot), "LANG_CHANGED", &[("lang", code.as_str())]);
             if custom == "LANG_CHANGED" {
                 match code.as_str() {
-                    "ru" => format!("[cs16-rs] Язык изменён на: {code}"),
-                    _ => format!("[cs16-rs] Language set to: {code}"),
+                    "ru" => format!("[ReStrike] Язык изменён на: {code}"),
+                    _ => format!("[ReStrike] Language set to: {code}"),
                 }
             } else {
                 custom
             }
         } else {
-            format!("[cs16-rs] Unknown language code: {code_raw}")
+            format!("[ReStrike] Unknown language code: {code_raw}")
         }
     } else {
         let current = catalog.player_lang(Some(slot)).to_string();
@@ -142,7 +142,7 @@ pub fn handle_lang_chat_command(
         } else {
             available
         };
-        format!("[cs16-rs] Language: {current} (available: {list}). Usage: /lang <code>")
+        format!("[ReStrike] Language: {current} (available: {list}). Usage: /lang <code>")
     };
 
     // A user message holds 192 bytes, two of them the sender and the end of the text.

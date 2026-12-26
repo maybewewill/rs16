@@ -1,4 +1,4 @@
-// cs16-rs Standard Weapon Restrict Menu (`std_restmenu`) — C++20 -> WASM
+// ReStrike Standard Weapon Restrict Menu (`std_restmenu`) — C++20 -> WASM
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Features:

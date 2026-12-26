@@ -45,7 +45,7 @@ cs-platform.workspace = true
 egui-winit.workspace = true
 opus = "0.4"
 pollster.workspace = true
-# The folder dialog of `cs16-launcher`.
+# The folder dialog of `restrike`.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 rodio.workspace = true
 # HTTPS FastDL (`sv_downloadurl https://...`): rustls with the ring provider already in the tree

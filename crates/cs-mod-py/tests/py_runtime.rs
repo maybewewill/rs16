@@ -123,14 +123,14 @@ fn make_services_ru_en() -> SharedPlatformServices {
             VIP_BOUGHT = "You received VIP kit: {weapon}!"
             VIP_NOT_ALLOWED = "VIP access required!"
             FLOOD_WARN = "Stop flooding the chat!"
-            AD_1 = "Welcome to cs16-rs!"
+            AD_1 = "Welcome to ReStrike!"
             AD_2 = "Type /rs to reset your score."
             [ru]
             RS_DONE = "Ваш счёт обнулён, {name}!"
             VIP_BOUGHT = "Вы получили VIP набор: {weapon}!"
             VIP_NOT_ALLOWED = "Требуется статус VIP!"
             FLOOD_WARN = "Не флудите в чат!"
-            AD_1 = "Добро пожаловать на сервер cs16-rs!"
+            AD_1 = "Добро пожаловать на сервер ReStrike!"
             AD_2 = "Введите /rs чтобы обнулить счёт."
             "#,
         );
@@ -1209,11 +1209,11 @@ def cmd_report(player, args):
         .unwrap();
     assert!(ad_out.ops.iter().any(|op| matches!(
         op,
-        EngineOp::SayText { slot: Some(0), text } if text == "Добро пожаловать на сервер cs16-rs!"
+        EngineOp::SayText { slot: Some(0), text } if text == "Добро пожаловать на сервер ReStrike!"
     )));
     assert!(ad_out.ops.iter().any(|op| matches!(
         op,
-        EngineOp::SayText { slot: Some(1), text } if text == "Welcome to cs16-rs!"
+        EngineOp::SayText { slot: Some(1), text } if text == "Welcome to ReStrike!"
     )));
 
     // 3. `/report Bob aimbot` enqueues non-blocking JSON webhook

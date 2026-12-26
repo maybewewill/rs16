@@ -1,6 +1,6 @@
 {
-  "name": "Counter-Strike 1.6 (Rust Web)",
-  "short_name": "cs16-rs",
+  "name": "ReStrike",
+  "short_name": "ReStrike",
   "start_url": "./index.html",
   "display": "standalone",
   "background_color": "#1d211a",

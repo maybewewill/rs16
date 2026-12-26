@@ -1,4 +1,4 @@
-//! Browser (`wasm32-unknown-unknown`) client runtime and JS/DOM bridge for `cs16-rs`.
+//! Browser (`wasm32-unknown-unknown`) client runtime and JS/DOM bridge for `rs16`.
 //!
 //! All `#![forbid(unsafe_code)]`: input mapping and session/VFS/audio orchestration live in
 //! [`input_web`] and [`state`] so they test natively without a browser, while [`wasm_entry`]

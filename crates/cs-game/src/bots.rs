@@ -844,7 +844,7 @@ fn resolve_native_nav_cache_path(
     if let Some(dir) = override_dir {
         return Some(dir.join(filename));
     }
-    cs_platform::xdg::nav_cache_path("cs16-rs", map_name, bsp_crc32)
+    cs_platform::xdg::nav_cache_path("rs16", map_name, bsp_crc32)
 }
 
 fn try_load_nav_from_cache(g: &GameState, map_name: &str, bsp_crc32: u32) -> Option<NavMesh> {
@@ -5292,7 +5292,7 @@ pub(crate) fn server_command(
             Some(String::new())
         }
         "bot_about" => Some(format!(
-            "cs16-rs ZBot AI (cs-bot, GPL-3.0-or-later) — {} profiles loaded\n",
+            "ReStrike ZBot AI (cs-bot, GPL-3.0-or-later) — {} profiles loaded\n",
             g.bots.profile_db.profiles.len()
         )),
         c if c.starts_with("bot_nav_") => handle_nav_command(g, eng, c, argv),

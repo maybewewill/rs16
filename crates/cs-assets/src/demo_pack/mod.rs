@@ -226,7 +226,7 @@ pub fn build_instant_demo_pack() -> DemoPack {
     ));
     files.push((
         "motd.txt".to_string(),
-        b"cs16-rs Instant Demo - dm_rusthouse (Clean-Room Procedural Arena)\n\n\
+        b"ReStrike Instant Demo - dm_rusthouse (Clean-Room Procedural Arena)\n\n\
           Press B in spawn to buy weapons, WASD to move, Left-Click to fire.\n\
           Mount your Steam Half-Life folder anytime for full retail Counter-Strike 1.6!\n"
             .to_vec(),

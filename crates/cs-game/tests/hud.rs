@@ -626,7 +626,7 @@ fn init_hud_sequence_as_regamedll() {
     );
     assert_eq!(
         find("ServerName"),
-        [CsUserMsg::ServerName("Counter-Strike 1.6 Rust".into())]
+        [CsUserMsg::ServerName("ReStrike".into())]
     );
     // `Spawn()` shows the player alive (it is `DEAD_NO` for the length of `Spawn`), which the
     // engine cleared; `InitHUD` and the first update say dead.

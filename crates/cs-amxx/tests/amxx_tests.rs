@@ -434,7 +434,7 @@ fn lifecycle_forwards_cvars_and_server_cmd_draining() {
     let mut d = DataBuilder::new();
     let s_title = d.add_str("Lifecycle Test");
     let s_ver = d.add_str("1.2.3");
-    let s_author = d.add_str("cs16-rs");
+    let s_author = d.add_str("ReStrike");
     let s_cvar = d.add_str("amx_custom_cvar");
     let s_cvar_def = d.add_str("42");
     let s_mdl = d.add_str("models/custom_amxx.mdl");

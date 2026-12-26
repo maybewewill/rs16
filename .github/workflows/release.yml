@@ -102,11 +102,11 @@ jobs:
           ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
-          NAME="cs16-rs-${TAG}-${PLATFORM}"
+          NAME="rs16-${TAG}-${PLATFORM}"
           STAGE="release-stage/${NAME}"
           mkdir -p "${STAGE}/mods/packages" "${STAGE}/docs/dev" "${STAGE}/configs" "${STAGE}/sdk"
 
-          for bin in cs16-launcher cs-client cs-server cs-hltv cs-master cs-relay cs-probe; do
+          for bin in restrike cs-client cs-server cs-hltv cs-master cs-relay cs-probe; do
             cp "target/${TARGET}/release/${bin}${EXT}" "${STAGE}/"
           done
 
@@ -215,7 +215,7 @@ jobs:
           cargo xtask web-build --release
           touch dist/web/.nojekyll
           mkdir -p release-out
-          (cd dist/web && zip -r "../../release-out/cs16-rs-${TAG}-web-pwa.zip" .)
+          (cd dist/web && zip -r "../../release-out/rs16-${TAG}-web-pwa.zip" .)
           ls -lh release-out/
 
       - name: Upload Web PWA asset to GitHub Release
@@ -249,8 +249,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          gh release download "$TAG" -p 'cs16-rs-*' -D release-assets
-          (cd release-assets && sha256sum cs16-rs-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release download "$TAG" -p 'rs16-*' -D release-assets
+          (cd release-assets && sha256sum rs16-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber
           gh release edit "$TAG" --draft=false
 

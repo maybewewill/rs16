@@ -6,7 +6,7 @@ mod common;
 use common::{Bench, command, enter, entity, join, spawns, stub_spawns};
 use cs_assets::bsp::Entity;
 use cs_engine::consts::{FL_PROXY, SOLID_TRIGGER};
-use cs_engine::{EdictId, EngineApi, GameDll, Server, ServerConfig, ServerMap};
+use cs_engine::{EdictId, EngineApi, GameDll, MsgDest, Server, ServerConfig, ServerMap};
 use cs_game::CsGame;
 use cs_game::player::Team;
 use cs_game::rules::WinStatus;
@@ -718,6 +718,48 @@ fn gap_064_view_entity_decides_the_pvs_point_of_a_client() {
         let own = game.setup_visibility(eng, p as u8).unwrap();
         assert!((own - Vec3::new(500.0, 600.0, 700.0)).length() > 10.0);
     });
+}
+
+/// Whoever watches through an HLTV proxy sees every player (mp.dll `SetupVisibility`
+/// `0x10068560`), hears every place, and is told by it how the match stands.
+#[test]
+fn an_hltv_proxy_sees_the_whole_map_and_is_told_how_the_match_stands() {
+    let Some(vfs) = common::discover() else {
+        return;
+    };
+    let mut b = Bench::with_slots(common::dust2(&vfs), 4);
+    enter(&mut b, 0);
+    join(&mut b, 0, 1, 1);
+    let mut proxy = b.add_probe_with("tv", &[("*hltv", "1")]);
+    let slot = proxy.player_slot().expect("slot");
+    // The player is in one base, the proxy in the other, which do not see each other.
+    let (t, ct) = b.run(move |game, eng| {
+        let mut place = |team| {
+            assert!(game.spawn_player(eng, 0, team, 0));
+            eng.ent(eng.client_edict(0)).unwrap().origin
+        };
+        let (ct, t) = (place(Team::Ct), place(Team::Terrorist));
+        eng.set_origin(eng.client_edict(slot), ct);
+        (t, ct)
+    });
+    b.step_both(&mut proxy, 20);
+    let seen: Vec<u16> = proxy.entities().keys().copied().collect();
+    assert!(seen.contains(&1), "{seen:?}");
+    let hearing = b.run(move |_, eng| [t, ct].map(|at| eng.receivers(MsgDest::Pvs(at))));
+    assert!(hearing.iter().all(|slots| slots & 1 << slot != 0));
+
+    let told: Vec<_> = proxy.messages().iter().collect();
+    let told = |wanted: &dyn Fn(&CsUserMsg) -> bool| {
+        told.iter()
+            .any(|m| matches!(m, SvcMessage::UserMsg { decoded, .. } if wanted(decoded)))
+    };
+    let team = CsUserMsg::TeamInfo {
+        player_id: 1,
+        team_name: "TERRORIST".to_string(),
+    };
+    assert!(told(&|m| *m == team));
+    assert!(told(&|m| *m == CsUserMsg::GameMode(1)));
+    assert!(told(&|m| matches!(m, CsUserMsg::TeamScore { .. })));
 }
 
 // ------------------------------------------------------------------------------- GAP-086/090/240 and helpers

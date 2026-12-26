@@ -1,8 +1,8 @@
 //go:build wasm
 
-// Package cs16mod provides the idiomatic Go WebAssembly SDK for cs16-rs ABI v2 mods.
+// Package cs16mod provides the idiomatic Go WebAssembly SDK for ReStrike ABI v2 mods.
 //
-// Copyright (C) 2026 cs16-rs contributors
+// Copyright (C) 2026 ReStrike contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Build a plugin as a WASI reactor module with Go 1.24+:
@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	// ABIVersion is the cs16-rs host ABI version targeted by this SDK.
+	// ABIVersion is the ReStrike host ABI version targeted by this SDK.
 	ABIVersion = 2
 	// SlotAll targets all connected players in host calls accepting a nullable slot.
 	SlotAll int32 = -1

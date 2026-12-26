@@ -1,6 +1,6 @@
-# Deploying `cs16-rs`
+# Deploying `rs16`
 
-> No Valve assets are bundled with `cs16-rs` or its Docker image. Mount your Half-Life / CS 1.6 directory read-only.
+> No Valve assets are bundled with `rs16` or its Docker image. Mount your Half-Life / CS 1.6 directory read-only.
 
 ## 1. Single-Binary `cs-server`
 
@@ -47,7 +47,7 @@ cargo build --release -p cs-server --features mod-py --bin cs-server
 | `--amxx-dir` | `<dir>` | Load `.amxx` plugins from directory (incompatible with `--walk-game`). |
 | `--plugins-toml` | `<file>` | Load plugins and paths from a manifest (e.g. `configs/plugins.toml`). |
 | `--check-maps` | `<file or folder>...` | Loads and plays each map without a network, says in plain sentences what is wrong with it, and exits. |
-| `--import-amxx` | `<dir>` | Import `addons/amxmodx` into `cs16-rs` configs and exit. |
+| `--import-amxx` | `<dir>` | Import `addons/amxmodx` into `rs16` configs and exit. |
 | `--out-dir` | `<dir>` | Output directory for `--import-amxx`. |
 | `--master` | `<ip:port>` | Master server heartbeat target (repeatable). |
 | `-nomaster` | _(switch)_ | Disable master server registration. |
@@ -103,11 +103,11 @@ docker compose up -d --build
 
 ```bash
 # Direct docker run
-docker build -t cs16-rs/cs-server:latest .
+docker build -t rs16/cs-server:latest .
 docker run -d --name cs16-server \
   -p 27015:27015/udp -p 27016:27016/tcp \
   -v /srv/steam/Half-Life:/gamedir:ro \
-  cs16-rs/cs-server:latest \
+  rs16/cs-server:latest \
   --proto48 --gamedir /gamedir --port 27015 --web-port 27016 --web-dir /app/web --map de_dust2
 ```
 
@@ -159,6 +159,7 @@ cargo build --release -p cs-master --bin cs-master
 ```
 
 - `--allow-origin <origin>` (repeatable, default: none): CORS allowlist for `/servers`, `/lobbies`, `/lobbies/<room>/signal`. Wildcard `*` is disabled.
+- Servers register with `--master <ip:port>`. Players see them on the page `Internet` of the server browser after `cl_masterserver "play.example.com:27010"` in the console.
 - `POST /lobbies` issues a per-room `signal_token` passed in `#signal_token=<token>` and authenticated via `X-Lobby-Token`.
 - Native join: `connect play.example.com:27015`. Browser invite: `https://play.example.com/?join=play.example.com%3A27016&room=dust-01`.
 
@@ -168,9 +169,9 @@ cargo build --release -p cs-master --bin cs-master
 
 | Platform | Config / Data | Steam Auto-Discovery |
 |---|---|---|
-| Linux (XDG) | `$XDG_CONFIG_HOME/cs16-rs` · `$XDG_DATA_HOME/cs16-rs` | `~/.local/share/Steam`, `~/.steam/*`, Flatpak Steam (`libraryfolders.vdf`) |
+| Linux (XDG) | `$XDG_CONFIG_HOME/rs16` · `$XDG_DATA_HOME/rs16` | `~/.local/share/Steam`, `~/.steam/*`, Flatpak Steam (`libraryfolders.vdf`) |
 | Steam Deck | Same as Linux (auto-detected via `SteamDeck=1` / `gamescope` / SteamOS) | Above + `/run/media/mmcblk0p1/SteamLibrary/steamapps/common/Half-Life` |
-| macOS | `~/Library/Application Support/cs16-rs` | `~/Library/Application Support/Steam/steamapps/libraryfolders.vdf` |
-| Windows | `%APPDATA%\cs16-rs` | Registry / `libraryfolders.vdf` |
+| macOS | `~/Library/Application Support/rs16` | `~/Library/Application Support/Steam/steamapps/libraryfolders.vdf` |
+| Windows | `%APPDATA%\rs16` | Registry / `libraryfolders.vdf` |
 
 Override on any OS with `CS16_GAMEDIR=/path/to/Half-Life` or `--gamedir /path/to/Half-Life`.

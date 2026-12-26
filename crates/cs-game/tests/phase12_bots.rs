@@ -487,7 +487,7 @@ fn bot_profile_db_vfs_load_and_builtin_fallback() {
 
     let builtin_about = console_text(b.server.console_command("bot_about"));
     assert!(
-        builtin_about.contains("cs16-rs ZBot AI") && !builtin_about.contains("0 profiles loaded"),
+        builtin_about.contains("ReStrike ZBot AI") && !builtin_about.contains("0 profiles loaded"),
         "unexpected builtin bot_about: {builtin_about}"
     );
 

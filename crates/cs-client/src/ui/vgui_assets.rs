@@ -32,7 +32,7 @@ impl From<ClientVguiColors> for ClientPalette {
     }
 }
 
-/// Transparent 128x128 `cs16-rs` brand emblem (tintable for CS 1.6 VGUI2 titlebars and panels).
+/// Transparent 128x128 `rs16` brand emblem (tintable for CS 1.6 VGUI2 titlebars and panels).
 pub const BRAND_LOGO_UI_PNG: &[u8] = include_bytes!("../../assets/logo-ui.png");
 
 /// Decode [`BRAND_LOGO_UI_PNG`] into `(width, height, rgba8)` for UI texture uploads or tests.
@@ -44,7 +44,7 @@ pub fn decode_brand_logo_ui_rgba() -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, rgba.into_raw()))
 }
 
-/// Upload the transparent `cs16-rs` brand emblem into an `egui` texture handle.
+/// Upload the transparent `rs16` brand emblem into an `egui` texture handle.
 pub fn load_brand_logo_texture(ctx: &egui::Context, name: &str) -> Option<TextureHandle> {
     let (w, h, rgba) = decode_brand_logo_ui_rgba()?;
     let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);

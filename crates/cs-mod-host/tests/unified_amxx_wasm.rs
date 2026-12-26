@@ -222,7 +222,7 @@ fn unified_server_shares_menus_lang_admins_storage_and_bidirectional_rpc_between
     let mut data = DataBuilder::new();
     let s_title = data.add_str("Unified AMXX");
     let s_ver = data.add_str("1.0");
-    let s_auth = data.add_str("cs16-rs");
+    let s_auth = data.add_str("ReStrike");
     let s_nat_dbl = data.add_str("amxx_double");
     let s_cb_dbl = data.add_str("native_double");
     let s_nat_tag = data.add_str("amxx_tag");

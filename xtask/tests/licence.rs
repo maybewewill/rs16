@@ -82,7 +82,7 @@ fn workspace_is_gpl3_or_later() {
 
     let licensing = read(&root.join("docs/LICENSING.md"));
     assert!(
-        licensing.contains("Copyright (C) 2026 cs16-rs contributors"),
+        licensing.contains("Copyright (C) 2026 ReStrike contributors"),
         "docs/LICENSING.md must carry the project copyright line"
     );
 }

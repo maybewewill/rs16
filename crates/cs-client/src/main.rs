@@ -1,4 +1,4 @@
-//! Counter-Strike 1.6 (Rust) desktop client entry point.
+//! The desktop client of ReStrike.
 
 mod app;
 mod session;
@@ -36,7 +36,7 @@ fn main() {
     let mut app = Cs16App::new(launch);
     event_loop
         .run_app(&mut app)
-        .expect("run cs16-rs event loop");
+        .expect("run ReStrike event loop");
 }
 
 fn parse_args() -> LaunchConfig {

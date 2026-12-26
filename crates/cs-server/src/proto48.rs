@@ -3600,7 +3600,7 @@ def on_hang(player, args):
         };
         let title_addr = add_str(&mut amx_data, "LegacyCompat");
         let ver_addr = add_str(&mut amx_data, "1.0.0");
-        let auth_addr = add_str(&mut amx_data, "cs16-rs");
+        let auth_addr = add_str(&mut amx_data, "ReStrike");
         let amx_code: Vec<u32> = vec![
             OP_HALT,
             0,

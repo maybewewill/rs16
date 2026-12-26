@@ -1,5 +1,5 @@
-//! GoldSrc & native `cs16-rs` voice codecs and what the client does with received voice:
-//! - Native `cs16-rs` wire header `CSVO` using real RFC 6716 Opus (`libopus` via `opus 0.4` on
+//! GoldSrc & native `rs16` voice codecs and what the client does with received voice:
+//! - Native `rs16` wire header `CSVO` using real RFC 6716 Opus (`libopus` via `opus 0.4` on
 //!   native, pure-Rust `opus-pure` on `wasm32`), with pure-Rust IMA-ADPCM as last-resort fallback.
 //! - SteamPipe GoldSrc `OPUS_PLC` (`[u64 steam_id][0x0B sample_rate][0x06 outer_len][i16 frame_len][seq][opus]...[-1 reset][0x00 silence][u32 crc32]`).
 //! - Classic `voice_miles` (4-bit IMA-ADPCM at 11025 Hz) and `voice_speex` (8000 Hz narrowband,

@@ -3,7 +3,7 @@
 // Never comes back from its timer.
 package main
 
-import sdk "github.com/cs16-rs/cs16-rs/sdk/go/cs16mod"
+import sdk "github.com/maybewewill/rs16/sdk/go/cs16mod"
 
 func main() {}
 

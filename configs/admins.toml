@@ -1,4 +1,4 @@
-# cs16-rs Unified Admin & VIP RBAC Registry (`configs/admins.toml`)
+# ReStrike Unified Admin & VIP RBAC Registry (`configs/admins.toml`)
 # Shared automatically across Rust/C++/Go WASM mods, Python (.py) plugins, and legacy .amxx plugins.
 #
 # Access Flags (AMX Mod X standard `a..z`):

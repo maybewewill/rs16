@@ -172,6 +172,7 @@ fn run(opts: CliOptions) -> Result<(), String> {
             UpstreamState::Rejected(_) | UpstreamState::Disconnected(_)
         ) {
             info!(state = ?proxy.upstream_state(), "upstream session ended");
+            proxy.shutdown("The match is over.");
             break;
         }
 

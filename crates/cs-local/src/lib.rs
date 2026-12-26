@@ -103,7 +103,7 @@ impl Default for LocalOptions {
         Self {
             max_clients: 16,
             bots: 0,
-            hostname: "cs16-rs local game".to_string(),
+            hostname: "ReStrike local game".to_string(),
             player_name: "Player".to_string(),
             text_menus: false,
             mods_dir: None,

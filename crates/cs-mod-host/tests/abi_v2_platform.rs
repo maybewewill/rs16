@@ -89,7 +89,7 @@ fn v2_reapi_hooks_cs_natives_custom_weapons_and_vfx_on_real_cs_game() {
             (data (i32.const 128) "ak_gold")
             (data (i32.const 160) "[VIP] Rewritten")
             (data (i32.const 200) "VIP READY")
-            (data (i32.const 220) "<h1>CS16-RS</h1>")
+            (data (i32.const 220) "<h1>RESTRIKE</h1>")
             (func (export "cs_mod_init") (result i32)
                 ;; Register custom weapon during init (flushed & precached on ServerActivate)
                 (drop (call $reg_wpn (i32.const 0) (i32.const 56)))

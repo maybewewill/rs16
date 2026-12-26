@@ -15,20 +15,25 @@ use cs_proto48::delta::{
     DeltaRecord, DeltaRegistry, GoldSrcClientData, GoldSrcEntityState, write_delta,
 };
 use cs_proto48::messages::{
-    MoveVarsMsg, ResourceEntry, ServerInfoMsg, SpawnStaticMsg, SpawnStaticSoundMsg, SvcMessage,
-    SvcParseContext, drc, entity_schema_name, parse_svc_stream_partial, svc, wire_entity_type,
-    write_svc_cdtrack, write_svc_clientdata, write_svc_deltadescriptions, write_svc_hltv,
-    write_svc_lightstyle, write_svc_newmovevars, write_svc_packetentities_full, write_svc_print,
-    write_svc_resourcelist_with_consistency, write_svc_resourcelocation, write_svc_resourcerequest,
-    write_svc_sendextrainfo, write_svc_serverinfo, write_svc_setpause, write_svc_setview,
-    write_svc_signonnum, write_svc_spawnstatic, write_svc_spawnstaticsound, write_svc_temp_entity,
-    write_svc_time, write_svc_updateuserinfo, write_svc_userregs, write_svc_voiceinit,
+    MoveVarsMsg, PacketEntitiesMsg, ResourceEntry, ServerInfoMsg, SpawnStaticMsg,
+    SpawnStaticSoundMsg, SvcMessage, SvcParseContext, drc, entity_schema_name,
+    parse_svc_stream_partial, svc, wire_entity_type, write_svc_cdtrack, write_svc_clientdata,
+    write_svc_deltadescriptions, write_svc_hltv, write_svc_lightstyle, write_svc_newmovevars,
+    write_svc_packetentities_full, write_svc_print, write_svc_resourcelist_with_consistency,
+    write_svc_resourcelocation, write_svc_sendextrainfo, write_svc_serverinfo, write_svc_setpause,
+    write_svc_setview, write_svc_signonnum, write_svc_spawnstatic, write_svc_spawnstaticsound,
+    write_svc_temp_entity, write_svc_time, write_svc_updateuserinfo, write_svc_usermsg,
+    write_svc_userregs, write_svc_voiceinit,
 };
 use cs_proto48::tempent::te;
-use cs_proto48::usermsg::UserMsgRegistry;
+use cs_proto48::usermsg::{CsUserMsg, UserMsgRegistry};
 
 /// Upper bound on captured static sign-on items (`SpawnStatic`, `SpawnStaticSound`, `TE_BSPDECAL`).
 const MAX_SNAPSHOT_STATIC_ITEMS: usize = 2048;
+
+/// `ResourceEntry::flags` bits that HLTV passes on.
+const RES_FATALIFMISSING: u8 = 1 << 0;
+const RES_WASMISSING: u8 = 1 << 1;
 
 /// Default HLTV broadcast delay (`tv_delay 30`).
 pub const DEFAULT_TV_DELAY_SECS: f64 = 30.0;
@@ -80,6 +85,32 @@ pub struct SignonSnapshot {
     /// Static `TE_BSPDECAL` (`infodecal`) payloads captured from upstream sign-on (`(te_type, raw)`).
     pub static_decals: Vec<(u8, Vec<u8>)>,
     pub paused: bool,
+    /// Whether the sign-on of the map is there to its end (`svc_signonnum`).
+    pub complete: bool,
+    /// The latest of each message that tells how the match stands, and the server time of it.
+    told: BTreeMap<(u8, String), (f32, CsUserMsg)>,
+}
+
+/// Whom or what a message about the state of the match is about: the next one with the same key
+/// takes its place. `None` for the others, which are over once they were shown.
+fn state_key(msg: &CsUserMsg) -> Option<String> {
+    use CsUserMsg as M;
+    match msg {
+        M::ScoreInfo { player_id: who, .. }
+        | M::ScoreAttrib { player_id: who, .. }
+        | M::TeamInfo { player_id: who, .. }
+        | M::Hltv { client: who, .. } => Some(who.to_string()),
+        M::TeamScore { team_name, .. } => Some(team_name.clone()),
+        M::GameMode(_)
+        | M::ShadowIdx(_)
+        | M::Fog { .. }
+        | M::ServerName(_)
+        | M::AllowSpec(_)
+        | M::ForceCam { .. }
+        | M::RoundTime(_)
+        | M::BombDrop { .. } => Some(String::new()),
+        _ => None,
+    }
 }
 
 impl Default for SignonSnapshot {
@@ -106,6 +137,8 @@ impl Default for SignonSnapshot {
             static_sounds: Vec::new(),
             static_decals: Vec::new(),
             paused: false,
+            complete: false,
+            told: BTreeMap::new(),
         }
     }
 }
@@ -124,7 +157,9 @@ impl SignonSnapshot {
                     self.static_entities.clear();
                     self.static_sounds.clear();
                     self.static_decals.clear();
+                    self.told.clear();
                     self.paused = false;
+                    self.complete = false;
                     self.resource_request = None;
                     self.resource_list = None;
                     self.resource_location = None;
@@ -201,24 +236,7 @@ impl SignonSnapshot {
                 SvcMessage::Time(t) => {
                     self.server_time = *t;
                 }
-                SvcMessage::PacketEntities(pe) => {
-                    let max_clients = self.server_info.as_ref().map_or(32, |i| i.max_clients);
-                    self.latest_entities = pe
-                        .entities
-                        .iter()
-                        .filter_map(|(&number, (ent_type, rec))| {
-                            let wire_type = wire_entity_type(*ent_type);
-                            let schema = self.deltas.get(entity_schema_name(
-                                number,
-                                wire_type,
-                                max_clients,
-                            ))?;
-                            Some(GoldSrcEntityState::from_delta(
-                                number, wire_type, rec, schema,
-                            ))
-                        })
-                        .collect();
-                }
+                SvcMessage::PacketEntities(pe) => self.latest_entities = self.entities_of(pe),
                 SvcMessage::SpawnStatic(s) => {
                     if self.static_entities.len() < MAX_SNAPSHOT_STATIC_ITEMS {
                         self.static_entities.push(**s);
@@ -239,8 +257,56 @@ impl SignonSnapshot {
                 SvcMessage::SetPause(paused) => {
                     self.paused = *paused;
                 }
+                SvcMessage::SignonNum(1) => self.complete = true,
+                SvcMessage::UserMsg { id, decoded, .. } => {
+                    if *decoded == CsUserMsg::BombPickup {
+                        self.told
+                            .retain(|_, (_, msg)| !matches!(msg, CsUserMsg::BombDrop { .. }));
+                    }
+                    if let Some(key) = state_key(decoded) {
+                        self.told
+                            .insert((*id, key), (self.server_time, decoded.clone()));
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// The entities of a frame without the one of the proxy itself. The spectators play in its
+    /// place, and the original takes the mode and the target of the camera from the entity of
+    /// its own player (client.dll `HUD_ProcessPlayerState`).
+    pub fn entities_of(&self, frame: &PacketEntitiesMsg) -> Vec<GoldSrcEntityState> {
+        let info = self.server_info.as_ref();
+        let max_clients = info.map_or(32, |i| i.max_clients);
+        let own = info.map(|i| u16::from(i.player_slot) + 1);
+        let others = frame.entities.iter().filter(|(n, _)| Some(**n) != own);
+        others
+            .filter_map(|(&number, (ent_type, rec))| {
+                let wire_type = wire_entity_type(*ent_type);
+                let name = entity_schema_name(number, wire_type, max_clients);
+                let schema = self.deltas.get(name)?;
+                Some(GoldSrcEntityState::from_delta(
+                    number, wire_type, rec, schema,
+                ))
+            })
+            .collect()
+    }
+
+    /// Tells who joins now how the match stands: names, teams, scores and the time of the round.
+    pub fn write_match_state(&self, w: &mut MsgWriter) {
+        for (&slot, (userid, userinfo, hash)) in &self.userinfos {
+            write_svc_updateuserinfo(w, slot, *userid, userinfo, hash);
+        }
+        // The HUD of the original reads the names for the death notices when it draws the health
+        // (client.dll `0x1004d9e0`).
+        write_svc_usermsg(w, &self.usermsgs, &CsUserMsg::Health(100));
+        for (at, msg) in self.told.values() {
+            let mut msg = msg.clone();
+            if let CsUserMsg::RoundTime(left) = &mut msg {
+                *left = left.saturating_sub((self.server_time - at).max(0.0) as u16);
+            }
+            write_svc_usermsg(w, &self.usermsgs, &msg);
         }
     }
 
@@ -290,33 +356,32 @@ impl SignonSnapshot {
         Some(w.into_bytes())
     }
 
-    /// Encodes the Protocol 48 `sendres` sign-on stage (`svc_resourcerequest`,
-    /// `svc_resourcelist`, optional `svc_resourcelocation`).
+    /// Encodes the Protocol 48 `sendres` sign-on stage (`svc_resourcelist`, optional
+    /// `svc_resourcelocation`). As HLTV does (`Core.dll` `0x10017280`), it asks the spectator
+    /// neither for a logo of their own nor for a check of their files.
     pub fn encode_sendres_stage(&self) -> Option<Vec<u8>> {
-        let info = self.server_info.as_ref()?;
+        self.server_info.as_ref()?;
         let mut w = MsgWriter::with_capacity(1024);
         if let Some(url) = &self.resource_location {
             write_svc_resourcelocation(&mut w, url);
         }
-        let spawn_count = self
-            .resource_request
-            .map_or(info.spawn_count as i32, |(sc, _)| sc);
-        write_svc_resourcerequest(&mut w, spawn_count);
-        match &self.resource_list {
-            Some((res, consistency)) => {
-                write_svc_resourcelist_with_consistency(&mut w, res, consistency);
-            }
-            None => {
-                write_svc_resourcelist_with_consistency(&mut w, &[], &[]);
-            }
+        let mut resources = match &self.resource_list {
+            Some((resources, _)) => resources.clone(),
+            None => Vec::new(),
+        };
+        for entry in &mut resources {
+            entry.flags &= RES_FATALIFMISSING | RES_WASMISSING;
+            entry.reserved = None;
         }
+        write_svc_resourcelist_with_consistency(&mut w, &resources, &[]);
         Some(w.into_bytes())
     }
 
     /// Encodes the Protocol 48 `spawn` sign-on stage (`svc_spawnbaseline`,
-    /// `svc_time`, `svc_updateuserinfo`, `svc_lightstyle`, `svc_clientdata`,
-    /// optional `svc_hltv(HLTV_ACTIVE)`, `svc_signonnum(1)`, `svc_voiceinit`).
-    pub fn encode_spawn_stage(&self, include_hltv_active: bool) -> Option<Vec<u8>> {
+    /// `svc_time`, `svc_updateuserinfo`, `svc_lightstyle`, `svc_signonnum(1)`, `svc_voiceinit`).
+    /// `client_data`: the client was not told at the start of the sign-on that this is HLTV; it
+    /// gets `svc_clientdata` and only now `svc_hltv(HLTV_ACTIVE)`.
+    pub fn encode_spawn_stage(&self, client_data: bool) -> Option<Vec<u8>> {
         let info = self.server_info.as_ref()?;
         let mut w = MsgWriter::with_capacity(4096);
         // Replay upstream `MSG_INIT` static entities, ambient static sounds, and `TE_BSPDECAL`
@@ -338,7 +403,7 @@ impl SignonSnapshot {
         for (&idx, pattern) in &self.light_styles {
             write_svc_lightstyle(&mut w, idx, pattern);
         }
-        if let Some(cd_schema) = self.deltas.get("clientdata_t") {
+        if client_data && let Some(cd_schema) = self.deltas.get("clientdata_t") {
             let cd = GoldSrcClientData {
                 fov: 90.0,
                 maxspeed: 320.0,
@@ -347,7 +412,7 @@ impl SignonSnapshot {
             };
             write_svc_clientdata(&mut w, cd_schema, None, &cd, f64::from(self.server_time));
         }
-        if include_hltv_active {
+        if client_data {
             write_svc_hltv(&mut w, drc::HLTV_ACTIVE);
         }
         write_svc_signonnum(&mut w, 1);
@@ -362,12 +427,13 @@ impl SignonSnapshot {
         Some(w.into_bytes())
     }
 
-    /// Encodes `svc_time` + full `svc_packetentities` for the snapshot's latest
+    /// Encodes `svc_time` + `client_data` + full `svc_packetentities` for the snapshot's latest
     /// known entity state.
-    pub fn encode_entities_full(&self) -> Option<Vec<u8>> {
+    pub fn encode_entities_full(&self, client_data: &[u8]) -> Option<Vec<u8>> {
         let info = self.server_info.as_ref()?;
         let mut w = MsgWriter::with_capacity(1024);
         write_svc_time(&mut w, self.server_time);
+        w.write_bytes(client_data);
         write_svc_packetentities_full(
             &mut w,
             &self.deltas,
@@ -385,7 +451,7 @@ impl SignonSnapshot {
         &self,
         player_slot_override: Option<u8>,
         hostname_override: Option<&str>,
-        include_hltv_active: bool,
+        client_data: bool,
     ) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
         if let Some(p) = self.encode_new_stage(player_slot_override, hostname_override) {
@@ -396,11 +462,11 @@ impl SignonSnapshot {
         if let Some(p) = self.encode_sendres_stage() {
             packets.push(p);
         }
-        if let Some(p) = self.encode_spawn_stage(include_hltv_active) {
+        if let Some(p) = self.encode_spawn_stage(client_data) {
             packets.push(p);
         }
         if !self.latest_entities.is_empty()
-            && let Some(p) = self.encode_entities_full()
+            && let Some(p) = self.encode_entities_full(&[])
         {
             packets.push(p);
         }
@@ -534,6 +600,12 @@ impl DelayBuffer {
     /// Returns the `UserMsg` registry at the delayed release edge.
     pub fn delayed_usermsgs(&self) -> &UserMsgRegistry {
         &self.delayed_ctx.usermsgs
+    }
+
+    /// See [`SvcParseContext::set_watching`].
+    pub fn set_watching(&mut self) {
+        self.capture_ctx.set_watching();
+        self.delayed_ctx.set_watching();
     }
 
     /// Pushes a raw `svc_*` frame captured at `now`.
@@ -676,7 +748,7 @@ fn sanitize_delay(secs: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cs_proto48::messages::{ENTITY_NORMAL, parse_svc_stream};
+    use cs_proto48::messages::{ENTITY_NORMAL, parse_svc_stream, write_svc_resourcerequest};
     use glam::Vec3;
 
     fn sample_server_info(map: &str, spawn_count: u32) -> ServerInfoMsg {
@@ -965,7 +1037,7 @@ mod tests {
             cctx.instance_baselines.is_empty(),
             "forwarded instance baselines would make the client expect an instanced bit"
         );
-        let ents = snap.encode_entities_full().unwrap();
+        let ents = snap.encode_entities_full(&[]).unwrap();
         let out = parse_svc_stream(&ents, &mut cctx).unwrap();
         let pe = out
             .iter()
@@ -1013,7 +1085,7 @@ mod tests {
         let (snap, _) = snapshot_from(&build_signon_bytes("de_dust2", 3));
         let mut ctx = SvcParseContext::new();
         let mut cd = None;
-        for pkt in snap.encode_signon_packets(None, None, false) {
+        for pkt in snap.encode_signon_packets(None, None, true) {
             let msgs = parse_svc_stream(&pkt, &mut ctx).expect("parse signon");
             for msg in msgs {
                 if let SvcMessage::ClientData { parsed, .. } = msg {

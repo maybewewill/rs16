@@ -16,7 +16,7 @@ from cs16 import mod, vfx, Color, HookAction, Hud, Menu
     id="edit",
     name="Editor of places",
     version="1.0.0",
-    author="cs16-rs",
+    author="ReStrike",
     description="Boxes, points, spawns and models on the map, made with a menu and the crosshair (/edit)",
     permissions=["entities", "traces", "messages", "commands", "timers", "menus", "files", "admins",
                  "vfx", "cvars"],

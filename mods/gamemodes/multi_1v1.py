@@ -1,4 +1,4 @@
-# cs16-rs Competitive Gamemode: Multi-1v1 Arena Ladder (`multi_1v1.py`)
+# ReStrike Competitive Gamemode: Multi-1v1 Arena Ladder (`multi_1v1.py`)
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Zero-compile Python 3 competitive 1v1 arena ladder plugin (< 5 ms hot-reload):
@@ -20,7 +20,7 @@ from cs16 import mod, vfx, Color, HookAction, Armor, Team, Menu
     version="1.0.0",
     # Placing a full server on a map short of room takes more than the default.
     fuel_per_frame=3000000,
-    author="cs16-rs",
+    author="ReStrike",
     description="Competitive Arena 1..N 1v1 duel ladder with /guns preferences, arena isolation, and Elo leaderboard",
     permissions=[
         "entities",

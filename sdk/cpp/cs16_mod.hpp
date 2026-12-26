@@ -1,5 +1,5 @@
-// cs16-rs ABI v2 Modern C++20 Header-Only WebAssembly Plugin SDK
-// Copyright (C) 2026 cs16-rs contributors
+// ReStrike ABI v2 Modern C++20 Header-Only WebAssembly Plugin SDK
+// Copyright (C) 2026 ReStrike contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Zero-dependency freestanding C++20 wrapper compiling cleanly with:

@@ -87,7 +87,7 @@ pub struct MainMenuUi {
     game_menu_logo: Option<(egui::TextureHandle, f32)>,
     game_menu_logo_hover: Option<(egui::TextureHandle, f32)>,
     game_menu_logo_scale: Option<f32>,
-    /// Clean-room fallback `cs16-rs` brand emblem rendered only when VFS lacks `game_menu.tga`.
+    /// Clean-room fallback `rs16` brand emblem rendered only when VFS lacks `game_menu.tga`.
     logo: Option<egui::TextureHandle>,
     logo_tried: bool,
     /// The armed (highlighted) entry: the first visible one until the mouse or an arrow key arms
@@ -295,7 +295,7 @@ impl MainMenuUi {
         let menu_top = taskbar_top - rows * item_pitch;
 
         // Retail `resource/game_menu.tga` (+ `game_menu_mouseover.tga` on hover) in the task bar,
-        // centred there by its unscaled height, falling back to the clean-room `CS16-RS` emblem
+        // centred there by its unscaled height, falling back to the clean-room `RESTRIKE` emblem
         // and wordmark only when the VFS lacks Steam assets (no game folder yet). OpenGL filters
         // colour and alpha apart, which gives darker edges than egui's premultiplied textures:
         // the pictures are stretched here.
@@ -394,7 +394,7 @@ impl MainMenuUi {
                             "MenuLarge",
                             480,
                             word_rect.translate(shadow_off),
-                            "CS16-RS",
+                            "RESTRIKE",
                             shadow_col,
                             opts,
                         );
@@ -407,7 +407,7 @@ impl MainMenuUi {
                             "MenuLarge",
                             480,
                             word_rect,
-                            "CS16-RS",
+                            "RESTRIKE",
                             menu_gold,
                             opts,
                         );

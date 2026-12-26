@@ -1,5 +1,5 @@
 //! Cross-platform XDG, macOS Application Support, Windows, and Steam Deck path & Steam
-//! library discovery for `cs16-rs` without `unsafe` code.
+//! library discovery for `rs16` without `unsafe` code.
 //!
 //! Covers:
 //! - XDG Base Directory (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`), Flatpak Steam, and SteamOS /
@@ -532,12 +532,12 @@ mod tests {
             ..PlatformEnv::default()
         };
         assert_eq!(
-            config_dir_with(&linux_default, "cs16-rs"),
-            Some(PathBuf::from("/home/alice/.config/cs16-rs"))
+            config_dir_with(&linux_default, "rs16"),
+            Some(PathBuf::from("/home/alice/.config/rs16"))
         );
         assert_eq!(
-            data_dir_with(&linux_default, "cs16-rs"),
-            Some(PathBuf::from("/home/alice/.local/share/cs16-rs"))
+            data_dir_with(&linux_default, "rs16"),
+            Some(PathBuf::from("/home/alice/.local/share/rs16"))
         );
 
         let linux_xdg = PlatformEnv {
@@ -548,12 +548,12 @@ mod tests {
             ..PlatformEnv::default()
         };
         assert_eq!(
-            config_dir_with(&linux_xdg, "cs16-rs"),
-            Some(PathBuf::from("/mnt/cfg/cs16-rs"))
+            config_dir_with(&linux_xdg, "rs16"),
+            Some(PathBuf::from("/mnt/cfg/rs16"))
         );
         assert_eq!(
-            data_dir_with(&linux_xdg, "cs16-rs"),
-            Some(PathBuf::from("/mnt/data/cs16-rs"))
+            data_dir_with(&linux_xdg, "rs16"),
+            Some(PathBuf::from("/mnt/data/rs16"))
         );
 
         let macos = PlatformEnv {
@@ -562,15 +562,15 @@ mod tests {
             ..PlatformEnv::default()
         };
         assert_eq!(
-            config_dir_with(&macos, "cs16-rs"),
+            config_dir_with(&macos, "rs16"),
             Some(PathBuf::from(
-                "/Users/alice/Library/Application Support/cs16-rs"
+                "/Users/alice/Library/Application Support/rs16"
             ))
         );
         assert_eq!(
-            data_dir_with(&macos, "cs16-rs"),
+            data_dir_with(&macos, "rs16"),
             Some(PathBuf::from(
-                "/Users/alice/Library/Application Support/cs16-rs"
+                "/Users/alice/Library/Application Support/rs16"
             ))
         );
 
@@ -581,12 +581,12 @@ mod tests {
             ..PlatformEnv::default()
         };
         assert_eq!(
-            config_dir_with(&windows, "cs16-rs"),
-            Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\cs16-rs"))
+            config_dir_with(&windows, "rs16"),
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\rs16"))
         );
         assert_eq!(
-            data_dir_with(&windows, "cs16-rs"),
-            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local\cs16-rs"))
+            data_dir_with(&windows, "rs16"),
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local\rs16"))
         );
 
         let windows_rel = PlatformEnv {
@@ -595,8 +595,8 @@ mod tests {
             local_appdata: Some(PathBuf::from("relative/bar")),
             ..PlatformEnv::default()
         };
-        assert_eq!(config_dir_with(&windows_rel, "cs16-rs"), None);
-        assert_eq!(data_dir_with(&windows_rel, "cs16-rs"), None);
+        assert_eq!(config_dir_with(&windows_rel, "rs16"), None);
+        assert_eq!(data_dir_with(&windows_rel, "rs16"), None);
 
         let windows_unc = PlatformEnv {
             platform: Some(PlatformKind::Windows),
@@ -605,22 +605,22 @@ mod tests {
             ..PlatformEnv::default()
         };
         assert_eq!(
-            config_dir_with(&windows_unc, "cs16-rs"),
-            Some(PathBuf::from(r"\\server\profiles\Alice\Roaming\cs16-rs"))
+            config_dir_with(&windows_unc, "rs16"),
+            Some(PathBuf::from(r"\\server\profiles\Alice\Roaming\rs16"))
         );
         assert_eq!(
-            data_dir_with(&windows_unc, "cs16-rs"),
-            Some(PathBuf::from(r"D:/Users/Alice/Local\cs16-rs"))
+            data_dir_with(&windows_unc, "rs16"),
+            Some(PathBuf::from(r"D:/Users/Alice/Local\rs16"))
         );
 
         let wasm = PlatformEnv {
             platform: Some(PlatformKind::Wasm),
             ..PlatformEnv::default()
         };
-        assert_eq!(config_dir_with(&wasm, "cs16-rs"), None);
-        assert_eq!(data_dir_with(&wasm, "cs16-rs"), None);
+        assert_eq!(config_dir_with(&wasm, "rs16"), None);
+        assert_eq!(data_dir_with(&wasm, "rs16"), None);
         assert_eq!(
-            nav_cache_path_with(&wasm, "cs16-rs", "fy_pool_day", 0x1234abcd),
+            nav_cache_path_with(&wasm, "rs16", "fy_pool_day", 0x1234abcd),
             None
         );
         assert_eq!(config_dir_with(&linux_default, "../escape"), None);
@@ -631,15 +631,15 @@ mod tests {
         );
         assert_eq!(nav_cache_filename("../evil", 1), None);
         assert_eq!(
-            nav_cache_path_with(&linux_xdg, "cs16-rs", "fy_pool_day", 0x0a1b2c3d),
+            nav_cache_path_with(&linux_xdg, "rs16", "fy_pool_day", 0x0a1b2c3d),
             Some(PathBuf::from(
-                "/mnt/data/cs16-rs/nav_cache/fy_pool_day_0a1b2c3d_5.nav"
+                "/mnt/data/rs16/nav_cache/fy_pool_day_0a1b2c3d_5.nav"
             ))
         );
         assert_eq!(
-            nav_cache_path_with(&windows, "cs16-rs", "awp_india", 0xdeadbeef),
+            nav_cache_path_with(&windows, "rs16", "awp_india", 0xdeadbeef),
             Some(PathBuf::from(
-                r"C:\Users\Alice\AppData\Local\cs16-rs\nav_cache\awp_india_deadbeef_5.nav"
+                r"C:\Users\Alice\AppData\Local\rs16\nav_cache\awp_india_deadbeef_5.nav"
             ))
         );
     }

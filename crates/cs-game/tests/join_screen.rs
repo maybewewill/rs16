@@ -197,7 +197,7 @@ fn server_name_follows_hostname() {
     // `--hostname` sets the `hostname` cvar (the server's configuration is its source), and the
     // MOTD window of a joiner is titled with the cvar.
     let map = ServerMap::stub_with_entities("test", stub_spawns());
-    let mut b = Bench::with_config(map, config("cs16-rs verify"), &[], true);
+    let mut b = Bench::with_config(map, config("ReStrike verify"), &[], true);
     b.idle_cmds = true;
     b.step(20);
     let names: Vec<String> = b
@@ -208,7 +208,7 @@ fn server_name_follows_hostname() {
             _ => None,
         })
         .collect();
-    assert_eq!(names, ["cs16-rs verify"]);
+    assert_eq!(names, ["ReStrike verify"]);
     // Changed from the console, the next joiner is told the new name.
     b.run(|_, eng| eng.set_cvar("hostname", "Renamed"));
     let mut next = b.add_probe("next");

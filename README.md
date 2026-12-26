@@ -2,18 +2,18 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.png">
-  <img src=".github/assets/logo.png" alt="cs16-rs" width="128">
+  <img src=".github/assets/logo.png" alt="ReStrike" width="128">
 </picture>
 
-# cs16-rs
+# ReStrike
 
 Counter-Strike 1.6 rewritten in Rust: game client, dedicated server, bots and plugins.
 It uses the game files of your own Counter-Strike 1.6 and talks to original clients and servers.
 
-[![CI](https://github.com/maybewewill/cs16-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/maybewewill/cs16-rs/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/maybewewill/cs16-rs?include_prereleases&color=c4b550)](https://github.com/maybewewill/cs16-rs/releases)
-[![Play in Browser](https://img.shields.io/badge/Play%20in%20Browser-WebGPU%2FWebGL2-4c5844?logo=webassembly&logoColor=c4b550)](https://maybewewill.github.io/cs16-rs/)
-[![Docs](https://img.shields.io/badge/Docs-%2Fdocs%2F-4c5844?logo=readthedocs&logoColor=c4b550)](https://maybewewill.github.io/cs16-rs/docs/)
+[![CI](https://github.com/maybewewill/rs16/actions/workflows/ci.yml/badge.svg)](https://github.com/maybewewill/rs16/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/maybewewill/rs16?include_prereleases&color=c4b550)](https://github.com/maybewewill/rs16/releases)
+[![Play in Browser](https://img.shields.io/badge/Play%20in%20Browser-WebGPU%2FWebGL2-4c5844?logo=webassembly&logoColor=c4b550)](https://maybewewill.github.io/rs16/)
+[![Docs](https://img.shields.io/badge/Docs-%2Fdocs%2F-4c5844?logo=readthedocs&logoColor=c4b550)](https://maybewewill.github.io/rs16/docs/)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-3e4637.svg)](LICENSE)
 [![Rust 1.100](https://img.shields.io/badge/Rust-1.100-dea584?logo=rust)](rust-toolchain.toml)
 [![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-2e7d32.svg)](Cargo.toml)
@@ -22,10 +22,9 @@ It uses the game files of your own Counter-Strike 1.6 and talks to original clie
 
 <div align="center">
 
-<a href="https://github.com/maybewewill/cs16-rs/releases/download/v2.0.0/comparison-1440p.mp4"><img src=".github/assets/compare.webp" alt="Counter-Strike 1.6 from Steam on the left, cs16-rs on the right, playing the same recording" width="100%"></a>
+<a href="https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1080p.mp4"><img src=".github/assets/promo.webp" alt="Short cut of the promo film: both games side by side, new radar, crosshair, buy menu, plugins and ray traced light" width="100%"></a>
 
-The same recording in both games: Counter-Strike 1.6 from Steam on the left, cs16-rs on the right.
-[Whole comparison](https://github.com/maybewewill/cs16-rs/releases/download/v2.0.0/comparison-1440p.mp4) · [What is new, as a film](https://github.com/maybewewill/cs16-rs/releases/download/v2.0.0/promo-1440p.mp4)
+Whole film with sound, a little over four minutes: [1080p, 209 MB](https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1080p.mp4) or [1440p, 392 MB](https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1440p.mp4)
 
 </div>
 
@@ -42,7 +41,7 @@ RTX 5070 Laptop). How each one was done: [docs/COMPARISON.md](docs/COMPARISON.md
 
 | What | How it was compared | Result |
 |---|---|---|
-| Picture | The same recordings played in both games, picture by picture: tours of all 26 maps and 29 weapon and effect scenes | Typical difference of a picture 0.006 of 255 brightness steps |
+| Picture | The same recordings played in both games, picture by picture: tours of all 25 original maps and 29 weapon and effect scenes | Typical difference of a picture 0.007 of 255 brightness steps |
 | Movement | Recordings of the original replayed through our prediction | 95,805 of 95,805 frames equal in speed, view height and recoil |
 | View | Camera of the original against ours, 22 maps | about 61,000 frames identical |
 | Keys and mouse | Commands sent to the server while the same real keys were pressed | 76 of 76 and 82 of 82 stretches equal |
@@ -52,28 +51,29 @@ RTX 5070 Laptop). How each one was done: [docs/COMPARISON.md](docs/COMPARISON.md
 
 ### Speed
 
-Pictures per second with the same recording and settings in both games: RTX 5070 Laptop, 1280×800 in a window, 4x MSAA, 16x anisotropic filtering, no limit. Middle values of four runs each, on December 25, 2026.
+Pictures per second with the same recording and settings in both games: RTX 5070 Laptop, 1280×800 in a window, 4x MSAA, 16x anisotropic filtering, no limit. Middle values of four runs each, on December 27, 2026.
 
-| Recording | Original | cs16-rs | | Lowest half second | 99.9 % of frames within |
+| Recording | Original | ReStrike | | Lowest half second | 99.9 % of frames within |
 |---|---:|---:|---:|---:|---:|
-| de_dust2 | 2355 | 3769 | +60 % | 1814 → 2998 | 0.93 → 0.99 ms |
-| de_aztec, rain | 1766 | 3042 | +72 % | 1134 → 2462 | 1.31 → 1.06 ms |
-| de_inferno | 2132 | 3314 | +55 % | 1770 → 2932 | 0.99 → 1.04 ms |
-| Rifles | 1829 | 3350 | +83 % | 1434 → 2670 | 1.21 → 1.02 ms |
-| Pistols | 2052 | 3574 | +74 % | 1718 → 3120 | 1.00 → 0.99 ms |
-| Grenades | 1888 | 3403 | +80 % | 1636 → 2874 | 1.06 → 1.03 ms |
-| Bomb | 1746 | 3106 | +78 % | 639 → 1094 | 1.82 → 1.19 ms |
+| de_dust2 | 2349 | 3651 | +55 % | 1874 → 3067 | 0.97 → 0.96 ms |
+| de_aztec, rain | 1884 | 3034 | +61 % | 1264 → 2537 | 1.15 → 1.00 ms |
+| de_inferno | 2272 | 3336 | +47 % | 1731 → 2852 | 1.03 → 0.96 ms |
+| Rifles | 1756 | 3216 | +83 % | 1504 → 2710 | 1.11 → 0.96 ms |
+| Pistols | 2041 | 3390 | +66 % | 1781 → 3021 | 1.04 → 0.96 ms |
+| Grenades | 1966 | 3353 | +71 % | 1694 → 2938 | 1.03 → 0.94 ms |
+| Bomb | 2124 | 3418 | +61 % | 1888 → 3054 | 0.97 → 0.94 ms |
 
-The original's runs of de_aztec lie far apart (1322 to 2018), so that row is the least certain one.
-The longest single frame changes from run to run in both games: 1.2 to 113.5 ms in the original, 1.7 to 18.3 ms here. The middle value is 2.1 ms and 2.6 ms.
+In three recordings the original's first run was slower than its other three (Bomb: 1643 against 2113 to 2155), because other programs were running then. That is why the middle values count.
+The run through de_dust2 in the film above, 4 runs each: 1396 in the original, 2537 here (+82 %).
+The longest single frame changes from run to run in both games: 1.2 to 109.9 ms in the original, 1.4 to 17.4 ms here. The middle value is 2.5 ms and 3.1 ms.
 
 | Server, de_dust2, 32 slots | `hlds.exe` | `cs-server` |
 |---|---:|---:|
-| Start until it answers | 332 ms | 191 ms |
-| Memory, empty / 10 players | 98 / 311 MB | 73 / 78 MB |
-| One processor core, 100 frames a second, empty / 10 players | 4.3 / 7.0 % | 0.7 / 5.0 % |
-| The same with 1000 frames a second | 5.8 / 8.4 % | 6.5 / 11.1 % |
-| Frames it really makes when set to 1000 | 564 to 662 | 995 to 998 |
+| Start until it answers | 322 ms | 224 ms |
+| Memory, empty / 10 players | 98 / 311 MB | 74 / 80 MB |
+| One processor core, 100 frames a second, empty / 10 players | 4.3 / 7.0 % | 1.5 / 4.7 % |
+| The same with 1000 frames a second | 5.8 / 8.4 % | 6.2 / 11.3 % |
+| Frames it really makes when set to 1000 | 564 to 662 | 995 to 997 |
 
 ### What still differs
 
@@ -88,7 +88,7 @@ The longest single frame changes from run to run in both games: 1.2 to 113.5 ms 
 
 ## What it adds
 
-Everything here is off until you switch it on. Without it the game looks and plays like the original.
+Everything here is off until you switch it on, except the bots, which the original does not have. Without it the game looks and plays like the original.
 
 | | |
 |---|---|
@@ -96,24 +96,60 @@ Everything here is off until you switch it on. Without it the game looks and pla
 | <img src=".github/assets/new-buymenu.jpg" alt="Buy menu in the style of CS2" width="100%"><br><sub>Buy menu in the style of CS2</sub> | <img src=".github/assets/new-colour.jpg" alt="HUD in another colour" width="100%"><br><sub>HUD in another colour</sub> |
 | <img src=".github/assets/new-launcher.png" alt="Launcher" width="100%"><br><sub>Launcher</sub> | <img src=".github/assets/new-plugins.jpg" alt="A plugin seen by a player with the normal Steam game" width="100%"><br><sub>A plugin seen by a player with the normal Steam game</sub> |
 
+- **Ray traced light** (`r_rtx 3`): everything that glows lights the world as you play, from the very point where you see it:
+  sun, sky, lamps, fire, shots at the tip of the barrel, tracers, sparks, explosions, flashbangs, the lamp of the bomb, beams and
+  glows of plugins, flashlights. With shadows, coloured light from the walls and reflections. Maps, models and textures stay the
+  original ones. Four levels, `r_rtx_quality 1` to `4`; numbers below.
 - **Crosshair** as in newer Counter-Strike games: editor with preview on real maps, share codes, import of CS:GO and CS2 codes.
-- **Radar** in the style of CS2 on the overview picture of the map: noise rings, bomb places, enemies you see, on every custom map, too. Round or square, with rotation, zoom, size and position.
+- **Radar** in the style of CS2: a disc in its own colour for each of up to 16 teammates, red ones for enemies you can see, a red question mark where one was
+  last seen, rings for the noise you make, the bomb and its places. Round or square, with zoom, size and position. It works on
+  every map: without an overview picture it draws one from the map itself.
 - **Buy menu** in the style of CS2. The original one stays the default.
 - **Colour of the HUD**: ten colours, the colour of your team or your own. The new buy menu follows it.
 - **Launcher** that finds your Counter-Strike folder and starts the game.
 - **Plugins** in Python, Rust, C++, Go and compiled AMX Mod X files (`.amxx`), side by side. Players who join with the normal Steam game see their menus and texts too.
+  What AMX Mod X offers its plugins is there in all four languages, plus ready classes for skins, player classes, game modes, zones, shops, saved player data, timers and HUD texts.
+- **Bots that play as a team.** They wait at a corner and go in behind a flash, avenge a mate, close a line of sight with smoke,
+  give a rifle to a mate without money, defuse in time and bring hostages home. They get only what a player could see or hear.
+  Five levels from easy to elite; aim, reaction, senses, teamwork, grenades and tactics can also be set one by one, for everybody
+  or for each team. Against the simpler bots that `bot_brain 0` brings back they win 71 % of the rounds on normal and
+  94 % on expert ([all numbers](docs/COMPARISON.md#bots), [settings](docs/dev/bots.md)).
+- **Any map**: light, radar, bots and plugins read the map itself, there is no list of names behind them. Tried on the 25 original
+  maps and on 16 popular ones made by players (climbing, surfing, bunny hopping, jail, deathrun, zombie, small arenas).
+  `sv_map_kind_cfg 1` gives every kind its own settings (`configs/maps/kz.cfg` for `kz_tower`), the timer plugin adds a run clock
+  with checkpoints and a list of best times, and `cs-server --check-maps FOLDER` plays through maps and says what is wrong with them.
+  Who does not have the map gets it from the server with its sounds and models, in the normal Steam game and in this one
+  ([how fast, and from a web address](docs/DEPLOYMENT.md#maps-made-by-players)).
 - **Server** with web admin page, replays of rounds and a browser client.
 - **Practice**: bullet impacts, grenade paths, hitboxes, checkpoints for climbing maps.
+
+### Ray traced light in numbers
+
+RTX 5070 Laptop, 1920×1080, full size, no limit, runs through the maps with weapon in hand. It is written as ordinary compute shaders and does not use the ray tracing units of the card, so it should start on other cards too; only this one was tested.
+
+| Map | Level 2 (default) | Level 4 (highest) | Slowest 1 % at level 4 |
+|---|---:|---:|---:|
+| de_dust2 | 260 or more | 155 | 104 |
+| de_inferno | 260 or more | 157 | 111 |
+| de_aztec | 260 or more | 156 | 118 |
+| de_train | 260 or more | 165 | 114 |
+| cs_havana | 260 or more | 148 | 109 |
+| cs_assault | 260 or more | 173 | 131 |
+| all 25 original maps | | 151 | 101 |
+
+Pictures per second of the running game on December 26, 2026, each over a recorded run of up to 35 seconds. Level 2 stood at 260 on all six maps, so something else than the light holds it there. At level 4 the slowest maps are cs_747 and de_piranesi with 127, and single pictures took up to 44 ms (de_survivor).
+
+<img src=".github/assets/rtx-off-on.jpg" alt="The same moment without and with ray traced light at the highest level" width="100%">
 
 ## Start
 
 ### Play
 
-Ready programs for Windows, Linux and macOS are on the [release page](https://github.com/maybewewill/cs16-rs/releases). To build them yourself:
+Ready programs for Windows, Linux and macOS are on the [release page](https://github.com/maybewewill/rs16/releases): unpack the archive and start `restrike`. To build it yourself:
 
 ```bash
 cargo build --release -p cs-client
-cargo run --release -p cs-client --bin cs16-launcher
+cargo run --release -p cs-client --bin restrike
 ```
 
 Choose the folder of your Counter-Strike 1.6 (Steam installs are found by themselves) and press **Play**.
@@ -126,6 +162,8 @@ cargo run --release -p cs-client -- --exec "connect 127.0.0.1:27015"
 ```
 
 ### Run a server
+
+With the ready programs write `cs-server` instead of everything from `cargo run` to the lone `--`, and leave out `cargo xtask mod build`.
 
 ```bash
 cargo run --release -p cs-server -- --map de_dust2 --port 27015 --maxplayers 16 --bots 9
@@ -141,8 +179,9 @@ cargo run --release -p cs-server --features mod-py -- --map de_dust2 --plugins-t
 The admin page is `http://127.0.0.1:27016/admin`; it asks for that password. `configs/plugins.toml` says which plugins run.
 
 An existing AMX Mod X folder works as it is: `--amxx-dir path/to/addons/amxmodx`.
-Of the 26 plugins that come with AMX Mod X 1.10 (build 5484), 25 load and run. Of its 929 functions for plugins, 845
-exist. The modules `sqlx`, `sockets` and `geoip` do not, so `admin_sql` cannot run.
+Of the 26 plugins that come with AMX Mod X 1.10 (build 5484), 25 load and run. All of its 929 functions for plugins
+exist; one of them, `GameConfGetAddress`, can only answer "not found", because there is no original program to look into.
+The modules `sqlx`, `sockets` and `geoip` do not exist, so `admin_sql` cannot run.
 
 Docker: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
@@ -179,12 +218,78 @@ cargo run --release -p cs-server --features mod-py -- --map de_dust2 --mods-dir 
 
 More: [docs/MODDING.md](docs/MODDING.md).
 
+### Whole features in a few lines
+
+A zombie mode, complete. Some players become zombies, whoever is bitten joins them, the dead come back after five seconds, and a zombie leaps with the key E.
+`model="zombie"` is a body of our own with claws and a deep voice; players get it when they join, about half a megabyte:
+
+```python
+from cs16 import mod, GameMode, PlayerClass
+
+mod.info(id="my_zombies", permissions=["entities"])
+
+zombie = PlayerClass("Zombie", health=1500, speed=275,
+                     model="zombie", weapons=[])
+
+mode = GameMode("Zombies", infect=True, respawn=5, auto=True)
+mode.side("humans", team="ct")
+mode.side("zombies", zombie, team="t", first=0.4)
+
+@zombie.ability("Leap", key="use")
+def leap(player):
+    return player.leap(650, up=320)
+```
+
+`mods/gamemodes/zombies.py` is the same mode with a countdown, shops, points and skins.
+
+| | |
+|---|---|
+| `Skins` | Models for players and weapons, chosen in a menu and remembered: free, for sale (`price=`) or given as prizes. The original game downloads them |
+| `PlayerClass` | Health, speed, model, voice, weapons and abilities with a waiting time |
+| `GameMode` | Rounds with your own rules: who plays what, when it ends and who wins |
+| `Zone` | Places that know who is in them, also at full surf speed: heal, shop, race timer. Draw them in the game with `/edit` |
+| `Weapon.custom` | A weapon of your own made of one of the game: damage, speed of fire, clip, recoil, spread, price, own model and sounds, and what happens on a hit |
+| `Shop` | A menu with prices in money or in points of your own |
+| `Prop` | Things in the world that players touch and use, and that fly along a curve |
+| `Camera` | Flights of the view along a path, for the start of a round or a tour of the map |
+| `PlayerData`, `Hud`, `Scheduler` | What a player keeps after leaving, texts that do not cover each other, functions that run later |
+
+The same names in Python, Rust, C++ and Go. When a plugin is unloaded, everything it made goes with it.
+
+### Plugins to show what is possible
+
+They come with the server, switched off. All of them work for players with the normal Steam game.
+
+| | |
+|---|---|
+| `/tower 32`, `/pyramid`, `/dominoes`, `/boom` | Crates, barrels and dominoes that fall, tumble and pile up. A physics engine as a plugin, other plugins can use it |
+| `/gravity` | A gravity gun: pull, carry and throw crates, grenades and dropped weapons |
+| `/portal` | Two holes in the walls. Players, bullets, grenades and crates go into one and come out of the other |
+| `/rewind 4` | The last seconds run backwards for everybody: players, grenades, bomb, doors, money and score. Then the game goes on from there |
+| `rewind_on_death 1` | The dead see their last seconds through the eyes of their killer |
+| `battle_royale 1` | A battle royale on any map with room for it: a plane, drops, weapons on the ground, crates from the air and a ring of light that closes in |
+| `/commander` | Leave your body and lead the bots of your team from above, as in a strategy game: pick them, send them somewhere, let them keep watch or buy. You only see the enemies your team sees |
+
+### Tools for plugin authors
+
+| | |
+|---|---|
+| `cargo xtask mod new my_gun --kind weapon` | Starts from a small finished plugin with tests: a weapon, a game mode, a menu, an entity or a command |
+| Save the file | The running server takes the new version in about half a second, nobody has to join again |
+| `cargo xtask mod test` | Players join, write, press keys and shoot on a server without a window; says what the plugin costs per frame with 32 bots |
+| `py p.set_gravity(0.2)` | Python on the server console, inside the running game (`-pyconsole`, off by default) |
+| `/inspect` | The screen says what you look at, down to the texture and the plugin that made it, and which plugin takes how long |
+| `/edit` | Draws boxes, spawns and models on any map while you play and saves them for plugins |
+| `cargo xtask map-check my_map.bsp` | Starts a server on the map, lets bots play and says what is missing or slow |
+
+The two chat commands are for admins and work in the original Steam game, too.
+
 ## More to read
 
 - [What the Rust version does differently inside](docs/REWRITE_ADVANTAGES.md)
 - [Changes of every version](CHANGELOG.md)
-- On the website: [documentation](https://maybewewill.github.io/cs16-rs/docs/), [plugins](https://maybewewill.github.io/cs16-rs/mods/) and a
-  [place to try Python plugins](https://maybewewill.github.io/cs16-rs/playground/) in the browser
+- On the website: [documentation](https://maybewewill.github.io/rs16/docs/), [plugins](https://maybewewill.github.io/rs16/mods/) and a
+  [place to try Python plugins](https://maybewewill.github.io/rs16/playground/) in the browser
 
 ## Tests
 
@@ -192,7 +297,7 @@ More: [docs/MODDING.md](docs/MODDING.md).
 cargo test --workspace --exclude cs-mod-py
 ```
 
-More than 4,300 tests. The comparisons with the original need your own copy of the game and are described in [docs/COMPARISON.md](docs/COMPARISON.md).
+More than 5,200 tests. The comparisons with the original need your own copy of the game and are described in [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ## License
 
