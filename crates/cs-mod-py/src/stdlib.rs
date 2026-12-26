@@ -350,6 +350,7 @@ pub fn call_native_fn(
             vm.check_memory_budget(running_bytes)?;
             if let Some(arg) = args.first() {
                 for v in vm.to_vec(arg)? {
+                    vm.pay_lookups(1, keys.len())?;
                     let (_, kb) = approx_val_budget(&v, MAX_SEQ_LEN, vm.heap.max_bytes())
                         .ok_or_else(|| vm.memory_limit_err())?;
                     let k = PyKey::from_val(&v)
@@ -395,6 +396,7 @@ pub fn call_native_fn(
                     }
                 } else {
                     for pair in vm.to_vec(arg)? {
+                        vm.pay_lookups(1, entries.len())?;
                         let kv = vm.to_vec(&pair)?;
                         if kv.len() != 2 {
                             return Err(vm.runtime_err(
@@ -511,7 +513,9 @@ pub fn call_native_fn(
                     )?,
                     None => item.clone(),
                 };
-                let ord = vm.val_cmp(&item_key, &best_key)?;
+                let ord = vm.val_cmp(&item_key, &best_key);
+                vm.pay_compared()?;
+                let ord = ord?;
                 let better = if is_max {
                     ord == std::cmp::Ordering::Greater
                 } else {
@@ -1377,9 +1381,8 @@ fn call_list_method(
         "remove" => {
             check_argc(vm, "list.remove", &args, 1, 1)?;
             let pos = match vm.heap.get(id) {
-                Some(HeapObj::List(it)) => it
-                    .iter()
-                    .position(|x| vm.vals_equal(x, &args[0]))
+                Some(HeapObj::List(it)) => vm
+                    .place_of(it, &args[0])
                     .ok_or_else(|| vm.runtime_err("ValueError", "list.remove(x): x not in list"))?,
                 _ => return Ok(PyVal::None),
             };
@@ -1408,9 +1411,8 @@ fn call_list_method(
         "index" => {
             check_argc(vm, "list.index", &args, 1, 1)?;
             let pos = match vm.heap.get(id) {
-                Some(HeapObj::List(it)) => it
-                    .iter()
-                    .position(|x| vm.vals_equal(x, &args[0]))
+                Some(HeapObj::List(it)) => vm
+                    .place_of(it, &args[0])
                     .ok_or_else(|| vm.runtime_err("ValueError", "value is not in list"))?,
                 _ => return Err(vm.runtime_err("ValueError", "not in list")),
             };
@@ -1477,6 +1479,7 @@ fn call_dict_method(
     match method {
         "get" => {
             check_argc(vm, "dict.get", &args, 1, 2)?;
+            vm.pay_lookup(id)?;
             let default = args.get(1).cloned().unwrap_or(PyVal::None);
             let Some(k) = PyKey::from_val(&args[0]) else {
                 return Ok(default);
@@ -1556,6 +1559,7 @@ fn call_dict_method(
         }
         "pop" => {
             check_argc(vm, "dict.pop", &args, 1, 2)?;
+            vm.pay_lookup(id)?;
             let k = PyKey::from_val(&args[0])
                 .ok_or_else(|| vm.runtime_err("TypeError", "unhashable dict key"))?;
             let removed = if let Some(HeapObj::Dict(entries)) = vm.heap.get_mut(id)
@@ -1575,6 +1579,7 @@ fn call_dict_method(
         }
         "setdefault" => {
             check_argc(vm, "dict.setdefault", &args, 1, 2)?;
+            vm.pay_lookup(id)?;
             let default = args.get(1).cloned().unwrap_or(PyVal::None);
             approx_val_budget(&args[0], MAX_SEQ_LEN, vm.heap.max_bytes())
                 .ok_or_else(|| vm.memory_limit_err())?;
@@ -1625,12 +1630,18 @@ fn call_dict_method(
                     None
                 };
                 if let Some((oid, bytes)) = dict_add_bytes {
+                    let more = match vm.heap.get(oid) {
+                        Some(HeapObj::Dict(other)) => other.len(),
+                        _ => 0,
+                    };
+                    vm.pay_lookups(more, cur_len)?;
                     vm.account_in_place_growth(bytes)?;
                     if let Some(HeapObj::Dict(other)) = vm.heap.get(oid) {
                         incoming.extend(other.clone());
                     }
                 } else {
                     for pair in vm.to_vec(arg)? {
+                        vm.pay_lookups(1, cur_len + incoming.len())?;
                         let kv = vm.to_vec(&pair)?;
                         if kv.len() == 2 {
                             approx_val_budget(&kv[0], MAX_SEQ_LEN, vm.heap.max_bytes())
@@ -1732,6 +1743,7 @@ fn call_set_method(
     match method {
         "add" => {
             check_argc(vm, "set.add", &args, 1, 1)?;
+            vm.pay_lookup(id)?;
             approx_val_budget(&args[0], MAX_SEQ_LEN, vm.heap.max_bytes())
                 .ok_or_else(|| vm.memory_limit_err())?;
             let k = PyKey::from_val(&args[0])
@@ -1761,6 +1773,7 @@ fn call_set_method(
         }
         "discard" => {
             check_argc(vm, "set.discard", &args, 1, 1)?;
+            vm.pay_lookup(id)?;
             if let Some(k) = PyKey::from_val(&args[0]) {
                 let freed = if let Some(HeapObj::Set(items)) = vm.heap.get_mut(id)
                     && let Some(pos) = items.iter().position(|x| x == &k)
@@ -1775,6 +1788,7 @@ fn call_set_method(
         }
         "remove" => {
             check_argc(vm, "set.remove", &args, 1, 1)?;
+            vm.pay_lookup(id)?;
             let k = PyKey::from_val(&args[0])
                 .ok_or_else(|| vm.runtime_err("KeyError", "element not in set"))?;
             let removed = if let Some(HeapObj::Set(items)) = vm.heap.get_mut(id)
@@ -1837,6 +1851,7 @@ fn call_set_method(
             let extra = vm.to_vec(&args[0])?;
             let mut candidate_keys = Vec::new();
             for v in extra {
+                vm.pay_lookups(1, candidate_keys.len())?;
                 approx_val_budget(&v, MAX_SEQ_LEN, vm.heap.max_bytes())
                     .ok_or_else(|| vm.memory_limit_err())?;
                 let k = PyKey::from_val(&v)
@@ -1845,6 +1860,11 @@ fn call_set_method(
                     candidate_keys.push(k);
                 }
             }
+            let own = match vm.heap.get(id) {
+                Some(HeapObj::Set(items)) => items.len(),
+                _ => 0,
+            };
+            vm.pay_lookups(candidate_keys.len(), own)?;
             let (new_keys, add_bytes) = match vm.heap.get(id) {
                 Some(HeapObj::Set(existing)) => {
                     let mut to_add = Vec::new();
@@ -1878,6 +1898,7 @@ fn call_set_method(
             check_argc(vm, method, &args, 1, 1)?;
             let mut b = Vec::new();
             for v in vm.to_vec(&args[0])? {
+                vm.pay_lookups(1, b.len())?;
                 approx_val_budget(&v, MAX_SEQ_LEN, vm.heap.max_bytes())
                     .ok_or_else(|| vm.memory_limit_err())?;
                 if let Some(k) = PyKey::from_val(&v)
@@ -1886,6 +1907,11 @@ fn call_set_method(
                     b.push(k);
                 }
             }
+            let own = match vm.heap.get(id) {
+                Some(HeapObj::Set(items)) => items.len(),
+                _ => 0,
+            };
+            vm.pay_lookups(own, b.len())?;
             match method {
                 "union" => {
                     if let Some(HeapObj::Set(a)) = vm.heap.get(id) {
@@ -2032,9 +2058,8 @@ fn call_tuple_method(
         }
         "index" => {
             check_argc(vm, "tuple.index", &args, 1, 1)?;
-            let pos = items
-                .iter()
-                .position(|x| vm.vals_equal(x, &args[0]))
+            let pos = vm
+                .place_of(&items, &args[0])
                 .ok_or_else(|| vm.runtime_err("ValueError", "tuple.index(x): x not in tuple"))?;
             Ok(PyVal::Int(pos as i64))
         }
@@ -2388,36 +2413,32 @@ fn sort_py_items(
         };
         keyed.push((k, item));
     }
-    // Insertion sort / merge sort so comparison errors propagate cleanly without panicking.
-    let mut err: Option<PyError> = None;
-    for i in 1..keyed.len() {
-        vm.consume_fuel(1)?;
-        let mut j = i;
-        while j > 0 {
-            let ord = match vm.val_cmp(&keyed[j - 1].0, &keyed[j].0) {
-                Ok(o) => o,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            };
-            let swap = if reverse {
-                ord == std::cmp::Ordering::Less
-            } else {
-                ord == std::cmp::Ordering::Greater
-            };
-            if swap {
-                keyed.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
+    // A merge sort of our own: that of the library may panic when the values have no order.
+    let mut order: Vec<usize> = (0..keyed.len()).collect();
+    let mut sorted = Vec::with_capacity(order.len());
+    let mut run = 1;
+    while run < order.len() {
+        for pair in order.chunks(run * 2) {
+            let (mut left, mut right) = pair.split_at(run.min(pair.len()));
+            while let ([l, ..], [r, ..]) = (left, right) {
+                let ord = vm.val_cmp(&keyed[*l].0, &keyed[*r].0);
+                vm.pay_compared()?;
+                let after = match reverse {
+                    true => ord?.is_lt(),
+                    false => ord?.is_gt(),
+                };
+                let from = if after { &mut right } else { &mut left };
+                sorted.push(from[0]);
+                *from = &from[1..];
             }
+            sorted.extend(left.iter().chain(right));
         }
-        if let Some(e) = err {
-            return Err(e);
-        }
+        std::mem::swap(&mut order, &mut sorted);
+        sorted.clear();
+        run *= 2;
     }
-    Ok(keyed.into_iter().map(|(_, item)| item).collect())
+    let mut items: Vec<Option<PyVal>> = keyed.into_iter().map(|(_, item)| Some(item)).collect();
+    Ok(order.iter().filter_map(|at| items[*at].take()).collect())
 }
 
 fn check_isinstance(vm: &PyVm, val: &PyVal, ty: &PyVal) -> bool {

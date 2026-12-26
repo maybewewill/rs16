@@ -8,12 +8,15 @@ use glam::Vec3;
 use super::accel::Probe;
 use super::live::View;
 use super::sun::free_part;
+use crate::render::lighting::GpuLightsUniform;
 use crate::render::scene::{Glow, GlowShape, GunFlash};
 use crate::render::sprite_renderer::Fire;
 
 /// `lamp_at` of `near.wgsl`.
-pub const MAX_LAMPS: usize = 24;
-/// Below the highest level.
+pub const MAX_LAMPS: usize = 32;
+/// Lamps that have a place. The other places are for those that fade away.
+pub const MOST_LAMPS: usize = 24;
+/// The same below the highest level.
 pub const FEWER_LAMPS: usize = 12;
 /// Lamps that burn for long and keep the same rays: `STEADY` of `live.wgsl` for each.
 const MAX_STEADY: usize = 2;
@@ -45,6 +48,15 @@ impl Lamp {
             burns: false,
             steady: false,
         }
+    }
+
+    /// It could be the other one a picture later.
+    fn is_like(&self, other: &Self) -> bool {
+        let kind = |l: &Self| {
+            let shape = std::mem::discriminant(&l.glow.shape);
+            (shape, l.flash > 0.0, l.burns, l.steady, l.glow.reach > 0.0)
+        };
+        kind(self) == kind(other)
     }
 
     fn strength(&self) -> f32 {
@@ -187,37 +199,21 @@ fn calm_sparks(all: &mut [Glow], eye: Vec3) {
     }
 }
 
-/// The lamps of a picture, those first that burn for long, and how many these are. `shots` are at
-/// the ends of the barrels.
-pub fn gather(
-    view: &View<'_>,
-    baked: &mut Baked,
-    shots: Vec<Lamp>,
-    most: usize,
-) -> (Vec<Lamp>, usize) {
-    let mut all = fires(view.fires);
-    if let Some(map) = view.map {
-        for f in all.iter_mut().filter(|f| f.steady) {
-            f.glow.power *= baked.missing(map, f.glow.at, f.strength());
-        }
-    }
-    let mut told_glows: Vec<Glow> = view.glows.into_iter().flatten().copied().collect();
-    calm_sparks(&mut told_glows, view.eye);
-    let glows = || told_glows.iter();
-    // A light of the engine for something whose picture gives light too is part of that.
+/// The lights of the engine (`TE_DLIGHT` and its own). One for something whose picture gives light
+/// too is part of that.
+fn lights_of_engine(lights: &GpuLightsUniform, fires: &mut [Lamp], glows: &[Glow]) -> Vec<Lamp> {
     let mut told: Vec<Lamp> = Vec::new();
-    for i in 0..(view.lights.counts[0] as usize).min(view.lights.dlight_col.len()) {
-        let [x, y, z, radius] = view.lights.dlight_pos_rad[i];
-        let [r, g, b, _] = view.lights.dlight_col[i];
+    for i in 0..(lights.counts[0] as usize).min(lights.dlight_col.len()) {
+        let [x, y, z, radius] = lights.dlight_pos_rad[i];
+        let [r, g, b, _] = lights.dlight_col[i];
         let at = Vec3::new(x, y, z);
         // As bright half way to its end as the light of the engine.
         let power = Vec3::new(r, g, b) * (radius / 512.0).powi(2) * (radius * 0.5).powi(2) * 2.0;
-        if power.max_element() <= 0.0
-            || glows().any(|g| g.instead.is_some_and(|o| o.distance(at) < 1.0))
-        {
+        let shown = |g: &Glow| g.instead.is_some_and(|o| o.distance(at) < 1.0);
+        if power.max_element() <= 0.0 || glows.iter().any(shown) {
             continue;
         }
-        let fire = all
+        let fire = fires
             .iter_mut()
             .filter(|f| f.burns && !f.steady)
             .find(|f| f.glow.at.distance(at) < f.glow.radius * 2.4 + 64.0);
@@ -227,8 +223,22 @@ pub fn gather(
             told.push(Lamp::new(Glow::point(at, 3.0, power)));
         }
     }
+    told
+}
+
+/// The lamps of a picture. `shots` are at the ends of the barrels.
+pub fn gather(view: &View<'_>, baked: &mut Baked, shots: Vec<Lamp>) -> Vec<Lamp> {
+    let mut all = fires(view.fires);
+    if let Some(map) = view.map {
+        for f in all.iter_mut().filter(|f| f.steady) {
+            f.glow.power *= baked.missing(map, f.glow.at, f.strength());
+        }
+    }
+    let mut told_glows: Vec<Glow> = view.glows.into_iter().flatten().copied().collect();
+    calm_sparks(&mut told_glows, view.eye);
+    let mut told = lights_of_engine(view.lights, &mut all, &told_glows);
     all.append(&mut told);
-    all.extend(glows().map(|g| Lamp {
+    all.extend(told_glows.iter().map(|g| Lamp {
         steady: matches!(g.shape, GlowShape::Cone(..)),
         ..Lamp::new(*g)
     }));
@@ -240,28 +250,95 @@ pub fn gather(
         }
     }
     all.extend(shots);
-    choose(all, view.eye, most)
+    all
 }
 
-/// The lamps that matter most. What comes after the last place in the list has none of its light
-/// left when it gets there.
-fn choose(mut all: Vec<Lamp>, eye: Vec3, most: usize) -> (Vec<Lamp>, usize) {
-    all.retain(|l| l.glow.power.is_finite() && l.glow.at.is_finite() && l.strength() > 1e-3);
-    all.sort_by(|a, b| b.rank(eye).total_cmp(&a.rank(eye)));
-    if let Some(first_out) = all.get(most).map(|l| l.rank(eye)) {
-        all.truncate(most);
-        for l in &mut all {
-            l.glow.power *= (l.rank(eye) / first_out.max(1e-12) - 1.0).clamp(0.0, 1.0);
+/// A lamp of the last picture, and how much of its light was shown.
+struct Seen {
+    lamp: Lamp,
+    share: f32,
+}
+
+/// Which lamps have a place. One that loses it to another fades away, and one that was there before
+/// and gets a place fades in; all the others have all of their light.
+#[derive(Default)]
+pub struct Kept {
+    seen: Vec<Seen>,
+    last: Option<(f32, Vec3)>,
+}
+
+impl Kept {
+    /// The lamps that matter most, those first that burn for long, and how many these are.
+    pub fn choose(
+        &mut self,
+        mut all: Vec<Lamp>,
+        eye: Vec3,
+        most: usize,
+        time: f32,
+    ) -> (Vec<Lamp>, usize) {
+        /// Seconds from nothing to all of its light. A shot that takes a place is over before
+        /// much of the other lamp is gone.
+        const FADE: f32 = 0.25;
+        /// What a lamp moves at most between two pictures.
+        const STEP: f32 = 64.0;
+        /// A lamp with a place keeps it against one that matters only a little more.
+        const STAYS: f32 = 1.25;
+        /// Further down the list nothing gets a place soon.
+        const LOOKED_AT: usize = 128;
+        /// Who gets this far in one picture is somewhere else, and nothing fades there.
+        const JUMP: f32 = 256.0;
+        let (passed, moved) = self
+            .last
+            .map_or((-1.0, 0.0), |(t, at)| (time - t, at.distance(eye)));
+        self.last = Some((time, eye));
+        if !(0.0..1.0).contains(&passed) || moved > JUMP {
+            self.seen.clear();
         }
+        all.retain(|l| l.glow.power.is_finite() && l.glow.at.is_finite() && l.strength() > 1e-3);
+        let mut all: Vec<(Lamp, f32)> = all.into_iter().map(|l| (l, l.rank(eye))).collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all.truncate(LOOKED_AT);
+        // `None`: it was not there before.
+        let mut all: Vec<(Lamp, f32, Option<f32>)> = all
+            .into_iter()
+            .map(|(lamp, rank)| {
+                let far = |s: &Seen| s.lamp.glow.at.distance_squared(lamp.glow.at);
+                let same = (self.seen.iter().enumerate())
+                    .filter(|(_, s)| s.lamp.is_like(&lamp) && far(s) < STEP * STEP)
+                    .min_by(|a, b| far(a.1).total_cmp(&far(b.1)))
+                    .map(|(i, _)| i);
+                let share = same.map(|i| self.seen.swap_remove(i).share);
+                let stays = if share > Some(0.0) { STAYS } else { 1.0 };
+                (lamp, rank * stays, share)
+            })
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        self.seen.clear();
+        let step = passed.max(0.0) / FADE;
+        let mut out = Vec::new();
+        for (i, (mut lamp, _, share)) in all.into_iter().enumerate() {
+            let has_place = i < most;
+            let share = match share {
+                None => f32::from(u8::from(has_place)),
+                Some(share) if has_place => (share + step).min(1.0),
+                Some(share) if out.len() < MAX_LAMPS => (share - step).max(0.0),
+                Some(_) => 0.0,
+            };
+            self.seen.push(Seen { lamp, share });
+            if share > 0.0 {
+                lamp.glow.power *= share;
+                out.push(lamp);
+            }
+        }
+        let mut left = MAX_STEADY;
+        for l in &mut out {
+            l.steady &= left > 0;
+            left -= usize::from(l.steady);
+        }
+        // Keeps the order of each kind.
+        out.sort_by_key(|l| !l.steady);
+        (out, MAX_STEADY - left)
     }
-    let mut left = MAX_STEADY;
-    for l in &mut all {
-        l.steady &= left > 0;
-        left -= usize::from(l.steady);
-    }
-    // Keeps the order of each kind.
-    all.sort_by_key(|l| !l.steady);
-    (all, MAX_STEADY - left)
 }
 
 #[cfg(test)]
@@ -272,18 +349,102 @@ mod tests {
         Lamp::new(Glow::point(at, 3.0, Vec3::splat(power)))
     }
 
+    /// The light of all lamps together, picture after picture.
+    struct Film(Kept, f32);
+
+    impl Film {
+        fn next(&mut self, all: &[Lamp], most: usize, seconds: f32) -> Vec<Lamp> {
+            self.1 += seconds;
+            let (few, _) = self.0.choose(all.to_vec(), Vec3::ZERO, most, self.1);
+            assert!(few.len() <= MAX_LAMPS);
+            few
+        }
+    }
+
+    fn light(all: &[Lamp]) -> f32 {
+        all.iter().map(Lamp::strength).sum()
+    }
+
+    /// `count` lamps, all as strong and as far away.
+    fn circle(count: usize) -> Vec<Lamp> {
+        let way = |i: usize| (i as f32 / count as f32 * std::f32::consts::TAU).sin_cos();
+        (0..count)
+            .map(|i| lamp(Vec3::new(way(i).0, way(i).1, 0.0) * 600.0, 1000.0))
+            .collect()
+    }
+
+    #[test]
+    fn one_lamp_too_many_does_not_dim_the_others() {
+        for most in [FEWER_LAMPS, MOST_LAMPS] {
+            for count in [most - 1, most, most + 1, most * 2, 200] {
+                let mut film = Film(Kept::default(), 1.0);
+                for _ in 0..60 {
+                    let few = film.next(&circle(count), most, 0.01);
+                    assert_eq!(few.len(), count.min(most));
+                    assert!(few.iter().all(|l| l.strength() > 999.0), "{count}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shot_beside_a_full_list_lights_and_does_not_darken_the_room() {
+        let most = FEWER_LAMPS;
+        let mut film = Film(Kept::default(), 1.0);
+        let room = circle(most + 3);
+        let before = light(&film.next(&room, most, 0.01));
+        let mut with = room.clone();
+        with.push(Lamp {
+            flash: 10.0,
+            ..lamp(Vec3::X * 50.0, 5000.0)
+        });
+        for i in 0..5 {
+            let few = film.next(&with, most, 0.01);
+            assert!(few.iter().any(|l| l.flash > 0.0 && l.strength() > 4999.0));
+            let left = light(&few) - 5000.0;
+            assert!(left > before * 0.98, "picture {i}: {left} of {before}");
+        }
+        for _ in 0..40 {
+            let left = light(&film.next(&room, most, 0.01));
+            assert!(left > before * 0.98, "{left} of {before}");
+        }
+    }
+
     #[test]
     fn no_lamp_jumps_when_another_takes_its_place() {
-        let mut all: Vec<Lamp> = (0..40)
-            .map(|i| lamp(Vec3::X * (100.0 + 20.0 * i as f32), 1000.0))
-            .collect();
-        all[30].steady = true;
-        let (few, steady) = choose(all.clone(), Vec3::ZERO, MAX_LAMPS);
-        assert_eq!((few.len(), steady), (MAX_LAMPS, 0));
-        assert!(few[MAX_LAMPS - 1].strength() < 100.0);
-        assert!(few[0].strength() > 999.0);
+        // The eye goes along a row of lamps.
+        for fps in [30.0, 100.0, 300.0] {
+            let mut film = Film(Kept::default(), 1.0);
+            let mut last: Vec<Lamp> = Vec::new();
+            for i in 0..(4.0 * fps) as usize {
+                let eye = 250.0 * i as f32 / fps;
+                let row: Vec<Lamp> = (0..60)
+                    .map(|k| lamp(Vec3::X * (40.0 * k as f32 - eye), 1000.0))
+                    .collect();
+                let few = film.next(&row, FEWER_LAMPS, 1.0 / fps);
+                let of = |all: &[Lamp], at: f32| {
+                    let there = all.iter().find(|l| (l.glow.at.x - at).abs() < 1.0);
+                    there.map_or(0.0, Lamp::strength)
+                };
+                for l in last.iter().chain(&few).filter(|_| i > 0) {
+                    let was = l.glow.at.x + if last.contains(l) { 0.0 } else { 250.0 / fps };
+                    let jump = (of(&few, was - 250.0 / fps) - of(&last, was)).abs();
+                    assert!(jump <= 4001.0 / fps, "{fps}: {jump}");
+                }
+                last = few;
+            }
+        }
+        // Another place: all the lamps there are lit at once.
+        let mut film = Kept::default();
+        film.choose(circle(FEWER_LAMPS * 2), Vec3::ZERO, FEWER_LAMPS, 1.0);
+        let all = circle(FEWER_LAMPS * 2);
+        let there = all[FEWER_LAMPS + 6].glow.at;
+        let (few, _) = film.choose(all, there, FEWER_LAMPS, 1.01);
+        assert!(few.iter().all(|l| l.strength() > 999.0));
+        // What burns for long comes first.
+        let mut all = circle(8);
         all[3].steady = true;
-        let (few, steady) = choose(all, Vec3::ZERO, MAX_LAMPS);
+        let (few, steady) = Kept::default().choose(all, Vec3::ZERO, MOST_LAMPS, 0.0);
         assert_eq!(steady, 1);
         assert!(few[0].steady && !few[1].steady);
     }
@@ -320,5 +481,18 @@ mod tests {
         assert_eq!(fires(&two).len(), 1);
         // What the server placed stays where it is.
         assert_eq!(fires(&[fire(at, true), fire(at, false)]).len(), 2);
+
+        let mut lights = GpuLightsUniform::default();
+        lights.counts[0] = 2;
+        lights.dlight_pos_rad[0] = [1.0, 2.0, 40.0, 300.0];
+        lights.dlight_pos_rad[1] = [500.0, 2.0, 40.0, 300.0];
+        lights.dlight_col[0] = [1.0, 0.5, 0.0, 1.0];
+        lights.dlight_col[1] = [1.0, 0.5, 0.0, 1.0];
+        let mut fires = fires(&two);
+        let before = fires[0].glow.power;
+        let told = lights_of_engine(&lights, &mut fires, &[]);
+        assert_eq!(told.len(), 1, "the one that is far away");
+        assert_eq!(told[0].glow.at.x, 500.0);
+        assert_eq!(fires[0].glow.power, before + told[0].glow.power);
     }
 }

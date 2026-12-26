@@ -1688,6 +1688,15 @@ impl Renderer {
         self.live.wait = on;
     }
 
+    /// The light of the map is followed by rays, and what glows is wanted
+    /// ([`crate::view::ViewInputs::traced`]).
+    pub fn traced_light_is_drawn(&self) -> bool {
+        #[cfg(feature = "rtx")]
+        return self.live.is_on() && self.live.is_ready();
+        #[cfg(not(feature = "rtx"))]
+        false
+    }
+
     /// True while the light of the map is made ready; until then it is drawn as always.
     #[cfg(feature = "rtx")]
     pub fn traced_light_is_preparing(&self) -> bool {
@@ -2755,9 +2764,7 @@ impl Renderer {
                 vm_muzzle_atts = self.query_viewmodel_attachments(&vm_inst);
                 #[cfg(feature = "rtx")]
                 for f in self.flashes.iter_mut().filter(|f| f.gun.0 == 0) {
-                    if let Some(ends) = vm_muzzle_atts {
-                        f.at = ends[usize::from(f.gun.1).min(3)];
-                    }
+                    f.at = self.mdl_view.barrel_end(&vm_inst, f.gun.1).unwrap_or(f.at);
                 }
             }
 
@@ -2894,11 +2901,9 @@ impl Renderer {
                 #[cfg(feature = "rtx")]
                 for f in self.flashes.iter_mut().filter(|f| f.gun.0 != 0) {
                     let drawn = studio_entity_ids.iter().position(|id| *id == f.gun.0);
-                    if let Some(ends) =
-                        drawn.and_then(|i| self.mdl_scene.query_instance_attachments(&studio[i]))
-                    {
-                        f.at = ends[usize::from(f.gun.1).min(3)];
-                    }
+                    f.at = drawn
+                        .and_then(|i| self.mdl_scene.barrel_end(&studio[i], f.gun.1))
+                        .unwrap_or(f.at);
                 }
 
                 // Snap muzzleflash sprites (`5001..5031` viewmodel & 3P `EF_MUZZLEFLASH`) to

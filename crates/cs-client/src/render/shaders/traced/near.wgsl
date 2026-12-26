@@ -17,10 +17,10 @@ struct Live {
     more: vec4<u32>,        // lamp rays for a pixel, reflections, most rounds the kept light counts, 1 = nothing before
     most: vec4<u32>,        // pixels between two places of the light, 1 = the highest level, 1 = no textures, 1 = flat walls
     tune: vec4<f32>,        // share of its colour a wall passes on, strength of reflections, 1 = the map lies in the night, least light on things
-    lamp_at: array<vec4<f32>, 24>,     // place, size
-    lamp_color: array<vec4<f32>, 24>,  // w: size of the flash that is drawn, if it is a shot
-    lamp_to: array<vec4<f32>, 24>,     // w 0: a point that shines x far (0: no end), -1: a line to here, -2: a level circle x wide, more: only this way, down to this cosine
-    lamp_more: array<vec4<f32>, 24>,   // how near nothing hides it, how bright it can make a thing (0: no end), 1 = in the own hands, 1 = fire
+    lamp_at: array<vec4<f32>, 32>,     // place, size
+    lamp_color: array<vec4<f32>, 32>,  // w: size of the flash that is drawn, if it is a shot
+    lamp_to: array<vec4<f32>, 32>,     // w 0: a point that shines x far (0: no end), -1: a line to here, -2: a level circle x wide, more: only this way, down to this cosine
+    lamp_more: array<vec4<f32>, 32>,   // how near nothing hides it, how bright it can make a thing (0: no end), 1 = in the own hands, 1 = fire
     gone: array<vec4<u32>, 32>,        // one bit for every brush model that is not in its place
 };
 

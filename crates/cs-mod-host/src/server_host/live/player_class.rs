@@ -704,6 +704,7 @@ impl Call<'_, '_> {
     /// `name, player`
     fn class_set(&mut self) -> Answer {
         let (name, slot) = (self.text(0)?, self.player(1)?);
+        self.in_reach()?;
         self.class(|_| ())?;
         self.classes(|c| c.player_classes.enter(slot, (self.mod_id, &name)));
         self.class_apply(slot);
@@ -713,6 +714,7 @@ impl Call<'_, '_> {
     /// `name, player`: false when the player was not of this class.
     fn class_remove(&mut self) -> Answer {
         let (name, slot) = (self.text(0)?, self.player(1)?);
+        self.in_reach()?;
         let was = self.classes(|c| {
             let classes = &mut c.player_classes;
             classes.is(slot, (self.mod_id, &name)) && classes.leave(slot)

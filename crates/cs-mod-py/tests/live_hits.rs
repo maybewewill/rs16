@@ -6,7 +6,7 @@ mod plain;
 use bench::wasm::{go_plugin, host_with_wasm, rust_plugin};
 use bench::{host_with, plugin};
 use cs_engine::ServerAssets;
-use plain::Bench;
+use plain::{Bench, console_line};
 
 const HITS: &str = r#"
 @mod.console_command("hits")
@@ -64,6 +64,10 @@ def guard(p, args):
 @mod.console_command("none")
 def none(p, args):
     mod.let_hit([])
+
+@mod.hook("server_deactivate", 1)
+def over(e):
+    mod.let_hit([])
 "#;
 const LOOKS: &str = r#"
 @mod.console_command("look")
@@ -98,12 +102,68 @@ fn the_rules_for_a_target_end_when_it_leaves() {
 }
 
 #[test]
-fn who_joins_later_has_no_rules() {
+fn a_rule_for_everybody_is_for_who_joins_later_too() {
     let mut b = ruled();
     let one = b.join("One", 1, false);
     b.send(one, "none");
+    let two = b.join("Two", 2, false);
+    assert_eq!(looked(&mut b, one), "00");
+    b.leave(two);
+    b.join("Three", 2, false);
+    assert_eq!(looked(&mut b, one), "00");
+    // From anybody at one of them.
+    let mut b = ruled();
+    let one = b.join("One", 1, false);
+    b.send(one, "guard");
     b.join("Two", 2, false);
-    assert_eq!(looked(&mut b, one), "88");
+    assert_eq!(looked(&mut b, one), "80");
+}
+
+#[test]
+fn no_plugin_opens_what_another_one_closes() {
+    let (rules, looks) = (plugin("rules", RULES), plugin("looks", LOOKS));
+    let head = "\n@mod.console_command(\"head\")\ndef head(p, args):\n    mod.let_hit([1])\n\
+                \n@mod.console_command(\"open\")\ndef open_all(p, args):\n    mod.let_hit()\n";
+    let head = plugin("head", head);
+    let plugins = [
+        ("rules", rules.as_str()),
+        ("looks", &looks),
+        ("head", &head),
+    ];
+    let mut b = Bench::with_host(host_with(&plugins), &[], ServerAssets::default());
+    let one = b.join("One", 1, false);
+    b.join("Two", 2, false);
+    for (command, expected) in [("head", "11"), ("none", "00"), ("open", "00")] {
+        b.send(one, command);
+        assert_eq!(looked(&mut b, one), expected, "{command}");
+    }
+    b.send(one, "head");
+    let _ = b.server.console_command("mod_unload rules");
+    b.run(0.2);
+    assert_eq!(looked(&mut b, one), "11");
+}
+
+/// As the module `fun`: a row for each attacker, which opens only when that one connects.
+#[test]
+fn rows_of_amxx_stay_for_who_comes_into_the_slot() {
+    let mut host = host_with(&[("looks", &plugin("looks", LOOKS))]);
+    let amxx = include_bytes!("fixtures/hitzones.amxx");
+    host.load_amxx_plugin("hitzones.amxx", amxx).unwrap();
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    let one = b.join("One", 1, false);
+    let two = b.join("Two", 2, false);
+    b.join("Three", 1, false);
+    assert_eq!(looked(&mut b, one), "111111");
+    b.leave(two);
+    b.join("Four", 2, false);
+    assert_eq!(looked(&mut b, one), "111111");
+    b.send(one, "rows");
+    assert_eq!(console_line(&b, one), "rows 2 2");
+    // `plugin_end` closes everything for a map that is over.
+    b.server.change_map(plain::map("de_dust2"));
+    b.run(5.0);
+    b.send(one, "rows");
+    assert_eq!(console_line(&b, one), "rows 2 2");
 }
 
 #[test]

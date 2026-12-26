@@ -1,6 +1,7 @@
 //! The menu a player looks at, whoever shows it.
 
 use cs_mod_api::Permission::Menus;
+use cs_mod_api::services::CoveredMenu;
 
 use super::*;
 
@@ -46,13 +47,15 @@ struct Open {
     page: u16,
 }
 
-/// A menu that was closed: its plugin hears it with the next frame.
-pub(super) struct Closed {
+/// Two plugins that show their menu again whenever it is covered would never end: each hears of
+/// that only once in so many seconds for a player.
+const ONCE_IN: f64 = 1.0;
+
+/// A plugin that has heard that its menu was covered.
+pub(super) struct Told {
     slot: u8,
-    menu: u32,
     owner: String,
-    runtime: PluginRuntimeKind,
-    cb: i32,
+    at: f64,
 }
 
 pub(super) fn tick(
@@ -62,7 +65,22 @@ pub(super) fn tick(
 ) {
     let closed = {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut core.classes.closed_menus)
+        let mut closed = core.services.lock().menus.take_covered();
+        let (now, told) = (eng.time(), &mut core.classes.covered_menus);
+        told.retain(|told| (0.0..ONCE_IN).contains(&(now - told.at)));
+        closed.retain(|menu| {
+            let of_it = |told: &Told| told.slot == menu.slot && told.owner == menu.owner_id;
+            let again = !menu.closed && told.iter().any(of_it);
+            if !menu.closed && !again {
+                told.push(Told {
+                    slot: menu.slot,
+                    owner: menu.owner_id.clone(),
+                    at: now,
+                });
+            }
+            !again
+        });
+        closed
     };
     for menu in closed {
         let game = game.as_deref_mut();
@@ -75,48 +93,55 @@ fn leave_menu(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
     game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
-    closed: Closed,
+    closed: CoveredMenu,
 ) {
-    let Closed {
-        slot, menu, owner, ..
-    } = closed;
-    match closed.runtime {
+    let (slot, menu, cb) = (closed.slot, closed.menu_id, closed.callback_id);
+    match closed.owner_runtime {
         PluginRuntimeKind::Host => super::chose_in_menu(core_arc, slot, menu, None),
-        PluginRuntimeKind::Wasm | PluginRuntimeKind::Python => dispatch_menu_callback_core(
-            core_arc, game, eng, &owner, closed.cb, slot, menu, MENU_EXIT, "",
-        ),
+        PluginRuntimeKind::Wasm | PluginRuntimeKind::Python => {
+            let owner = &closed.owner_id;
+            dispatch_menu_callback_core(core_arc, game, eng, owner, cb, slot, menu, MENU_EXIT, "")
+        }
         _ => {}
     }
 }
 
-/// The menu of one of our plugins is not open any more, and the plugin hears it.
-fn drop_menu(core: &mut ServerModHostCore, slot: u8) {
-    let closed = {
-        let menus = &mut core.services.lock().menus;
-        let Some((id, _)) = menus.player_menu_info(slot) else {
-            return;
-        };
-        let closed = menus.menu(id).map(|menu| Closed {
-            slot,
-            menu: id,
-            owner: menu.owner_id.clone(),
-            runtime: menu.owner_runtime,
-            cb: menu.callback_id,
-        });
-        menus.clear_slot(slot);
-        closed
+/// The player looks at a menu of a plugin now: the keys are not for one of the game any more. Its
+/// panels stay, they have no keys.
+pub(in crate::server_host) fn leave_menu_of_game(
+    game: Option<&mut GameState>,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+) {
+    let Some(g) = game else {
+        return;
     };
-    core.classes.closed_menus.extend(closed);
+    let (id, mut hooks) = (u16::from(slot) + 1, GameStateAmxxHooks(g));
+    let shown = hooks.ent_data(id, eng, "m_iMenu", 0);
+    let shown = shown.and_then(|menu| OF_THE_GAME.get(usize::try_from(menu).ok()?));
+    if shown.is_some_and(|menu| !menu.is_empty() && !PANELS.contains(menu)) {
+        hooks.set_ent_data(id, eng, "m_iMenu", 0, 0);
+    }
 }
 
-/// A message to a player: a menu of somebody else takes the place of ours on the screen.
-pub(in crate::server_host) fn note_menu(core_arc: &Arc<Mutex<ServerModHostCore>>, dest: MsgDest) {
-    if let MsgDest::One(slot) = dest
-        && !crate::menu::is_managed()
+/// The slots in the bits of `EngineApi::receivers`.
+pub(super) fn slots(bits: u32) -> impl Iterator<Item = u8> {
+    (0..32).filter(move |slot| bits & (1 << slot) != 0)
+}
+
+/// A message to players: a menu of somebody else takes the place of ours on the screen.
+pub(in crate::server_host) fn note_menu(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    eng: &EngineApi<'_>,
+    dest: MsgDest,
+) {
+    if !crate::menu::is_managed()
         // Taken while the host does something itself; it shows no menu of others then.
-        && let Ok(mut core) = core_arc.try_lock()
+        && let Ok(core) = core_arc.try_lock()
     {
-        drop_menu(&mut core, slot);
+        for slot in slots(eng.receivers(dest)) {
+            core.services.lock().menus.cover(slot);
+        }
     }
 }
 
@@ -169,8 +194,8 @@ impl Call<'_, '_> {
             let id = u16::from(slot) + 1;
             self.with_hooks(|eng, h| h.set_ent_data(id, eng, "m_iMenu", 0, 0));
         } else {
-            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            drop_menu(&mut core, slot);
+            let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.services.lock().menus.close(slot);
         }
         // AMX Mod X sees this and closes its own menu.
         crate::menu::close_client_menu(self.eng, slot);

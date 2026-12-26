@@ -38,17 +38,17 @@ pub(super) const FUNCTIONS: &[Function] = &[
         let (path, from, most) = (c.text(0)?, c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
         let dirs = c.game_dirs()?;
         // Room for any one letter.
-        c.read_text(game_files::read(&dirs, &path, from, most.map(|n| n.max(4))))
+        let most = most.map(|n| n.max(4));
+        c.read_text(game_files::read(&dirs, &path, from, most, &c.passwords()))
     }),
     ("game_file_bytes", Permission::GameFiles, Live, |c| {
         let (path, from, most) = (c.text(0)?, c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
         let (dirs, limit) = (c.game_dirs()?, crate::plugin_files::MAX_READ);
-        c.read_bytes(game_files::read_raw(&dirs, &path, from, most, limit))
+        let bytes = game_files::read_raw(&dirs, &path, from, most, limit, &c.passwords());
+        c.read_bytes(bytes)
     }),
     ("game_file_list", Permission::GameFiles, Live, |c| {
-        let path = c.folder(0)?;
-        let names = game_files::list(&c.game_dirs()?, &path);
-        c.read_names(names, 1)
+        c.game_names()
     }),
     ("game_file_info", Permission::GameFiles, Live, |c| {
         let path = c.text(0)?;
@@ -61,6 +61,13 @@ pub(super) const FUNCTIONS: &[Function] = &[
         Ok(LiveValue::None)
     }),
 ];
+
+/// The folder of the game that a plugin asked for last.
+pub(super) struct Listed {
+    mod_id: String,
+    path: String,
+    names: Vec<String>,
+}
 
 fn done(result: Result<bool, String>) -> Answer {
     result.map(LiveValue::from).map_err(LiveError::value)
@@ -98,23 +105,57 @@ impl Call<'_, '_> {
 
     /// The names from the one with the number in argument `at` on, as many as go into the bytes of
     /// the next argument.
-    fn read_names(&self, names: Result<Option<Vec<String>>, String>, at: usize) -> Answer {
+    fn read_names(&self, names: &[String], at: usize) -> Answer {
         /// What goes over with a text, and more.
         const HEAD: u64 = 8;
-        let names = names.map_err(LiveError::value)?;
-        self.worked(LOOK + names.as_ref().map_or(0, Vec::len) as u64);
         let from = usize::try_from(self.bytes(at)?.unwrap_or(0)).unwrap_or(usize::MAX);
         let mut room = self.bytes(at + 1)?.unwrap_or(u64::MAX);
-        let mut fits = |name: &String| {
+        let mut fits = |name: &str| {
             let left = room.checked_sub(name.len() as u64 + HEAD);
             room = left.unwrap_or(0);
             left.is_some()
         };
-        let list = |names: Vec<String>| {
-            let names = names.into_iter().skip(from).take_while(&mut fits);
-            LiveValue::List(names.map(LiveValue::Text).collect())
+        let names = names.iter().skip(from).take_while(|name| fits(name));
+        Ok(LiveValue::List(
+            names.cloned().map(LiveValue::Text).collect(),
+        ))
+    }
+
+    /// The names in a folder of the game. The folder is read and paid for with the first page; the
+    /// next ones go on in what was read then.
+    fn game_names(&self) -> Answer {
+        let path = self.folder(0)?;
+        let next = self.bytes(1)?.is_some_and(|from| from > 0);
+        let last = self.classes(|c| c.listed.take());
+        let of_it = |l: &Listed| next && l.mod_id == self.mod_id && l.path == path;
+        let listed = match last.filter(of_it) {
+            Some(listed) => {
+                self.worked(LOOK);
+                listed
+            }
+            None => {
+                let names = game_files::list(&self.game_dirs()?, &path);
+                let names = names.map_err(LiveError::value)?;
+                self.worked(LOOK + names.as_ref().map_or(0, Vec::len) as u64);
+                let Some(names) = names else {
+                    return Ok(LiveValue::None);
+                };
+                let mod_id = self.mod_id.to_string();
+                Listed {
+                    mod_id,
+                    path,
+                    names,
+                }
+            }
         };
-        Ok(names.map_or(LiveValue::None, list))
+        let page = self.read_names(&listed.names, 1);
+        self.classes(|c| c.listed = Some(listed));
+        page
+    }
+
+    /// Knows the cvars that hold a password.
+    pub(super) fn passwords(&self) -> impl Fn(&str) -> bool {
+        move |name: &str| PluginCvars::protected(self.eng, name)
     }
 
     /// The folders of the game, the first one first.
@@ -187,7 +228,11 @@ impl Call<'_, '_> {
 
     /// `file_list(folder)`: without a folder the plugin's own.
     fn file_list(&mut self) -> Answer {
-        self.files(|c, id, files| c.read_names(files.list(id, &c.folder(0)?), 1))
+        self.files(|c, id, files| {
+            let names = files.list(id, &c.folder(0)?).map_err(LiveError::value)?;
+            c.worked(LOOK + names.as_ref().map_or(0, Vec::len) as u64);
+            names.map_or(Ok(LiveValue::None), |names| c.read_names(&names, 1))
+        })
     }
 
     /// `file_info(path)`: its bytes, and when it was written.

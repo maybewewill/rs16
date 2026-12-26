@@ -103,9 +103,7 @@ impl Call<'_, '_> {
                 "this is for entities; a player is spawned with `respawn`",
             ));
         }
-        if self.the_game().is_none() && self.asking() {
-            return Err(LiveError::Now(AWAY.into()));
-        }
+        self.in_reach()?;
         self.touched.all = true;
         let memory = self.memory;
         let ok = self.with_hooks(|eng, hooks| entities::spawn(eng, hooks, memory, id));

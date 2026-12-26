@@ -124,6 +124,20 @@ pub struct MenuManager {
     next_id: u32,
     menus: BTreeMap<u32, ManagedMenu>,
     active: [Option<ActiveSlotMenu>; 32],
+    covered: Vec<CoveredMenu>,
+}
+
+/// A menu that something else has taken from the screen of a player, or that was closed. Its
+/// plugin does not know it yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoveredMenu {
+    pub slot: u8,
+    pub menu_id: u32,
+    pub owner_id: String,
+    pub owner_runtime: PluginRuntimeKind,
+    pub callback_id: i32,
+    /// A plugin has closed it.
+    pub closed: bool,
 }
 
 impl Default for MenuManager {
@@ -138,6 +152,7 @@ impl MenuManager {
             next_id: 1,
             menus: BTreeMap::new(),
             active: std::array::from_fn(|_| None),
+            covered: Vec::new(),
         }
     }
 
@@ -255,6 +270,47 @@ impl MenuManager {
         if let Some(entry) = self.active.get_mut(usize::from(slot)) {
             *entry = None;
         }
+    }
+
+    /// Something else is on the screen instead of the menu; its plugin is told
+    /// ([`Self::take_covered`]).
+    pub fn cover(&mut self, slot: u8) {
+        self.leave(slot, false);
+    }
+
+    /// The same for a menu that a plugin closes.
+    pub fn close(&mut self, slot: u8) {
+        self.leave(slot, true);
+    }
+
+    fn leave(&mut self, slot: u8, closed: bool) {
+        let Some((menu_id, _)) = self.player_menu_info(slot) else {
+            return;
+        };
+        self.clear_slot(slot);
+        if let Some(menu) = self.menus.get(&menu_id) {
+            self.covered.push(CoveredMenu {
+                slot,
+                menu_id,
+                owner_id: menu.owner_id.clone(),
+                owner_runtime: menu.owner_runtime,
+                callback_id: menu.callback_id,
+                closed,
+            });
+        }
+    }
+
+    /// [`cover`](Self::cover) before `menu_id` is shown, unless both menus are of one plugin.
+    pub fn cover_with(&mut self, slot: u8, menu_id: u32) {
+        let owner = |id: u32| self.menus.get(&id).map(|menu| &menu.owner_id);
+        let old = self.player_menu_info(slot).and_then(|(id, _)| owner(id));
+        if old.is_some() && owner(menu_id).is_some() && old != owner(menu_id) {
+            self.cover(slot);
+        }
+    }
+
+    pub fn take_covered(&mut self) -> Vec<CoveredMenu> {
+        std::mem::take(&mut self.covered)
     }
 
     /// Closes the open menu of every player; the menus themselves stay.
@@ -1355,7 +1411,7 @@ impl AdminRegistry {
     }
 }
 
-fn split_quoted_tokens(line: &str) -> Vec<String> {
+pub fn split_quoted_tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&ch) = chars.peek() {

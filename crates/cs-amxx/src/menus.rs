@@ -350,9 +350,9 @@ impl AmxxNativeDispatch<'_, '_> {
     fn put_up(&mut self, slot: u8, keys: i32, time: i32, text: &str) {
         self.leave_game_menu(slot);
         send(self.eng, slot, keys, time, text);
-        // The host has heard the message and told the plugin whose menu this one covers. Whatever
-        // became of that, the keys are for this one.
-        self.state.services.lock().menus.clear_slot(slot);
+        // The host hears no message in the middle of another one: whose menu this one covers has to
+        // know it, and the keys are for this one.
+        self.state.services.lock().menus.cover(slot);
     }
 
     /// The client no longer looks at a menu of the game, so its keys belong to the plugin.

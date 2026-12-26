@@ -8,8 +8,8 @@ use super::{Answer, ask};
 use crate::bridge::HostBridge;
 use crate::player::Player;
 
-/// `parts` `None` is every part, and without an attacker or a target it goes for every player who is
-/// there now, not for those who join later. A shot that meets a closed part ends there.
+/// `parts` `None` is every part, and without an attacker or a target it goes for everybody,
+/// also for who joins later. A shot that meets a closed part ends there.
 pub fn let_hit(
     host: &mut impl HostBridge,
     parts: Option<&[u8]>,

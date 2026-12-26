@@ -367,6 +367,7 @@ impl JsonParser {
     fn parse_object(&mut self, heap: &mut Heap, depth: usize) -> Result<PyVal, String> {
         self.bump(); // '{'
         let mut entries = Vec::new();
+        let mut places = std::collections::HashMap::new();
         self.skip_ws();
         if self.peek() == Some('}') {
             self.bump();
@@ -383,9 +384,10 @@ impl JsonParser {
                 return Err("Expected ':' in JSON object".to_string());
             }
             let val = self.parse_value(heap, depth)?;
+            let place = *places.entry(key.clone()).or_insert(entries.len());
             let pk = PyKey::Str(key);
-            if let Some(pos) = entries.iter().position(|(k, _)| k == &pk) {
-                entries[pos].1 = val;
+            if place < entries.len() {
+                entries[place].1 = val;
             } else {
                 if entries.len() >= MAX_SEQ_LEN {
                     return Err("MemoryError: JSON object size limit exceeded".to_string());

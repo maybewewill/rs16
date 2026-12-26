@@ -12,7 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use cs_assets::bsp::{BspMap, RenderMode};
 use glam::{Mat4, Vec3};
 
-use super::lamps::{Baked, FEWER_LAMPS, MAX_LAMPS, gather, shot};
+use super::lamps::{Baked, FEWER_LAMPS, Kept, MAX_LAMPS, MOST_LAMPS, gather, shot};
 use super::scene::{Input, Params, Scene, bind, blank, layout};
 use super::watch;
 use crate::render::lighting::GpuLightsUniform;
@@ -561,6 +561,8 @@ pub struct Live {
     brushes: Vec<Brush>,
     /// Where the lamps of the last picture stood.
     pub lamps: Vec<Vec3>,
+    /// Which of them had a place among the lamps.
+    kept: Kept,
     frame: u32,
     /// Only the light, without the colours of the textures.
     pub plain: bool,
@@ -587,6 +589,7 @@ impl Live {
             movers: Movers::default(),
             brushes: Vec::new(),
             lamps: Vec::new(),
+            kept: Kept::default(),
             frame: 0,
             plain: false,
             flat: false,
@@ -625,6 +628,7 @@ impl Live {
         self.trouble = None;
         self.targets = None;
         self.brushes.clear();
+        self.kept = Kept::default();
         self.last = None;
     }
 
@@ -848,11 +852,12 @@ impl Live {
             return;
         };
         let most = if Quality::of(self.level).most {
-            MAX_LAMPS
+            MOST_LAMPS
         } else {
             FEWER_LAMPS
         };
-        let lamps = gather(view, &mut ready.baked, shots, most);
+        let lamps = gather(view, &mut ready.baked, shots);
+        let lamps = self.kept.choose(lamps, view.eye, most, view.time);
         let (State::Ready(ready), Some(targets)) = (&self.state, &self.targets) else {
             return;
         };

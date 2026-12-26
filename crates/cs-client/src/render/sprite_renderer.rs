@@ -769,11 +769,7 @@ impl SpriteRenderer {
                 continue;
             };
             // How far away the eye is changes the picture of a glow and not its light.
-            let alpha = if glows {
-                f32::from(e.renderamt) / 255.0
-            } else {
-                fx_blend_amount(e, time, view).0 as f32 / 255.0
-            };
+            let alpha = fx_blend_amount(e, time, view).0 as f32 / 255.0;
             let paint = |c: [u8; 3]| {
                 let c = if c == [0; 3] { [255; 3] } else { c };
                 glam::Vec3::from(c.map(|c| f32::from(c) / 255.0))

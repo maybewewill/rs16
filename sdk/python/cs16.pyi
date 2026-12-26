@@ -501,9 +501,10 @@ class _ModEntities:
     ) -> None:
         """Lets shots hit only these hit groups: 0 the rest, 1 head, 2 chest, 3 stomach, 4 left arm,
         5 right arm, 6 left leg, 7 right leg. ``None`` is every part, and without an attacker or a
-        target it goes for every player who is there now, not for those who join later. The
-        rules of a player end when they leave, and all of them with the map and the plugin. A
-        shot that meets a closed part ends there."""
+        target it goes for everybody, also for who joins later. The rules of a player end when
+        they leave, and all of them with the map and the plugin. The last rule of a plugin that
+        fits counts, and a shot hits what the rules of every plugin allow. A shot that meets a
+        closed part ends there."""
     def radius_damage(
         self,
         origin: Vec3,

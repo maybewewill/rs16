@@ -31,7 +31,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
     ("hash_game_file", Permission::GameFiles, Live, |c| {
         let (path, dirs) = (c.text(0)?, c.game_dirs()?);
-        let bytes = game_files::read_raw(&dirs, &path, 0, None, MAX_GAME_FILE);
+        let bytes = game_files::read_raw(&dirs, &path, 0, None, MAX_GAME_FILE, &c.passwords());
         c.hash(bytes.map_err(LiveError::value)?.as_deref())
     }),
 ];

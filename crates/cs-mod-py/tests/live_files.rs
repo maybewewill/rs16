@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use bench::wasm::{go_plugin, host_with_wasm, rust_plugin};
 use bench::{Bench, host_with, logged, plugin, said};
+use cs_mod_api::LiveValue;
 
 struct Folder(PathBuf);
 
@@ -262,4 +263,98 @@ fn work_with_files_costs_what_it_is() {
     });
     assert_eq!(said.trim(), "a little", "{lines:#?}");
     assert!(lines.iter().any(|l| l.contains("fuel")), "{lines:#?}");
+}
+
+/// A plugin in C++ reads a folder in pages. The folder is paid for once.
+#[test]
+fn the_pages_of_a_folder_cost_only_their_own_names() {
+    let source = plugin("game", GAME).replace("\"files\"", "\"game_files\"");
+    let mut host = host_with(&[("game", &source)]);
+    let dir = game("pages", &mut host);
+    for i in 0..1000 {
+        std::fs::write(dir.0.join(format!("cstrike/maps/map_{i:04}.nav")), "").unwrap();
+    }
+    let mut b = Bench::with_host(host);
+    b.run(0.5);
+    let (mut names, mut fuel) = (Vec::new(), Vec::new());
+    loop {
+        let args = [
+            "maps".into(),
+            LiveValue::Int(names.len() as i64),
+            LiveValue::Int(4000),
+        ];
+        let (page, cost) = b.server.outside_frame(|game, eng| {
+            game.call_for(eng, "game", Vec::new(), "game_file_list", &args)
+        });
+        let Ok(LiveValue::List(page)) = page else {
+            panic!("{page:?}");
+        };
+        if page.is_empty() {
+            break;
+        }
+        // What comes into the folder meanwhile moves nothing.
+        std::fs::write(dir.0.join("cstrike/maps/a.nav"), "").unwrap();
+        names.extend(page);
+        fuel.push(cost.fuel());
+    }
+    assert_eq!(names.len(), 1001);
+    assert!(fuel.len() > 4 && fuel[0] > 8000, "{fuel:?}");
+    assert!(fuel[1..].iter().all(|cost| *cost < 500), "{fuel:?}");
+}
+
+const LOOKS: &str = r#"
+@mod.timer(0.2, repeat=False)
+def later():
+    for path in PATHS:
+        try:
+            note("ok" if mod.read_game_binary(path) == [] else path)
+        except ValueError:
+            note("no")
+    note(str(mod.list_game_files("sound")) + str(mod.list_game_files("maps")))
+"#;
+
+/// Names of maps, models and sounds say nothing about passwords; names of texts do, and so does
+/// what is in them.
+#[test]
+fn a_file_with_passwords_is_private_whatever_its_name_is() {
+    let open = [
+        "maps/de_vault.bsp",
+        "maps/server.nav",
+        "models/vault_door.mdl",
+        "sound/admin/pass.wav",
+        "sprites/bank.spr",
+        "maps/cs_bansko.txt",
+    ];
+    let closed = [
+        ("old_server.txt", ""),
+        ("servercfg.txt", ""),
+        ("logs2/a.txt", ""),
+        ("notes.txt", "hostname x\n rcon_password \"y\""),
+        (
+            "maps/notes.txt",
+            "\"Ann\" \"her word\" \"abcdefghijklmnopqrstu\" \"a\"",
+        ),
+    ];
+    let names: Vec<&str> = open
+        .into_iter()
+        .chain(closed.map(|(path, _)| path))
+        .collect();
+    let source = plugin("looks", &format!("PATHS = {names:?}\n{LOOKS}"));
+    let source = source.replace("\"files\"", "\"game_files\"");
+    let mut host = host_with(&[("looks", &source)]);
+    let dir = game("private", &mut host);
+    for (path, text) in open.map(|path| (path, "")).into_iter().chain(closed) {
+        let at = dir.0.join("cstrike").join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+    let mut b = Bench::with_host(host);
+    b.run(0.5);
+    let said = b.stored("looks", "said").unwrap_or_default();
+    let lists =
+        "['admin/']['cs_bansko.txt', 'de_own.nav', 'de_vault.bsp', 'notes.txt', 'server.nav']";
+    assert_eq!(
+        said.trim(),
+        format!("{}{}{lists}", "ok ".repeat(6), "no ".repeat(5))
+    );
 }

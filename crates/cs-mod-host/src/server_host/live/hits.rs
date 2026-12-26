@@ -29,7 +29,6 @@ impl Hits {
         if let Some((_, number)) = self.owners.iter().find(|(owner, _)| owner == mod_id) {
             return *number;
         }
-        // 0 is for those of AMX Mod X.
         self.last += 1;
         self.owners.push((mod_id.to_string(), self.last));
         self.last
@@ -41,13 +40,12 @@ impl Hits {
     }
 }
 
-pub(super) fn tick(core_arc: &Arc<Mutex<ServerModHostCore>>, eng: &mut EngineApi<'_>) {
-    let gone = {
-        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut core.classes.hits.gone)
-    };
-    for number in gone {
-        eng.drop_hit_zones(number);
+impl Classes {
+    /// Those of plugins that are gone.
+    pub(in crate::server_host) fn drop_hit_rules(&mut self, eng: &mut EngineApi<'_>) {
+        for number in self.hits.gone.drain(..) {
+            eng.drop_hit_rules(number);
+        }
     }
 }
 
@@ -73,7 +71,7 @@ impl Call<'_, '_> {
         };
         let (attacker, target) = (self.player_or_all(1)?, self.player_or_all(2)?);
         let owner = self.classes(|c| c.hits.number(self.mod_id));
-        self.eng.set_hit_zones_for(owner, attacker, target, zones);
+        self.eng.add_hit_rule(owner, attacker, target, zones);
         Ok(LiveValue::None)
     }
 

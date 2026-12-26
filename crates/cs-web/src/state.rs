@@ -3379,6 +3379,7 @@ impl WebClientState {
             frametime: dt,
             right_hand,
             draw_viewmodel,
+            traced: false,
             aspect: cs_client::camera::view_aspect(
                 self.picture_size.0,
                 self.picture_size.1,

@@ -289,7 +289,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("get_user_hitzones", |d, vm, p| {
         let (attacker, target) = (d.player(vm, p, 1)?, d.player(vm, p, 2)?);
-        Ok(d.eng.hit_zones(attacker, target).into())
+        Ok(d.eng.hit_zone_row(attacker, target).into())
     }),
     ("set_user_hitzones", |d, vm, p| {
         let (attacker, target) = (d.player_or_all(vm, p, 1)?, d.player_or_all(vm, p, 2)?);

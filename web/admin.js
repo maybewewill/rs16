@@ -1161,14 +1161,17 @@ function lerpAngleDeg(a, b, t) {
 
 function samplePlayersAtTime(timeline, t) {
   const frames = Array.isArray(timeline?.frames) ? timeline.frames : [];
-  if (frames.length === 0) return [];
-  let idx = 0;
-  for (let i = 0; i < frames.length; i++) {
-    if (Number(frames[i].t) <= t) idx = i;
-    else break;
+  // The server empties moments in between to keep a long round small: go from one with players to
+  // the next one with players.
+  let f0 = null;
+  let f1 = null;
+  for (const frame of frames) {
+    if (!frame.p?.length) continue;
+    f1 = frame;
+    if (f0 && Number(frame.t) > t) break;
+    f0 = frame;
   }
-  const f0 = frames[idx];
-  const f1 = frames[Math.min(frames.length - 1, idx + 1)];
+  if (!f0) return [];
   const t0 = Number(f0.t || 0);
   const t1 = Number(f1.t || t0);
   const alpha = f1 !== f0 && t1 > t0 ? Math.max(0, Math.min(1, (t - t0) / (t1 - t0))) : 0;

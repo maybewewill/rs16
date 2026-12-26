@@ -86,8 +86,14 @@ pub(in crate::server_host) struct Messages {
     /// The plugins whose answers led to what happens now. They are not asked about it: a hook that
     /// plays a sound would hear that one, too, and never end.
     causes: Vec<String>,
-    /// How many calls of plugins the answers to answers have led to since the game was at hand.
+    /// Whether something is carried out that plugins asked for in such an answer.
+    echo: Echo,
+    /// How many calls of plugins that has led to in this frame.
     echoes: usize,
+    /// The plugin that runs, and the ones whose functions it has called, one inside the other.
+    callers: Vec<String>,
+    /// What plugins of AMX Mod X are asked about.
+    amxx: AmxxPart,
     /// How many messages plugins are asked about.
     asking: u32,
     /// What plugins send when they are told of a message is not told of again, or two plugins that
@@ -98,11 +104,49 @@ pub(in crate::server_host) struct Messages {
 struct Waiting {
     mod_id: String,
     ops: Vec<EngineOp>,
-    causes: Vec<String>,
+    from: Chain,
 }
 
-/// As [`MAX_HOOK_CHAIN`], for answers that other plugins answer.
-const MAX_ECHOES: usize = MAX_HOOK_CHAIN as usize;
+#[derive(Default, Clone, Copy, PartialEq, PartialOrd)]
+enum Echo {
+    #[default]
+    No,
+    Yes,
+    /// It was asked for in a frame that had too much of it: nobody is asked about it.
+    Unheard,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum AmxxPart {
+    #[default]
+    Nothing,
+    /// A call of the engine or a message that is about to go out.
+    Forward,
+    /// `register_event`: a message that went out.
+    Event,
+}
+
+/// What came of a function that another plugin has called.
+pub(in crate::server_host) struct SideEffect {
+    pub mod_id: String,
+    pub outcome: ModCallOutcome,
+    pub from: Chain,
+}
+
+/// What led to something that a plugin asks for.
+#[derive(Default, Clone)]
+pub(in crate::server_host) struct Chain {
+    causes: Vec<String>,
+    echo: Echo,
+}
+
+/// Stands for all plugins of AMX Mod X.
+pub(in crate::server_host) const AMXX: &str = "AMX Mod X";
+
+/// The most calls of plugins in one frame that follow from answers of plugins, whoever the causes
+/// are. A round that starts with 32 players, for each of whom an answer sends menus and texts that
+/// ten plugins hear, stays below it.
+const MAX_ECHOES: usize = 4096;
 
 struct Current {
     name: String,
@@ -122,49 +166,192 @@ impl Messages {
     }
 
     pub fn wait(&mut self, mod_id: &str, ops: Vec<EngineOp>) {
-        self.waiting.push(Waiting {
-            mod_id: mod_id.to_string(),
-            ops,
-            causes: with(&self.causes, mod_id),
-        });
+        let from = Chain {
+            causes: with(&self.causes, [mod_id]),
+            echo: self.next_echo(),
+        };
+        let mod_id = mod_id.to_string();
+        self.waiting.push(Waiting { mod_id, ops, from });
+    }
+
+    /// A plugin is called. What it gives back is for [`leave`](Self::leave).
+    pub fn enter(&mut self, mod_id: &str) -> Vec<String> {
+        std::mem::replace(&mut self.callers, vec![mod_id.to_string()])
+    }
+
+    pub fn leave(&mut self, outer: Vec<String>) {
+        self.callers = outer;
+    }
+
+    /// The plugin that runs calls a function of this one, until [`called`](Self::called).
+    pub fn calls(&mut self, mod_id: &str) {
+        self.callers.push(mod_id.to_string());
+    }
+
+    /// Where the wishes of the function come from that has just ended.
+    pub fn called(&mut self) -> Chain {
+        let asked = self.asking() || self.amxx == AmxxPart::Forward;
+        let causes = match asked {
+            true => with(&self.causes, self.callers.iter().map(String::as_str)),
+            false => self.causes.clone(),
+        };
+        self.callers.pop();
+        let echo = match asked || self.amxx == AmxxPart::Event {
+            true => self.next_echo(),
+            false => self.echo,
+        };
+        Chain { causes, echo }
+    }
+
+    fn next_echo(&self) -> Echo {
+        match self.echoes > MAX_ECHOES {
+            true => Echo::Unheard,
+            false => Echo::Yes,
+        }
+    }
+
+    pub fn new_frame(&mut self) {
+        self.echoes = 0;
     }
 }
 
-fn with(causes: &[String], mod_id: &str) -> Vec<String> {
-    let others = causes.iter().filter(|cause| *cause != mod_id).cloned();
-    others.chain([mod_id.to_string()]).collect()
+fn with<'a>(causes: &[String], mods: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut all = causes.to_vec();
+    for id in mods {
+        if !all.iter().any(|cause| cause == id) {
+            all.push(id.to_string());
+        }
+    }
+    all
 }
 
-/// Whom to ask about something, without those who are the cause of it. The second value is for
-/// [`stop_asking`].
-fn start_asking(
-    core: &mut ServerModHostCore,
-    hook: HookId,
-    mut mods: Vec<String>,
-) -> (Vec<String>, Vec<String>) {
-    let outer = core.messages.causes.clone();
-    // A plugin that does it at once, inside of such a hook.
-    if core.messages.asking()
-        && let Some(cause) = &core.acting
-    {
-        core.messages.causes = with(&outer, cause);
+/// Whether so many more plugins may be called about what follows from answers of plugins.
+fn may_echo(core: &mut ServerModHostCore, calls: usize, what: &str) -> bool {
+    let messages = &mut core.messages;
+    match messages.echo {
+        Echo::No => return true,
+        Echo::Yes => {}
+        Echo::Unheard => return false,
     }
+    let before = messages.echoes;
+    messages.echoes += calls;
+    if messages.echoes <= MAX_ECHOES {
+        return true;
+    }
+    if before <= MAX_ECHOES {
+        // What waits already would go on with it in the next frame.
+        let waiting = messages.waiting.iter_mut();
+        waiting.for_each(|w| w.from.echo = Echo::Unheard);
+        let mut mods = messages.causes.clone();
+        mods.sort();
+        let mods = match mods.is_empty() {
+            true => AMXX.to_string(),
+            false => mods.join(", "),
+        };
+        if core.told.insert((mods.clone(), "echo")) {
+            warn!(
+                "[{mods}] what they do when they hear of `{what}` makes plugins hear of it again, \
+                 more than {MAX_ECHOES} times in one frame; the rest is not reported to plugins"
+            );
+        }
+    }
+    false
+}
+
+/// Whom to ask about something, without those who are the cause of it.
+fn start_asking(core: &mut ServerModHostCore, hook: HookId, mut mods: Vec<String>) -> Vec<String> {
     let messages = &mut core.messages;
     messages.asking += 1;
     mods.retain(|id| !messages.causes.contains(id));
-    if messages.causes.len() > 1 {
-        messages.echoes += mods.len();
-        if messages.echoes > MAX_ECHOES {
-            mods.clear();
-            core.tell_chain(hook);
-        }
+    if !may_echo(core, mods.len(), hook.as_name()) {
+        mods.clear();
     }
-    (mods, outer)
+    mods
 }
 
-fn stop_asking(core: &mut ServerModHostCore, outer: Vec<String>) {
-    core.messages.asking -= 1;
-    core.messages.causes = outer;
+/// Before plugins of AMX Mod X are asked about something, unless they are the cause of it. `None`:
+/// they are not to be asked. The value is for [`end_forward`].
+pub(in crate::server_host) fn start_forward(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    what: &str,
+) -> Option<Vec<String>> {
+    // Taken when the host itself does it in the middle of its own work.
+    let Ok(mut core) = core_arc.try_lock() else {
+        return Some(Vec::new());
+    };
+    if core.messages.causes.iter().any(|cause| cause == AMXX) || !may_echo(&mut core, 1, what) {
+        return None;
+    }
+    core.messages.amxx = AmxxPart::Forward;
+    Some(core.messages.enter(AMXX))
+}
+
+pub(in crate::server_host) fn end_forward(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    outer: Vec<String>,
+) {
+    if let Ok(mut core) = core_arc.try_lock() {
+        core.messages.amxx = AmxxPart::Nothing;
+        core.messages.leave(outer);
+    }
+}
+
+/// Whether plugins of AMX Mod X are told of a message that went out.
+pub(in crate::server_host) fn tells_event(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    name: &str,
+) -> bool {
+    let core = core_arc.try_lock();
+    core.map_or(true, |mut core| may_echo(&mut core, 1, name))
+}
+
+/// Runs `tell`, which tells plugins of AMX Mod X of messages that went out.
+pub(in crate::server_host) fn telling_events(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    tell: impl FnOnce(),
+) {
+    let set = |part| {
+        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut core.messages.amxx, part)
+    };
+    let outer = set(AmxxPart::Event);
+    tell();
+    set(outer);
+}
+
+/// Does what plugins asked for in functions that others have called.
+pub(in crate::server_host) fn apply_side_ops(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    mut game: Option<&mut GameState>,
+    eng: &mut EngineApi<'_>,
+    all: Vec<(String, Vec<EngineOp>, Chain)>,
+) -> Touched {
+    let mut touched = Touched::default();
+    for (mod_id, ops, from) in all {
+        let outer = {
+            let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let messages = &mut core.messages;
+            let causes = with(&messages.causes, from.causes.iter().map(String::as_str));
+            let echo = match messages.echo < from.echo {
+                true => from.echo,
+                false => messages.echo,
+            };
+            (
+                std::mem::replace(&mut messages.causes, causes),
+                std::mem::replace(&mut messages.echo, echo),
+            )
+        };
+        touched.add(apply_ops_core(
+            core_arc,
+            game.as_deref_mut(),
+            eng,
+            &mod_id,
+            ops,
+        ));
+        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        (core.messages.causes, core.messages.echo) = outer;
+    }
+    touched
 }
 
 /// The plugins that want to hear of the message.
@@ -229,14 +416,11 @@ pub(in crate::server_host) fn ask(
     args: &mut Vec<AmxxMsgArg>,
 ) -> Told {
     let name = known_name(name);
-    let (mods, outer) = {
+    let mods = {
         // Taken when the host itself sends something in the middle of its own work.
         let Ok(mut core) = core_arc.try_lock() else {
             return Told::Pass;
         };
-        if core.messages.quiet {
-            return Told::Pass;
-        }
         let mods = listeners(&core, HookPhase::Pre, name);
         if mods.is_empty() {
             return Told::Pass;
@@ -253,7 +437,7 @@ pub(in crate::server_host) fn ask(
     let hook = (HookId::UserMessage, HookPhase::Pre);
     let result = dispatch_to(core_arc, None, eng, hook, &ev, mods);
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-    stop_asking(&mut core, outer);
+    core.messages.asking -= 1;
     let current = core.messages.current.pop();
     if result.action == HookAction::Supercede {
         return Told::Block;
@@ -279,11 +463,11 @@ pub(in crate::server_host) fn ask_plugins(
         return HookAction::Continue;
     };
     let mods = core.hooks.listeners(hook, phase, &ev.str_args);
-    let (mods, outer) = start_asking(&mut core, hook, mods);
+    let mods = start_asking(&mut core, hook, mods);
     drop(core);
     let result = dispatch_to(core_arc, None, eng, (hook, phase), ev, mods);
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-    stop_asking(&mut core, outer);
+    core.messages.asking -= 1;
     result.action
 }
 
@@ -322,21 +506,18 @@ pub(in crate::server_host) fn catch_up(
             return;
         }
         messages.quiet = true;
-        messages.echoes = 0;
         (
             std::mem::take(&mut messages.waiting),
             std::mem::take(&mut messages.sent),
         )
     };
-    for Waiting {
-        mod_id,
-        ops,
-        causes,
-    } in waiting
-    {
-        lock().messages.causes = causes;
-        apply_ops_core(core_arc, game.as_deref_mut(), eng, &mod_id, ops);
-        lock().messages.causes.clear();
+    for Waiting { mod_id, ops, from } in waiting {
+        apply_side_ops(
+            core_arc,
+            game.as_deref_mut(),
+            eng,
+            vec![(mod_id, ops, from)],
+        );
     }
     for (ev, args) in sent {
         let mods = {
@@ -561,6 +742,17 @@ impl Call<'_, '_> {
                 return Err(LiveError::value(format!(
                     "the game has no message `{name}`"
                 )));
+            }
+            if matches!(name.as_str(), "ShowMenu" | "VGUIMenu") {
+                // Nobody heard of the message.
+                if !hooks || self.asking() {
+                    note_menu(self.core, self.eng, dest);
+                }
+                if name == "ShowMenu" {
+                    for slot in open_menu::slots(self.eng.receivers(dest)) {
+                        leave_menu_of_game(self.game.as_deref_mut(), self.eng, slot);
+                    }
+                }
             }
         }
         Ok(LiveValue::None)

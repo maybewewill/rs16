@@ -4620,6 +4620,10 @@ impl Cs16App {
                 right_hand: self.cvars.get_bool("cl_righthand"),
                 // `V_CalcIntermissionRefdef` clears the view model during the intermission.
                 draw_viewmodel: self.cvars.get_bool("r_drawviewmodel") && !self.hud_intermission(),
+                traced: self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|rt| rt.renderer.traced_light_is_drawn()),
                 aspect: self
                     .runtime
                     .as_ref()

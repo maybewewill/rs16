@@ -137,7 +137,7 @@ pub(super) use looking::{CallWatch, tick_watch};
 pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as player_spawned};
 pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
 pub(super) use modes::{holds_round, infected, is_peace, stops_end};
-pub(super) use open_menu::note_menu;
+pub(super) use open_menu::{leave_menu_of_game, note_menu};
 pub(super) use pauses::{pause, unpause};
 pub(super) use player_class::{knife_damage, may_have};
 pub(super) use stats::count_shots;
@@ -315,6 +315,14 @@ impl<'a> Call<'a, '_> {
     fn asking(&self) -> bool {
         let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         core.messages.asking()
+    }
+
+    /// An error in the hooks where the game cannot do anything, before a call has changed a thing.
+    fn in_reach(&self) -> Result<(), LiveError> {
+        match self.game.is_none() && self.asking() {
+            true => Err(LiveError::Now(AWAY.into())),
+            false => Ok(()),
+        }
     }
 
     fn with_hooks<R>(

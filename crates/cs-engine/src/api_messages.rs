@@ -264,34 +264,10 @@ impl EngineApi<'_> {
             // 2026-11-22), after the messages sent to single clients during the frame.
             MsgDest::All => self.outbox.push_reliable_all(bytes),
             MsgDest::Broadcast => self.outbox.push_unreliable_all(bytes),
-            MsgDest::Pvs(point) => self.send_in_pvs(point, bytes),
-            MsgDest::Pas(point) => {
-                // `SV_Multicast` with `MSG_FL_PAS` (`rehlds/engine/sv_main.cpp`, read
-                // 2026-11-21): the PAS row of the leaf of the point against the leaf of each
-                // client's origin (not its eye). A point in solid or outside the world and a
-                // map without PAS (visibility data missing, one client, over the caps) reach
-                // everyone; a client whose edict is gone is not sent to.
-                if !point.is_finite() {
-                    return;
-                }
-                let row = self.map.pas_row(point);
-                for slot in 0..self.clients.len() {
-                    if !self.clients[slot].state.is_in_game()
-                        || except & (1 << slot) != 0
-                        || self.outbox.past.is_watching(slot)
-                    {
-                        continue;
-                    }
-                    let origin = self
-                        .edicts
-                        .get(self.edicts.client(slot as u8))
-                        .map(|e| e.vars.origin);
-                    let hears = origin.is_some_and(|origin| {
-                        row.is_none_or(|row| self.map.pas_row_contains(row, origin))
-                    });
-                    if hears || self.outbox.unseen.hears_all(slot) {
-                        self.outbox.push_unreliable(slot, bytes);
-                    }
+            MsgDest::Pvs(_) | MsgDest::Pas(_) => {
+                let hearing = self.receivers(dest) & !except;
+                for slot in (0..self.clients.len()).filter(|slot| hearing & (1 << slot) != 0) {
+                    self.outbox.push_unreliable(slot, bytes);
                 }
             }
             MsgDest::Init => {
@@ -306,34 +282,57 @@ impl EngineApi<'_> {
         }
     }
 
-    /// `SV_Multicast` with `MSG_FL_PVS`: the PVS row of the leaf of `point` against the leaf of
-    /// each `Active` client's edict origin; see [`MsgDest::Pvs`]. A client whose edict is gone
-    /// is not sent to.
-    fn send_in_pvs(&mut self, point: Vec3, bytes: &[u8]) {
-        if !point.is_finite() {
-            return;
-        }
-        let row = if self.clients.len() > 1 {
-            self.map.pvs_row(point)
-        } else {
-            None
+    /// The clients that a message to `dest` reaches now (bit `n` for slot `n`).
+    pub fn receivers(&self, dest: MsgDest) -> u32 {
+        let of = |reached: &dyn Fn(usize) -> bool| {
+            let slots = (0..self.clients.len()).filter(|slot| reached(*slot));
+            slots.fold(0, |all, slot| all | 1 << slot)
         };
-        for slot in 0..self.clients.len() {
-            if !self.clients[slot].state.is_in_game() || self.outbox.past.is_watching(slot) {
-                continue;
+        let in_game = |slot: usize| self.clients[slot].state.is_in_game();
+        match dest {
+            MsgDest::One(one) => of(&|slot| {
+                slot == usize::from(one) && self.clients[slot].state != ClientState::Free
+            }),
+            MsgDest::OneUnreliable(one) => of(&|slot| slot == usize::from(one) && in_game(slot)),
+            MsgDest::All | MsgDest::Broadcast | MsgDest::Init => of(&in_game),
+            MsgDest::Pvs(point) | MsgDest::Pas(point) if !point.is_finite() => 0,
+            // `SV_Multicast` with `MSG_FL_PVS`: the PVS row of the leaf of the point against the
+            // leaf of each client's origin; see [`MsgDest::Pvs`].
+            MsgDest::Pvs(point) => {
+                let row = match self.clients.len() > 1 {
+                    true => self.map.pvs_row(point),
+                    false => None,
+                };
+                of(&|slot| {
+                    self.hears(slot, |origin| {
+                        row.as_ref()
+                            .is_none_or(|row| self.map.pvs_row_contains(row, origin))
+                    })
+                })
             }
-            let origin = self
-                .edicts
-                .get(self.edicts.client(slot as u8))
-                .map(|e| e.vars.origin);
-            let hears = origin.is_some_and(|origin| {
-                row.as_ref()
-                    .is_none_or(|row| self.map.pvs_row_contains(row, origin))
-            });
-            if hears || self.outbox.unseen.hears_all(slot) {
-                self.outbox.push_unreliable(slot, bytes);
+            // `SV_Multicast` with `MSG_FL_PAS` (`rehlds/engine/sv_main.cpp`, read 2026-11-21): the
+            // PAS row of the leaf of the point against the leaf of each client's origin (not its
+            // eye). A point in solid or outside the world and a map without PAS (visibility data
+            // missing, one client, over the caps) reach everyone.
+            MsgDest::Pas(point) => {
+                let row = self.map.pas_row(point);
+                of(&|slot| {
+                    self.hears(slot, |origin| {
+                        row.is_none_or(|row| self.map.pas_row_contains(row, origin))
+                    })
+                })
             }
         }
+    }
+
+    /// Whether the client in the game gets what is sent to the places for which `near` holds. One
+    /// whose edict is gone does not.
+    fn hears(&self, slot: usize, near: impl Fn(Vec3) -> bool) -> bool {
+        if !self.clients[slot].state.is_in_game() || self.outbox.past.is_watching(slot) {
+            return false;
+        }
+        let edict = self.edicts.get(self.edicts.client(slot as u8));
+        edict.is_some_and(|e| near(e.vars.origin)) || self.outbox.unseen.hears_all(slot)
     }
 
     /// `SV_Multicast` with `MSG_FL_BROADCAST` and `reliable` set (`SV_StartSound_internal` for

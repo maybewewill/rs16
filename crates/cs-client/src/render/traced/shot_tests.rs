@@ -43,20 +43,23 @@ fn rooms() -> BspMap {
     map
 }
 
-pub fn renderer(level: i32) -> Option<Renderer> {
-    let Ok(mut renderer) = Renderer::new_headless(W, H) else {
-        eprintln!("SKIPPED light of shots: no adapter");
-        return None;
-    };
-    let sky = SkyboxTextures {
+fn sky() -> SkyboxTextures {
+    SkyboxTextures {
         skyname: "test".into(),
         faces: std::array::from_fn(|_| RgbaImageData {
             width: 4,
             height: 4,
             rgba: [90u8, 120, 160, 255].repeat(16),
         }),
+    }
+}
+
+pub fn renderer(level: i32) -> Option<Renderer> {
+    let Ok(mut renderer) = Renderer::new_headless(W, H) else {
+        eprintln!("SKIPPED light of shots: no adapter");
+        return None;
     };
-    renderer.load_map(&rooms(), &sky);
+    renderer.load_map(&rooms(), &sky());
     renderer.set_traced_light(level);
     renderer.wait_for_traced_light(true);
     Some(renderer)
@@ -349,6 +352,7 @@ fn the_light_of_a_gun_in_the_hands_stays_at_its_barrel() {
                         frametime: 1.0 / 60.0,
                         right_hand,
                         draw_viewmodel: true,
+                        traced: true,
                         default_fov: 90.0,
                         cl_lw: true,
                         predicted_view_anims: if i == 1 {
@@ -461,6 +465,7 @@ fn the_light_of_another_players_gun_stays_at_its_barrel() {
                 let inputs = ViewInputs {
                     now: 2.004 + f64::from(i) / 60.0,
                     frametime: 1.0 / 60.0,
+                    traced: true,
                     default_fov: 90.0,
                     ..ViewInputs::default()
                 };
@@ -495,6 +500,192 @@ fn the_light_of_another_players_gun_stays_at_its_barrel() {
         }
     }
     println!("{seen} pictures of shots");
+    assert!(seen >= GUNS.len() * 3, "only {seen}");
+}
+
+/// The picture after the first shot of a gun in the hands. The gun looks along +X.
+fn own_shot(vfs: Vfs, path: &str, drawn: bool, fov: f32, traced: bool) -> (ViewBuilder, FrameView) {
+    let model = StudioModel::load(&vfs, path).expect("a view model");
+    let fires = |s: &cs_assets::mdl::MdlSequence| s.events.iter().any(|e| e.event == 5001);
+    let sequence = model.sequences.iter().position(fires).expect("a shot");
+    let mut builder = ViewBuilder::new();
+    builder.set_world_context(None, Some(vfs));
+    let tables = tables(&[path]);
+    let mut fx = ClientEffects::default();
+    let mut picture = |i: u8| {
+        let data = GoldSrcClientData {
+            health: 100.0,
+            weapons: 1 << 31,
+            fov,
+            viewmodel: 2,
+            origin: Vec3::new(-150.0, 0.0, 0.0),
+            ..GoldSrcClientData::default()
+        };
+        let inputs = ViewInputs {
+            now: 2.0 + f64::from(i) / 60.0,
+            frametime: 1.0 / 60.0,
+            draw_viewmodel: drawn,
+            traced,
+            default_fov: 90.0,
+            cl_lw: true,
+            predicted_view_anims: if i == 1 {
+                vec![(sequence as i32, 0)]
+            } else {
+                Vec::new()
+            },
+            ..ViewInputs::default()
+        };
+        let (data, tables) = (Some(data), &tables);
+        view_of(&mut builder, tables, &mut fx, data, None, 0.0, &inputs)
+    };
+    picture(0);
+    picture(1);
+    let view = picture(2);
+    (builder, view)
+}
+
+#[test]
+fn a_gun_that_is_not_drawn_lights_from_where_its_barrel_would_be() {
+    let _gpu = crate::render::headless_gpu_test_lock();
+    let (Some(vfs), Some(renderer)) = (game(), renderer(1)) else {
+        return;
+    };
+    let mut stand = Stand::new(renderer);
+    stand.settle(Vec3::ZERO, 0.0);
+    for gun in ["awp", "scout", "g3sg1", "sg550", "ak47", "deagle"] {
+        let path = format!("models/v_{gun}.mdl");
+        let shot =
+            |drawn, fov, traced| own_shot(game().expect("a game"), &path, drawn, fov, traced);
+        let (_, shown) = shot(true, 90.0, true);
+        assert!(shown.viewmodel.is_some());
+        let want = shown.flashes[0].at;
+        for (drawn, fov) in [(true, 40.0), (true, 10.0), (false, 90.0), (false, 40.0)] {
+            if drawn && ["ak47", "deagle"].contains(&gun) {
+                continue;
+            }
+            let (builder, view) = shot(drawn, fov, true);
+            assert!(view.viewmodel.is_none(), "{gun} {fov}");
+            assert_eq!(view.flashes.len(), 1, "{gun} {fov}");
+            stand.renderer.set_model_registry(builder.models().clone());
+            let lamps = draw(&mut stand.renderer, &vfs, &view, view.refdef.eye, 0.0);
+            let off = lamps[0].distance(want);
+            println!("{gun} {fov}: {} from the eye", want - view.refdef.eye);
+            assert!(off < 1.0, "{gun} {fov}: {off} units away");
+            assert!(shot(drawn, fov, false).1.flashes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_gun_without_attachments_lights_from_where_its_flash_is() {
+    let _gpu = crate::render::headless_gpu_test_lock();
+    let (Some(vfs), Some(renderer)) = (game(), renderer(1)) else {
+        return;
+    };
+    let mut stand = Stand::new(renderer);
+    stand.settle(Vec3::ZERO, 0.0);
+    let path = "models/v_ak47.mdl";
+    let bare = || {
+        let mut bytes = vfs.read_bytes(path).expect("a gun");
+        // `numattachments` of `studiohdr_t`
+        bytes[212..216].fill(0);
+        Vfs::from_memory([(path.to_string(), bytes)])
+    };
+    let model = StudioModel::load(&bare(), path).expect("a gun");
+    assert!(model.attachments.is_empty());
+    let (builder, view) = own_shot(bare(), path, true, 90.0, true);
+    stand.renderer.clear_model_caches();
+    stand.renderer.set_model_registry(builder.models().clone());
+    let lamps = draw(&mut stand.renderer, &bare(), &view, view.refdef.eye, 0.0);
+    let from_eye = lamps[0] - view.refdef.eye;
+    println!("{from_eye} from the eye");
+    // Where `resolve_viewmodel_muzzle_pos` has the flash.
+    assert!(lamps[0].distance(view.flashes[0].at) < 1.0);
+    assert!(from_eye.x > 20.0 && from_eye.y < -4.0, "{from_eye}");
+}
+
+/// The player stands behind a low wall and shoots over it.
+#[test]
+fn a_shot_over_a_ledge_lights_before_the_ledge() {
+    let _gpu = crate::render::headless_gpu_test_lock();
+    let (Some(vfs), Some(renderer)) = (game(), renderer(1)) else {
+        return;
+    };
+    let mut stand = Stand::new(renderer);
+    let player = "models/player/leet/leet.mdl";
+    let model = StudioModel::load(&vfs, player).expect("a player");
+    let sequence = |name: &str| model.sequences.iter().position(|s| s.label == name);
+    for (shot, ducked) in [("ref_shoot_ak47", false), ("crouch_shoot_ak47", true)] {
+        let mut builder = ViewBuilder::new();
+        builder.set_world_context(None, Some(game().expect("a game")));
+        let tables = tables(&[player, "models/p_ak47.mdl"]);
+        let mut fx = ClientEffects::default();
+        let origin = Vec3::new(-150.0, 60.0, -20.0);
+        let shooter = VisibleEntity {
+            number: 2,
+            kind: EntityKind::Player,
+            model: CoreModelKind::Studio,
+            modelindex: 2,
+            origin,
+            angles: Vec3::new(0.0, -90.0, 0.0),
+            frame: 0.0,
+            sequence: sequence(shot).unwrap_or_else(|| panic!("no {shot}")) as u16,
+            rendermode: 0,
+            renderamt: 255,
+            renderfx: 0,
+            rendercolor: [255; 3],
+            local_player: false,
+            studio_lerp: true,
+            latched: Default::default(),
+            state: GoldSrcEntityState {
+                weaponmodel: 3,
+                animtime: 2.0,
+                framerate: 1.0,
+                usehull: i32::from(ducked) as _,
+                ..Default::default()
+            },
+        };
+        let inputs = ViewInputs {
+            now: 2.004,
+            frametime: 1.0 / 60.0,
+            traced: true,
+            default_fov: 90.0,
+            ..ViewInputs::default()
+        };
+        let shooter = Some(shooter);
+        let view = view_of(&mut builder, &tables, &mut fx, None, shooter, 0.0, &inputs);
+        let flash = view.flashes[0];
+        let eye = origin.z + if ducked { 12.0 } else { 17.0 };
+        assert_eq!(flash.from.z, eye);
+        // The ledge is as high as it can be without being in the way of eye and barrel.
+        let top = (flash.at.z.min(eye) - 2.0).floor();
+        assert!(
+            top > origin.z + 2.0,
+            "{shot}: the barrel is at {}",
+            flash.at
+        );
+        let y = f32::midpoint(origin.y, flash.at.y).floor();
+        println!("{shot}: barrel {}, ledge {top} high at {y}", flash.at);
+        let mut source = MapSource::room([-256.0, -256.0, -64.0], [256.0, 256.0, 128.0]);
+        source
+            .block(Block::solid(
+                [-256.0, y - 2.0, -64.0],
+                [256.0, y + 2.0, top],
+            ))
+            .thing(Thing::at("info_player_start", -100.0, 0.0, -20.0));
+        let map = BspMap::parse("ledge", &source.compile(), &Vfs::from_memory([])).expect("a map");
+        let hit = |from| {
+            let world = WorldCollision::from_bsp(&map);
+            world.trace_world(from, flash.at, Hull::Point).fraction < 1.0
+        };
+        assert!(hit(origin) && !hit(flash.from));
+        stand.renderer.load_map(&map, &sky());
+        stand.settle(Vec3::ZERO, 0.0);
+        let renderer = &mut stand.renderer;
+        renderer.set_model_registry(builder.models().clone());
+        let lamps = draw(renderer, &vfs, &view, Vec3::new(-230.0, 0.0, 0.0), 20.0);
+        assert!(lamps[0].distance(flash.at) < 1.0, "{shot}: {}", lamps[0]);
+    }
 }
 
 /// On roofs, on slopes and under the open sky of real maps: what a barrel sees from near gets

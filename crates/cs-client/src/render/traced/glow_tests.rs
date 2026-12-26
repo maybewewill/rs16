@@ -15,7 +15,8 @@ use crate::render::SceneDynamicData;
 use crate::render::fx_renderer::{FxBeam, FxTex};
 use crate::render::lighting::DLightPool;
 use crate::render::scene::{
-    EntRenderMode, Glow, GlowShape, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, ViewBasis,
+    EntRenderMode, Glow, GlowShape, ModelHandle, ModelRegistry, RenderEntity, SceneFrame,
+    ViewBasis, fx_blend,
 };
 use crate::view::{FIRST_TEMPENT, ViewBuilder, ViewInputs, flashlight};
 
@@ -248,6 +249,51 @@ fn sprites_and_beams_light_from_where_they_are_drawn() {
 }
 
 #[test]
+fn a_sprite_that_strobes_gives_light_only_while_it_is_drawn() {
+    let _gpu = crate::render::headless_gpu_test_lock();
+    let (Some(vfs), Some(renderer)) = (game(), renderer(1)) else {
+        return;
+    };
+    let mut stand = Stand::new(renderer);
+    let names = ["", "sprites/ledglow.spr"].map(String::from);
+    let models = ModelRegistry::from_precache(&names);
+    stand.renderer.set_model_registry(models);
+    let none = SceneDynamicData {
+        vfs: Some(&vfs),
+        ..SceneDynamicData::default()
+    };
+    let view = ViewBasis::from_angles(HERE, Vec3::ZERO);
+    for mode in [EntRenderMode::Glow, EntRenderMode::TransAdd] {
+        let (mut on, mut off) = (0, 0);
+        // `kRenderFxStrobeSlow`, `kRenderFxStrobeFaster`, `kRenderFxFlickerFast`
+        for fx in [9, 11, 13] {
+            let mut e =
+                RenderEntity::new(FIRST_TEMPENT, ModelHandle(1), Vec3::new(-40.0, 20.0, -20.0));
+            e.rendermode = mode;
+            e.renderamt = 255;
+            e.renderfx = fx;
+            for i in 0..20 {
+                let time = 1.0 + i as f32 * 0.13;
+                let drawn = fx_blend(&e, time, &view) > 0;
+                stand.renderer.set_entity_scene(Some(SceneFrame {
+                    entities: vec![e.clone()],
+                    time,
+                    view,
+                    shadows: Vec::new(),
+                    quads: Vec::new(),
+                }));
+                let _ = stand.picture_of(HERE, 0.0, &none);
+                let lamps = stand.renderer.traced_lamps().len();
+                assert_eq!(lamps, usize::from(drawn), "{mode:?} {fx} at {time}");
+                on += usize::from(drawn);
+                off += usize::from(!drawn);
+            }
+        }
+        assert!(on > 10 && off > 10, "{on} and {off}");
+    }
+}
+
+#[test]
 fn what_players_and_plugins_do_gives_light_where_it_is() {
     let Some(vfs) = game() else {
         return;
@@ -285,6 +331,7 @@ fn what_players_and_plugins_do_gives_light_where_it_is() {
         let inputs = ViewInputs {
             now,
             frametime: 1.0 / 60.0,
+            traced: true,
             default_fov: 90.0,
             ..ViewInputs::default()
         };

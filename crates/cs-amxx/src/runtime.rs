@@ -1471,6 +1471,15 @@ impl AmxxRuntime {
         .0
     }
 
+    /// `set_msg_block`: whether the message does not go out. A block for one message ends here.
+    pub fn blocks_message(&mut self, msg_id: i32) -> bool {
+        let block = self.state.msg_blocks.get(&msg_id).copied();
+        if block == Some(BLOCK_ONCE) {
+            self.state.msg_blocks.remove(&msg_id);
+        }
+        matches!(block, Some(BLOCK_SET | BLOCK_ONCE))
+    }
+
     /// Dispatches `set_msg_block` and registered `register_message` hooks with full typed
     /// [`AmxxMsgArg`] access/mutation (`get_msg_arg_*`, `set_msg_arg_*`).
     ///
@@ -1487,14 +1496,8 @@ impl AmxxRuntime {
         origin: Vec3,
         args: Vec<AmxxMsgArg>,
     ) -> (i32, bool, Vec<AmxxMsgArg>) {
-        if let Some(&block) = self.state.msg_blocks.get(&msg_id) {
-            if block == BLOCK_SET {
-                return (PLUGIN_HANDLED, false, args);
-            }
-            if block == BLOCK_ONCE {
-                self.state.msg_blocks.remove(&msg_id);
-                return (PLUGIN_HANDLED, false, args);
-            }
+        if self.blocks_message(msg_id) {
+            return (PLUGIN_HANDLED, false, args);
         }
         let matching: Vec<(usize, String)> = self
             .state

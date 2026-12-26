@@ -143,6 +143,7 @@ pub(super) fn show(
             of,
         };
         core.classes.menus.open.insert(slot, open);
+        menus.cover_with(slot, menu);
         menus.display(slot, menu, page, -1)
     };
     if let Some(rendered) = rendered {
@@ -218,13 +219,20 @@ pub(super) fn tick(
         waiting
     };
     for event in waiting {
-        if !eng.is_client_active(event.slot()) {
+        let slot = event.slot();
+        if !eng.is_client_active(slot) {
             continue;
         }
         let order = {
             let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
             answer(&mut core, game.as_deref(), eng, event)
         };
+        let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = core.services.lock().menus.player_menu_info(slot).is_some();
+        drop(core);
+        if shown {
+            super::leave_menu_of_game(game.as_deref_mut(), eng, slot);
+        }
         match order {
             // It calls the plugin, so nothing may be locked.
             Some(Deal::Item(order)) => shop::buy(core_arc, game.as_deref_mut(), eng, &order),

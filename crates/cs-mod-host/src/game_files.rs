@@ -1,34 +1,68 @@
 //! What plugins may read of the folders of the game: maps, lists, sprites and the like. Nothing
 //! that can hold a password or the address of a player, and nothing outside of the folders.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use cs_mod_api::services::split_quoted_tokens;
 
 use crate::plugin_files::{
-    MAX_READ, Result, find_below, look, names_in, read_bytes, size_and_time, text_of,
+    MAX_READ, Result, failed, find_below, look, names_in, read_bytes, size_and_time, text_of,
 };
 
 /// The kinds of files that may be read. Configuration (`.cfg`, `.rc`), databases and logs are not
 /// among them.
-const KINDS: [&str; 19] = [
-    "bmp", "bsp", "gam", "inf", "ini", "lst", "mdl", "mp3", "nav", "pts", "res", "sc", "spr",
-    "tga", "txt", "wad", "wav", "way", "wpt",
+const PICTURES_AND_THE_LIKE: [&str; 9] = [
+    "bmp", "bsp", "mdl", "mp3", "nav", "spr", "tga", "wad", "wav",
 ];
-/// Folders with what the server and other plugins keep: chat, addresses, ids of players.
-const PRIVATE_FOLDERS: [&str; 5] = ["data", "logs", "demos", "mods", "plugins"];
-/// Where AMX Mod X keeps the passwords of admins and players, what looks like such a file, and
-/// copies of it or of a configuration under another name (`users.ini.txt`, `server.cfg.txt`).
-const PRIVATE_WORDS: [&str; 16] = [
-    "users", "vault", "admin", "pass", "pwd", "rcon", "sql", "secret", "token", "apikey",
-    "account", "bans", "banned", "condump", ".cfg", ".rc",
+const TEXTS: [&str; 10] = [
+    "gam", "inf", "ini", "lst", "pts", "res", "sc", "txt", "way", "wpt",
+];
+/// The folders of the game's own things, and those of them with texts that go with a map or the
+/// screen. The names there are those of maps, models and sounds.
+const OF_THE_GAME: [&str; 7] = [
+    "gfx",
+    "maps",
+    "models",
+    "overviews",
+    "resource",
+    "sound",
+    "sprites",
+];
+const WITH_TEXTS: [&str; 3] = ["maps", "overviews", "resource"];
+/// Elsewhere a name with one of these in it is private, of a file or a folder: where servers keep
+/// the passwords of admins and players, and copies of that under other names.
+const PRIVATE: [&str; 14] = [
+    "account", "admin", "apikey", "ban", "condump", "pass", "pwd", "rcon", "secret", "server",
+    "sql", "token", "user", "vault",
 ];
 /// The configurations of a server, whatever their kind is.
-const PRIVATE_STEMS: [&str; 5] = ["server", "listenserver", "autoexec", "config", "userconfig"];
+const PRIVATE_FILES: [&str; 7] = [
+    "amxx", "autoexec", "cfg", "config", "cvar", "listid", "listip",
+];
+/// What the server and other plugins keep: chat, addresses, ids of players.
+const PRIVATE_FOLDERS: [&str; 5] = ["data", "demos", "logs", "mods", "plugins"];
+
+/// Settings and commands that hold a secret or the address of a player, whatever cvars there are.
+const SECRETS: [&str; 5] = [
+    "addip",
+    "amx_sql_pass",
+    "banid",
+    "rcon_password",
+    "sv_password",
+];
+/// So much of each line of a text is looked at.
+const MOST_OF_LINE: u64 = 1024;
 
 /// The most names of one folder that are given.
 const MAX_NAMES: usize = 4000;
+/// How many texts are remembered.
+const MAX_LOOKED_AT: usize = 512;
 
-/// Why a plugin does not get at a file or folder.
+/// Why a plugin does not get at a file or folder, by its name. What a text says is looked at as
+/// well, see [`has_secrets`].
 fn refused(path: &str, is_folder: bool) -> Option<&'static str> {
     // Other letters could stand for these on some disks, and `~` is in the short names of Windows.
     if !path.is_ascii() || path.contains('~') {
@@ -37,23 +71,134 @@ fn refused(path: &str, is_folder: bool) -> Option<&'static str> {
     let path = path.to_ascii_lowercase();
     let parts: Vec<&str> = path.split('/').collect();
     let (name, folders) = parts.split_last()?;
-    let folders = if is_folder { &parts[..] } else { folders };
-    let private = |f: &&str| PRIVATE_FOLDERS.contains(f) || f.starts_with("admin");
-    if folders.iter().any(private) {
-        return Some("this folder is private");
-    }
-    if is_folder {
-        return None;
-    }
     let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
-    if !KINDS.contains(&kind) {
+    if !is_folder && !PICTURES_AND_THE_LIKE.contains(&kind) && !TEXTS.contains(&kind) {
         return Some("plugins do not read files of this kind");
     }
-    // `server_old.txt` and `config (2).txt`, but not `servers.lst`.
-    let stem = name.split(|c: char| !c.is_ascii_alphabetic()).next();
-    let secret = stem.is_some_and(|stem| PRIVATE_STEMS.contains(&stem))
-        || PRIVATE_WORDS.iter().any(|w| name.contains(w));
+    if OF_THE_GAME.contains(&parts[0]) && (is_folder || !folders.is_empty()) {
+        let texts = WITH_TEXTS.contains(&parts[0]) && matches!(kind, "res" | "txt");
+        if is_folder || kind == "res" || texts || PICTURES_AND_THE_LIKE.contains(&kind) {
+            return None;
+        }
+    }
+    let has = |name: &str, words: &[&str]| words.iter().any(|word| name.contains(word));
+    let folders = if is_folder { &parts[..] } else { folders };
+    if folders
+        .iter()
+        .any(|f| has(f, &PRIVATE) || has(f, &PRIVATE_FOLDERS))
+    {
+        return Some("this folder is private");
+    }
+    let rc = name.split('.').any(|part| part == "rc");
+    // The textures of a map lie beside the lists: `de_vault.wad`.
+    let is_text = !is_folder && TEXTS.contains(&kind);
+    let secret = is_text && (rc || has(name, &PRIVATE) || has(name, &PRIVATE_FILES));
     secret.then_some("it may hold passwords")
+}
+
+/// Whether a text has a line that sets a secret (`is_password` knows the cvars that hold one), or
+/// that lists an admin as in `users.ini` and `admins.toml`. A sentence about passwords is none.
+fn has_secrets(at: &Path, is_password: &dyn Fn(&str) -> bool) -> std::io::Result<bool> {
+    let mut file = BufReader::new(File::open(at)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        (&mut file)
+            .take(MOST_OF_LINE)
+            .read_until(b'\n', &mut line)?;
+        if line.is_empty() {
+            return Ok(false);
+        }
+        if line.last() != Some(&b'\n') {
+            file.skip_until(b'\n')?;
+        }
+        // Without zeros and marks a text in UTF-16 is one of these, too.
+        line.retain(|b| !matches!(b, 0 | 0xfe | 0xff));
+        let text = String::from_utf8_lossy(&line).to_ascii_lowercase();
+        // Comments as well: who takes a line out leaves the password in it.
+        let marks = |c: char| c.is_whitespace() || matches!(c, ';' | '/' | '#' | '\u{feff}');
+        let text = text.trim_start_matches(marks);
+        if sets_secret(text, is_password) || lists_admin(text) {
+            return Ok(true);
+        }
+    }
+}
+
+fn sets_secret(line: &str, is_password: &dyn Fn(&str) -> bool) -> bool {
+    let words = split_quoted_tokens(line);
+    let set = |word: &&String| matches!(word.as_str(), "set" | "seta" | "setinfo");
+    let mut words = words.iter().skip_while(set);
+    let (Some(name), Some(value)) = (words.next(), words.next()) else {
+        return false;
+    };
+    // `password` is a cvar, too, but the first word of many a sentence.
+    let is_secret = SECRETS.contains(&name.as_str()) || (name != "password" && is_password(name));
+    is_secret && !value.is_empty()
+}
+
+fn lists_admin(line: &str) -> bool {
+    let id = line.trim_start_matches('"');
+    let rest = ["steam_", "valve_", "[u:1:"].map(|start| id.strip_prefix(start));
+    let is_id = rest
+        .into_iter()
+        .flatten()
+        .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    // Each letter once, as somebody writes flags.
+    let are_flags = |word: &String, all: &str| {
+        let once = |(i, c): (usize, char)| all.contains(c) && !word[..i].contains(c);
+        !word.is_empty() && word.char_indices().all(once)
+    };
+    let words = split_quoted_tokens(line);
+    (is_id && words.len() > 1)
+        || line.starts_with("[[admin")
+        // A name, a password and two kinds of flags, each in quotes.
+        || (line.matches('"').count() >= 8
+            && words.len() >= 4
+            && are_flags(&words[2], "abcdefghijklmnopqrstuvwxyz")
+            && are_flags(&words[3], "abcdek"))
+}
+
+/// A text as it was when it was looked at: its size and time.
+type Text = (PathBuf, u64, i64);
+
+/// The texts that were looked at, and whether they have passwords.
+static LOOKED_AT: Mutex<Vec<(Text, bool)>> = Mutex::new(Vec::new());
+
+/// [`find`] for a file whose content is given.
+fn open(
+    dirs: &[PathBuf],
+    path: &str,
+    is_password: &dyn Fn(&str) -> bool,
+) -> Result<Option<(PathBuf, Metadata)>> {
+    let Some((at, meta)) = find(dirs, path, false)? else {
+        return Ok(None);
+    };
+    let kind = path
+        .rsplit_once('.')
+        .map(|(_, kind)| kind.to_ascii_lowercase());
+    if !kind.is_some_and(|kind| TEXTS.contains(&kind.as_str())) {
+        return Ok(Some((at, meta)));
+    }
+    let (bytes, time) = size_and_time(&meta);
+    let this = (at.clone(), bytes, time);
+    let known = || LOOKED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let verdict = known().iter().find(|t| t.0 == this).map(|t| t.1);
+    let private = match verdict {
+        Some(private) => private,
+        None => {
+            let private = has_secrets(&at, is_password).map_err(|e| failed(path, "read", &e))?;
+            let mut known = known();
+            if known.len() >= MAX_LOOKED_AT {
+                known.remove(0);
+            }
+            known.push((this, private));
+            private
+        }
+    };
+    if private {
+        return Err(format!("`{path}` cannot be read: it holds passwords"));
+    }
+    Ok(Some((at, meta)))
 }
 
 /// Whether the disk, too, has the file in this folder of the game, under a name that may be read.
@@ -94,8 +239,9 @@ pub(crate) fn read(
     path: &str,
     from: u64,
     most: Option<u64>,
+    is_password: &dyn Fn(&str) -> bool,
 ) -> Result<Option<String>> {
-    let Some((at, meta)) = find(dirs, path, false)? else {
+    let Some((at, meta)) = open(dirs, path, is_password)? else {
         return Ok(None);
     };
     let bytes = read_bytes(&at, path, &meta, from, most, MAX_READ)?;
@@ -110,8 +256,9 @@ pub(crate) fn read_raw(
     from: u64,
     most: Option<u64>,
     limit: u64,
+    is_password: &dyn Fn(&str) -> bool,
 ) -> Result<Option<Vec<u8>>> {
-    let Some((at, meta)) = find(dirs, path, false)? else {
+    let Some((at, meta)) = open(dirs, path, is_password)? else {
         return Ok(None);
     };
     read_bytes(&at, path, &meta, from, most, limit).map(Some)
@@ -132,9 +279,15 @@ pub(crate) fn list(dirs: &[PathBuf], path: &str) -> Result<Option<Vec<String>>> 
         }
     }
     Ok(names.map(|mut names| {
-        names.retain(|name| match name.strip_suffix('/') {
-            Some(folder) => refused(folder, true).is_none(),
-            None => refused(name, false).is_none(),
+        names.retain(|name| {
+            let whole = match path.trim_end_matches('/') {
+                "" => name.clone(),
+                folder => format!("{folder}/{name}"),
+            };
+            match whole.strip_suffix('/') {
+                Some(folder) => refused(folder, true).is_none(),
+                None => refused(&whole, false).is_none(),
+            }
         });
         names.sort();
         names.dedup();
@@ -153,6 +306,10 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn read(dirs: &[PathBuf], path: &str) -> Result<Option<String>> {
+        super::read(dirs, path, 0, None, &|cvar| cvar == "my_secret")
+    }
 
     struct Folder(PathBuf);
 
@@ -197,7 +354,7 @@ mod tests {
     #[test]
     fn the_first_folder_with_the_file_gives_it() {
         let (_folder, dirs) = game("read");
-        let read = |path: &str| read(&dirs, path, 0, None).unwrap();
+        let read = |path: &str| read(&dirs, path).unwrap();
         assert_eq!(
             read("mapcycle.txt").as_deref(),
             Some("cstrike/mapcycle.txt")
@@ -219,11 +376,14 @@ mod tests {
     fn folders_of_the_game_are_listed_together_without_what_is_private() {
         let (_folder, dirs) = game("list");
         let list = |path: &str| list(&dirs, path).unwrap();
-        let maps = ["c1a0.bsp", "de_dust2.bsp", "de_dust2.txt"];
+        fs::create_dir_all(dirs[0].join("sound/admin")).unwrap();
+        fs::write(dirs[0].join("maps/de_vault.bsp"), "").unwrap();
+        assert_eq!(list("sound").unwrap(), ["admin/"]);
+        let maps = ["c1a0.bsp", "de_dust2.bsp", "de_dust2.txt", "de_vault.bsp"];
         assert_eq!(list("maps").unwrap(), maps);
         assert_eq!(
             list("").unwrap(),
-            ["addons/", "configs/", "mapcycle.txt", "maps/"]
+            ["addons/", "configs/", "mapcycle.txt", "maps/", "sound/"]
         );
         assert_eq!(list("configs").unwrap(), [""; 0]);
         assert_eq!(list("addons/amxmodx/configs").unwrap(), ["maps.ini"]);
@@ -289,20 +449,224 @@ mod tests {
             absolute.to_str().unwrap(),
             &absolute.to_str().unwrap().replace('\\', "/"),
         ] {
-            assert!(read(&dirs, path, 0, None).is_err(), "{path:?}");
+            assert!(read(&dirs, path).is_err(), "{path:?}");
             assert!(info(&dirs, path).is_err(), "{path:?}");
         }
-        for path in [
-            "servers.lst",
-            "configs.ini",
-            "motd.txt",
-            "maps/de_dust2.nav",
-        ] {
-            assert_eq!(read(&dirs, path, 0, None), Ok(None), "{path:?}");
+        for path in ["motd.txt", "titles.txt", "maps/de_dust2.nav"] {
+            assert_eq!(read(&dirs, path), Ok(None), "{path:?}");
         }
         for path in ["logs", "..", "maps/..", "addons/amxmodx/data", "/", "C:"] {
             assert!(list(&dirs, path).is_err(), "{path:?}");
         }
+    }
+
+    #[test]
+    fn names_say_what_is_private() {
+        for path in [
+            "old_server.txt",
+            "Copy of server.txt",
+            "my_server.txt",
+            "1server.txt",
+            "_server.txt",
+            "servercfg.txt",
+            "cfg_server.txt",
+            "backup config.txt",
+            "amxx.txt",
+            "amxx.ini",
+            "addons/amxmodx/configs/cvars.ini",
+            "user.ini",
+            "user_old.ini",
+            "amx_user.txt",
+            "banlist.txt",
+            "ban.ini",
+            "listip.txt",
+            "myadmins/a.txt",
+            "users/a.txt",
+            "logs_old/a.txt",
+            "logs2/a.txt",
+            "data_old/a.txt",
+            "maps/server.cfg",
+            "maps/users.ini",
+            "maps/admins/a.ini",
+            "sprites/users.txt",
+            "server.wad.txt",
+            "logs/server.bmp",
+            "maps.cfg",
+            "maps",
+        ] {
+            assert!(refused(path, false).is_some(), "{path}");
+        }
+        for path in [
+            "maps/de_vault.bsp",
+            "maps/cs_bansko.txt",
+            "maps/cs_bansko.res",
+            "maps/server_room.bsp",
+            "maps/server.nav",
+            "maps/de_overpass.bsp",
+            "maps/de_pass.nav",
+            "models/vault_door.mdl",
+            "models/player/admin/admin.mdl",
+            "sound/admin/hello.wav",
+            "sprites/bank.spr",
+            "sprites/weapon_ak47.txt",
+            "gfx/env/serverw.tga",
+            "overviews/de_vault.txt",
+            "resource/UserMenu.res",
+            "de_vault.wad",
+            "cs_bansko.wad",
+            "de_overpass.wad",
+            "mapcycle.txt",
+            "motd.txt",
+            "liblist.gam",
+            "addons/amxmodx/configs/maps.ini",
+            "addons/amxmodx/configs/maps/de_dust2.ini",
+        ] {
+            assert_eq!(refused(path, false), None, "{path}");
+        }
+        for (path, private) in [
+            ("sound/admin", false),
+            ("models/player", false),
+            ("maps", false),
+            ("addons/amxmodx/configs", false),
+            ("logs_old", true),
+            ("logs2", true),
+            ("data_old", true),
+            ("myadmins", true),
+            ("addons/amxmodx/plugins", true),
+        ] {
+            assert_eq!(refused(path, true).is_some(), private, "{path}");
+        }
+    }
+
+    #[test]
+    fn what_a_text_says_counts_too() {
+        let (_folder, dirs) = game("content");
+        for (text, private) in [
+            ("hostname \"x\"\nrcon_password \"abc\"", true),
+            ("  \"RCON_PASSWORD\"   abc", true),
+            ("// rcon_password abc", true),
+            ("set rcon_password abc", true),
+            ("amx_sql_pass \"abc\"", true),
+            ("banid 0.0 STEAM_0:0:7", true),
+            ("addip 0.0 10.0.0.1", true),
+            ("Ask an admin for the password on our Discord.", false),
+            ("password is on our Discord", false),
+            ("// All about rcon_password and sv_password", false),
+            ("my_secret 5", true),
+            ("rcon_password \"\"", false),
+            ("The cvar rcon_password", false),
+            ("\"STEAM_0:0:123456\" \"\" \"abcd\" \"ce\"", true),
+            ("; \"STEAM_0:0:123456\" \"\" \"abcd\" \"ce\"", true),
+            ("STEAM_0:0:123456 abcd", true),
+            ("\"loopback\" \"\" \"abcdefghijklmnopqrstu\" \"de\"", true),
+            ("\"Buying\" can only be done here", false),
+            ("[[admin]]\nauth = \"Ann\"", true),
+            ("The password is on our page", false),
+            ("[U:1:5] abc", true),
+            (
+                "\"My Name\" \"my password\" \"abcdefghijklmnopqrstu\" \"a\"",
+                true,
+            ),
+            ("STEAM_0:0:123456\nSTEAM_0:0:7", false),
+            ("de_dust2\nde_vault", false),
+            ("\"Rifle\" \"2500\" \"shop\" \"guns\"", false),
+            ("\"wide\" \"640\" // \"tall\" \"480\"", false),
+        ] {
+            let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let marked = [b"\xff\xfe", &wide[..]].concat();
+            let ways = [
+                ("list.txt", text.as_bytes()),
+                ("maps/wide.txt", &wide),
+                ("marked.txt", &marked),
+            ];
+            for (at, bytes) in ways {
+                fs::write(dirs[0].join(at), bytes).unwrap();
+                LOOKED_AT.lock().unwrap().clear();
+                let raw = read_raw(&dirs, at, 0, None, MAX_READ, &|cvar| cvar == "my_secret");
+                assert_eq!(raw.is_err(), private, "{at}: {text}");
+            }
+        }
+        // What was harmless is looked at again when it has changed.
+        fs::write(dirs[0].join("list.txt"), "de_dust2").unwrap();
+        assert!(read(&dirs, "list.txt").is_ok());
+        assert!(read(&dirs, "list.txt").is_ok());
+        fs::write(dirs[0].join("list.txt"), "sv_password abc").unwrap();
+        assert!(read(&dirs, "list.txt").is_err());
+    }
+
+    fn of_the_server(name: &str) -> bool {
+        let all = cs_cvar::CVarRegistry::new_with_defaults();
+        let flags = all.get(name).map(|cvar| cvar.flags);
+        flags.is_some_and(|flags| flags.contains(cs_cvar::CVarFlags::PROTECTED))
+    }
+
+    #[test]
+    fn a_sentence_with_a_cvar_of_the_server_is_no_secret() {
+        let (_folder, dirs) = game("sentence");
+        assert!(of_the_server("password") && of_the_server("rcon_password"));
+        for (text, private) in [
+            ("Ask an admin for the password on our Discord.", false),
+            ("password: ask an admin", false),
+            ("\"GameUI_Password\" \"Password\"", false),
+            ("  \"sv_password\" \"abc\"", true),
+        ] {
+            fs::write(dirs[0].join("motd.txt"), format!("Hello\r\n{text}\r\n")).unwrap();
+            LOOKED_AT.lock().unwrap().clear();
+            let read = super::read(&dirs, "motd.txt", 0, None, &of_the_server);
+            assert_eq!(read.is_err(), private, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_large_text_is_read_in_pieces() {
+        let (_folder, dirs) = game("large");
+        let is_password = |_: &str| false;
+        let line = "de_dust2 is a map\n";
+        let mut text = line.repeat((5 << 20) / line.len());
+        let at = dirs[0].join("large.txt");
+        fs::write(&at, &text).unwrap();
+        let read = |from, most| super::read(&dirs, "large.txt", from, most, &is_password);
+        let raw = |limit| read_raw(&dirs, "large.txt", 0, None, limit, &is_password);
+        assert_eq!(read(4500 * 18, Some(18)).unwrap().as_deref(), Some(line));
+        assert!(read(0, None).unwrap_err().contains("larger than 4 MB"));
+        assert_eq!(raw(64 << 20).unwrap().unwrap().len(), text.len());
+        // The last line counts as the first one does, also behind a very long one.
+        text.push_str(&"x".repeat(5000));
+        text.push_str("\nrcon_password abc");
+        fs::write(&at, &text).unwrap();
+        assert!(read(0, Some(18)).is_err());
+        assert!(raw(64 << 20).is_err());
+    }
+
+    /// With `CS16_GAMEDIR`: what comes with the game stays readable.
+    #[test]
+    fn the_texts_of_the_game_are_no_secrets() {
+        let Some(dir) = std::env::var_os("CS16_GAMEDIR") else {
+            return;
+        };
+        let dirs = ["cstrike", "valve"].map(|d| PathBuf::from(&dir).join(d));
+        let (mut folders, mut seen) = (vec![String::new()], 0);
+        while let Some(folder) = folders.pop() {
+            for name in super::list(&dirs, folder.trim_end_matches('/'))
+                .unwrap()
+                .unwrap_or_default()
+            {
+                let path = format!("{folder}{name}");
+                if path.ends_with('/') {
+                    folders.push(path);
+                } else if TEXTS.iter().any(|kind| path.ends_with(&format!(".{kind}"))) {
+                    let one = std::slice::from_ref;
+                    let of = |dir| open(one(dir), &path, &of_the_server);
+                    for found in dirs.iter().map(of) {
+                        let private = found.is_err_and(|why| why.contains("passwords"));
+                        assert!(!private, "{path}");
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        println!("{seen} texts");
+        assert!(seen > 100);
     }
 
     #[test]
@@ -321,7 +685,7 @@ mod tests {
         #[cfg(unix)]
         let made = std::os::unix::fs::symlink(&from, &to).is_ok();
         assert!(made, "a folder link can be made without rights");
-        assert!(read(&dirs, "maps/link/a.txt", 0, None).is_err());
+        assert!(read(&dirs, "maps/link/a.txt").is_err());
         assert!(info(&dirs, "maps/link/a.txt").is_err());
         assert!(list(&dirs, "maps/link").is_err());
         let names = list(&dirs, "maps").unwrap().unwrap();

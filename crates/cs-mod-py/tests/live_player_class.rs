@@ -39,7 +39,9 @@ def end(player): note("end")
 @mod.timer(5.0, repeat=False)
 def start():
     p = mod.players()[0]
-    p.set_armor(0)  # Bots may have bought some.
+    # Whatever a bot has bought.
+    p.set_armor(0)
+    p.strip_weapons(keep_knife=True)
     look(p)
     p.give_item("weapon_ak47")
     zombie.give(p)
@@ -307,4 +309,58 @@ def shop():
 "#;
     let told = said(&[("class", body)], 2, 2.0).remove(0);
     assert_eq!(told, "False 16000 False 16000 True 15000 True 14500");
+}
+
+/// In the middle of something the game does nothing can be done to a player.
+#[test]
+fn what_cannot_be_done_in_a_hook_changes_nothing() {
+    let body = r#"
+state = {"what": None}
+
+def tried(act):
+    try:
+        act()
+    except RuntimeError as error:
+        note("middle of something" in str(error))
+
+def on_init():
+    mod.precache_sound("own/a.wav")
+
+@mod.hook("entity_sound", 0)
+def heard(e):
+    if e.sample != "own/a.wav":
+        return
+    p = mod.players()[0]
+    if state["what"] == "give":
+        tried(lambda: zombie.give(p))
+        note(zombie.has(p))
+    else:
+        tried(lambda: zombie.take(p))
+        note(zombie.has(p))
+        tried(lambda: state["box"].damage(5))
+        tried(lambda: state["box"].use())
+        tried(lambda: mod.radius_damage(p.origin, 50, 100))
+
+@mod.timer(2.0, repeat=False)
+def go():
+    state["box"] = mod.create_entity("info_target")
+    state["what"] = "give"
+
+@mod.timer(2.5, repeat=False)
+def on():
+    zombie.give(mod.players()[0])
+    state["what"] = "take"
+"#;
+    let first = "
+@mod.timer(2.2, repeat=False)
+def go():
+    mod.emit_sound(mod.players()[0], \"own/a.wav\")
+
+@mod.timer(2.7, repeat=False)
+def on():
+    mod.emit_sound(mod.players()[0], \"own/a.wav\")
+";
+    let body = format!("{ZOMBIE}{body}");
+    let told = said(&[("class", &body), ("other", first)], 1, 3.0);
+    assert_eq!(told[0].trim(), "True False True True True True True");
 }

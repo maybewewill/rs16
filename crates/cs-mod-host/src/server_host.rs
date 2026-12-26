@@ -89,6 +89,7 @@ use crate::live::LiveHost;
 use ham::Ham;
 use live::HostLive;
 pub(crate) use live::at_load;
+use live::messages::{AMXX, Chain, SideEffect, apply_side_ops};
 pub use testing::{RunningMod, TEST_FILE};
 pub use typed::{CONSOLE_ID, PythonLines};
 
@@ -310,7 +311,7 @@ struct ServerModHostCore {
     now_secs: f64,
     services: SharedPlatformServices,
     webhooks: WebhookClient,
-    rpc_side_effects: Arc<Mutex<Vec<(String, ModCallOutcome)>>>,
+    rpc_side_effects: Arc<Mutex<Vec<SideEffect>>>,
     wasi_logs: Vec<(String, String)>,
     hook_depth: Arc<AtomicU8>,
     /// Hook calls that followed from the current event of the engine.
@@ -521,7 +522,7 @@ fn refresh_snapshot_services(snap: &mut EngineSnapshot, services: &SharedPlatfor
 struct HostRpcDispatcher {
     core: Arc<Mutex<ServerModHostCore>>,
     services: SharedPlatformServices,
-    side_effects: Arc<Mutex<Vec<(String, ModCallOutcome)>>>,
+    side_effects: Arc<Mutex<Vec<SideEffect>>>,
 }
 
 impl RpcDispatcher for HostRpcDispatcher {
@@ -542,11 +543,12 @@ impl RpcDispatcher for HostRpcDispatcher {
             let Ok(mut amxx) = amxx_arc.try_lock() else {
                 return None;
             };
-            return amxx.invoke_registered_native_pure(
-                entry.owner_index,
-                &entry.callback_name,
-                args,
-            );
+            let core = || self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core().messages.calls(AMXX);
+            let answer =
+                amxx.invoke_registered_native_pure(entry.owner_index, &entry.callback_name, args);
+            let _ = core().messages.called();
+            return answer;
         }
         if !matches!(
             entry.runtime,
@@ -624,10 +626,12 @@ impl RpcDispatcher for HostRpcDispatcher {
             fn_name: fn_name.to_string(),
         };
         let lock = || self.core.lock().unwrap_or_else(|e| e.into_inner());
+        lock().messages.calls(&entry.owner_id);
         let before = lock().clock.begin();
         let timer = PerfTimer::start();
         let call_res = call_mod(&mut **inst, |i| i.call_rpc(entry.callback_id, &ctx));
         let elapsed_us = timer.elapsed_us();
+        let from = lock().messages.called();
         let times = (before, elapsed_us);
         lock().call_ended(times, &entry.owner_id, &**inst, &trigger, snap.time_secs);
         let mem_bytes = inst.memory_bytes();
@@ -663,7 +667,11 @@ impl RpcDispatcher for HostRpcDispatcher {
             None => RpcValue::Int(rc.unwrap_or(0)),
         };
         let mut se = self.side_effects.lock().unwrap_or_else(|e| e.into_inner());
-        se.push((entry.owner_id, outcome));
+        se.push(SideEffect {
+            mod_id: entry.owner_id,
+            outcome,
+            from,
+        });
         // Who calls gets no answer from a function that failed.
         rc.map(|_| ret)
     }
@@ -674,7 +682,7 @@ impl RpcDispatcher for HostRpcDispatcher {
 struct HostAmxxExternalRpc {
     core: Arc<Mutex<ServerModHostCore>>,
     services: SharedPlatformServices,
-    side_effects: Arc<Mutex<Vec<(String, ModCallOutcome)>>>,
+    side_effects: Arc<Mutex<Vec<SideEffect>>>,
 }
 
 impl AmxxExternalRpc for HostAmxxExternalRpc {
@@ -776,10 +784,12 @@ impl AmxxExternalRpc for HostAmxxExternalRpc {
                 event_name: event_name.to_string(),
             };
             let lock = || self.core.lock().unwrap_or_else(|e| e.into_inner());
+            lock().messages.calls(&sub.owner_id);
             let before = lock().clock.begin();
             let timer = PerfTimer::start();
             let res = call_mod(&mut **inst, |i| i.call_event(sub.callback_id, &ctx));
             let times = (before, timer.elapsed_us());
+            let from = lock().messages.called();
             lock().call_ended(times, &sub.owner_id, &**inst, &trigger, snap.time_secs);
             drop(inst);
             let done = match res {
@@ -801,7 +811,11 @@ impl AmxxExternalRpc for HostAmxxExternalRpc {
             };
             if let Some(outcome) = done {
                 let mut se = self.side_effects.lock().unwrap_or_else(|e| e.into_inner());
-                se.push((sub.owner_id, outcome));
+                se.push(SideEffect {
+                    mod_id: sub.owner_id,
+                    outcome,
+                    from,
+                });
                 drop(se);
                 let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
                 core.persist_shared_services(false);
@@ -2738,7 +2752,7 @@ fn record_fault(
 
 fn flush_rpc_side_effects_core(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
-    mut game: Option<&mut GameState>,
+    game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
     let now_secs = eng.clock();
@@ -2755,7 +2769,12 @@ fn flush_rpc_side_effects_core(
             return;
         }
         let mut ops_out = Vec::new();
-        for (callee_id, callee_out) in side_effects {
+        for SideEffect {
+            mod_id: callee_id,
+            outcome: callee_out,
+            from,
+        } in side_effects
+        {
             if let Some(m) = core.mods.get_mut(&callee_id) {
                 m.total_fuel_used = m.total_fuel_used.saturating_add(callee_out.fuel_used);
             }
@@ -2763,14 +2782,12 @@ fn flush_rpc_side_effects_core(
             persist_storage_writes_core(&mut core, &callee_id, &callee_out.storage_writes);
             schedule_timers_core(&mut core, &callee_id, now_secs, &callee_out);
             if !callee_out.ops.is_empty() {
-                ops_out.push((callee_id, callee_out.ops));
+                ops_out.push((callee_id, callee_out.ops, from));
             }
         }
         ops_out
     };
-    for (callee_id, ops) in queued {
-        apply_ops_core(core_arc, game.as_deref_mut(), eng, &callee_id, ops);
-    }
+    apply_side_ops(core_arc, game, eng, queued);
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3129,11 +3146,19 @@ impl ServerHostUserMsgInterceptor {
         if !amxx.has_fm_forward(forward) {
             return true;
         }
+        let what = match forward {
+            cs_amxx::FM_EMIT_SOUND => "FM_EmitSound",
+            _ => "FM_SetModel",
+        };
+        let Some(outer) = live::messages::start_forward(&self.core, what) else {
+            return true;
+        };
         let mut hooks = DeferredAmxxCsHooks {
             cache: bridge().player_cache.clone(),
             ops: Vec::new(),
         };
         let superceded = ask(&mut amxx, &mut hooks);
+        live::messages::end_forward(&self.core, outer);
         let mut bridge = bridge();
         bridge.player_cache = hooks.cache;
         bridge.pending_cs_ops.extend(hooks.ops);
@@ -3241,16 +3266,28 @@ impl ServerHostUserMsgInterceptor {
             if let Some(slot) = menu {
                 amxx.on_foreign_menu(eng, &mut deferred, slot, msg_name, &initial_args);
             }
-            let (ret, modified, final_args) = amxx.dispatch_message_with_args(
-                eng,
-                &mut deferred,
-                msg_id,
-                msg_name,
-                msg_dest,
-                ent_index,
-                origin,
-                initial_args,
-            );
+            let asked = match has_msg {
+                true => live::messages::start_forward(&self.core, msg_name),
+                false => None,
+            };
+            let (ret, modified, final_args) = match asked {
+                None if amxx.blocks_message(msg_id) => (PLUGIN_HANDLED, false, initial_args),
+                None => (0, false, initial_args),
+                Some(outer) => {
+                    let answer = amxx.dispatch_message_with_args(
+                        eng,
+                        &mut deferred,
+                        msg_id,
+                        msg_name,
+                        msg_dest,
+                        ent_index,
+                        origin,
+                        initial_args,
+                    );
+                    live::messages::end_forward(&self.core, outer);
+                    answer
+                }
+            };
             drop(amxx);
             let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
             bridge.player_cache = deferred.cache;
@@ -3258,7 +3295,7 @@ impl ServerHostUserMsgInterceptor {
             if ret >= PLUGIN_HANDLED {
                 return UserMsgIntercept::Block;
             }
-            if has_ev {
+            if has_ev && live::messages::tells_event(&self.core, msg_name) {
                 bridge.pending_events.push(PendingAmxxEvent {
                     msg_id,
                     msg_name: msg_name.to_string(),
@@ -3275,6 +3312,9 @@ impl ServerHostUserMsgInterceptor {
             }
         } else {
             drop(amxx);
+            if !live::messages::tells_event(&self.core, msg_name) {
+                return UserMsgIntercept::Pass;
+            }
             let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
             bridge.pending_events.push(PendingAmxxEvent {
                 msg_id,
@@ -3375,7 +3415,7 @@ impl UserMsgInterceptor for ServerHostUserMsgInterceptor {
         };
         let is_menu = matches!(msg, CsUserMsg::ShowMenu { .. } | CsUserMsg::VguiMenu { .. });
         if is_menu && !matches!(answer, UserMsgIntercept::Block) {
-            live::note_menu(&self.core, dest);
+            live::note_menu(&self.core, eng, dest);
         }
         answer
     }
@@ -3392,7 +3432,7 @@ impl UserMsgInterceptor for ServerHostUserMsgInterceptor {
             false => UserMsgIntercept::Pass,
         };
         if matches!(name, "ShowMenu" | "VGUIMenu") && !matches!(answer, UserMsgIntercept::Block) {
-            live::note_menu(&self.core, dest);
+            live::note_menu(&self.core, eng, dest);
         }
         answer
     }
@@ -3602,18 +3642,20 @@ fn flush_amxx_post_call_core(
             });
         }
         if !events.is_empty() {
-            let _ = with_amxx_core(core_arc, game.as_deref_mut(), eng, |amxx, eng, hooks| {
-                for ev in events {
-                    amxx.dispatch_event_with_args(
-                        eng,
-                        hooks,
-                        ev.msg_id,
-                        &ev.msg_name,
-                        ev.msg_dest,
-                        ev.ent_index,
-                        &ev.args,
-                    );
-                }
+            live::messages::telling_events(core_arc, || {
+                let _ = with_amxx_core(core_arc, game.as_deref_mut(), eng, |amxx, eng, hooks| {
+                    for ev in events {
+                        amxx.dispatch_event_with_args(
+                            eng,
+                            hooks,
+                            ev.msg_id,
+                            &ev.msg_name,
+                            ev.msg_dest,
+                            ev.ent_index,
+                            &ev.args,
+                        );
+                    }
+                });
             });
         }
     }
@@ -3655,7 +3697,7 @@ fn finalize_outcome_core(
     elapsed_us: u64,
     mem_bytes: usize,
     outcome: &ModCallOutcome,
-) -> Vec<(String, Vec<EngineOp>)> {
+) -> Vec<(String, Vec<EngineOp>, Chain)> {
     let mut queued = Vec::new();
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = core.mods.get_mut(mod_id) {
@@ -3674,7 +3716,12 @@ fn finalize_outcome_core(
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *se)
     };
-    for (callee_id, callee_out) in side_effects {
+    for SideEffect {
+        mod_id: callee_id,
+        outcome: callee_out,
+        from,
+    } in side_effects
+    {
         if let Some(m) = core.mods.get_mut(&callee_id) {
             m.total_fuel_used = m.total_fuel_used.saturating_add(callee_out.fuel_used);
         }
@@ -3682,7 +3729,7 @@ fn finalize_outcome_core(
         persist_storage_writes_core(&mut core, &callee_id, &callee_out.storage_writes);
         schedule_timers_core(&mut core, &callee_id, now_secs, &callee_out);
         if !callee_out.ops.is_empty() {
-            queued.push((callee_id, callee_out.ops));
+            queued.push((callee_id, callee_out.ops, from));
         }
     }
     core.persist_shared_services(false);
@@ -3974,10 +4021,14 @@ fn call_once(
         };
         inst.set_rng_seed(call_rng_seed);
         let lock = || core_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let before = lock().clock.begin();
+        let (before, outer) = {
+            let mut core = lock();
+            (core.clock.begin(), core.messages.enter(mod_id))
+        };
         let timer = PerfTimer::start();
         let res = call_mod(&mut **inst, |i| call(i, &ctx));
         let elapsed_us = timer.elapsed_us();
+        lock().messages.leave(outer);
         lock().call_ended((before, elapsed_us), mod_id, &**inst, &trigger, now);
         (res, elapsed_us, inst.memory_bytes(), live.touched())
     };
@@ -3999,15 +4050,7 @@ fn call_once(
         }
     };
     let side_ops = finalize_outcome_core(core_arc, mod_id, now, elapsed_us, mem_bytes, &outcome);
-    for (callee_id, ops) in side_ops {
-        touched.add(apply_ops_core(
-            core_arc,
-            game.as_deref_mut(),
-            eng,
-            &callee_id,
-            ops,
-        ));
-    }
+    touched.add(apply_side_ops(core_arc, game.as_deref_mut(), eng, side_ops));
     let ops = std::mem::take(&mut outcome.ops);
     touched.add(apply_ops_core(
         core_arc,
@@ -4914,11 +4957,13 @@ fn run_ops(
                 let rendered = {
                     let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
                     let mut svc = core.services.lock();
+                    svc.menus.cover_with(spec.slot, spec.menu_id);
                     svc.menus
                         .display(spec.slot, spec.menu_id, spec.page, spec.time_sec)
                 };
                 if let Some(rendered) = rendered {
                     send_rendered_menu(eng, &rendered);
+                    live::leave_menu_of_game(game.as_deref_mut(), eng, rendered.slot);
                 }
             }
             EngineOp::HudMessage(spec) => {
@@ -7167,6 +7212,8 @@ impl<G: GameDll + 'static> ModdedGame<G> {
         {
             let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
             core.tracks.sync(eng);
+            core.messages.new_frame();
+            core.classes.drop_hit_rules(eng);
         }
         live::count_shots(&core_arc, self.cs_state_mut(), eng);
         run_load_ops(&core_arc, self.cs_state_mut(), eng);

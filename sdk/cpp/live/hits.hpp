@@ -16,8 +16,8 @@ enum HitPart : uint8_t {
     kHitAll = 255,
 };
 
-/// `parts` is a sum of the numbers above. Without a player (`nullptr`) it goes for every
-/// player who is there now, not for those who join later. A shot that meets a closed part ends there.
+/// `parts` is a sum of the numbers above. Without a player (`nullptr`) it goes for
+/// everybody, also for who joins later. A shot that meets a closed part ends there.
 inline live::Answer let_hit(uint8_t parts, const Player *attacker = nullptr,
                             const Player *target = nullptr) {
     live::Args args;

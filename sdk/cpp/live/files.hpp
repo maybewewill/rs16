@@ -112,7 +112,8 @@ inline live::Answer read_game_file(StrView path, int64_t from = 0) {
     return {"game_file_read", live::Args().text(path).integer(from).integer(4000)};
 }
 
-/// As `list_files`, for a folder of the game: the names that can be read.
+/// As `list_files`, for a folder of the game: the names that can be read. The folder is read and
+/// paid for with `from` 0; the next pages go on in the names from then.
 inline live::Answer list_game_files(StrView folder = "", int64_t from = 0) {
     return {"game_file_list", live::Args().text(folder).integer(from).integer(4000)};
 }

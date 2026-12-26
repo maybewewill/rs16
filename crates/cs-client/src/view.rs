@@ -293,6 +293,9 @@ pub struct ViewInputs {
     pub right_hand: bool,
     /// `r_drawviewmodel`.
     pub draw_viewmodel: bool,
+    /// The renderer follows the light of `r_rtx 3`: gather what glows. Nothing is done for it
+    /// otherwise.
+    pub traced: bool,
     /// Width over height of the picture, and `gl_widescreen_yfov`.
     pub aspect: f32,
     pub widescreen_yfov: bool,
@@ -346,6 +349,7 @@ impl Default for ViewInputs {
             frametime: 0.016,
             right_hand: true,
             draw_viewmodel: true,
+            traced: false,
             aspect: 4.0 / 3.0,
             widescreen_yfov: true,
             picture_size: [640, 480],
@@ -770,6 +774,32 @@ pub fn told_light(l: &DynamicLight) -> Glow {
     let color = Vec3::from(l.color.map(|c| f32::from(c) / 255.0));
     let power = (l.radius / 512.0).powi(2) * (l.radius * 0.5).powi(2) * 2.0;
     Glow::point(l.origin, 3.0, color * power)
+}
+
+/// The night vision for `r_rtx 3`. The original adds up the lights of the last tenth of a second,
+/// one for every picture; this is always as bright as at 100 pictures a second.
+fn night_vision_glow(at: Vec3) -> Glow {
+    let one = told_light(&night_vision_dlight(at, 25, 0.0));
+    Glow {
+        power: one.power * 10.0,
+        ..one
+    }
+}
+
+/// The flashlight of whom the eye looks out of: beside the gun, as the picture shows it.
+fn torch_at_eye(view: &RefdefView, instead: Vec3) -> Glow {
+    let (way, right, up) = crate::render::scene::angle_vectors(view.angles);
+    flashlight(view.eye + right * 5.0 - up * 5.0, way, instead, true)
+}
+
+/// Where a player looks from; anything else has no eye.
+fn eye_of(r: &RenderEntity) -> Vec3 {
+    let height = match r.usehull {
+        _ if !r.player => 0.0,
+        1 => 12.0,
+        _ => 17.0,
+    };
+    r.origin + Vec3::Z * height
 }
 
 /// What a model with a shell of light gives for `r_rtx 3`: a line as high as it is.
@@ -1363,8 +1393,13 @@ pub struct ViewBuilder {
     shot_lights: Vec<ShotLight>,
     /// Flashbangs that burst a moment ago.
     bursts: Vec<(Vec3, f64)>,
-    /// `TE_ELIGHT`: the original lights only models with them.
-    told_elights: Vec<DynamicLight>,
+    /// `TE_ELIGHT` and when it came: the original lights only models with them.
+    told_elights: Vec<(DynamicLight, f64)>,
+    /// `ViewInputs::traced` of this picture.
+    traced: bool,
+    /// How many players were posed for their attachments.
+    #[cfg(test)]
+    poses: usize,
     /// The beams of this picture.
     flashlights: Vec<Glow>,
     /// One bit for every player whose last shot was silenced.
@@ -2084,6 +2119,9 @@ impl ViewBuilder {
             shot_lights: Vec::new(),
             bursts: Vec::new(),
             told_elights: Vec::new(),
+            traced: false,
+            #[cfg(test)]
+            poses: 0,
             flashlights: Vec::new(),
             silenced: 0,
             gun_ends: None,
@@ -3409,6 +3447,7 @@ impl ViewBuilder {
         out.scene.view = ViewBasis::from_angles(refdef.eye, refdef.angles);
 
         let dt = inputs.frametime.clamp(0.0, 0.25) as f32;
+        self.traced = inputs.traced;
         self.dlights.begin(now);
         self.particles.step(now);
 
@@ -3426,15 +3465,15 @@ impl ViewBuilder {
                 self.collision.as_deref().map(|world| (world, &self.solids)),
                 now,
             );
-            // Beside the gun, as the picture shows it.
-            let (way, right, up) = crate::render::scene::angle_vectors(refdef.angles);
-            let at = refdef.eye + right * 5.0 - up * 5.0;
-            let mut torch = flashlight(at, way, spot.origin, true);
-            if inputs.third_person {
-                // The player that is drawn holds it.
-                torch.power = Vec3::ZERO;
+            if self.traced {
+                let mut torch = torch_at_eye(&refdef, spot.origin);
+                if inputs.third_person || own_death || using_view_entity || watched_number.is_some()
+                {
+                    // The player that is drawn holds it.
+                    torch.power = Vec3::ZERO;
+                }
+                self.flashlights.push(torch);
             }
-            self.flashlights.push(torch);
             self.dlights.add_light(spot);
         } else if self.own_light
             && let Some(l) = self.dlights.dlights.iter_mut().find(|l| l.key == 1)
@@ -3529,6 +3568,16 @@ impl ViewBuilder {
                 }),
                 obs_in_eye && e.number == u16::from(observed_target),
             ) {
+                // The own one is lit above.
+                let watched =
+                    watched_number.is_some() || !(e.local_player || Some(e.number) == local_number);
+                if self.traced
+                    && watched
+                    && e.kind == EntityKind::Player
+                    && e.state.effects & ef::DIMLIGHT != 0
+                {
+                    self.flashlights.push(torch_at_eye(&refdef, e.origin));
+                }
                 continue;
             }
             let eff = e.state.effects;
@@ -3538,7 +3587,7 @@ impl ViewBuilder {
                     .add_light(entity_brightlight_dlight(e.number, e.origin, jitter, now));
             }
             if (eff & ef::DIMLIGHT) != 0 {
-                if e.kind == EntityKind::Player {
+                if self.traced && e.kind == EntityKind::Player {
                     let height = if e.state.usehull == 1 { 12.0 } else { 17.0 };
                     let look = Vec3::new(e.angles.x * -3.0, e.angles.y, 0.0);
                     let (way, ..) = crate::render::scene::angle_vectors(look);
@@ -3768,7 +3817,7 @@ impl ViewBuilder {
         );
         std::mem::swap(&mut self.smoke_list, &mut fx.tempents.smoke_list);
         self.update_view_anim(fx, fired, weaponanim, viewmodel_index, inputs, is_demo);
-        self.populate_viewmodel_into(
+        let unseen = self.populate_viewmodel_into(
             &mut out.viewmodel,
             local_time,
             !using_view_entity
@@ -3788,20 +3837,24 @@ impl ViewBuilder {
                     || cd.is_some_and(|c| c.holding_shield),
             ),
         );
+        let clock = GunClock {
+            local: local_time,
+            client: client_time,
+            frametime: inputs.frametime.clamp(0.0, 0.25),
+            moved: client_time_moved,
+            now,
+        };
+        self.gun_ends = None;
         if let Some(ref vm) = out.viewmodel {
             self.sample_viewmodel_events_into(
                 vm,
                 prev_vm_anim,
-                GunClock {
-                    local: local_time,
-                    client: client_time,
-                    frametime: inputs.frametime.clamp(0.0, 0.25),
-                    moved: client_time_moved,
-                    now,
-                },
+                clock,
                 &refdef,
                 &mut out.anim_sounds,
             );
+        } else if let Some(vm) = unseen {
+            self.light_of_unseen_gun(&vm, clock, &refdef);
         }
         // The gun runs its events before anything is drawn (`hw.dll` `0x10244610`), so the shells
         // take the light of this very shot along.
@@ -3899,7 +3952,9 @@ impl ViewBuilder {
         out.lights = self.dlights.pack_uniform(eye);
         // Retail makes the night vision light while it draws the HUD, after the world: it counts
         // from the next frame on.
-        if fx.hud.night_vision {
+        if fx.hud.night_vision && self.traced {
+            out.glows.push(night_vision_glow(refdef_input.simorg));
+        } else if fx.hud.night_vision {
             self.dlights.add_light(night_vision_dlight(
                 refdef_input.simorg,
                 (frame_jitter(now, 0) % 51) as u8,
@@ -4688,6 +4743,10 @@ impl ViewBuilder {
     }
 
     fn posed_attachments(&mut self, r: &RenderEntity, entity_time: f32) -> Option<[Vec3; 4]> {
+        #[cfg(test)]
+        {
+            self.poses += 1;
+        }
         if self.vfs.is_none() || !r.seen.contains(&true) {
             return None;
         }
@@ -4755,6 +4814,9 @@ impl ViewBuilder {
         }
         // The original shows no flash of a gun that is out of sight, but its light is seen.
         let seen = r.seen.contains(&true);
+        if !seen && !self.traced {
+            return;
+        }
         if seen && e.state.effects & ef::MUZZLEFLASH != 0 {
             let at = self.entity_attachments(r, entity_time)[0];
             self.add_muzzle_elight(at, now);
@@ -4798,10 +4860,13 @@ impl ViewBuilder {
             return;
         }
         let quiet = (1..=32).contains(&r.index) && self.silenced & (1 << (r.index - 1)) != 0;
-        if !quiet && let Some(ends) = self.ends_of(r, entity_time) {
+        if self.traced
+            && !quiet
+            && let Some(ends) = self.ends_of(r, entity_time)
+        {
             for &(attachment, _, scale) in &due {
                 let gun = (r.index, attachment as u8);
-                self.add_shot_light(gun, ends[attachment], r.origin, scale, client_time);
+                self.add_shot_light(gun, ends[attachment], eye_of(r), scale, client_time);
             }
         }
         if !seen {
@@ -4948,21 +5013,32 @@ impl ViewBuilder {
     /// A sound the game starts. That of a flashbang is all that tells of its burst.
     pub fn hear(&mut self, sound: &SoundStart, now: f64) {
         const NAME: &str = "weapons/flashbang-";
-        if sound.name.as_ref().is_some_and(|n| n.starts_with(NAME)) && self.bursts.len() < 32 {
+        if self.traced
+            && sound.name.as_ref().is_some_and(|n| n.starts_with(NAME))
+            && self.bursts.len() < 32
+        {
             self.bursts.push((sound.origin, now));
         }
     }
 
     /// The light of `r_rtx 3` for what glows and is no sprite, beam or shot.
     fn emit_glows(&mut self, out: &mut FrameView, now: f64, dt: f32) {
+        if !self.traced {
+            self.bursts.clear();
+            self.told_elights.clear();
+            return;
+        }
         out.glows.append(&mut self.flashlights);
         let age = |from: f64| (now - from) / BURST_LIGHT_SECS;
         self.bursts.retain(|b| (-1.0..1.0).contains(&age(b.1)));
         let left = |from| (1.0 - age(from).max(0.0)) as f32;
         out.glows
             .extend(self.bursts.iter().map(|b| burst_light(b.0, left(b.1))));
-        self.told_elights.retain(|l| l.die > now && l.radius > 0.0);
-        for l in &mut self.told_elights {
+        self.told_elights.retain(|(l, from)| {
+            let age = (now - from) / (l.die - from).max(1e-3);
+            l.die > now && age > -1.0 && l.radius > 0.0
+        });
+        for (l, _) in &mut self.told_elights {
             out.glows.push(told_light(l));
             l.radius -= l.decay * dt;
         }
@@ -4978,6 +5054,10 @@ impl ViewBuilder {
     }
 
     fn emit_shot_lights(&mut self, out: &mut FrameView, now: f64) {
+        if !self.traced {
+            self.shot_lights.clear();
+            return;
+        }
         // The clock can be set back.
         let age = |s: &ShotLight| ((now - s.fired) / FLASH_LIGHT_SECS) as f32;
         self.shot_lights.retain(|s| (-1.0..1.0).contains(&age(s)));
@@ -4992,7 +5072,7 @@ impl ViewBuilder {
             } else if let Some(r) = out.scene.entities.iter().find(|r| r.index == s.gun.0)
                 && let Some(ends) = self.ends_of(r, out.scene.time)
             {
-                (s.at, s.from) = (ends[end], r.origin);
+                (s.at, s.from) = (ends[end], eye_of(r));
             }
         }
         self.shot_lights = lights;
@@ -5329,13 +5409,6 @@ impl ViewBuilder {
         let unlit = (self.vm_key_scratch.ends_with("v_usp.mdl") && (1..=4).contains(&vm.sequence))
             || self.vm_key_scratch.ends_with("v_shield_usp.mdl");
 
-        // A model with a barrel for shots without the silencer has it on in the others.
-        let without = |m: &CachedSeqMeta| m.events.iter().any(|e| e.event == 5021);
-        let sequences = self.vm_seq_cache.get(&self.vm_key_scratch);
-        let has_silencer = sequences.is_some_and(|all| all.iter().any(without));
-        let always = self.vm_key_scratch.ends_with("v_tmp.mdl");
-        let quiet = |attachment: usize| always || has_silencer && attachment == 0;
-
         let mut muzzle_events: Vec<(usize, &'static str, f32)> = Vec::new();
         if let Some(seq_meta) = self
             .vm_seq_cache
@@ -5368,7 +5441,10 @@ impl ViewBuilder {
             self.gun_flash = true;
         }
         let attachments = self.viewmodel_attachments(vm, cur_frame, looping, view);
-        self.gun_ends = attachments.map(|(at, _)| (at, view.eye));
+        self.gun_ends = self.traced.then(|| {
+            let end = |i| Self::resolve_viewmodel_muzzle_pos(vm, attachments, view, i);
+            (std::array::from_fn(end), view.eye)
+        });
         if let Some((at, count)) = attachments {
             // Those the model does not have keep what the last model left there.
             let kept = self.gun_attachments.get_or_insert(at);
@@ -5381,9 +5457,65 @@ impl ViewBuilder {
         for (attachment, sprite_path, scale) in muzzle_events {
             let muzzle_pos = Self::resolve_viewmodel_muzzle_pos(vm, attachments, view, attachment);
             self.add_muzzle_flash(sprite_path, scale, muzzle_pos, clock.client);
-            if !quiet(attachment) {
+            if self.traced && !self.quiet_barrel(attachment) {
                 let gun = (0, attachment as u8);
                 self.add_shot_light(gun, muzzle_pos, view.eye, scale, clock.client);
+            }
+        }
+    }
+
+    /// The gun of `vm_key_scratch` has a silencer on this barrel.
+    fn quiet_barrel(&self, attachment: usize) -> bool {
+        // A model with a barrel for shots without the silencer has it on in the others.
+        let without = |m: &CachedSeqMeta| m.events.iter().any(|e| e.event == 5021);
+        self.vm_key_scratch.ends_with("v_tmp.mdl")
+            || attachment == 0
+                && self
+                    .vm_seq_cache
+                    .get(&self.vm_key_scratch)
+                    .is_some_and(|all| all.iter().any(without))
+    }
+
+    /// The light of the shots of a gun in the hands that is not drawn (`r_drawviewmodel 0`, a
+    /// zoomed rifle), from where its barrel would be. Nothing else of the gun moves on.
+    fn light_of_unseen_gun(&mut self, vm: &ViewmodelView, clock: GunClock, view: &RefdefView) {
+        self.vm_key_scratch.clear();
+        self.vm_key_scratch
+            .extend(vm.path.chars().map(|c| c.to_ascii_lowercase()));
+        if !self.vm_seq_cache.contains_key(&self.vm_key_scratch) {
+            let key = self.vm_key_scratch.clone();
+            self.ensure_seq_cache_entry(&key);
+        }
+        let Some(meta) = self
+            .vm_seq_cache
+            .get(&self.vm_key_scratch)
+            .and_then(|all| all.get(vm.sequence.max(0) as usize))
+        else {
+            return;
+        };
+        let started = (clock.client - f64::from((clock.local - vm.animtime).max(0.0))) as f32;
+        let looping = meta.looping;
+        let frame = gun_frame(clock.client, started, meta.fps, meta.num_frames, looping);
+        let step = clock.frametime * f64::from(meta.fps);
+        let due: Vec<(usize, f32)> = meta
+            .events
+            .iter()
+            .filter(|ev| clock.moved && studio_event_due(ev.frame, frame, step, false))
+            .filter_map(|ev| {
+                let scale = parse_muzzleflash_options(&ev.options).1;
+                Some((muzzle_event_attachment(ev.event)?, scale))
+            })
+            .collect();
+        if due.is_empty() && self.shot_lights.iter().all(|s| s.gun.0 != 0) {
+            return;
+        }
+        let ends = self.viewmodel_attachments(vm, frame, looping, view);
+        let ends = std::array::from_fn(|i| Self::resolve_viewmodel_muzzle_pos(vm, ends, view, i));
+        self.gun_ends = Some((ends, view.eye));
+        for (attachment, scale) in due {
+            if !self.quiet_barrel(attachment) {
+                let gun = (0, attachment as u8);
+                self.add_shot_light(gun, ends[attachment], view.eye, scale, clock.client);
             }
         }
     }
@@ -5841,9 +5973,10 @@ impl ViewBuilder {
             // Handled by `spawn_beam_effect` (it needs the entity table).
             RenderEffect::Beam { .. } => {}
             RenderEffect::Light(l) => {
-                if l.entity_light {
-                    self.told_elights.retain(|o| l.key == 0 || o.key != l.key);
-                    self.told_elights.push(l.clone());
+                if l.entity_light && self.traced {
+                    self.told_elights
+                        .retain(|(o, _)| l.key == 0 || o.key != l.key);
+                    self.told_elights.push((l.clone(), now));
                 }
                 self.dlights.add_light(l);
             }
@@ -5969,6 +6102,7 @@ impl ViewBuilder {
         }
     }
 
+    /// The gun of this picture. Returned is one that is not drawn but whose shots give light.
     #[allow(clippy::too_many_arguments)]
     fn populate_viewmodel_into(
         &mut self,
@@ -5979,15 +6113,15 @@ impl ViewBuilder {
         viewmodel_index: i32,
         inputs: &ViewInputs,
         mirrored: bool,
-    ) {
+    ) -> Option<ViewmodelView> {
         if !alive
-            || !inputs.draw_viewmodel
+            || !(inputs.draw_viewmodel || inputs.traced)
             || inputs.third_person
             || viewmodel_index <= 0
             || self.vm_path_scratch.is_empty()
         {
             *out = None;
-            return;
+            return None;
         }
         let anim = self.anim.get_or_insert(ViewAnimState {
             sequence: 0,
@@ -6001,9 +6135,16 @@ impl ViewBuilder {
         let anim = *anim;
         // client.dll `0x10066b50`: the sniper rifles are not drawn while the view is zoomed.
         let sniper = ["v_awp", "v_scout", "v_g3sg1", "v_sg550"];
-        if hud_fov < 90 && sniper.iter().any(|s| self.vm_path_scratch.contains(s)) {
+        let zoomed = hud_fov < 90 && sniper.iter().any(|s| self.vm_path_scratch.contains(s));
+        if zoomed || !inputs.draw_viewmodel {
             *out = None;
-            return;
+            return inputs.traced.then(|| ViewmodelView {
+                path: self.vm_path_scratch.clone(),
+                sequence: anim.sequence,
+                body: anim.body,
+                animtime: anim.started,
+                right_hand: mirrored,
+            });
         }
         if let Some(existing) = out.as_mut() {
             if existing.path != self.vm_path_scratch {
@@ -6023,6 +6164,7 @@ impl ViewBuilder {
                 right_hand: mirrored,
             });
         }
+        None
     }
 }
 
@@ -10710,6 +10852,8 @@ pub(crate) mod tests {
         cd: cs_proto48::delta::GoldSrcClientData,
         yaw: f32,
         entities: Vec<VisibleEntity>,
+        own_effects: u32,
+        step: f64,
     }
 
     impl Lookout {
@@ -10772,6 +10916,8 @@ pub(crate) mod tests {
                 },
                 yaw: 0.0,
                 entities: vec![standing_player(2, Vec3::new(800.0, 0.0, 0.0), Vec3::ZERO)],
+                own_effects: 0,
+                step: 0.02,
             };
             // The first frame loads.
             out.sees();
@@ -10792,11 +10938,12 @@ pub(crate) mod tests {
         }
 
         fn frame(&mut self) -> FrameView {
-            self.now += 0.02;
+            self.now += self.step;
             self.inputs.now = self.now;
-            self.inputs.frametime = 0.02;
+            self.inputs.frametime = self.step;
             let emitted = cs_clientcore::interp::EmitResult {
                 entities: self.entities.clone(),
+                own_effects: self.own_effects,
                 ..Default::default()
             };
             let (view, _) = self.builder.build_parts_with_cvars(
@@ -10821,6 +10968,249 @@ pub(crate) mod tests {
             let pose = view.player_poses.iter().find(|p| p.number == 2);
             pose.expect("the client knows where they are").seen
         }
+    }
+
+    /// Sequence 1 of a model fires in its first frame.
+    fn one_that_fires() -> Vec<CachedSeqMeta> {
+        let shot = MdlSeqEvent {
+            frame: 0,
+            event: 5001,
+            ev_type: 0,
+            options: "11".into(),
+        };
+        [vec![], vec![shot]]
+            .map(|events| CachedSeqMeta {
+                fps: 30.0,
+                num_frames: 20,
+                num_blends: 1,
+                looping: false,
+                linearmovement: Vec3::ZERO,
+                events,
+            })
+            .into()
+    }
+
+    /// Flashlights that are lit.
+    fn beams(view: &FrameView) -> Vec<Glow> {
+        let lit = |g: &&Glow| matches!(g.shape, GlowShape::Cone(..)) && g.power != Vec3::ZERO;
+        view.glows.iter().filter(lit).copied().collect()
+    }
+
+    #[test]
+    fn a_shot_gives_light_when_its_gun_is_not_drawn() {
+        let shot = |gun: &str, fov: f32, drawn: bool, traced: bool| {
+            let mut lookout = Lookout::new();
+            let entry = cs_clientcore::PrecacheEntry {
+                name: format!("models/v_{gun}.mdl"),
+                download_size: 0,
+                flags: 0,
+            };
+            let key = entry.name.clone();
+            lookout.precache.models.insert(10, entry);
+            lookout.builder.vm_seq_cache.insert(key, one_that_fires());
+            lookout.inputs.draw_viewmodel = drawn;
+            lookout.inputs.traced = traced;
+            lookout.cd.viewmodel = 10;
+            lookout.cd.fov = fov;
+            assert!(lookout.frame().flashes.is_empty(), "{gun}: no shot yet");
+            lookout.inputs.cl_lw = true;
+            lookout.inputs.predicted_view_anims = vec![(1, 0)];
+            let first = lookout.frame();
+            lookout.inputs.predicted_view_anims.clear();
+            let shown = first.viewmodel.is_some();
+            let next = lookout.frame();
+            let lights = [&first, &next].map(|v| v.flashes.first().map(|f| (f.at, f.strength)));
+            for _ in 0..4 {
+                assert!(lookout.frame().flashes.len() < 2);
+            }
+            assert!(lookout.frame().flashes.is_empty(), "{gun}: it stays");
+            (shown, lights)
+        };
+        for gun in ["awp", "scout", "g3sg1", "sg550", "ak47"] {
+            let (shown, lights) = shot(gun, 90.0, true, true);
+            assert!(
+                shown && lights.iter().all(Option::is_some),
+                "{gun}: {lights:?}"
+            );
+            // Half a step before the eye and to the right.
+            let (at, _) = lights[1].unwrap();
+            assert!(at.x > 15.0 && at.y < -3.0, "{gun}: {at}");
+            for (fov, drawn) in [(40.0, true), (10.0, true), (90.0, false), (40.0, false)] {
+                if drawn && gun == "ak47" {
+                    continue;
+                }
+                let got = shot(gun, fov, drawn, true);
+                assert_eq!(got, (false, lights), "{gun}, fov {fov}, drawn {drawn}");
+                assert_eq!(shot(gun, fov, drawn, false), (false, [None; 2]), "{gun}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_flashlight_of_the_watched_player_shines_from_the_eye() {
+        for demo in [false, true] {
+            let mut lookout = Lookout::new();
+            lookout.entities[0].state.effects = ef::DIMLIGHT as _;
+            lookout.entities[0].angles = Vec3::new(0.0, 90.0, 0.0);
+            if demo {
+                lookout.inputs.view_entity = Some(2);
+            } else {
+                (lookout.cd.iuser1, lookout.cd.iuser2) = (4, 2);
+            }
+            assert!(lookout.frame().glows.is_empty());
+            lookout.inputs.traced = true;
+            let view = lookout.frame();
+            let beams = beams(&view);
+            assert_eq!(beams.len(), 1, "demo {demo}");
+            let GlowShape::Cone(way, _) = beams[0].shape else {
+                unreachable!()
+            };
+            let (look, ..) = crate::render::scene::angle_vectors(view.refdef.angles);
+            assert!(way.distance(look) < 1e-3, "{way} and {look}");
+            assert!(beams[0].at.distance(view.refdef.eye) < 8.0);
+            lookout.entities[0].state.effects = 0;
+            assert!(lookout.frame().glows.is_empty());
+        }
+    }
+
+    #[test]
+    fn with_a_camera_only_the_player_holds_the_flashlight() {
+        let mut lookout = Lookout::new();
+        lookout.inputs.traced = true;
+        lookout.own_effects = ef::DIMLIGHT as _;
+        let mut own = standing_player(1, Vec3::ZERO, Vec3::ZERO);
+        own.state.effects = ef::DIMLIGHT as _;
+        let mut camera = standing_player(70, Vec3::new(100.0, 0.0, 400.0), Vec3::ZERO);
+        camera.kind = EntityKind::Normal;
+        lookout.entities = vec![own, camera];
+        let beam = beams(&lookout.frame());
+        assert_eq!(beam.len(), 1, "the own eye");
+        lookout.inputs.view_entity = Some(70);
+        let view = lookout.frame();
+        assert!(view.refdef.eye.z > 300.0, "the eye is the camera");
+        let beam = beams(&view);
+        assert_eq!(beam.len(), 1, "{beam:?}");
+        assert!(beam[0].at.length() < 40.0, "{}", beam[0].at);
+    }
+
+    #[test]
+    fn a_light_of_the_server_is_over_when_the_clock_goes_back() {
+        let mut lookout = Lookout::new();
+        lookout.now = 50.0;
+        lookout.inputs.traced = true;
+        lookout.frame();
+        let light = RenderEffect::Light(DynamicLight {
+            key: 5,
+            entity_light: true,
+            origin: Vec3::X * 100.0,
+            radius: 100.0,
+            color: [255, 0, 0],
+            die: 50.5,
+            decay: 0.0,
+        });
+        lookout.builder.take_effect(light, 50.02);
+        assert_eq!(lookout.frame().glows.len(), 1);
+        // The clock is set back a little all the time.
+        lookout.now -= 0.1;
+        assert_eq!(lookout.frame().glows.len(), 1);
+        lookout.now = 3.0;
+        assert!(lookout.frame().glows.is_empty());
+    }
+
+    #[test]
+    fn night_vision_is_as_bright_at_every_frame_rate() {
+        let light = |fps: f64| {
+            let mut lookout = Lookout::new();
+            lookout.inputs.traced = true;
+            lookout.fx.hud.night_vision = true;
+            lookout.step = 1.0 / fps;
+            let view = (0..80).map(|_| lookout.frame()).last().unwrap();
+            assert_eq!(view.lights.counts[0], 0);
+            assert_eq!(view.glows.len(), 1);
+            view.glows[0].power
+        };
+        let (_, all) = {
+            // What the original has at 100 pictures a second.
+            let mut lookout = Lookout::new();
+            lookout.fx.hud.night_vision = true;
+            lookout.step = 0.01;
+            let view = (0..80).map(|_| lookout.frame()).last().unwrap();
+            let count = view.lights.counts[0] as usize;
+            let of = |[.., r]: &[f32; 4]| (r / 512.0).powi(2) * (r * 0.5).powi(2) * 2.0;
+            let sum: f32 = view.lights.dlight_pos_rad[..count].iter().map(of).sum();
+            (count, sum * 20.0 / 255.0)
+        };
+        for fps in [30.0, 100.0, 144.0, 300.0] {
+            let more = light(fps).y / all;
+            assert!((0.85..1.18).contains(&more), "{fps}: {more}");
+            assert_eq!(light(fps), light(100.0));
+        }
+    }
+
+    #[test]
+    fn nothing_is_gathered_for_traced_light_that_is_off() {
+        let mut lookout = Lookout::new();
+        let name = "models/player/urban/urban.mdl".to_string();
+        let boxes = ModelBoxes {
+            hull: (Vec3::splat(-16.0), Vec3::splat(16.0)),
+            sequences: Vec::new(),
+        };
+        lookout.builder.model_boxes.insert(name.clone(), boxes);
+        lookout.builder.vm_seq_cache.insert(name, one_that_fires());
+        lookout.entities = (2..18)
+            .map(|n| {
+                let at = Vec3::new(-200.0, 40.0 * f32::from(n) - 400.0, 0.0);
+                let mut shooter = standing_player(n, at, Vec3::ZERO);
+                shooter.sequence = 1;
+                shooter.state.effects = ef::DIMLIGHT as _;
+                shooter.state.framerate = 1.0;
+                shooter
+            })
+            .collect();
+        lookout.own_effects = ef::DIMLIGHT as _;
+        let bang = |lookout: &mut Lookout| {
+            for e in &mut lookout.entities {
+                e.state.animtime = lookout.now as f32 + 0.02;
+            }
+            let at = Vec3::X * 90.0;
+            let sound = SoundStart::by_name("weapons/flashbang-1.wav", 0, 1, at, 1.0, 1.0, 100);
+            lookout.builder.hear(&sound, lookout.now);
+            let light = DynamicLight {
+                key: 5,
+                entity_light: true,
+                origin: at,
+                radius: 100.0,
+                color: [255; 3],
+                die: lookout.now + 0.2,
+                decay: 0.0,
+            };
+            let effect = RenderEffect::Light(light);
+            lookout.builder.take_effect(effect, lookout.now);
+            lookout.builder.poses = 0;
+        };
+        for _ in 0..5 {
+            bang(&mut lookout);
+            let view = lookout.frame();
+            let b = &lookout.builder;
+            assert_eq!(b.poses, 0);
+            // Not even memory was asked for.
+            assert_eq!((view.glows.capacity(), view.flashes.capacity()), (0, 0));
+            assert_eq!((b.flashlights.capacity(), b.bursts.capacity()), (0, 0));
+            assert_eq!(
+                (b.told_elights.capacity(), b.shot_lights.capacity()),
+                (0, 0)
+            );
+        }
+        lookout.inputs.traced = true;
+        lookout.frame();
+        bang(&mut lookout);
+        let view = lookout.frame();
+        assert!(lookout.builder.poses >= 16, "{}", lookout.builder.poses);
+        assert!(view.glows.len() >= 18, "{}", view.glows.len());
+        // And it is over with the picture in which it is turned off.
+        lookout.inputs.traced = false;
+        let view = lookout.frame();
+        assert!(view.glows.is_empty() && view.flashes.is_empty());
     }
 
     #[test]

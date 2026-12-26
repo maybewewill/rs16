@@ -224,14 +224,15 @@ impl EngineApi<'_> {
     /// stops shots while all parts can be hit.
     fn is_spared(&self, shooter: EdictId, t: &EntTrace) -> bool {
         let slot = |id: EdictId| id.index.checked_sub(1).map(usize::from);
-        let shooter = slot(shooter).and_then(|s| self.clients.get(s));
-        let Some(zones) = shooter.and_then(|s| s.hit_zones.as_ref()) else {
+        let players = 0..self.clients.len();
+        let (Some(shooter), Some(hit)) = (slot(shooter), t.ent.and_then(slot)) else {
             return false;
         };
-        let zones = t.ent.and_then(slot).and_then(|hit| zones.0.get(hit));
-        zones.is_some_and(|&(z, _)| {
-            z != 255 && u32::from(z) & (1 << t.trace.hitgroup.clamp(0, 31)) == 0
-        })
+        if !players.contains(&shooter) || !players.contains(&hit) {
+            return false;
+        }
+        let zones = self.hit_zones(shooter as u8, hit as u8);
+        zones != 255 && u32::from(zones) & (1 << t.trace.hitgroup.clamp(0, 31)) == 0
     }
 
     /// `TraceHull`: traces the box of `hull` (see [`Hull::half_extents`]) from `start` to

@@ -22,7 +22,8 @@ pub(in crate::server_host) struct Classes {
     pub huds: huds::Huds,
     pub looks: looks::Looks,
     pub menus: menus::Menus,
-    pub(super) closed_menus: Vec<super::open_menu::Closed>,
+    pub(super) covered_menus: Vec<super::open_menu::Told>,
+    pub(super) listed: Option<super::files::Listed>,
     pub modes: modes::Modes,
     pub player_classes: player_class::PlayerClasses,
     pub cameras: camera::Cameras,
@@ -183,7 +184,6 @@ pub(in crate::server_host) fn tick(
     eng: &mut EngineApi<'_>,
 ) {
     super::pauses::tick(core_arc, game.as_deref_mut(), eng);
-    super::hits::tick(core_arc, eng);
     control::tick(core_arc, eng);
     past::tick(core_arc, eng);
     super::open_menu::tick(core_arc, game.as_deref_mut(), eng);

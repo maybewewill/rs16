@@ -66,10 +66,8 @@ impl<G: GameDll + 'static> ModdedGame<G> {
         let mut game = self.cs_state_mut();
         let ops = std::mem::take(&mut outcome.ops);
         let mut all = finalize_outcome_core(&core, mod_id, eng.clock(), 0, 0, &outcome);
-        all.push((mod_id.to_string(), ops));
-        for (id, ops) in all {
-            apply_ops_core(&core, game.as_deref_mut(), eng, &id, ops);
-        }
+        all.push((mod_id.to_string(), ops, Chain::default()));
+        apply_side_ops(&core, game.as_deref_mut(), eng, all);
         let now = take_snapshot(&core, game.as_deref(), eng, &services);
         self.flush_amxx_post_call(eng);
         Refresh {

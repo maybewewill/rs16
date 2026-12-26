@@ -27,6 +27,17 @@ pub const MAX_STR_LEN: usize = 256 * 1024;
 pub const MAX_SEQ_LEN: usize = 65_536;
 /// So much fuel is used between two looks at the clock when a call has a limit of time.
 const FUEL_PART: u64 = 100;
+/// The most steps of the comparisons in one expression.
+const MAX_COMPARED: u64 = 200_000;
+/// How many keys are compared for one fuel where a key is looked for in a set or dict.
+const KEYS_PER_FUEL: u64 = 64;
+/// How deep comparisons go into lists in lists.
+const MOST_LEVELS: usize = 100;
+
+/// What it costs to look for each of `a` keys among `b` others.
+fn lookups(a: usize, b: usize) -> u64 {
+    (a as u64).saturating_mul(b as u64) / KEYS_PER_FUEL
+}
 
 /// The most tuples inside each other.
 const DEEPEST_TUPLE: usize = 100;
@@ -342,6 +353,8 @@ pub struct PyVm {
     pub fuel_budget: u64,
     /// See [`Self::reset_fuel_and_time`].
     fuel_later: u64,
+    /// The steps of the comparisons that are not paid for yet, see [`Self::pay_compared`].
+    compared: std::cell::Cell<u64>,
     /// A comparison gave up; the expression that asked for it says so.
     too_far: std::cell::Cell<bool>,
     deadline: Option<Instant>,
@@ -389,6 +402,7 @@ impl PyVm {
             fuel_remaining: 500_000,
             fuel_budget: 500_000,
             fuel_later: 0,
+            compared: Default::default(),
             too_far: Default::default(),
             deadline: None,
             rng_state: 0x2545_F491_4F6C_DD1D,
@@ -590,6 +604,60 @@ impl PyVm {
         }
         self.fuel_remaining -= cost;
         Ok(())
+    }
+
+    /// Counts steps of a comparison. `false`: it has to give up, for good if the fuel is gone.
+    fn step(&self, steps: u64) -> bool {
+        let all = self.compared.get().saturating_add(steps);
+        self.compared.set(all);
+        if all > MAX_COMPARED.min(self.fuel_left()) {
+            self.too_far.set(true);
+        }
+        !self.too_far.get()
+    }
+
+    /// Pays for what was compared since the last time.
+    pub(crate) fn pay_compared(&mut self) -> Result<(), PyError> {
+        if self.compared.get() == 0 {
+            return Ok(());
+        }
+        let steps = self.compared.take();
+        let too_far = self.too_far.take();
+        self.consume_fuel(steps)?;
+        if too_far {
+            let why = "the values are too large or too deeply nested to compare";
+            return Err(self.runtime_err("ValueError", why));
+        }
+        Ok(())
+    }
+
+    /// Pays for [`lookups`].
+    pub(crate) fn pay_lookups(&mut self, a: usize, b: usize) -> Result<(), PyError> {
+        self.consume_fuel(lookups(a, b))
+    }
+
+    /// The same for one key in a set or dict.
+    pub(crate) fn pay_lookup(&mut self, id: ObjId) -> Result<(), PyError> {
+        let len = match self.heap.get(id) {
+            Some(HeapObj::Set(items)) => items.len(),
+            Some(HeapObj::Dict(entries)) => entries.len(),
+            _ => 0,
+        };
+        self.pay_lookups(1, len)
+    }
+
+    /// The same for the keys of two values, as far as they are sets or dicts.
+    fn pay_lookups_of(&mut self, a: &PyVal, b: &PyVal) -> Result<(), PyError> {
+        let len = |val: &PyVal| match val {
+            PyVal::Handle(id) => match self.heap.get(*id) {
+                Some(HeapObj::Set(items)) => items.len(),
+                Some(HeapObj::Dict(entries)) => entries.len(),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let (a, b) = (len(a), len(b));
+        self.pay_lookups(a, b)
     }
 
     pub fn runtime_err(&self, kind: &str, msg: impl Into<String>) -> PyError {
@@ -1177,7 +1245,9 @@ impl PyVm {
     ) -> Result<Flow, PyError> {
         let left = self.eval_expr(left, host.as_deref_mut())?;
         let right = self.eval_expr(right, host.as_deref_mut())?;
-        if self.eval_cmp(op, &left, &right, host)? {
+        let holds = self.eval_cmp(op, &left, &right, host);
+        self.pay_compared()?;
+        if holds? {
             return Ok(Flow::None);
         }
         let [left, right] = [left, right].map(|v| {
@@ -1198,10 +1268,7 @@ impl PyVm {
     ) -> Result<PyVal, PyError> {
         let value = self.eval_kind(expr, host);
         // Before an error is passed on: a method that did not find what it compared has one.
-        if self.too_far.take() {
-            let why = "the values are too large or too deeply nested to compare";
-            return Err(self.runtime_err("ValueError", why));
-        }
+        self.pay_compared()?;
         let value = value?;
         if let PyVal::Tuple(items) = &value {
             self.check_depth(items)?;
@@ -1360,6 +1427,7 @@ impl PyVm {
                         .ok_or_else(|| self.memory_limit_err())?;
                     let k = PyKey::from_val(&v)
                         .ok_or_else(|| self.runtime_err("TypeError", "unhashable type in set"))?;
+                    self.pay_lookups(1, keys.len())?;
                     if !keys.contains(&k) {
                         if keys.len() >= MAX_SEQ_LEN {
                             return Err(self.runtime_err("MemoryError", "set size limit exceeded"));
@@ -1390,6 +1458,7 @@ impl PyVm {
                     let k = PyKey::from_val(&kv)
                         .ok_or_else(|| self.runtime_err("TypeError", "unhashable dict key"))?;
                     let rem_bytes = self.remaining_memory_bytes().saturating_sub(running_bytes);
+                    self.pay_lookups(1, entries.len())?;
                     if let Some(pos) = entries.iter().position(|(ek, _)| ek == &k) {
                         let old_vb = entries[pos].1.approx_size();
                         if vb > old_vb {
@@ -1468,6 +1537,7 @@ impl PyVm {
                             .ok_or_else(|| vm.memory_limit_err())?;
                         let k = PyKey::from_val(&v)
                             .ok_or_else(|| vm.runtime_err("TypeError", "unhashable type in set"))?;
+                        vm.pay_lookups(1, out.len())?;
                         if !out.contains(&k) {
                             if out.len() >= MAX_SEQ_LEN {
                                 return Err(
@@ -1519,6 +1589,7 @@ impl PyVm {
                         let k = PyKey::from_val(&kv)
                             .ok_or_else(|| vm.runtime_err("TypeError", "unhashable dict key"))?;
                         let rem_bytes = vm.remaining_memory_bytes().saturating_sub(comp_bytes);
+                        vm.pay_lookups(1, out.len())?;
                         if let Some(pos) = out.iter().position(|(ek, _)| ek == &k) {
                             let old_vb = out[pos].1.approx_size();
                             if vb > old_vb {
@@ -1600,7 +1671,9 @@ impl PyVm {
                 let mut cur = self.eval_expr(left, host.as_deref_mut())?;
                 for (op, rhs_expr) in ops.iter().zip(comparators.iter()) {
                     let rhs = self.eval_expr(rhs_expr, host.as_deref_mut())?;
-                    if !self.eval_cmp(*op, &cur, &rhs, host.as_deref_mut())? {
+                    let holds = self.eval_cmp(*op, &cur, &rhs, host.as_deref_mut());
+                    self.pay_compared()?;
+                    if !holds? {
                         return Ok(PyVal::Bool(false));
                     }
                     cur = rhs;
@@ -2499,6 +2572,9 @@ impl PyVm {
         idx: &PyVal,
         host: Option<&mut HostBridge<'_>>,
     ) -> Result<PyVal, PyError> {
+        if let PyVal::Handle(id) = obj {
+            self.pay_lookup(*id)?;
+        }
         match obj {
             PyVal::Str(s) => {
                 let i = idx.as_int().ok_or_else(|| {
@@ -2613,6 +2689,7 @@ impl PyVm {
             .ok_or_else(|| self.memory_limit_err())?;
         let is_dict = matches!(self.heap.get(*id), Some(HeapObj::Dict(_)));
         let (idx_key, key_bytes) = if is_dict {
+            self.pay_lookup(*id)?;
             let (_, kb) = approx_val_budget(&idx, MAX_SEQ_LEN, max_bytes)
                 .ok_or_else(|| self.memory_limit_err())?;
             let k = PyKey::from_val(&idx);
@@ -2735,6 +2812,7 @@ impl PyVm {
         }
         let idx_int = idx.as_int();
         let idx_key = if matches!(self.heap.get(*id), Some(HeapObj::Dict(_))) {
+            self.pay_lookup(*id)?;
             PyKey::from_val(idx)
         } else {
             None
@@ -2944,6 +3022,7 @@ impl PyVm {
             },
             BinOp::Sub => match (&left, &right) {
                 (PyVal::Handle(aid), PyVal::Handle(bid)) => {
+                    self.pay_lookups_of(&left, &right)?;
                     let fuel_cost = match (self.heap.get(*aid), self.heap.get(*bid)) {
                         (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
                             let rem = self.remaining_memory_bytes();
@@ -3212,6 +3291,7 @@ impl PyVm {
             }
             BinOp::BitOr => match (&left, &right) {
                 (PyVal::Handle(aid), PyVal::Handle(bid)) => {
+                    self.pay_lookups_of(&left, &right)?;
                     let op_kind = match (self.heap.get(*aid), self.heap.get(*bid)) {
                         (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
                             let rem = self.remaining_memory_bytes();
@@ -3351,6 +3431,7 @@ impl PyVm {
             },
             BinOp::BitAnd => match (&left, &right) {
                 (PyVal::Handle(aid), PyVal::Handle(bid)) => {
+                    self.pay_lookups_of(&left, &right)?;
                     let fuel_cost = match (self.heap.get(*aid), self.heap.get(*bid)) {
                         (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
                             let rem = self.remaining_memory_bytes();
@@ -3400,6 +3481,7 @@ impl PyVm {
             },
             BinOp::BitXor => match (&left, &right) {
                 (PyVal::Handle(aid), PyVal::Handle(bid)) => {
+                    self.pay_lookups_of(&left, &right)?;
                     let fuel_cost = match (self.heap.get(*aid), self.heap.get(*bid)) {
                         (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
                             let rem = self.remaining_memory_bytes();
@@ -3524,22 +3606,30 @@ impl PyVm {
     }
 
     pub fn vals_equal(&self, a: &PyVal, b: &PyVal) -> bool {
-        self.equal_at(a, b, 0, &mut 1_000_000)
+        self.equal_at(a, b, 0)
     }
 
-    fn equal_at(&self, a: &PyVal, b: &PyVal, deep: usize, left: &mut u32) -> bool {
+    /// The place of the first value that is equal to `x`.
+    pub(crate) fn place_of(&self, items: &[PyVal], x: &PyVal) -> Option<usize> {
+        items.iter().position(|item| self.vals_equal(item, x))
+    }
+
+    fn equal_at(&self, a: &PyVal, b: &PyVal, deep: usize) -> bool {
         // Two lists that contain themselves would be compared until the stack is gone, and
         // lists that hold the same list twice on each level for years. What gives up counts
         // as unequal, which also ends all that led to it.
-        if deep > 100 || *left == 0 {
+        if deep > MOST_LEVELS {
             self.too_far.set(true);
+        }
+        if !self.step(1) {
             return false;
         }
-        *left -= 1;
-        let mut same = |u: &PyVal, v: &PyVal| self.equal_at(u, v, deep + 1, left);
+        let same = |u: &PyVal, v: &PyVal| self.equal_at(u, v, deep + 1);
         match (a, b) {
             (PyVal::None, PyVal::None) => true,
-            (PyVal::Str(x), PyVal::Str(y)) => x == y,
+            (PyVal::Str(x), PyVal::Str(y)) => {
+                x.len() == y.len() && self.step(x.len() as u64 / KEYS_PER_FUEL) && x == y
+            }
             (x, y) if x.as_int().is_some() && y.as_int().is_some() => x.as_int() == y.as_int(),
             (x, y) if x.as_float().is_some() && y.as_float().is_some() => {
                 x.as_float() == y.as_float()
@@ -3557,6 +3647,7 @@ impl PyVm {
                     }
                     (Some(HeapObj::Dict(a)), Some(HeapObj::Dict(b))) => {
                         a.len() == b.len()
+                            && self.step(lookups(a.len(), b.len()))
                             && a.iter().all(|(k, v)| {
                                 b.iter()
                                     .find(|(bk, _)| bk == k)
@@ -3564,7 +3655,9 @@ impl PyVm {
                             })
                     }
                     (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                        a.len() == b.len() && a.iter().all(|k| b.contains(k))
+                        a.len() == b.len()
+                            && self.step(lookups(a.len(), b.len()))
+                            && a.iter().all(|k| b.contains(k))
                     }
                     (
                         Some(HeapObj::Native(NativeObjKind::Player(sa))),
@@ -3581,7 +3674,18 @@ impl PyVm {
         }
     }
 
+    /// The order of two values, or the error; [`Self::pay_compared`] comes before either is used.
     pub fn val_cmp(&self, a: &PyVal, b: &PyVal) -> Result<std::cmp::Ordering, PyError> {
+        self.cmp_at(a, b, 0)
+    }
+
+    fn cmp_at(&self, a: &PyVal, b: &PyVal, deep: usize) -> Result<std::cmp::Ordering, PyError> {
+        if deep > MOST_LEVELS {
+            self.too_far.set(true);
+        }
+        if !self.step(1) {
+            return Err(self.runtime_err("ValueError", "too much to compare"));
+        }
         if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
             return Ok(x.cmp(&y));
         }
@@ -3591,10 +3695,13 @@ impl PyVm {
                 .ok_or_else(|| self.runtime_err("ValueError", "cannot compare NaN"));
         }
         match (a, b) {
-            (PyVal::Str(x), PyVal::Str(y)) => Ok(x.cmp(y)),
+            (PyVal::Str(x), PyVal::Str(y)) => {
+                self.step(x.len().min(y.len()) as u64 / KEYS_PER_FUEL);
+                Ok(x.cmp(y))
+            }
             (PyVal::Tuple(x), PyVal::Tuple(y)) => {
                 for (u, v) in x.iter().zip(y.iter()) {
-                    let ord = self.val_cmp(u, v)?;
+                    let ord = self.cmp_at(u, v, deep + 1)?;
                     if ord != std::cmp::Ordering::Equal {
                         return Ok(ord);
                     }
@@ -3604,7 +3711,7 @@ impl PyVm {
             (PyVal::Handle(x), PyVal::Handle(y)) => match (self.heap.get(*x), self.heap.get(*y)) {
                 (Some(HeapObj::List(xs)), Some(HeapObj::List(ys))) => {
                     for (u, v) in xs.iter().zip(ys.iter()) {
-                        let ord = self.val_cmp(u, v)?;
+                        let ord = self.cmp_at(u, v, deep + 1)?;
                         if ord != std::cmp::Ordering::Equal {
                             return Ok(ord);
                         }
@@ -3642,21 +3749,24 @@ impl PyVm {
                 let sub = needle.as_str().ok_or_else(|| {
                     self.runtime_err("TypeError", "'in <string>' requires string as left operand")
                 })?;
+                self.step(s.len() as u64 / KEYS_PER_FUEL);
                 Ok(s.contains(sub))
             }
-            PyVal::Tuple(items) => Ok(items.iter().any(|x| self.vals_equal(x, needle))),
+            PyVal::Tuple(items) => Ok(self.place_of(items, needle).is_some()),
             PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(items)) => Ok(items.iter().any(|x| self.vals_equal(x, needle))),
+                Some(HeapObj::List(items)) => Ok(self.place_of(items, needle).is_some()),
                 Some(HeapObj::Dict(entries)) => {
                     let Some(k) = PyKey::from_val(needle) else {
                         return Ok(false);
                     };
+                    self.step(entries.len() as u64 / KEYS_PER_FUEL);
                     Ok(entries.iter().any(|(ek, _)| ek == &k))
                 }
                 Some(HeapObj::Set(items)) => {
                     let Some(k) = PyKey::from_val(needle) else {
                         return Ok(false);
                     };
+                    self.step(items.len() as u64 / KEYS_PER_FUEL);
                     Ok(items.contains(&k))
                 }
                 Some(HeapObj::Native(NativeObjKind::Storage)) => {

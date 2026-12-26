@@ -58,6 +58,7 @@ impl<'e> Call<'_, 'e> {
 
     /// To let the game do something, which may change any entity.
     fn game(&mut self) -> Result<(&mut GameState, &mut EngineApi<'e>), LiveError> {
+        self.in_reach()?;
         self.touched.all = true;
         match self.game.as_deref_mut() {
             Some(game) => Ok((game, self.eng)),

@@ -1826,6 +1826,21 @@ impl MdlRenderer {
         Some(cached.mdl.evaluate_attachments(entity_transform, &bones))
     }
 
+    /// Where the flash of a barrel is, `None` for a model that has no such attachment.
+    #[cfg(feature = "rtx")]
+    pub fn barrel_end(&self, inst: &StudioInstance<'_>, attachment: u8) -> Option<Vec3> {
+        let count = |path: &str| {
+            let id = self.lookup_model_id(path)? as usize;
+            Some(self.models.get(id)?.as_ref()?.mdl.attachments.len())
+        };
+        let held = inst.attached_model.and_then(count).filter(|n| *n > 0);
+        let count = held.or_else(|| count(inst.model_path))?;
+        let ends = self.query_instance_attachments(inst)?;
+        ends.get(usize::from(attachment))
+            .copied()
+            .filter(|p| usize::from(attachment) < count && p.is_finite())
+    }
+
     /// Evaluate the 4 world-space attachment points for a posed [`StudioInstance`] directly
     /// (supporting viewmodel `5001/5011/5021/5031` and 3rd-person `EF_MUZZLEFLASH` queries).
     pub fn query_instance_attachments(&self, inst: &StudioInstance<'_>) -> Option<[Vec3; 4]> {

@@ -268,3 +268,52 @@ fn messages_in_rust_and_go() {
         assert_eq!(said, "refused after_own StatusIcon 0 5 after_heat ", "{id}");
     }
 }
+
+/// What a plugin says in a hook in the middle of the game does not go past the filters of others.
+#[test]
+fn a_filter_hears_what_is_said_in_a_hook_of_a_sound() {
+    let says = r#"
+def on_init():
+    mod.precache_sound("own/a.wav")
+
+@mod.hook("entity_sound", 0)
+def heard(e):
+    if e.sample == "own/a.wav":
+        p = mod.players()[0]
+        p.chat("bad one")
+        mod.chat_all("bad two")
+        p.chat("good")
+
+@mod.hook("user_message", 0)
+def own(e):
+    if e.name == "SayText" and "bad" in str(e.values):
+        note("own")
+    if e.name == "StatusIcon" and e.values[1] == "own":
+        mod.players()[0].chat("bad three")
+"#;
+    let filter = r#"
+@mod.hook("user_message", 0)
+def before(e):
+    if e.name == "SayText" and "bad" in str(e.values):
+        note("stopped")
+        return HookAction.SUPERCEDE
+
+@mod.console_command("go")
+def go(p, args):
+    mod.emit_sound(p, "own/a.wav")
+    mod.send_message("StatusIcon", [1, "own", 0, 0, 255], to=p, hooks=True)
+"#;
+    let (says, filter) = (plugin("says", says), plugin("filter", filter));
+    let host = host_with(&[("says", &says), ("filter", &filter)]);
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    let who = b.join("One", 1, false);
+    b.players[who].seen.clear();
+    b.send(who, "go");
+    b.finish();
+    let seen = seen(&b, who, "chat");
+    assert!(seen.len() == 1 && seen[0].contains("good"), "{seen:?}");
+    let host = &b.server.game().host;
+    let said = |id| host.stored(id).and_then(|all| all.get("said").cloned());
+    assert_eq!(said("filter").as_deref(), Some("stopped stopped stopped "));
+    assert_eq!(said("says"), None);
+}

@@ -166,13 +166,15 @@ impl<G: GameDll> Server<G> {
             self.call_game(|game, eng| game.client_disconnect(eng, slot));
         }
         self.outbox.changing_map = false;
-        for view in &mut self.views {
-            view.hit_zones = None;
-        }
         self.drain_outbox();
         // These lines still belong into the log file of the old map.
         self.flush_log_lines();
         self.with_game(|game, eng| game.server_deactivate(eng));
+        // Also those that a plugin has made just now.
+        self.outbox.hit_rules.clear();
+        for view in &mut self.views {
+            view.hit_zones = None;
+        }
         self.spawn_count += 1;
         // `SV_SpawnServer` (`g_psv.paused = FALSE`, hw.dll `0x1020EC81`): a new map starts
         // running; clients get no `svc_setpause` and reconnect.
@@ -355,7 +357,7 @@ impl<G: GameDll> Server<G> {
         if let Some(addr) = old_addr {
             self.clear_peer_ip(&addr);
         }
-        ClientView::nobody_spares(&mut self.views, slot);
+        self.outbox.hit_rules.forget_player(slot);
         self.views[index] = ClientView {
             userinfo_dirty: true,
             userinfo_at_once: false,
