@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{Bench, run_cmd, spawns};
+use common::{Bench, log_lines, log_on, run_cmd, spawns};
 use cs_assets::bsp::{BspMap, BspModel, ClipNode, Entity, Leaf, LightmapAtlas, Node, Plane};
 use cs_cvar::CVarRegistry;
 use cs_engine::collision::{CONTENTS_EMPTY, CONTENTS_SOLID};
@@ -337,6 +337,35 @@ fn kz_non_lethal_fall_damage() {
         assert!(p.alive, "fall damage in sv_kz_mode 1 must be non-lethal");
         assert!(p.health >= 1.0, "health={} must remain >= 1.0", p.health);
     });
+}
+
+/// Recorded from the original (build 10210): a player who falls to death.
+#[test]
+fn a_deadly_fall_names_the_world_in_the_log() {
+    let mut b = Bench::on(flat_floor_bsp(spawns(2, 2)));
+    b.run(|game, eng| {
+        assert!(game.spawn_player(eng, 0, Team::Ct, 0));
+        game.end_freeze_period(eng);
+        eng.set_origin(eng.client_edict(0), Vec3::new(0.0, 0.0, 1800.0));
+    });
+    log_on(&mut b);
+    let alive = |b: &mut Bench| b.run(|game, _| game.state().players[0].as_ref().unwrap().alive);
+    for _ in 0..400 {
+        b.run(|game, eng| {
+            let cmd = GoldSrcUserCmd {
+                msec: 10,
+                ..Default::default()
+            };
+            run_cmd(game, eng, 0, &cmd, 0);
+        });
+        if !alive(&mut b) {
+            break;
+        }
+    }
+    assert!(!alive(&mut b), "the fall kills");
+    let death = log_lines(&b).into_iter().find(|l| l.contains("suicide"));
+    let expected = r#"<CT> committed suicide with "worldspawn" (world)"#;
+    assert_eq!(death.as_deref(), Some(expected));
 }
 
 #[test]

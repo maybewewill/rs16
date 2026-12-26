@@ -21,25 +21,60 @@ func Places(name string) ([]Place, error) {
 	if name != "" {
 		wanted = name
 	}
-	rows, err := liveAs[[]any]("place_list", wanted)
+	return placesOf(liveAs[[]any]("place_list", wanted))
+}
+
+// PlacesNear gives at most count places with this name, or of all for an empty one, the nearest
+// first. A box that the point is in has the distance 0. No place is further away than radius; 0 is
+// no limit.
+func PlacesNear(name string, point Vec3, count int, radius float32) ([]Place, error) {
+	var wanted, limit any
+	if name != "" {
+		wanted = name
+	}
+	if radius > 0 {
+		limit = radius
+	}
+	return placesOf(liveAs[[]any]("place_near", point, int64(count), limit, wanted))
+}
+
+// PlaceByID gives the place with this number and whether there is one.
+func PlaceByID(id int64) (Place, bool) {
+	row, _ := Live("place_get", id)
+	return placeOf(row)
+}
+
+// PlaceInView gives the place that a player looks at, if there is one: the closest to the line of
+// sight, one in sight before one behind a wall. Needs the permission traces.
+func PlaceInView(p Player) (Place, bool) {
+	row, _ := Live("place_in_view", p)
+	return placeOf(row)
+}
+
+func placesOf(rows []any, err error) ([]Place, error) {
 	out := make([]Place, 0, len(rows))
-	for _, item := range rows {
-		row, ok := item.([]any)
-		if !ok || len(row) != 8 {
-			continue
+	for _, row := range rows {
+		if p, ok := placeOf(row); ok {
+			out = append(out, p)
 		}
-		var p Place
-		p.ID, _ = row[0].(int64)
-		p.Kind, _ = row[1].(string)
-		p.Name, _ = row[2].(string)
-		p.At, _ = row[3].(Vec3)
-		p.Max, _ = row[4].(Vec3)
-		p.Yaw, _ = row[5].(float32)
-		p.What, _ = row[6].(string)
-		p.Note, _ = row[7].(string)
-		out = append(out, p)
 	}
 	return out, err
+}
+
+func placeOf(item any) (p Place, ok bool) {
+	row, _ := item.([]any)
+	if len(row) != 8 {
+		return p, false
+	}
+	p.ID, _ = row[0].(int64)
+	p.Kind, _ = row[1].(string)
+	p.Name, _ = row[2].(string)
+	p.At, _ = row[3].(Vec3)
+	p.Max, _ = row[4].(Vec3)
+	p.Yaw, _ = row[5].(float32)
+	p.What, _ = row[6].(string)
+	p.Note, _ = row[7].(string)
+	return p, true
 }
 
 // row is the place as the server reads it, without its number.
@@ -85,3 +120,7 @@ func UnsavedPlaces() (bool, error) {
 	unsaved, err := liveAs[int64]("place_unsaved")
 	return unsaved != 0, err
 }
+
+// PlacesRevision gives another number after every change of a place, so that a plugin need not
+// compare them.
+func PlacesRevision() (int64, error) { return liveAs[int64]("place_revision") }

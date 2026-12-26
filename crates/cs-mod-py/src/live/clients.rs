@@ -36,6 +36,8 @@ pub(super) const TOPIC: Topic = Topic {
         read("time_connected", "player_time_connected", from_live),
         read("time_in_game", "player_time_in_game", from_live),
         read("is_hltv", "player_hltv", yes_no),
+        read("buttons", "player_buttons", from_live),
+        read("old_buttons", "player_old_buttons", from_live),
         // Written by the old fields of a player, so no setter here.
         read("godmode", "player_godmode", yes_no),
         read("noclip", "player_noclip", yes_no),

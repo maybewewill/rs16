@@ -18,6 +18,7 @@ func init() {
 	})
 	sdk.OnTimer(1, func(int32) sdk.HookAction {
 		sdk.StorageSet("said", places())
+		sdk.StorageSet("near", near())
 		did, err := change()
 		if err != nil {
 			did = err.Error()
@@ -25,6 +26,22 @@ func init() {
 		sdk.StorageSet("did", did)
 		return sdk.Continue
 	})
+}
+
+func near() string {
+	here := sdk.Vec3{X: 10, Y: 20, Z: 36}
+	two, err := sdk.PlacesNear("", here, 2, 5)
+	start, _ := sdk.PlacesNear("start", here, 9, 0)
+	if err != nil || len(two) != 2 || len(start) != 1 {
+		return fmt.Sprint(err, two, start)
+	}
+	_, there := sdk.PlaceByID(two[1].ID)
+	_, none := sdk.PlaceByID(12345)
+	_, seen := sdk.PlaceInView(sdk.NewPlayer(0))
+	if now, _ := sdk.PlacesRevision(); now == 0 || seen {
+		none = true
+	}
+	return fmt.Sprint(two[0].Name, " ", two[1].Name, ", ", start[0].Name, ", ", there, " ", none)
 }
 
 func change() (string, error) {

@@ -181,3 +181,39 @@ fn a_module_that_trapped_is_started_again() {
     assert!(end.contains("mod_reload always"), "{always:#?}");
     assert!(always.len() <= 8, "{always:#?}");
 }
+
+const WAITS: &str = r#"
+from cs16 import mod
+
+@mod.info(id="waits", version="1.0.0", permissions=["entities", "timers", "storage"])
+def _meta():
+    pass
+
+@mod.timer(0.2, repeat=False)
+def blink():
+    mod.storage.set("blink", "ran")
+    for _ in range(3):
+        yield 1.0
+    x = yield
+
+@mod.timer(0.2, repeat=False)
+def works():
+    mod.storage.set("works", "ran")
+"#;
+
+/// Python makes a generator of such a function and runs nothing of it.
+#[test]
+fn a_function_with_a_yield_is_named_when_the_plugin_is_loaded() {
+    let (host, lines) = logged(|| host_with(&[("waits", WAITS)]));
+    let told = about(&lines, "waits");
+    let told: Vec<_> = told.iter().filter(|l| l.contains("yield")).collect();
+    assert_eq!(told.len(), 1, "{lines:#?}");
+    for part in ["waits.py:12", "`blink`", "mod.after", "Scheduler"] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    let mut b = Bench::with_host(host);
+    b.run(1.0);
+    assert!(b.active("waits"));
+    assert_eq!(b.stored("waits", "works").as_deref(), Some("ran"));
+    assert_eq!(b.stored("waits", "blink"), None);
+}

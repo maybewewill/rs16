@@ -1890,6 +1890,13 @@ fn warn_team_attack(g: &mut GameState, eng: &mut EngineApi<'_>, attacker: usize,
 /// `0x10067DA0`, format `kick # %d\n` at `0x100DB798`).
 pub(crate) fn kick_by_console(eng: &mut EngineApi<'_>, slot: u8) {
     eng.client_print(slot, "Kicked by Console\n");
+    // This line is the engine's.
+    if eng.log_wanted() {
+        let (name, id) = (teams::player_name(eng, slot), eng.client_userid(slot));
+        let auth = eng.client_auth_id(slot);
+        let line = format!("Kick: \"{name}<{id}><{auth}><>\" was kicked by \"Console\"");
+        eng.log_print_unwatched(&line);
+    }
     eng.kick(slot, "Kicked");
 }
 
@@ -1920,6 +1927,7 @@ fn drop_idle_player(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
         return;
     }
     let name = teams::player_name(eng, slot);
+    crate::log::about(g, eng, slot, "triggered \"Game_idle_kick\" (auto)");
     menus::print_all(eng, menus::HUD_PRINTCONSOLE, "#Game_idle_kick", &[&name]);
     kick_by_console(eng, slot);
     if let Some(p) = g
@@ -3297,6 +3305,7 @@ fn hurt_player(
         }
         let p = g.players[index].as_mut()?;
         let hit_group = p.last_hit_group;
+        let armor_before = p.armor;
         let armored = p.armor != 0.0 && p.is_armored(hit_group);
         if armored {
             let mut new = ratio * damage;
@@ -3326,6 +3335,13 @@ fn hurt_player(
             } else if bits & dmg::EXPLOSION != 0 {
                 p.killed_by_grenade = true;
             }
+        }
+        // QUIRK kept: the original looks up who threw a grenade only with friendly fire, so
+        // without it (and for the bomb) there is no line, not even about an enemy.
+        if bits & dmg::EXPLOSION != 0 && inflictor_is_grenade && friendly_fire {
+            let mate = inflictor_team == Some(i32::from(victim_team.id()));
+            let hit = (damage, armor_before, mate);
+            log_hit(g, eng, slot, inflictor, attacker, attacker_weapon, hit);
         }
         let took = monster_take_damage(
             g,
@@ -3412,6 +3428,7 @@ fn hurt_player(
     // Armor. It doesn't protect against fall or drown damage!
     let p = g.players[index].as_mut()?;
     let hit_group = p.last_hit_group;
+    let armor_before = p.armor;
     let armored = p.armor != 0.0 && bits & (dmg::DROWN | dmg::FALL) == 0 && p.is_armored(hit_group);
     if armored {
         let mut new = ratio * damage;
@@ -3434,6 +3451,10 @@ fn hurt_player(
         }
     }
     pain(g, eng, slot, hit_group, armored);
+    if !(attacker_slot == Some(index) && bits & dmg::FALL != 0) {
+        let hit = (damage, armor_before, teammate);
+        log_hit(g, eng, slot, inflictor, attacker, attacker_weapon, hit);
+    }
 
     // Apply custom weapon knockback if configured (`knockback != 1.0`).
     if let (Some(spec), Some(a)) = (&custom_weapon_spec, attacker_slot)
@@ -3482,6 +3503,35 @@ fn hurt_player(
         );
     }
     Some((damage.trunc(), took))
+}
+
+/// `LogAttack` for the player of `slot`, before its health goes down. `hit`: the damage, the armor
+/// before it and whether a teammate did it.
+fn log_hit(
+    g: &GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    inflictor: Option<EdictId>,
+    attacker: Option<EdictId>,
+    attacker_weapon: Option<WeaponId>,
+    (damage, armor_before, teammate): (f32, f32, bool),
+) {
+    let who = attacker.and_then(|a| player_slot(g, eng, a));
+    let (Some(who), true) = (who, crate::log::hits_wanted(eng, teammate)) else {
+        return;
+    };
+    let Some(p) = g.players[usize::from(slot)].as_ref() else {
+        return;
+    };
+    let weapon = crate::score::killer_weapon_name(eng, inflictor, attacker, attacker_weapon);
+    let hit = crate::log::Hit {
+        teammate,
+        damage: damage as i32,
+        armor_lost: armor_before as i32 - p.armor as i32,
+        armor: p.armor as i32,
+        health: p.health as i32 - damage as i32,
+    };
+    crate::log::attacked(g, eng, who as u8, slot, &weapon, &hit);
 }
 
 /// Reset the damage time countdown for each type of time-based damage the player just sustained.

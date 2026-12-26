@@ -40,7 +40,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | set_hudmessage, show_hudmessage, set_dhudmessage, show_dhudmessage, show_menu | 5 | have | `hud`, `dhud`, `Menu`, `show_menu` |
 |  | next_hudchannel, CreateHudSyncObj, ShowSyncHudMsg, ClearSyncHud | 4 | have | class `Hud` (channels by itself) |
 |  | register_event, register_event_ex, enable_event, disable_event, read_data, read_datanum, read_datatype | 7 | have | `@mod.hook("user_message", only=...)` |
-|  | register_logevent, enable_logevent, disable_logevent, read_logdata, read_logargc, read_logargv, parse_loguser | 7 | have | `@mod.hook("log_event", only=...)`, `e.parts`. The game itself writes only the scores so far, not `Round_Start` or kills |
+|  | register_logevent, enable_logevent, disable_logevent, read_logdata, read_logargc, read_logargv, parse_loguser | 7 | have | `@mod.hook("log_event", only=...)`, `e.parts`. The game writes all lines of the original |
 |  | is_map_valid | 1 | tier 1 | `mod.is_map_valid` |
 |  | is_user_bot, is_user_hltv, is_user_authorized, is_user_connecting, get_user_attacker, get_user_aiming, get_user_time, get_user_userid | 8 | have | `player.is_bot`, `is_hltv`, `authorized`, `connecting`, `userid`, `time_connected`, `last_attacker`, `aiming_at` |
 |  | is_user_connected, is_user_alive, get_user_frags, get_user_armor, get_user_deaths, get_user_health, get_user_ip, user_has_weapon, get_user_weapon, get_user_ammo, get_user_team, get_user_ping, get_user_origin, get_user_weapons, get_user_name, get_user_authid | 16 | have | fields of `Player` |
@@ -378,8 +378,10 @@ client events and fake clients are rarely used.
 
 `mod.trace_texture`, `entity.maker()` and `mod.call_times()` (topic `looking`), the named places of
 a map (topic `places`) and typed Python lines (`-pyconsole`) are described in
-[MODDING-TOOLS.md](../MODDING-TOOLS.md). Times are measured only while somebody asks for them:
-without that a call of a plugin costs one more look under the lock of the core.
+[MODDING-TOOLS.md](../MODDING-TOOLS.md). Of each call only its length is taken, for the line in the
+log about calls above 100 ms (`server_host/slow.rs`); a table of them is kept only while somebody
+asks for it. Only typed Python lines have a limit of time (50 ms). Other calls have none: on a slow
+or busy computer it would cut good plugins.
 
 The runner of plugin tests (`crates/cs-server/src/test_plugin`) uses three functions that nothing on
 a running server calls: `Server::outside_frame` gives the game and the engine between two frames,

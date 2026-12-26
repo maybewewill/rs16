@@ -134,6 +134,10 @@ func eventsAtLoad() {
 
 func onThink() sdk.HookAction {
 	note("events", sdk.HookText(0))
+	now, err := sdk.NewPlayer(0).Buttons()
+	if before, e := sdk.NewPlayer(0).OldButtons(); err == nil && e == nil {
+		note("events", fmt.Sprintf("holds_%d", now|before))
+	}
 	return sdk.Continue
 }
 

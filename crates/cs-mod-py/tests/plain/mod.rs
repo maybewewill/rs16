@@ -30,6 +30,8 @@ pub struct Player {
     pub probe: ProbeClient<LoopbackEndpoint>,
     pub check: PlainCheck,
     pub seen: Vec<String>,
+    /// What it holds in each command.
+    pub buttons: u16,
     /// Where the player looks: pitch, yaw, roll.
     pub angles: [f32; 3],
 }
@@ -211,6 +213,7 @@ impl Bench {
             probe,
             check: PlainCheck::default(),
             seen: Vec::new(),
+            buttons: 0,
             angles: [0.0; 3],
         });
         let who = self.players.len() - 1;
@@ -242,6 +245,7 @@ impl Bench {
                 if sends && p.probe.state() == &ProbeState::InGame {
                     p.probe.queue_cmd(GoldSrcUserCmd {
                         msec: 10 * each,
+                        buttons: p.buttons,
                         viewangles: p.angles.into(),
                         ..GoldSrcUserCmd::default()
                     });

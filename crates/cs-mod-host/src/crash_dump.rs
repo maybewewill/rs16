@@ -208,7 +208,16 @@ impl InvocationTrigger {
         }
     }
 
-    /// Compact human-readable label for summaries and `/api/mods/faults`.
+    /// The number of the function that is called, where the plugin has given one.
+    pub(crate) fn callback(&self) -> Option<i32> {
+        match self {
+            Self::Timer { cb_id, .. }
+            | Self::MenuSelect { cb_id, .. }
+            | Self::Callback { cb_id, .. } => Some(*cb_id),
+            _ => None,
+        }
+    }
+
     /// The reason of the call without its values: `timer`, `player_spawn`.
     pub fn what(&self) -> String {
         match self {
@@ -225,6 +234,7 @@ impl InvocationTrigger {
         }
     }
 
+    /// Compact human-readable label for summaries and `/api/mods/faults`.
     pub fn label(&self) -> String {
         match self {
             Self::Init => "init".to_string(),

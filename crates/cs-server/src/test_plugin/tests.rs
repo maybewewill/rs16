@@ -247,10 +247,12 @@ started = []
 
 @mod.hook("round_start", phase="pre")
 def before(ev):
+    assert mod.round.number == ev.round_num
     started.append(("pre", ev.round_num))
 
 @mod.hook("round_start", phase="post")
 def after(ev):
+    assert mod.round.number == ev.round_num
     started.append(("post", ev.round_num))
 
 def rounds(t, last):

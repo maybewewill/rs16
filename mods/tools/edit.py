@@ -9,7 +9,7 @@
 
 import math
 
-from cs16 import mod, vfx, Color, HookAction, Menu
+from cs16 import mod, vfx, Color, HookAction, Hud, Menu
 
 
 @mod.info(
@@ -19,13 +19,15 @@ from cs16 import mod, vfx, Color, HookAction, Menu
     author="cs16-rs",
     description="Boxes, points, spawns and models on the map, made with a menu and the crosshair (/edit)",
     permissions=["entities", "traces", "messages", "commands", "timers", "menus", "files", "admins",
-                 "vfx"],
+                 "vfx", "cvars"],
 )
 def _meta():
     pass
 
 
-ACCESS = "l"  # the admin flag that is needed
+access = mod.register_cvar("edit_flag", "l", "the admin flag that /edit needs")
+# Right of the menu, above the crosshair. The server finds a free place among the texts of the client.
+screen = Hud("places", x=0.36, y=0.15, priority=10)
 GRID = 8  # places stand on lines this far apart
 RANGE = 16384  # further than any map goes
 DROP = 128  # so far below a spot on a wall the floor is looked for
@@ -56,11 +58,12 @@ class Editor:
 
 editors = {}  # slot -> Editor
 bodies = {}  # the number of a place of the kind "model" -> the entity that shows it
+known = {"revision": None, "count": 0}  # of the places, when show_models has looked at them
 
 
 @mod.chat_command("/edit")
 def cmd_edit(player, args):
-    if not player.has_flag(ACCESS):
+    if not player.has_flag(access.value):
         player.chat("/edit is for admins.")
         return HookAction.SUPERCEDE
     e = editors.setdefault(player.slot, Editor())
@@ -88,6 +91,7 @@ def left(ev):
 @mod.hook("server_activate", phase="post")
 def new_map(ev):
     bodies.clear()
+    known["revision"] = None
     editors.clear()
     show_models()
 
@@ -99,30 +103,30 @@ def loaded():
         if thing.maker() == mod.id:
             thing.remove()
     bodies.clear()
+    known["revision"] = None
     show_models()
 
 
 @mod.timer(0.1)
 def tick():
+    if editors:
+        show_models()
     for slot, e in list(editors.items()):
         player = mod.player(slot)
         if player:
             step(player, e)
-    if editors:
-        show_models()
 
 
 def step(player, e):
     me = mod.entity(player.index)
     eye, view = add(me.origin, me.view_ofs), forward(me.v_angle)
     e.spot = look(player, eye, view)
-    places = mod.places()
-    held = [p for p in places if p.id == e.held]
+    held = mod.place(e.held) if e.held else None
     if held:
-        held = move(held[0], e.spot)
+        held = move(held, e.spot)
     else:
         e.held = None
-    e.aim = held or (None if e.corner else nearest(player, places, eye, view))
+    e.aim = held or (None if e.corner else mod.place_in_view(player))
     if e.corner:
         low, high = new_box(e)
         for start, end in edges(low, high):
@@ -131,19 +135,16 @@ def step(player, e):
         draw(player, e.aim, WHITE, 2)
     if e.steps % 10 == 0:
         # A client shows 128 beams at most, so only what is near.
-        near = [p for p in places if distance(middle(p), eye) < NEAR]
-        for p in sorted(near, key=lambda p: distance(middle(p), eye))[:7]:
+        for p in mod.places_near(eye, 7, NEAR):
             draw(player, p, COLORS[p.team if p.kind == "spawn" else p.kind], 11)
     if e.steps % 2 == 0:
-        # Right of the menu, above the crosshair; the inspector has another place and channel.
-        text = "\n".join([line[:40] for line in describe(e, places)])
-        player.hud(text, x=0.36, y=0.15, channel=2, rgba=WHITE, fadein=0, hold=0.4, fadeout=0)
+        screen.show(player, "\n".join([line[:40] for line in describe(e)]), seconds=0.4)
     e.steps += 1
     show_menu(player, e)
 
 
-def describe(e, places):
-    lines = ["%d places%s" % (len(places), ", not saved" if mod.unsaved_places() else "")]
+def describe(e):
+    lines = ["%d places%s" % (known["count"], ", not saved" if mod.unsaved_places() else "")]
     lines.append("next name: %s (/edit NAME)" % e.name)
     if e.corner:
         low, high = new_box(e)
@@ -207,10 +208,12 @@ def pick(player, word):
         return
     if word == "":  # 0: the end
         editors.pop(player.slot)
+        screen.clear(player)
         if mod.unsaved_places():
             player.chat("The places are not saved yet: /edit, then 7.")
         return
     e.shown = None  # a menu closes when a key is pressed
+    e.steps = 0  # the change is seen at once
     attempt(player, lambda: act(player, e, word))
 
 
@@ -221,6 +224,9 @@ def act(player, e, word):
         e.corner = None
     elif word == "box":
         low, high = new_box(e)
+        if low[0] == high[0] or low[1] == high[1]:
+            player.chat("The box has no size yet: look at the place of its other corner.")
+            return
         mod.add_place("box", e.name, low, high)
         e.corner = None
     elif word.startswith("new "):
@@ -233,6 +239,8 @@ def act(player, e, word):
         e.held = None
     elif e.corner:
         e.height = max(GRID, e.height + (16 if word == "higher" else -16))
+    elif not e.aim:
+        player.chat("Look at the place that you mean.")
     elif word == "hold":
         e.held = e.aim.id
     elif word == "delete":
@@ -242,8 +250,9 @@ def act(player, e, word):
         turned = e.aim.yaw + (15 if word == "left" else -15)
         change(e.aim, yaw=(turned + 180) % 360 - 180)
     elif word in ("higher", "lower"):
-        up = (0, 0, 16 if word == "higher" else -16)
-        change(e.aim, to=add(e.aim.max, up))
+        x, y, top = e.aim.max
+        top += 16 if word == "higher" else -16
+        change(e.aim, to=(x, y, max(top, e.aim.min[2] + GRID)))
     elif word == "team":
         change(e.aim, what={"": "t", "t": "ct", "ct": ""}[e.aim.team])
     elif word == "model":
@@ -253,7 +262,7 @@ def act(player, e, word):
 
 
 def attempt(player, action):
-    """The server refuses a wrong name or a box without a size, and says why."""
+    """The server refuses a wrong name or a file it cannot write, and says why."""
     try:
         action()
     except ValueError as why:
@@ -264,7 +273,10 @@ def attempt(player, action):
 
 
 def place(number):
-    return [p for p in mod.places() if p.id == number][0]
+    p = mod.place(number)
+    if not p:
+        raise ValueError("Somebody else has deleted this place.")
+    return p
 
 
 def file_or_team(p):
@@ -301,41 +313,11 @@ def new_box(e):
     return tuple(low), tuple(high)
 
 
-def middle(p):
-    if p.kind != "box":
-        return p.at
-    return add(p.min, add(p.max, p.min, -1), 0.5)
-
-
-def crosses(box, eye, view):
-    """Whether the player looks through a box, or out of it."""
-    first, last = 0, RANGE
-    for i in range(3):
-        slope = view[i] or 0.000001
-        a, b = (box.min[i] - eye[i]) / slope, (box.max[i] - eye[i]) / slope
-        first, last = max(first, min(a, b)), min(last, max(a, b))
-    return first <= last
-
-
-def nearest(player, places, eye, view):
-    """The place that is closest to the line the player looks along. One that is in sight comes
-    before one behind a wall or on another level."""
-    found = []
-    for p in places:
-        way = add(middle(p), eye, -1)
-        along = way[0] * view[0] + way[1] * view[1] + way[2] * view[2]
-        miss = distance(way, add((0, 0, 0), view, along)) / max(along, 1)
-        if (0 < along and miss < 0.15) or (p.kind == "box" and crosses(p, eye, view)):
-            found.append((miss, p))
-    found = [p for miss, p in sorted(found, key=lambda one: one[0])[:5]]
-    for p in found:
-        if mod.trace_line(eye, add(middle(p), (0, 0, 8)), 1, player).fraction == 1:
-            return p
-    return found[0] if found else None
-
-
 def show_models():
     """Puts the places of the kind `model` into the world, and moves them along."""
+    if mod.places_revision() == known["revision"]:
+        return
+    known["revision"], known["count"] = mod.places_revision(), len(mod.places())
     wanted = {p.id: p for p in mod.places(kind="model")}
     for number in list(bodies):
         if number not in wanted:
@@ -408,11 +390,6 @@ def edges(low, high):
 
 def add(a, b, times=1):
     return (a[0] + b[0] * times, a[1] + b[1] * times, a[2] + b[2] * times)
-
-
-def distance(a, b):
-    x, y, z = add(a, b, -1)
-    return math.sqrt(x * x + y * y + z * z)
 
 
 def forward(angles):

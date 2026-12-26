@@ -21,6 +21,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use cs_mod_api::manifest::is_safe_rel_path;
+use glam::Vec3;
 
 /// The folder of the files, among the configs of the server.
 pub const PLACES_DIR: &str = "places";
@@ -32,6 +33,9 @@ const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_COORD: f32 = 32768.0;
 /// The smallest side of a box.
 const MIN_SIDE: f32 = 1.0;
+/// A place counts as looked at when its middle is not further beside the line of sight than this
+/// part of the way to it: about 9 degrees.
+const BESIDE: f32 = 0.15;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
@@ -71,6 +75,55 @@ impl Place {
             Self::Spawn { .. } => "spawn",
             Self::Model { .. } => "model",
         }
+    }
+
+    /// Its lower and its upper corner; both are the same point when it is no box.
+    fn corners(&self) -> [Vec3; 2] {
+        match self {
+            Self::Box { min, max } => [(*min).into(), (*max).into()],
+            Self::Point { at, .. } | Self::Spawn { at, .. } | Self::Model { at, .. } => {
+                [(*at).into(); 2]
+            }
+        }
+    }
+
+    pub fn middle(&self) -> Vec3 {
+        let [low, high] = self.corners();
+        (low + high) / 2.0
+    }
+
+    /// How far a point is from it; 0 in a box.
+    pub fn distance(&self, to: Vec3) -> f32 {
+        let [low, high] = self.corners();
+        to.clamp(low, high).distance(to)
+    }
+
+    /// How far its middle is beside a line of sight, as a part of the way to it. Nothing when nobody
+    /// would say that they look at it; the line may also go through a box, or begin in it.
+    fn beside(&self, eye: Vec3, view: Vec3) -> Option<f32> {
+        let way = self.middle() - eye;
+        let along = way.dot(view);
+        let beside = (way - view * along).length() / along.max(1.0);
+        ((along > 0.0 && beside < BESIDE) || self.crosses(eye, view)).then_some(beside)
+    }
+
+    fn crosses(&self, eye: Vec3, view: Vec3) -> bool {
+        let Self::Box { .. } = self else {
+            return false;
+        };
+        let [low, high] = self.corners();
+        let (mut first, mut last) = (0.0_f32, f32::INFINITY);
+        for i in 0..3 {
+            if view[i].abs() < 1e-6 {
+                if eye[i] < low[i] || eye[i] > high[i] {
+                    return false;
+                }
+                continue;
+            }
+            let (a, b) = ((low[i] - eye[i]) / view[i], (high[i] - eye[i]) / view[i]);
+            (first, last) = (first.max(a.min(b)), last.min(a.max(b)));
+        }
+        first <= last
     }
 
     /// The same place `by` further.
@@ -169,6 +222,12 @@ fn is_file_name(map: &str) -> bool {
     !map.is_empty() && !map.starts_with('.') && !map.ends_with(' ') && !map.contains(bad)
 }
 
+/// What plugins and players are told of a file: not where the server is on its disk.
+pub fn short_name(file: &Path) -> String {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    format!("configs/{PLACES_DIR}/{name}")
+}
+
 impl MapPlaces {
     /// Reads the places of `map` in the folder `dir`. No file is no mistake: the map has no places
     /// yet.
@@ -194,9 +253,8 @@ impl MapPlaces {
                 Ok(())
             }
             Err(why) => {
-                let why = format!("{}: {why}", file.display());
-                self.broken = Some(why.clone());
-                Err(why)
+                self.broken = Some(format!("{}: {why}", short_name(&file)));
+                Err(format!("{}: {why}", file.display()))
             }
         }
     }
@@ -224,6 +282,30 @@ impl MapPlaces {
 
     pub fn get(&self, id: u32) -> Option<&Named> {
         self.list.iter().find(|p| p.id == id)
+    }
+
+    /// The places within `radius` that are `wanted`, the nearest first.
+    pub fn near(&self, at: Vec3, radius: f32, wanted: impl Fn(&&Named) -> bool) -> Vec<&Named> {
+        let mut near: Vec<_> = self
+            .list
+            .iter()
+            .filter(wanted)
+            .map(|p| (p.place.distance(at), p))
+            .filter(|(far, _)| *far <= radius)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// The places that somebody looks at, the one closest to the line of sight first.
+    pub fn in_view(&self, eye: Vec3, view: Vec3) -> Vec<&Named> {
+        let mut seen: Vec<_> = self
+            .list
+            .iter()
+            .filter_map(|p| Some((p.place.beside(eye, view)?, p)))
+            .collect();
+        seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+        seen.into_iter().map(|(_, p)| p).collect()
     }
 
     /// The boxes with this name, lower and upper corner, in the order of the file.
@@ -314,7 +396,10 @@ impl MapPlaces {
             std::fs::write(&new, &text)?;
             std::fs::rename(&new, &file).inspect_err(|_| drop(std::fs::remove_file(&new)))
         };
-        write().map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        write().map_err(|e| {
+            tracing::warn!("cannot write {}: {e}", file.display());
+            format!("cannot write {}: {e}", short_name(&file))
+        })?;
         self.unsaved = false;
         Ok(file)
     }
@@ -540,6 +625,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_nearest_and_the_one_in_view() {
+        let mut places = MapPlaces::default();
+        let point = |x, y| Place::Point {
+            at: [x, y, 0.0],
+            yaw: 0.0,
+        };
+        let hall = Place::Box {
+            min: [-500.0, -500.0, -50.0],
+            max: [500.0, 50.0, 200.0],
+        };
+        for (name, place) in [
+            ("far", point(900.0, 0.0)),
+            ("near", point(0.0, 100.0)),
+            ("behind", point(-300.0, 60.0)),
+            ("hall", hall),
+        ] {
+            places.add(name, place).unwrap();
+        }
+        let names = |list: Vec<&Named>| list.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let near = |radius| names(places.near(Vec3::ZERO, radius, |_| true));
+        assert_eq!(
+            near(400.0),
+            ["hall", "near", "behind"],
+            "in the hall it is 0"
+        );
+        assert_eq!(near(99.0), ["hall"]);
+        let points = |p: &&Named| p.place.kind() == "point";
+        assert_eq!(names(places.near(Vec3::ZERO, 100.0, points)), ["near"]);
+        let view = |eye: Vec3, to: Vec3| names(places.in_view(eye, to.normalize()));
+        assert_eq!(view(Vec3::ZERO, Vec3::X), ["far", "hall"]);
+        assert_eq!(view(Vec3::ZERO, Vec3::Y), ["near", "hall"]);
+        let outside = Vec3::new(-800.0, 0.0, 0.0);
+        assert_eq!(view(outside, Vec3::X), ["far", "behind", "near", "hall"]);
+        assert_eq!(view(outside, -Vec3::X), [""; 0]);
+        assert_eq!(view(outside, Vec3::Z), [""; 0], "beside the hall");
+    }
+
     fn one_of_each() -> Vec<(&'static str, Place)> {
         let at = [10.5, -20.0, 36.03125];
         let spawn = |yaw, team| Place::Spawn { at, yaw, team };
@@ -661,7 +784,11 @@ mod tests {
         assert!(places.load(&dir.0, "de_dust2").is_err());
         let (name, place) = one_of_each().remove(1);
         places.add(name, place).unwrap();
-        assert!(places.save().is_err());
+        let why = places.save().unwrap_err();
+        assert!(
+            why.contains(": configs/places/de_dust2.toml: line 1: "),
+            "{why}"
+        );
         let text = std::fs::read_to_string(dir.file("de_dust2")).unwrap();
         assert_eq!(text, "[[box]]\nname = 5\n");
     }

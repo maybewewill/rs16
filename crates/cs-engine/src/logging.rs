@@ -9,10 +9,76 @@ use std::io::Write;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+use cs_cvar::{CVar, CVarFlags, CVarRegistry};
 use cs_transport::{PacketTransport, PeerAddr};
 
 const MAX_LOG_HISTORY: usize = 512;
 const MAX_LOG_ADDRESSES: usize = 16;
+/// What fits in the buffer `Log_Printf` writes a line to, without its line break.
+const MAX_LOG_LINE: usize = 1022;
+
+/// The value of a cvar as others may read it: no password.
+fn shown_value(cvar: &CVar) -> &str {
+    if cvar.flags.contains(CVarFlags::PROTECTED) {
+        "***PROTECTED***"
+    } else {
+        &cvar.value
+    }
+}
+
+fn cvar_line(cvar: &CVar) -> String {
+    format!("Server cvar \"{}\" = \"{}\"", cvar.name, shown_value(cvar))
+}
+
+/// What is told about a cvar of the server that got another value.
+pub(crate) struct CvarChange {
+    pub(crate) log: String,
+    /// For the console of every player in the game.
+    pub(crate) notice: String,
+}
+
+/// Sets cvar `name` as `Cvar_DirectSet` does (`swds.dll:0x101be070..0x101be0c0`): when a cvar of
+/// the server (`FCVAR_SERVER`) got another value, first the log is told and then the players, except
+/// for those with `FCVAR_UNLOGGED`.
+pub(crate) fn set_cvar(cvars: &mut CVarRegistry, name: &str, value: &str) -> Option<CvarChange> {
+    let logged =
+        |c: &&CVar| c.flags.contains(CVarFlags::SERVER) && !c.flags.contains(CVarFlags::UNLOGGED);
+    let old = cvars.get(name).filter(logged);
+    let old = old.map(|c| c.value.clone());
+    cvars.set(name, value);
+    let (old, cvar) = (old?, cvars.get(name)?);
+    if old == cvar.value {
+        return None;
+    }
+    let notice = format!("\"{}\" changed to \"{}\"", cvar.name, shown_value(cvar));
+    if cvars.get_f32("developer") != 0.0 {
+        // `Con_DPrintf`: on the console of the server.
+        tracing::info!("{notice}");
+    }
+    Some(CvarChange {
+        log: cvar_line(cvar),
+        notice: notice + "\n",
+    })
+}
+
+/// The lines of `Log_PrintServerVars` (`swds.dll:0x102023d0`): every cvar of the server. The
+/// original writes the server password in clear here; this hides it, unless there is none.
+pub(crate) fn server_cvar_lines(cvars: &CVarRegistry) -> Vec<String> {
+    let list = cvars.vars().values();
+    let lines = list.filter(|c| c.flags.contains(CVarFlags::SERVER));
+    let lines = lines.map(|c| {
+        let none = matches!(c.value.as_str(), "" | "none");
+        if c.name.contains("password") && !none {
+            cvar_line(c)
+        } else {
+            format!("Server cvar \"{}\" = \"{}\"", c.name, c.value)
+        }
+    });
+    std::iter::once("Server cvars start".to_string())
+        .chain(lines)
+        .chain(["Server cvars end".to_string()])
+        .collect()
+}
 /// Minimum Unix timestamp treated as a real wall-clock epoch (2000-01-01 00:00:00 UTC);
 /// smaller values passed from `Server::real_time` uptime counters resolve against system wall clock.
 const WALL_CLOCK_EPOCH_THRESHOLD: f64 = 946_684_800.0;
@@ -59,7 +125,11 @@ pub struct ServerLogger {
     pub addresses: Vec<PeerAddr>,
     /// The one address of `logaddress`, which the list does not touch.
     pub address: Option<PeerAddr>,
-    pending_udp: Vec<String>,
+    /// `sv_logsecret`, sent in front of the lines for the list; empty for none.
+    secret: String,
+    /// Whether the lines are shown at the console (`mp_logecho`).
+    echo: bool,
+    pending_udp: Vec<Pending>,
     pub history: VecDeque<String>,
     /// Optional fixed Unix epoch base (seconds) used for deterministic tests or `wasm32` hosts.
     unix_clock_base: Option<i64>,
@@ -71,12 +141,21 @@ pub struct ServerLogger {
     active_file: Option<PathBuf>,
 }
 
+/// A line on its way to the addresses.
+#[derive(Debug)]
+struct Pending {
+    line: String,
+    secret: String,
+}
+
 impl Default for ServerLogger {
     fn default() -> Self {
         Self {
             enabled: false,
             addresses: Vec::new(),
             address: None,
+            secret: String::new(),
+            echo: false,
             pending_udp: Vec::new(),
             history: VecDeque::new(),
             unix_clock_base: None,
@@ -96,9 +175,22 @@ impl ServerLogger {
         self.unix_clock_base = unix_secs;
     }
 
-    /// Updates whether `mp_logfile` permits writing log lines to disk.
-    pub fn set_file_enabled(&mut self, enabled: bool) {
-        self.file_enabled = enabled;
+    /// Whether anybody reads the lines: `log on`, or an address, which hears them without it.
+    pub fn wanted(&self) -> bool {
+        self.enabled || self.address.is_some() || !self.addresses.is_empty()
+    }
+
+    /// Takes over what the cvars say about the next lines. A server for one player shows and
+    /// keeps none of them without `sv_log_singleplayer`.
+    pub(crate) fn read_cvars(&mut self, cvars: &CVarRegistry, max_clients: u8) {
+        let on = |name: &str| cvars.get_f32(name) != 0.0;
+        let kept = max_clients > 1 || on("sv_log_singleplayer");
+        self.echo = kept && on("mp_logecho");
+        self.file_enabled = kept && on("mp_logfile");
+        self.secret.clear();
+        if on("sv_logsecret") {
+            self.secret.push_str(cvars.get_str("sv_logsecret"));
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -128,6 +220,19 @@ impl ServerLogger {
         }
     }
 
+    /// The time a line and the name of a file show: the local one, as in the original.
+    fn local_secs(&self, secs: f64) -> f64 {
+        let unix = self.resolve_unix_secs(secs);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.unix_clock_base.is_none() {
+            use chrono::{Local, Offset, TimeZone};
+            let here = Local.timestamp_opt(unix as i64, 0).earliest();
+            let east = here.map_or(0, |t| t.offset().fix().local_minus_utc());
+            return unix + f64::from(east);
+        }
+        unix
+    }
+
     /// Formats one HL Standard Log line (`swds.dll:0x102bc364`: `"L %02i/%02i/%04i - %02i:%02i:%02i: "`).
     pub fn format_hl_line(secs: f64, body: &str) -> String {
         let unix = if secs.is_finite() {
@@ -141,7 +246,8 @@ impl ServerLogger {
 
     /// Opens the next free `<logsdir>/LMMDDNNN.log` file (`swds.dll` `Log_Open`,
     /// `0x102021a0..0x102023c8`) when `mp_logfile` is enabled and a log root directory is wired.
-    /// Returns the relative filename (`"logs/LMMDDNNN.log"`) if a disk file was opened.
+    /// Returns the relative filename (`"logs/LMMDDNNN.log"`) if a disk file was opened. When none
+    /// can be made the log is turned off.
     pub fn open_log_file(
         &mut self,
         secs: f64,
@@ -153,11 +259,11 @@ impl ServerLogger {
         self.file_enabled = mp_logfile;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.active_file.is_some() {
-                self.close_log_file(secs);
-            }
             if !mp_logfile {
                 return None;
+            }
+            if self.active_file.is_some() {
+                self.close_log_file(secs);
             }
             let root = self.log_root.clone()?;
             let dir_clean = logsdir.trim();
@@ -171,10 +277,11 @@ impl ServerLogger {
             } else {
                 dir_clean
             };
-            let ts = self.resolve_unix_secs(secs).floor() as i64;
+            let ts = self.local_secs(secs).floor() as i64;
             let (_, month, day, _, _, _) = unix_to_datetime(ts);
             let target_dir = root.join(safe_dir);
             if std::fs::create_dir_all(&target_dir).is_err() {
+                self.enabled = false;
                 return None;
             }
             for idx in 0..1000u32 {
@@ -202,6 +309,7 @@ impl ServerLogger {
                     return Some(rel);
                 }
             }
+            self.enabled = false;
             None
         }
         #[cfg(target_arch = "wasm32")]
@@ -229,16 +337,30 @@ impl ServerLogger {
         }
     }
 
+    /// `Log_Printf` (`swds.dll:0x10202420`): the addresses hear every line, the console and the
+    /// file only those written while the log is on.
     pub fn log(&mut self, secs: f64, body: &str) {
-        if !self.enabled {
+        if !self.wanted() {
             return;
         }
         let clean_body: String = body
             .chars()
             .map(|c| if c < ' ' || c == '\u{7F}' { '?' } else { c })
             .collect();
-        let ts = self.resolve_unix_secs(secs);
-        let line = Self::format_hl_line(ts, &clean_body);
+        let mut line = Self::format_hl_line(self.local_secs(secs), &clean_body);
+        line.truncate(line.floor_char_boundary(MAX_LOG_LINE));
+        if self.address.is_some() || !self.addresses.is_empty() {
+            self.pending_udp.push(Pending {
+                line: line.clone(),
+                secret: self.secret.clone(),
+            });
+        }
+        if !self.enabled {
+            return;
+        }
+        if self.echo {
+            tracing::info!("{line}");
+        }
         if self.history.len() >= MAX_LOG_HISTORY {
             self.history.pop_front();
         }
@@ -252,9 +374,6 @@ impl ServerLogger {
                 .open(path)
         {
             let _ = writeln!(file, "{line}");
-        }
-        if self.address.is_some() || !self.addresses.is_empty() {
-            self.pending_udp.push(line);
         }
     }
 
@@ -283,10 +402,17 @@ impl ServerLogger {
 
     /// Flushes queued log lines to every configured `logaddress` UDP target.
     pub fn flush(&mut self, net: &mut dyn PacketTransport) {
-        for line in std::mem::take(&mut self.pending_udp) {
-            let pkt = encode_log_packet(&line);
+        for Pending { line, secret } in std::mem::take(&mut self.pending_udp) {
+            let mut pkt = encode_log_packet(&line);
             // The one address first, then the list (hw.dll `0x10203f50`).
-            for &addr in self.address.iter().chain(&self.addresses) {
+            if let Some(addr) = self.address {
+                let _ = net.send(addr, &pkt);
+            }
+            if !secret.is_empty() {
+                // `S2A_LOGKEY`: the list gets the secret instead of the word `log`.
+                pkt.splice(4..8, [b"S", secret.as_bytes()].concat());
+            }
+            for &addr in &self.addresses {
                 let _ = net.send(addr, &pkt);
             }
         }

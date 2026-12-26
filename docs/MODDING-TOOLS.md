@@ -20,7 +20,7 @@ NameError: name 'nobody' is not defined
 - Names stay from line to line, also over a change of the map. `_` is the last value. `mod`, `vfx`, `Color`, `HookId` and the rest of `cs16` are there, and `json`, `math`, `random`.
 - `py_file NAME` runs `configs/py/NAME.py`: for functions, hooks and everything else that needs more than one line. Only a name, no folder.
 - `@mod.hook`, `@mod.chat_command`, `mod.set_timer` and so on work from a line as in a plugin. `py_clear` ends all of it and forgets the names.
-- An endless loop is cut by the limit that plugins have. An error is one line of text and stops nothing.
+- An endless loop is cut by the limit that plugins have, and after 50 milliseconds at the latest: so long the server stands still, 5 frames at 100 a second. Work that needs longer goes into a timer. An error is one line of text and stops nothing.
 - The lines run in a plugin called `console`: `mod_list` and `mod_stats` show it, and it has every permission except `http`. No other plugin can take this name while the lines are on.
 
 **Who may do it.** Such a line may do everything on the server that a plugin may, so it is off, and only the start of the server can turn it on:
@@ -37,9 +37,10 @@ This is about `py` only. A server started with `--admin` has the [web admin](DEP
 
 ## What is that? `/inspect`
 
-`mods/tools/inspect.py`, off in `configs/plugins.toml`; for admins with the flag `l`. Works in every client.
+`mods/tools/inspect.py`, off in `configs/plugins.toml`; for admins with the flag `l`, or the one in the cvar `inspect_flag`. Works in every client.
 
 - `/inspect` in the chat, and the right side of the screen says what you look at: class, number, model, size, health, owner, name, the plugin that made it, and of a surface the texture, its direction, the distance and the position. Beams that only you see show the edges of its box.
+- Of an entity of the map it says what the map gives it, such as `speed`, `wait` or `target`, with what other plugins have changed: the first six on the screen, all of them in your console. After `mod_reload inspect` that comes back with the next map.
 - Look at the same thing for a moment, and a line of Python that finds it again is in your console, to copy into a plugin or behind `py`:
 
   ```python
@@ -118,6 +119,21 @@ def flags(ev):
         lamp.model = "models/w_c4.mdl"
 ```
 
+A `Zone` knows who is in such a box:
+
+```python
+heal = Zone("heal")
+
+@mod.hook("server_activate", phase="post")
+def boxes(ev):
+    for box in mod.places("heal", kind="box"):
+        heal.add(box.min, box.max)
+
+@heal.on_enter
+def enter(player):
+    player.chat("You are healed here")
+```
+
 | Kind | What a place has |
 |---|---|
 | `box` | `min`, `max` |
@@ -127,15 +143,24 @@ def flags(ev):
 
 Each has `id`, `kind`, `name` and `note`, too. Names are free, and many places may share one: the plugin that reads them says which it looks for, for example the boxes `kz_start` and `kz_end`. The note is for people: what the place is for. `mod.places()` gives all of the map, `mod.places(kind="spawn")` all of a kind. Reading needs the permission `entities`.
 
+| Python | What it gives |
+|---|---|
+| `mod.places_near(point, count=1, radius=None, name=None, kind=None)` | the nearest places, the nearest first; in a box the distance is 0 |
+| `mod.place_in_view(player)` | the place that the player looks at, or `None`; one in sight comes before one behind a wall. Permission `traces`, too |
+| `mod.place(id)` | the place with this number, or `None` |
+| `mod.places_revision()` | another number after every change of a place: read the list again only then |
+
+These search on the server, so they are fast with 512 places, too; a loop over `mod.places()` in every frame is not.
+
 ### Making them in the game: `/edit`
 
-`mods/tools/edit.py`, off in `configs/plugins.toml`; for admins with the flag `l`. Works in every client and on every map, also on tall ones with many levels.
+`mods/tools/edit.py`, off in `configs/plugins.toml`; for admins with the flag `l`, or the one in the cvar `edit_flag`. Works in every client and on every map, also on tall ones with many levels.
 
 1. `/edit kz_start` in the chat opens the menu. The name is for the next places you make. Right of the menu stands how many places there are, whether they are saved, and what you look at. `/inspect` may be on at the same time.
 2. *New box*: look at one corner, press 1, look at the other corner. The box grows with your crosshair; *Higher* and *Lower* change its height. Press 1 again.
 3. *New point*, *New spawn* and *New model* follow your crosshair until you *put them down*; meanwhile they can be turned, and a spawn gets its team. `/edit models/name.mdl` chooses a model.
 4. Look at a place, and the menu can move or delete it. The one that is meant is white. `/edit note the run starts here` writes down what it is for.
-5. *Save* writes the file. Until then other plugins see the changes already, but the next map forgets them.
+5. *Save* writes the file; the log of the server has its whole path. Until then other plugins see the changes already, but the next map forgets them.
 
 Coordinates are rounded to 8 units, so boxes meet. Beams show the seven places that are nearest to you, only to you. Places of the kind `model` stand in the world as long as the plugin is on; a file that the players do not have yet comes with the next start of the map.
 
@@ -166,9 +191,13 @@ The same in the other languages:
 | Rust | Go | C++ |
 |---|---|---|
 | `places(host, Some("flag"))` | `sdk.Places("flag")` | `cs16::places("flag", [&](const cs16::Place &p) { ... })` |
+| `places_near(host, Some("flag"), point, 3, None)` | `sdk.PlacesNear("flag", point, 3, 0)` | `cs16::places_near("flag", point, 3, 0, [&](const cs16::Place &p) { ... })` |
+| `place_in_view(host, player)` | `sdk.PlaceInView(player)` | `cs16::place_in_view(player, [&](const cs16::Place &p) { ... })` |
+| `place(host, id)` | `sdk.PlaceByID(id)` | `cs16::place_by_id(id, [&](const cs16::Place &p) { ... })` |
 | `add_place(host, "flag", &spot)` | `sdk.AddPlace(place)` | `cs16::add_place(place)` |
 | `change_place(host, id, "flag", &spot)` | `sdk.ChangePlace(place)` | `cs16::change_place(place)` |
 | `note_place(host, id, "text")` | `sdk.NotePlace(id, "text")` | `cs16::note_place(id, "text")` |
 | `remove_place(host, id)` | `sdk.RemovePlace(id)` | `cs16::remove_place(id)` |
 | `save_places(host)` | `sdk.SavePlaces()` | `cs16::save_places()` |
 | `unsaved_places(host)` | `sdk.UnsavedPlaces()` | `cs16::unsaved_places()` |
+| `places_revision(host)` | `sdk.PlacesRevision()` | `cs16::places_revision()` |

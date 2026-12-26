@@ -4,7 +4,7 @@
 
 import math
 
-from cs16 import mod, vfx, HookAction
+from cs16 import mod, vfx, HookAction, Hud
 
 
 @mod.info(
@@ -14,33 +14,47 @@ from cs16 import mod, vfx, HookAction
     author="cs16-rs",
     description="Describes what an admin looks at (/inspect) and measures the plugins (/inspect hooks)",
     permissions=["entities", "traces", "messages", "commands", "timers", "admins",
-                 "vfx"],
+                 "vfx", "cvars"],
 )
 def _meta():
     pass
 
 
-ACCESS = "l"  # the admin flag that is needed
+access = mod.register_cvar("inspect_flag", "l", "the admin flag that /inspect needs")
 RANGE = 16384  # further than any map goes
 STEP = 0.2  # seconds between two looks
 
+# At the right, where no menu is. The server finds a free place among the texts of the client.
+screen = Hud("things", x=0.6, y=0.36, color=(120, 230, 255), priority=10)
+SHOWN = ["targetname", "target", "message", "spawnflags"]  # the keys that come first
+KEYS = 6  # so many keys of the map have room; all of them are in the console
+
+of_the_map = {}  # the number of an entity -> its keys, as the map has them
 watching = {}  # slot -> "things" or "hooks"
 found = {}  # slot -> the line for the console, and the one that is there already
 
 
 @mod.chat_command("/inspect")
 def cmd_inspect(player, args):
-    if not player.has_flag(ACCESS):
+    if not player.has_flag(access.value):
         player.chat("/inspect is for admins.")
         return HookAction.SUPERCEDE
     wanted = "hooks" if "hooks" in args else "things"
     if watching.get(player.slot) == wanted:
         forget(player.slot)
+        screen.clear(player)
         player.chat("Inspector off.")
     else:
         watching[player.slot] = wanted
         player.chat("Inspector on. /inspect hooks measures the plugins; the same command again: off.")
     return HookAction.SUPERCEDE
+
+
+@mod.hook("map_key_values", priority=1000)  # last: with what other plugins have changed
+def keys_of_the_map(ev):
+    if ev.classname == "worldspawn":
+        of_the_map.clear()
+    of_the_map[ev.ent_index] = ev.keys
 
 
 @mod.hook("client_disconnect", phase="post")
@@ -62,17 +76,16 @@ def look():
 
 
 def show(player, lines):
-    """At the right, where no menu is; long lines are cut to stay there."""
-    text = "\n".join([line[:42] for line in lines])[:470]
-    player.hud(text, x=0.6, y=0.36, channel=3, rgba=(120, 230, 255, 255), fadein=0, hold=STEP * 2,
-               fadeout=0)
+    """Long lines are cut, so that they stay on the screen."""
+    screen.show(player, "\n".join([line[:42] for line in lines])[:470], seconds=STEP * 2)
 
 
 def write_down(player, line):
     """Writes the line into the player's console, once, when they look at the same thing twice."""
     before, written = found.get(player.slot, ("", ""))
     if line == before and line != written:
-        player.print(line + "\n")
+        for part in line.split("\n"):
+            player.print(part + "\n")
         written = line
     found[player.slot] = (line, written)
 
@@ -93,7 +106,8 @@ def describe(player):
     if thing.index:
         lines = describe_entity(thing)
         draw_box(player, thing.absmin, thing.absmax)
-        write_down(player, line_for(thing))
+        keys = ["# %s = %s" % pair for pair in keys_of(thing).items()]
+        write_down(player, "\n".join([line_for(thing)] + keys))
     else:
         lines = ["the world"]
         beam(player, hit.end, add(hit.end, hit.normal, 24), (255, 200, 0, 255))
@@ -128,11 +142,19 @@ def describe_entity(e):
         lines.append("owner #%d %s" % (e.owner.index, e.owner.netname or e.owner.classname))
     if not player:
         lines.append("made by " + (e.maker() or "the map or the game"))
-    for key in ("targetname", "target", "message", "spawnflags"):
-        value = getattr(e, key)
-        if value:
-            lines.append("%s = %s" % (key, value))
-    return lines
+    keys = keys_of(e)
+    first = [key for key in SHOWN if key in keys]
+    rest = [key for key in keys if key not in SHOWN and key != "model"]
+    return lines + ["%s = %s" % (key, keys[key]) for key in (first + rest)[:KEYS]]
+
+
+def keys_of(e):
+    """What the map says of an entity. Of what is made later, or when this plugin was loaded in the
+    middle of a map, the usual fields."""
+    keys = of_the_map.get(e.index, {})
+    if keys.get("classname") == e.classname and not e.maker():
+        return {key: value for key, value in keys.items() if key != "classname"}
+    return {key: getattr(e, key) for key in SHOWN if getattr(e, key)}
 
 
 def line_for(e):

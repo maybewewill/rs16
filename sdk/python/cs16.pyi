@@ -541,6 +541,21 @@ class _ModPlaces:
     def places(self, name: Optional[str] = None, kind: Optional[str] = None) -> list[Place]:
         """The places of the map that `configs/places/<map>.toml` names, in the order of the file:
         those with this name, of this kind, or all."""
+    def place(self, id: int) -> Optional[Place]:
+        """The place with this number, as long as there is one."""
+    def places_near(
+        self,
+        point: Vec3,
+        count: int = 1,
+        radius: Optional[float] = None,
+        name: Optional[str] = None,
+        kind: Optional[str] = None,
+    ) -> list[Place]:
+        """At most `count` places, the nearest first. A box that the point is in has the distance
+        0."""
+    def place_in_view(self, player: "Player") -> Optional[Place]:
+        """The place that a player looks at: the closest to the line of sight, one in sight before
+        one behind a wall. Needs `traces`."""
     def add_place(
         self,
         kind: str,
@@ -570,6 +585,8 @@ class _ModPlaces:
     def save_places(self) -> str:
         """Writes the file of the map and gives its name."""
     def unsaved_places(self) -> bool: ...
+    def places_revision(self) -> int:
+        """Another number after every change of a place, so that a plugin need not compare them."""
 
 
 class Round:
@@ -943,7 +960,10 @@ class Player(
     aim_origin: Vec3
     flags: int
     on_ground: bool
+    # The buttons (`Button`) of the command that ran last; in the hooks about a command, of that one.
+    # In the think `old_buttons` has those of the command before: what is new was just pressed.
     buttons: int
+    old_buttons: int
     gravity: float
     maxspeed: float
     godmode: bool
@@ -1390,11 +1410,17 @@ class Mod(
 
     def chat_command(
         self, *commands: Union[str, Sequence[str]], suppress: bool = True
-    ) -> Callable[[_F], _F]: ...
+    ) -> Callable[[_F], _F]:
+        """The function gets `(player, args: str, line: str)`: what follows the command as one
+        string, and the whole line. For a list of words take `args.split()`. It may take fewer."""
+        ...
 
     def console_command(
         self, *commands: Union[str, Sequence[str]]
-    ) -> Callable[[_F], _F]: ...
+    ) -> Callable[[_F], _F]:
+        """The function gets `(player, args: list[str])`: the words after the command. `player` is
+        None at the console of the server."""
+        ...
 
     def timer(
         self, interval: float, repeat: bool = True, arg: int = 0

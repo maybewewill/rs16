@@ -487,11 +487,7 @@ impl<G: GameDll> Server<G> {
                     clean(&cvar.value)
                 )),
                 Some(value) => {
-                    self.cvars.set(&cvar_name, value.clone());
-                    if cvar_name.eq_ignore_ascii_case("mp_logfile") {
-                        self.logger
-                            .set_file_enabled(self.cvars.get_f32("mp_logfile") != 0.0);
-                    }
+                    self.set_cvar(&cvar_name, value);
                     output("")
                 }
             };
@@ -756,10 +752,9 @@ impl<G: GameDll> Server<G> {
             ),
         };
         self.client_printf(index as u8, &print);
-        self.logger.log(
-            self.real_time,
-            &format!("Kick: \"{name}<{userid}><{auth_id}><>\" was kicked by \"{by}\"{message}"),
-        );
+        self.log_line(&format!(
+            "Kick: \"{name}<{userid}><{auth_id}><>\" was kicked by \"{by}\"{message}"
+        ));
         self.kick(index as u8, &wire);
         String::new()
     }
@@ -783,8 +778,7 @@ impl<G: GameDll> Server<G> {
         let prefix = format!("\u{1}<{}> ", clean(&self.hostname()));
         let said = clean(cut(said, 126usize.saturating_sub(prefix.len()).min(63)));
         let line = format!("{prefix}{said}\n");
-        self.logger
-            .log(self.real_time, &format!("Server say \"{said}\""));
+        self.log_line(&format!("Server say \"{said}\""));
         let slots: Vec<u8> = (0..self.clients.len())
             .filter(|&i| self.clients[i].state == ClientState::Active && !self.clients[i].fake)
             .map(|i| i as u8)
@@ -1006,10 +1000,12 @@ impl<G: GameDll> Server<G> {
         let logged = self.cvars.get_f32("sv_logbans") != 0.0;
         if !kick {
             if logged {
-                self.logger.log(
-                    self.real_time,
-                    &format!("Ban: \"<><{auth_id}><>\" was banned \"{how_long}\" by \"Console\""),
-                );
+                // `SV_GetIDString` names nobody on a LAN server.
+                let lan = self.cvars.get_f32("sv_lan") != 0.0;
+                let auth_id = if lan { "STEAM_ID_LAN" } else { &auth_id };
+                self.log_line(&format!(
+                    "Ban: \"<><{auth_id}><>\" was banned \"{how_long}\" by \"Console\""
+                ));
             }
             return output("");
         }
@@ -1021,12 +1017,9 @@ impl<G: GameDll> Server<G> {
             if logged {
                 let name = clean(self.views[index].userinfo.get("name").unwrap_or(""));
                 let userid = self.clients[index].userid;
-                self.logger.log(
-                    self.real_time,
-                    &format!(
-                        "Ban: \"{name}<{userid}><{auth_id}><>\" was kicked and banned \"{how_long}\" by \"Console\""
-                    ),
-                );
+                self.log_line(&format!(
+                    "Ban: \"{name}<{userid}><{auth_id}><>\" was kicked and banned \"{how_long}\" by \"Console\""
+                ));
             }
             self.client_printf(
                 index as u8,
@@ -1175,10 +1168,7 @@ impl<G: GameDll> Server<G> {
             if !self.logger.enabled {
                 return output("");
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.logger.active_log_file().is_some() {
-                self.logger.close_log_file(self.real_time);
-            }
+            self.close_log_file();
             self.logger.enabled = false;
             return output("Server logging disabled.\n");
         }
@@ -1193,6 +1183,7 @@ impl<G: GameDll> Server<G> {
         let game_dir = self.cfg.game_dir.clone();
         let build = self.cfg.build;
         self.logger.enabled = true;
+        self.logger.read_cvars(&self.cvars, self.cfg.max_clients);
         #[cfg(not(target_arch = "wasm32"))]
         if self.logger.active_log_file().is_some() && self.cvars.get_f32("sv_log_onefile") != 0.0 {
             return output("");
@@ -1202,6 +1193,10 @@ impl<G: GameDll> Server<G> {
             .open_log_file(self.real_time, &logsdir, &game_dir, build, mp_logfile)
         {
             Some(rel) => output(format!("Server logging data to file {rel}\n")),
+            None if !self.logger.enabled => output(format!(
+                "Unable to open logfiles under {}\nLogging disabled\n",
+                clean(&logsdir)
+            )),
             // Without a game directory there is no file to write either.
             None => output("Server logging data to console.\n"),
         }
@@ -1378,7 +1373,7 @@ impl<G: GameDll> Server<G> {
             .iter()
             .filter(|c| !c.is_free() && !c.fake)
             .count();
-        let users = self.next_userid.saturating_sub(1).max(0);
+        let users = self.outbox.next_userid.saturating_sub(1).max(0);
         let uptime_mins = ((self.real_time / 60.0).max(0.0)) as u64;
         let cpu = self.perf_stats.cpu_percent;
         let in_kb = self.perf_stats.in_kbps;
@@ -1545,7 +1540,7 @@ impl<G: GameDll> Server<G> {
             self.serverinfo.insert(key.clone(), val.clone());
         }
         if self.cvars.get(&key).is_some() {
-            self.cvars.set(&key, val.clone());
+            self.set_cvar(&key, val);
         }
         self.publish_infos();
         output("")

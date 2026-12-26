@@ -37,8 +37,8 @@ pub use huds::Hud;
 pub use looking::{CallTime, call_times, trace_texture};
 pub use messages::Message;
 pub use places::{
-    Place, Spot, add_place, change_place, note_place, places, remove_place, save_places,
-    unsaved_places,
+    Place, Spot, add_place, change_place, note_place, place, place_in_view, places, places_near,
+    places_revision, remove_place, save_places, unsaved_places,
 };
 pub use skins::{Skin, Skins};
 pub use sounds::Sound;

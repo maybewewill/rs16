@@ -2,7 +2,9 @@
 
 mod bench;
 
+use bench::wasm::{go_plugin, host_with_wasm};
 use bench::{Bench, logged};
+use cs_mod_host::ModStatus;
 
 const ONLY_PEOPLE: &str = r#"
 from cs16 import mod
@@ -107,4 +109,77 @@ fn what_a_plugin_does_while_it_is_loaded_happens() {
     b.run(0.5);
     assert_eq!(b.stored("start", "gravity").as_deref(), Some("300"));
     assert_eq!(b.stored("start", "STEAM_0:1:23").as_deref(), Some("kept"));
+}
+
+const SLOW: &str = r#"
+import json
+from cs16 import mod
+
+@mod.info(id="slow", version="1.0.0", permissions=["timers", "storage"])
+def _meta():
+    pass
+
+words = ["word"] * 20000
+
+@mod.timer(0.3)
+def busy():
+    for i in range(100):
+        json.dumps(words)
+    mod.storage.set("ready", "yes")
+
+@mod.timer(0.1)
+def quick():
+    pass
+"#;
+
+/// It is not cut, only named: once in a minute, with the function.
+#[test]
+fn a_call_that_holds_the_server_up_is_named() {
+    let (b, lines) = logged(|| {
+        let mut b = Bench::new(&[("slow", SLOW)]);
+        b.run(1.0);
+        b
+    });
+    assert!(b.active("slow"));
+    assert_eq!(b.stored("slow", "ready").as_deref(), Some("yes"));
+    let named: Vec<_> = lines.iter().filter(|l| l.contains("[slow]")).collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].starts_with("[slow] timer busy took "), "{named:?}");
+    assert!(named[0].contains(" ms; the server stands still"));
+}
+
+#[test]
+fn a_go_loop_without_an_end_is_cut() {
+    let wasm = go_plugin("endless_go");
+    let (mut b, lines) = logged(|| {
+        let host = host_with_wasm("endless", "\"timers\", \"storage\"", wasm);
+        let mut b = Bench::with_host(host);
+        b.run(0.8);
+        b
+    });
+    let of_it: Vec<_> = lines.iter().filter(|l| l.contains("[endless]")).collect();
+    assert!(of_it.iter().any(|l| l.contains("fuel")), "{of_it:#?}");
+    assert_eq!(b.stored("endless", "ended"), None);
+    // It is started again some times, and then it stays off.
+    b.run(5.0);
+    assert!(
+        matches!(b.status("endless"), Some(ModStatus::Faulted(_))),
+        "{:?}",
+        b.status("endless")
+    );
+}
+
+#[test]
+fn a_changed_cvar_is_on_the_console_for_developers() {
+    let ((), lines) = logged(|| {
+        let mut b = Bench::new(&[]);
+        for line in ["mp_c4timer 33", "developer 1", "mp_c4timer 44"] {
+            let _ = b.server.console_command(line);
+        }
+    });
+    let told = |value: &str| {
+        let line = format!("\"mp_c4timer\" changed to \"{value}\"");
+        lines.iter().any(|l| l.contains(&line))
+    };
+    assert_eq!([told("33"), told("44")], [false, true], "{lines:#?}");
 }

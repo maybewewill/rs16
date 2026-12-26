@@ -155,6 +155,18 @@ fn a_loop_without_an_end_is_cut() {
 }
 
 #[test]
+fn a_line_is_cut_by_the_clock_too() {
+    let mut b = bench(PythonLines::Here);
+    // A function that costs little and takes long: by the cost alone it takes minutes here.
+    typed(&mut b, "py words = ['word'] * 20000");
+    let start = Instant::now();
+    let reply = typed(&mut b, "py while True: json.dumps(words)");
+    assert!(reply.starts_with("stopped: it took too long"), "{reply}");
+    assert!(start.elapsed() < Duration::from_secs(20), "{start:?}");
+    b.finish();
+}
+
+#[test]
 fn hooks_and_commands_of_a_line_work_at_once_until_they_are_cleared() {
     let folder = std::env::temp_dir().join(format!("typed-lines-{}", std::process::id()));
     std::fs::create_dir_all(folder.join("configs/py")).unwrap();

@@ -218,17 +218,14 @@ impl<G: GameDll> Server<G> {
         self.drain_outbox();
     }
 
-    /// Gives the `Client` to each slot `EngineApi::create_fake_client` took since the last call:
-    /// its userid is the next one (`g_userid++`), taken in the order the slots were created.
+    /// Gives the `Client` to each slot `EngineApi::create_fake_client` took since the last call.
     pub(crate) fn adopt_fake_clients(&mut self) {
         for slot in std::mem::take(&mut self.outbox.fake_created) {
             let index = usize::from(slot);
             // The view says whether the slot is still the bot's (it may have been freed again).
             if self.views[index].fake && self.views[index].in_use {
-                self.clients[index] = Client::fake_client(self.next_userid, self.real_time);
+                self.clients[index] = Client::fake_client(self.views[index].userid, self.real_time);
                 self.clients[index].auth_id = crate::bans::BOT_AUTH_ID.to_string();
-                self.views[index].userid = self.next_userid;
-                self.next_userid += 1;
             }
         }
     }
@@ -253,7 +250,7 @@ impl<G: GameDll> Server<G> {
         self.drain_outbox();
         if first {
             self.with_game(|game, eng| game.server_deactivate(eng));
-            self.logger.close_log_file(self.real_time);
+            self.close_log_file();
             self.logger.flush(net);
         }
         self.masters.shutdown_all(net);
@@ -289,18 +286,6 @@ impl<G: GameDll> Server<G> {
             self.queue_farewell(index, reason);
         }
         if self.clients[index].put_in_server {
-            let name = self.views[index]
-                .userinfo
-                .get("name")
-                .unwrap_or("")
-                .to_string();
-            let userid = self.clients[index].userid;
-            let auth_id = self.clients[index].auth_id.clone();
-            let why = farewell.unwrap_or("disconnected");
-            self.logger.log(
-                self.real_time,
-                &format!("\"{name}<{userid}><{auth_id}><>\" disconnected (reason \"{why}\")"),
-            );
             self.call_game(|game, eng| game.client_disconnect(eng, slot));
         }
         self.edicts.reset_client(slot);

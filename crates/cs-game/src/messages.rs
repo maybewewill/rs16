@@ -12,8 +12,6 @@
 //! and the `MOTD` text, whose chunks may end inside a UTF-8 sequence) are written as bytes with
 //! [`send_raw`], against the same table.
 //!
-//! `InitHUD`'s "entered the game" log line (`UTIL_LogPrintf`) is not ported.
-//!
 //! Not sent yet, with the task that sends them: `Fog` (no `env_fog` entity yet), `HLTV` (there
 //! is no HLTV; `SVC_INTERMISSION` is sent by the round rules), `HostagePos`/`Scenario`
 //! (hostages), `Account`/`HealthInfo` (they exist only in the newest builds, `BUILD_LATEST`:

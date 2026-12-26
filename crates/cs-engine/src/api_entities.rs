@@ -341,7 +341,10 @@ impl EngineApi<'_> {
     /// Sets cvar `name` (case-insensitive) to `value`; a name that is not registered is
     /// ignored.
     pub fn set_cvar(&mut self, name: &str, value: &str) {
-        self.cvars.set(name, value);
+        if let Some(told) = crate::logging::set_cvar(self.cvars, name, value) {
+            self.log_print_unwatched(&told.log);
+            self.print_to_active(&told.notice);
+        }
     }
 
     /// `CVAR_REGISTER`: makes a cvar with `FCVAR_*` flags. One that is there already keeps its

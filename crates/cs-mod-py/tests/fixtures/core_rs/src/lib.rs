@@ -151,6 +151,9 @@ fn clock(host: &mut impl HostBridge, class: &str) -> Answer<()> {
 fn on_think(host: &mut impl HostBridge) -> HookAction {
     let class = host.hook_arg_str(0).unwrap_or_default();
     note(host, "events", &class);
+    if let (Ok(now), Ok(before)) = (Player(0).buttons(host), Player(0).old_buttons(host)) {
+        note(host, "events", &format!("holds_{}", now | before));
+    }
     HookAction::Continue
 }
 

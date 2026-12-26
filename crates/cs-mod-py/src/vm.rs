@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cs_mod_api::services::{PluginRuntimeKind, SharedPlatformServices};
 use cs_mod_api::{CustomWeaponSpec, HookId, HookPhase, Permissions};
@@ -24,6 +25,8 @@ use crate::value::{
 pub const MAX_CALL_DEPTH: usize = 64;
 pub const MAX_STR_LEN: usize = 256 * 1024;
 pub const MAX_SEQ_LEN: usize = 65_536;
+/// So much fuel is used between two looks at the clock when a call has a limit of time.
+const FUEL_PART: u64 = 100;
 
 /// Iteratively computes `(node_count, approx_bytes)` for a slice of [`PyVal`]s (including nested
 /// tuples and string payload bytes), returning `None` immediately if either `max_nodes` or
@@ -180,6 +183,8 @@ pub struct HostBridge<'a> {
     /// Only in a test.
     pub lent: Option<&'a dyn Loan>,
     pub event: &'a ActiveEvent,
+    /// In a hook about a command of a player: its slot and the buttons of that command.
+    pub command: Option<(i32, i32)>,
     pub storage_read: &'a BTreeMap<String, String>,
     pub storage_overlay: BTreeMap<String, Option<String>>,
     pub storage_writes: Vec<(String, Option<String>)>,
@@ -304,6 +309,9 @@ pub struct PyVm {
     pub pinned: Vec<PyVal>,
     pub fuel_remaining: u64,
     pub fuel_budget: u64,
+    /// See [`Self::reset_fuel_and_time`].
+    fuel_later: u64,
+    deadline: Option<Instant>,
     pub rng_state: u64,
     /// What stands for players and entities (by their number in a live call) where a value is
     /// shown to a person.
@@ -347,6 +355,8 @@ impl PyVm {
             pinned: Vec::new(),
             fuel_remaining: 500_000,
             fuel_budget: 500_000,
+            fuel_later: 0,
+            deadline: None,
             rng_state: 0x2545_F491_4F6C_DD1D,
             labels: BTreeMap::new(),
             active_exc: None,
@@ -499,16 +509,41 @@ impl PyVm {
     pub fn reset_fuel(&mut self, budget: u64) {
         self.fuel_budget = budget;
         self.fuel_remaining = budget;
+        self.fuel_later = 0;
+        self.deadline = None;
+    }
+
+    /// The same, and the call also ends when it has taken longer than `time`: a function such as
+    /// `json.dumps` can take much longer than what it costs. The fuel comes in parts, and the clock
+    /// is read before each.
+    pub fn reset_fuel_and_time(&mut self, budget: u64, time: Duration) {
+        self.reset_fuel(budget);
+        self.fuel_remaining = budget.min(FUEL_PART);
+        self.fuel_later = budget - self.fuel_remaining;
+        self.deadline = Some(Instant::now() + time);
+    }
+
+    #[cold]
+    fn next_fuel(&mut self, cost: u64) -> bool {
+        if self.deadline.is_none_or(|end| Instant::now() >= end) {
+            return false;
+        }
+        let part = self.fuel_later.min(cost.max(FUEL_PART));
+        self.fuel_later -= part;
+        self.fuel_remaining += part;
+        self.fuel_remaining >= cost
     }
 
     pub fn fuel_used(&self) -> u64 {
-        self.fuel_budget.saturating_sub(self.fuel_remaining)
+        self.fuel_budget
+            .saturating_sub(self.fuel_remaining + self.fuel_later)
     }
 
     #[inline]
     pub fn consume_fuel(&mut self, cost: u64) -> Result<(), PyError> {
-        if self.fuel_remaining < cost {
+        if self.fuel_remaining < cost && !self.next_fuel(cost) {
             self.fuel_remaining = 0;
+            self.fuel_later = 0;
             return Err(PyError::OutOfFuel {
                 budget: self.fuel_budget,
                 frames: self.frames.clone(),

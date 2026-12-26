@@ -113,6 +113,10 @@ pub(crate) struct Outbox {
     /// slot taken at once (its `ClientView`), the server gives it its `Client` before the next
     /// call into the game and before it drains (`Server::adopt_fake_clients`).
     pub(crate) fake_created: Vec<u8>,
+    /// What followed the command of the client whose command runs, as it was typed (`Cmd_Args`).
+    pub(crate) typed_args: String,
+    /// `g_userid`: the number the next client gets, of the network or a bot.
+    pub(crate) next_userid: i32,
     /// The commands `EngineApi::run_player_move` queued, run in order after the game call that
     /// queued them returns (the game is never called from inside a game call).
     pub(crate) fake_moves: Vec<FakeMove>,
@@ -121,8 +125,10 @@ pub(crate) struct Outbox {
     pub(crate) fake_moves_dropped: u64,
     /// Match stats / round lifecycle events emitted by the game for server tracking.
     pub(crate) stat_events: Vec<GameStatEvent>,
-    /// `UTIL_LogPrintf` lines (`ALERT( at_logged, .. )`) the game wrote; the server logs them.
+    /// Lines for the log written while the game ran, its own and the engine's, in their order.
     pub(crate) log_lines: Vec<String>,
+    /// Whether the server's log has a reader (`ServerLogger::wanted`), as of the last game call.
+    pub(crate) log_wanted: bool,
     /// A copy of the log lines for a plugin host, once it asked for it
     /// (`EngineApi::watch_log`).
     pub(crate) log_copies: [Option<Vec<String>>; 2],
@@ -169,10 +175,13 @@ impl Outbox {
             unreliable_all: MsgWriter::new(),
             replay_reliable: MsgWriter::new(),
             fake_created: Vec::new(),
+            typed_args: String::new(),
+            next_userid: 1,
             fake_moves: Vec::new(),
             fake_moves_dropped: 0,
             stat_events: Vec::new(),
             log_lines: Vec::new(),
+            log_wanted: false,
             log_copies: [None, None],
             server_commands: Vec::new(),
             infos: Default::default(),
@@ -362,6 +371,12 @@ impl EngineApi<'_> {
         self.client_key(slot, MOD_CAPABILITY_KEY) == Some("1")
     }
 
+    /// Whether anybody reads the lines of [`log_print`](Self::log_print): the log is on, an
+    /// address hears it or a plugin watches it. Ask before putting a line together.
+    pub fn log_wanted(&self) -> bool {
+        self.outbox.log_wanted || self.outbox.log_copies.iter().any(Option::is_some)
+    }
+
     /// `UTIL_LogPrintf` (`ALERT( at_logged, .. )`): one line for the server log (`logaddress`
     /// and the log file). The line's trailing newline is dropped when the server writes it.
     pub fn log_print(&mut self, text: &str) {
@@ -375,7 +390,7 @@ impl EngineApi<'_> {
 
     /// [`log_print`](Self::log_print) for a line that [`watch_log`](Self::watch_log) leaves out.
     pub fn log_print_unwatched(&mut self, text: &str) {
-        if self.outbox.log_lines.len() < MAX_STAT_EVENTS {
+        if self.outbox.log_wanted && self.outbox.log_lines.len() < MAX_STAT_EVENTS {
             self.outbox.log_lines.push(text.to_string());
         }
     }
@@ -527,8 +542,7 @@ impl EngineApi<'_> {
     /// `pfnClientUserInfoChanged`, which is not done here; and the name is sanitised and made
     /// unique as a connecting client's is (`SV_CheckForDuplicateNames`, which the source also
     /// runs from `SV_ExtractFromUserinfo`), so the bot may be called `(1)name`. The userid
-    /// comes from the same counter as the clients' (`g_userid++`), taken when the server adopts
-    /// the slot.
+    /// comes from the same counter as the clients' (`g_userid++`).
     pub fn create_fake_client(&mut self, name: &str) -> Option<u8> {
         let slot = self.clients.iter().position(|c| !c.in_use)?;
         let slot_u8 = u8::try_from(slot).ok()?;
@@ -552,11 +566,25 @@ impl EngineApi<'_> {
             userinfo_dirty: true,
             userinfo_at_once: false,
             fake: true,
+            userid: self.outbox.next_userid,
             auth_id: crate::bans::BOT_AUTH_ID.to_string(),
             ..ClientView::default()
         };
+        self.outbox.next_userid += 1;
         self.outbox.fake_created.push(slot_u8);
         Some(slot_u8)
+    }
+
+    /// What follows the command of `argv` (`Cmd_Args`): as the client typed it, quotes and all,
+    /// while its command runs; the words with a space between them for any other command.
+    pub fn command_args(&self, argv: &[String]) -> String {
+        let words = argv.get(1..).unwrap_or_default();
+        let typed = &self.outbox.typed_args;
+        if cs_proto48::handshake::tokenize_goldsrc_line(typed) == words {
+            typed.clone()
+        } else {
+            words.join(" ")
+        }
     }
 
     /// Whether `slot` holds a fake client (`client_t::fakeclient`); false for a real client, a

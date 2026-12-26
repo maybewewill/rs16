@@ -750,6 +750,9 @@ impl Grenade {
         } else {
             ("#Defusing_Bomb_Without_Defuse_Kit", 10)
         };
+        let with = if has_defuser { "With" } else { "Without" };
+        let begun = format!("Begin_Bomb_Defuse_{with}_Kit");
+        crate::log::triggered(g, eng, slot, &begun);
         client_print(eng, slot, HUD_PRINTCENTER, msg, &[]);
         self.defuse_countdown = now + secs as f32;
         crate::player::set_progress_bar_time(g, eng, slot, secs);
@@ -820,6 +823,7 @@ impl Grenade {
                     return;
                 }
                 crate::rules::broadcast(eng, "BOMBDEF");
+                crate::log::triggered(g, eng, slot, "Defused_The_Bomb");
 
                 eng.emit_ambient_sound(
                     id,

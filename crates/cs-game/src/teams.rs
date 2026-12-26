@@ -654,6 +654,7 @@ pub(crate) fn handle_menu_choose_team(
         "#Game_join_ct"
     };
     menus::print_all_notify(eng, text, &name);
+    crate::log::joined(g, eng, slot, old, false);
     crate::mod_hooks::team_changed(g, eng, slot, old);
     true
 }
@@ -695,6 +696,10 @@ fn choose_spectator(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> boo
     // `m_bIsVIP`, `m_pVIP` and `m_iConsecutiveVIP` are left alone, as `CMD_Spectate`/`CBasePlayer::
     // StartObserver` leave them (read 2026-11-23).
     let old = std::mem::replace(&mut p.team, Team::Spectator);
+    crate::log::joined(g, eng, slot, old, false);
+    let Some(p) = g.players[usize::from(slot)].as_mut() else {
+        return false;
+    };
     p.joining = JoinState::Joined;
     // The account is emptied.
     p.money = 0;

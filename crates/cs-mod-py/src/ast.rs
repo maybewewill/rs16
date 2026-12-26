@@ -3,6 +3,8 @@
 #[derive(Debug, Clone)]
 pub struct Program {
     pub body: Vec<Stmt>,
+    /// The functions with a `yield`, which never run, and the line of their first one.
+    pub with_yield: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone)]

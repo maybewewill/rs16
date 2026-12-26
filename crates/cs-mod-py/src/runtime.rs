@@ -21,6 +21,7 @@ use cs_mod_host::runtime::{
 
 use cs_mod_host::view::View;
 
+use crate::ast::Program;
 use crate::bindings::build_hook_event;
 use crate::error::PyError;
 use crate::live;
@@ -248,6 +249,17 @@ pub struct PyModInstance {
     unfinished: Option<ModCallOutcome>,
 }
 
+/// A function cannot stop and go on later here; its author has to know that it never runs.
+fn tell_of_yields(mod_id: &str, file_name: &str, program: &Program) {
+    for (name, line) in &program.with_yield {
+        tracing::error!(
+            "[{mod_id}] {file_name}:{line}: `{name}` has a `yield`, so nothing in it runs: a \
+             function does all its work at once. For what comes later use \
+             `mod.after(seconds, function)` or a `Scheduler`"
+        );
+    }
+}
+
 impl PyModInstance {
     /// Parses and loads a Python 3 plugin script with strict startup fuel & memory limits.
     pub fn from_source(
@@ -260,6 +272,7 @@ impl PyModInstance {
         let program = parse_source(file_name, source)?;
         let mut vm = PyVm::new(mod_id, file_name, max_memory_bytes)?;
         vm.exec_program(&program, DEFAULT_FUEL_PER_FRAME, None)?;
+        tell_of_yields(mod_id, file_name, &program);
         let mut effective_perms = permissions;
         let mut extra_hosts = Vec::new();
         if !vm.meta.permissions.is_empty() && effective_perms == Permissions::NONE {
@@ -311,6 +324,7 @@ impl PyModInstance {
         let program = parse_source(&self.file_name, new_source)?;
         let mut fresh_vm = PyVm::new(&self.mod_id, &self.file_name, self.max_memory_bytes)?;
         fresh_vm.exec_program(&program, DEFAULT_FUEL_PER_FRAME, None)?;
+        tell_of_yields(&self.mod_id, &self.file_name, &program);
         {
             let mut svc = self.services.lock();
             svc.menus.clear_owner(&self.mod_id);
@@ -373,6 +387,7 @@ fn make_bridge<'a>(
         live: ctx.live,
         lent: None,
         event: ctx.event,
+        command: None,
         storage_read: ctx.storage,
         storage_overlay: BTreeMap::new(),
         storage_writes: Vec::new(),
@@ -595,6 +610,10 @@ impl ModInstance for PyModInstance {
             self.runtime_kind,
             ctx,
         );
+        if matches!(hook, HookId::RunUsercmd | HookId::PostUsercmd) {
+            let [slot, buttons, ..] = ctx.event.i32_args;
+            bridge.command = Some((slot, buttons));
+        }
         let mut combined_action = HookAction::Continue;
         // A callback that fails ends; the others of the plugin still run, while there is fuel.
         let mut errors: Vec<PyError> = Vec::new();
@@ -1187,6 +1206,19 @@ impl ModInstance for PyModInstance {
 
     fn memory_bytes(&self) -> usize {
         self.vm.heap.approx_bytes()
+    }
+
+    fn function(&self, callback: i32) -> Option<String> {
+        let vm = &self.vm;
+        let func = vm.timer_callbacks.get(&callback);
+        let func = func.or_else(|| vm.menu_callbacks.get(&callback));
+        match func.or_else(|| vm.callbacks.get(&callback))? {
+            PyVal::Handle(id) => match vm.heap.get(*id)? {
+                HeapObj::Function(func) => Some(func.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn set_rng_seed(&mut self, seed: u64) {

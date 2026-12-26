@@ -493,3 +493,33 @@ pub fn run_cmd(
     game.run_usercmd(eng, slot, cmd, random_seed);
     game.post_usercmd(eng, slot, cmd);
 }
+
+/// Starts the server's log anew.
+pub fn log_on(b: &mut Bench) {
+    let logger = b.server.logger_mut();
+    logger.enabled = true;
+    logger.history.clear();
+}
+
+/// The lines of the log since [`log_on`] without their time, and of a player only its team:
+/// `<CT> killed <TERRORIST> with "usp"`.
+pub fn log_lines(b: &Bench) -> Vec<String> {
+    let who = |line: &str| {
+        let mut left = String::new();
+        let mut rest = line;
+        while let Some(end) = rest.find(">\"") {
+            let (head, tail) = rest.split_at(end);
+            let start = head.rfind(['\n', '"']).unwrap_or(0);
+            let team = head.rfind('<').unwrap_or(0);
+            left += &head[..start];
+            left += &head[team..];
+            left.push('>');
+            rest = &tail[2..];
+        }
+        left + rest
+    };
+    let lines = b.server.logger().history.iter();
+    lines
+        .map(|l| who(l.splitn(5, ' ').last().unwrap_or(l).trim_end()))
+        .collect()
+}

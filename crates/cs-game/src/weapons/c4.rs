@@ -20,8 +20,7 @@
 //!   `targetname` (`EF_NODRAW` + `DROP_TO_FLOOR`), and `Use` (plants via `ShootSatchelCharge` for
 //!   player 1 while preserving `m_pentCurBombTarget`, copies `target`/`noise1`, and removes
 //!   itself) live on [`crate::inventory::WorldWeapon`] and [`C4::primary_attack`].
-//! - Not ported: `SVC_DIRECTOR` messages (the HLTV `DRC_CMD_EVENT` of the plant) and the log lines
-//!   (`Planted_The_Bomb`, `Got_The_Bomb`, `Dropped_The_Bomb`).
+//! - Not ported: `SVC_DIRECTOR` messages (the HLTV `DRC_CMD_EVENT` of the plant).
 
 use cs_engine::EngineApi;
 use cs_engine::consts::FL_ONGROUND;
@@ -197,6 +196,7 @@ impl WeaponBehavior for C4 {
                 );
                 crate::menus::print_center_all(w.eng, "#Bomb_Planted");
                 crate::rules::on_bomb_planted(w.g);
+                crate::log::triggered(w.g, w.eng, w.slot, "Planted_The_Bomb");
                 w.eng
                     .emit_stat_event(cs_engine::GameStatEvent::BombPlant { slot: w.slot });
                 let _ = crate::mod_hooks::fire_hook(w.g, w.eng, |sink, g, eng| {

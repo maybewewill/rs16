@@ -39,6 +39,12 @@ func (p Player) Zoom() (int32, error)         { return p.whole("player_zoom") }
 func (p Player) TeamKiller() (bool, error)    { return p.flag("player_team_killer") }
 func (p Player) HostageKills() (int32, error) { return p.whole("player_hostage_kills") }
 
+// Buttons is the buttons (the IN_ bits) of the command that ran last.
+func (p Player) Buttons() (int32, error) { return p.whole("player_buttons") }
+
+// OldButtons is in its think the buttons of the command before: what is new was just pressed.
+func (p Player) OldButtons() (int32, error) { return p.whole("player_old_buttons") }
+
 // TimeConnected is the seconds since it connected.
 func (p Player) TimeConnected() (float32, error) {
 	return liveAs[float32]("player_time_connected", p)

@@ -294,6 +294,7 @@ fn dropping_the_bomb_sends_bomb_drop() {
 #[test]
 fn a_dead_carrier_drops_the_backpack() {
     let mut b = bomb_arena(false, vec![]);
+    common::log_on(&mut b);
     // Join a second Terrorist in slot 2 so killing carrier 0 does not end the round
     // (`DropPlayerItem` only sets `m_bBombDropped` while `m_flRestartRoundTime == 0`).
     b.run(|game, eng| {
@@ -326,6 +327,15 @@ fn a_dead_carrier_drops_the_backpack() {
         assert_eq!(eng.ent(eng.client_edict(0)).unwrap().body, 0);
     });
     b.step(12);
+    let log = common::log_lines(&b);
+    let story = [
+        r#"World triggered "Round_Start""#,
+        r#"<CT> killed <TERRORIST> with "usp""#,
+        r#"<TERRORIST> triggered "Dropped_The_Bomb""#,
+    ];
+    assert!(log.ends_with(&story.map(String::from)), "{log:#?}");
+    let given = r#"<TERRORIST> triggered "Spawned_With_The_Bomb""#.to_string();
+    assert!(log.contains(&given), "{log:#?}");
 
     let boxes = find_class(&mut b, "weaponbox");
     assert_eq!(boxes.len(), 1);
@@ -377,6 +387,7 @@ fn only_terrorists_pick_up_the_bomb() {
         assert!(game.state().rules.bomb_dropped);
     });
 
+    common::log_on(&mut b);
     // T touches the box: picks it up, removes the box, sends BombPickup.
     b.probe.clear_messages();
     b.run(move |game, eng| {
@@ -399,6 +410,8 @@ fn only_terrorists_pick_up_the_bomb() {
 
     let msgs = probe_msgs_from(&b);
     assert!(msgs.contains(&CsUserMsg::BombPickup));
+    let got = r#"<TERRORIST> triggered "Got_The_Bomb""#;
+    assert_eq!(common::log_lines(&b), [got]);
     assert!(msgs.contains(&CsUserMsg::StatusIcon {
         status: STATUSICON_SHOW,
         sprite_name: "c4".to_string(),

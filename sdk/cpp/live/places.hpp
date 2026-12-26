@@ -21,27 +21,70 @@ struct Place {
     StrView note;
 };
 
+namespace live {
+/// Reads one place and calls `each`; whether there was one.
+template <typename F>
+bool one_place(live::Answer &all, F &each) {
+    if (all.list() != 8) {
+        return false;
+    }
+    Place p;
+    p.id = all.integer();
+    p.kind = all.text();
+    p.name = all.text();
+    p.at = all.vec3();
+    p.max = all.vec3();
+    p.yaw = all.number();
+    p.what = all.text();
+    p.note = all.text();
+    each(p);
+    return true;
+}
+
+template <typename F>
+void all_places(live::Answer &all, F &each) {
+    for (uint32_t n = all.list(); n > 0 && one_place(all, each); --n) {
+    }
+}
+} // namespace live
+
 /// Calls `each(const Place &)` for every place with this name, in the order of the file; an empty
 /// name is every place of the map.
 template <typename F>
 void places(StrView name, F each) {
     live::Args args;
     live::Answer all("place_list", name.empty() ? args.none() : args.text(name));
-    for (uint32_t n = all.list(); n > 0; --n) {
-        if (all.list() != 8) {
-            return;
-        }
-        Place p;
-        p.id = all.integer();
-        p.kind = all.text();
-        p.name = all.text();
-        p.at = all.vec3();
-        p.max = all.vec3();
-        p.yaw = all.number();
-        p.what = all.text();
-        p.note = all.text();
-        each(p);
+    live::all_places(all, each);
+}
+
+/// The same for at most `count` places, the nearest to a point first. A box that the point is in
+/// has the distance 0. No place is further away than `radius`; 0 is no limit.
+template <typename F>
+void places_near(StrView name, Vec3 point, int64_t count, float radius, F each) {
+    live::Args args;
+    args.vec3(point).integer(count);
+    if (radius > 0.0f) {
+        args.number(radius);
+    } else {
+        args.none();
     }
+    live::Answer all("place_near", name.empty() ? args.none() : args.text(name));
+    live::all_places(all, each);
+}
+
+/// Calls `each` with the place that has this number; whether there is one.
+template <typename F>
+bool place_by_id(int64_t id, F each) {
+    live::Answer row("place_get", live::Args().integer(id));
+    return live::one_place(row, each);
+}
+
+/// Calls `each` with the place that a player looks at: the closest to the line of sight, one in
+/// sight before one behind a wall. Whether there is one. Needs the permission `traces`.
+template <typename F>
+bool place_in_view(Player player, F each) {
+    live::Answer row("place_in_view", live::Args().entity(player.edict_index()));
+    return live::one_place(row, each);
 }
 
 namespace live {
@@ -85,5 +128,8 @@ inline live::Answer save_places() { return live::Answer("place_save", live::Args
 
 /// Whether there are changes that no file has yet.
 inline bool unsaved_places() { return live::Answer("place_unsaved", live::Args()).integer() != 0; }
+
+/// Another number after every change of a place, so that a plugin need not compare them.
+inline int64_t places_revision() { return live::Answer("place_revision", live::Args()).integer(); }
 
 } // namespace cs16

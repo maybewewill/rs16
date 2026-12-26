@@ -4,6 +4,7 @@ use cs_mod_api::LiveValue;
 
 use super::{Answer, FromLive, ask};
 use crate::bridge::HostBridge;
+use crate::player::Player;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Place {
@@ -78,6 +79,36 @@ pub fn places(host: &mut impl HostBridge, name: Option<&str>) -> Answer<Vec<Plac
     ask(host, "place_list", &[name])
 }
 
+/// The place with this number, as long as there is one.
+pub fn place(host: &mut impl HostBridge, id: i64) -> Answer<Option<Place>> {
+    ask(host, "place_get", &[id.into()])
+}
+
+/// At most `count` places with this name, or of all, the nearest first. A box that the point is in
+/// has the distance 0. `radius`: none further away than that.
+pub fn places_near(
+    host: &mut impl HostBridge,
+    name: Option<&str>,
+    point: [f32; 3],
+    count: u32,
+    radius: Option<f32>,
+) -> Answer<Vec<Place>> {
+    let radius = radius.map_or(LiveValue::None, LiveValue::from);
+    let name = name.map_or(LiveValue::None, LiveValue::from);
+    let point = LiveValue::Vec3(point);
+    ask(
+        host,
+        "place_near",
+        &[point, i64::from(count).into(), radius, name],
+    )
+}
+
+/// The place that a player looks at: the closest to the line of sight, one in sight before one
+/// behind a wall. Needs the permission `traces`.
+pub fn place_in_view(host: &mut impl HostBridge, player: Player) -> Answer<Option<Place>> {
+    ask(host, "place_in_view", &[player.into()])
+}
+
 /// The kind, the name and what the place has, as the server reads them.
 fn row(name: &str, spot: &Spot) -> [LiveValue; 6] {
     let (kind, at, max, yaw, what) = match spot {
@@ -121,4 +152,9 @@ pub fn save_places(host: &mut impl HostBridge) -> Answer<String> {
 /// Whether there are changes that no file has yet.
 pub fn unsaved_places(host: &mut impl HostBridge) -> Answer<bool> {
     ask(host, "place_unsaved", &[])
+}
+
+/// Another number after every change of a place, so that a plugin need not compare them.
+pub fn places_revision(host: &mut impl HostBridge) -> Answer<i64> {
+    ask(host, "place_revision", &[])
 }

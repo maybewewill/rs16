@@ -401,6 +401,7 @@ pub(crate) fn killed_by(
                 false,
             );
             add_account(g, eng, killer_slot, REWARD_KILLED_VIP, true);
+            crate::log::triggered(g, eng, killer_slot, "Assassinated_The_VIP");
         } else {
             add_account(g, eng, killer_slot, REWARD_KILLED_ENEMY, true);
         }

@@ -131,8 +131,22 @@ impl<G: GameDll> Server<G> {
             .clamped();
             let pw = self.cvars.get_str("rcon_password").to_string();
             let was_rcon_banned = self.rcon.is_ip_banned(&from, self.real_time);
+            // The original writes the packet as it is, with the password: nobody may read that.
+            let typed = match &dgram {
+                crate::rcon::RconDatagram::Command {
+                    challenge, command, ..
+                } if self.logger.wanted() => {
+                    Some(format!("rcon {challenge} \"***\" {}", command.trim_end()))
+                }
+                _ => None,
+            };
             match self.rcon.evaluate(from, self.real_time, dgram, &pw, policy) {
                 crate::rcon::RconDecision::Reply(pkts) => {
+                    if let Some(typed) = typed {
+                        // Right, but with no command: no answer.
+                        let bad = if pkts.is_empty() { "" } else { "Bad " };
+                        self.log_line(&format!("{bad}Rcon: \"{typed}\" from \"{from}\""));
+                    }
                     for pkt in pkts {
                         // SEC-11: charge unauthenticated RCON replies to the global OOB budget.
                         if !self.oob_budget.try_take() {
@@ -159,8 +173,9 @@ impl<G: GameDll> Server<G> {
                     }
                 }
                 crate::rcon::RconDecision::Execute(cmd) => {
-                    self.logger
-                        .log(self.real_time, &format!("Rcon: \"{cmd}\" from \"{from}\""));
+                    if let Some(typed) = typed {
+                        self.log_line(&format!("Rcon: \"{typed}\" from \"{from}\""));
+                    }
                     let reply_text = match self.operator_command(&cmd, Operator::Rcon) {
                         crate::console::ConsoleOutcome::Output(text) => text,
                         crate::console::ConsoleOutcome::ChangeLevel(map) => {
@@ -340,7 +355,7 @@ impl<G: GameDll> Server<G> {
         let auth_id = crate::bans::derive_auth_id_with_ip(
             &from,
             remote_ip,
-            self.next_userid,
+            self.outbox.next_userid,
             self.cvars.get_bool("sv_lan"),
         );
         if self.bans.is_id_banned(&auth_id, self.real_time) {
@@ -397,7 +412,7 @@ impl<G: GameDll> Server<G> {
                     .count();
                 if pending_same_ip > 5 {
                     let line = format!("Too many connect packets from {from}");
-                    self.logger.log(self.real_time, &line);
+                    self.log_line(&line);
                     return Vec::new();
                 }
                 match self.free_slot_index() {
@@ -421,20 +436,17 @@ impl<G: GameDll> Server<G> {
             in_use: true,
             auth_id: auth_id.clone(),
             addr: Some(from),
-            userid: self.next_userid,
+            userid: self.outbox.next_userid,
             ..ClientView::default()
         };
-        self.clients[index] = Client::connected(from, self.next_userid, self.real_time);
-        self.clients[index].auth_id = auth_id;
-        self.logger.log(
-            self.real_time,
-            &format!(
-                "\"{}<{}>\" connected, address \"{}\"",
-                self.views[index].userinfo.get("name").unwrap_or(""),
-                self.next_userid,
-                from
-            ),
+        self.clients[index] = Client::connected(from, self.outbox.next_userid, self.real_time);
+        let name = self.views[index].userinfo.get("name").unwrap_or("");
+        let connected = format!(
+            "\"{name}<{}><{auth_id}><>\" connected, address \"{from}\"",
+            self.outbox.next_userid
         );
+        self.clients[index].auth_id = auth_id;
+        self.log_line(&connected);
 
         let result = self.call_game(|game, eng| game.client_connect(eng, slot));
         // A kick of the connecting client is answered with the reject, not `svc_disconnect`.
@@ -458,8 +470,8 @@ impl<G: GameDll> Server<G> {
         if self.clients[index].is_free() {
             return encode_s2c_reject("Reliable channel overflowed\n");
         }
-        let userid = self.next_userid;
-        self.next_userid += 1;
+        let userid = self.outbox.next_userid;
+        self.outbox.next_userid += 1;
         // Farewells built from the address's previous netchan would reach the new one.
         self.farewells.retain(|(addr, _)| *addr != from);
         encode_s2c_connection(userid, &from.to_string(), false, self.cfg.build)

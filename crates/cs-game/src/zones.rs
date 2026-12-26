@@ -28,8 +28,6 @@
 //! Deviations (gaps):
 //! - `InitTrigger`'s `SetMovedir` for a trigger with `angles` (a one-way touch) is not computed:
 //!   `angles` are cleared, as for [`BuyZone`](crate::buy::BuyZone).
-//! - `UTIL_LogPrintf` (the HLDS log lines `Terrorist_Escaped`, `Escaped_As_VIP`) goes to the
-//!   tracing log instead of a server log file.
 //! - `CheckMapInfo`'s `ALERT(at_console, ...)` lines go to the tracing log (debug level).
 
 use cs_engine::consts::{FL_SPECTATOR, MOVETYPE_NONE, SOLID_NOT, SOLID_TRIGGER};
@@ -186,9 +184,7 @@ impl GameEntity for EscapeZone {
                 }
                 p.escaped = true;
                 rules::check_win_conditions(g, eng);
-                // `UTIL_LogPrintf("... triggered \"Terrorist_Escaped\"")`: see the module
-                // documentation.
-                tracing::info!(slot, "Terrorist_Escaped");
+                crate::log::triggered(g, eng, slot as u8, "Terrorist_Escaped");
                 let terrorists: Vec<u8> = g
                     .players
                     .iter()
@@ -246,9 +242,8 @@ impl GameEntity for VipSafetyZone {
         };
         p.signals.signal(SIGNAL_VIPSAFETY);
         if p.is_vip {
-            // `UTIL_LogPrintf("... triggered \"Escaped_As_VIP\"")`: see the module documentation.
-            tracing::info!(slot, "Escaped_As_VIP");
             p.escaped = true;
+            crate::log::triggered(g, eng, slot as u8, "Escaped_As_VIP");
             crate::player::disappear(g, eng, slot as u8);
             money::add_account(
                 g,

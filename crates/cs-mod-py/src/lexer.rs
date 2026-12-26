@@ -52,6 +52,7 @@ pub enum TokenKind {
     Return,
     Try,
     While,
+    Yield,
 
     // Operators & Delimiters
     Plus,
@@ -452,6 +453,7 @@ impl Lexer {
             "return" => TokenKind::Return,
             "try" => TokenKind::Try,
             "while" => TokenKind::While,
+            "yield" => TokenKind::Yield,
             _ => TokenKind::Ident(name),
         };
         Ok(Token {

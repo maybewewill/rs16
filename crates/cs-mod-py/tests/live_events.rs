@@ -163,7 +163,7 @@ fn a_model_is_told_of_and_can_be_stopped() {
 }
 
 const LOG: &str = r#"
-@mod.hook("log_event", only="TERRORIST")
+@mod.hook("log_event", only="scored")
 def score(e):
     mod.storage.set("said", f"{e.line} {len(e.parts)} {e.parts[0]}")
 
@@ -191,10 +191,35 @@ fn both_kinds_of_plugins_read_the_log() {
             b.stored("log", "said").as_deref(),
             Some("Team \"TERRORIST\" scored \"0\" with \"2\" players 7 Team")
         );
-        assert_eq!(b.stored("log", "lines").as_deref(), Some("2"));
+        let all: usize = b.stored("log", "lines").unwrap().parse().unwrap();
+        assert!(all > 2, "{all}");
     });
     let amxx = lines.iter().filter(|l| l.contains("amxx hears the score"));
     assert_eq!(amxx.count(), 2, "{lines:#?}");
+}
+
+/// The lines AMXX plugins follow the rounds by, with the numbers and conditions they use.
+#[test]
+fn an_amxx_plugin_follows_the_rounds_by_the_log() {
+    let mut host = host_with(&[]);
+    let amxx = include_bytes!("fixtures/round_log.amxx");
+    host.load_amxx_plugin("round_log.amxx", amxx).unwrap();
+    let ((), lines) = logged(|| {
+        let mut b = Bench::with_host(host);
+        let _ = b.server.console_command("mp_freezetime 1");
+        b.add_bots(4);
+        b.run(6.0);
+    });
+    let mut told: Vec<_> = lines
+        .iter()
+        .filter_map(|l| l.split_once("amxx: ").map(|(_, told)| told.trim_end()))
+        .collect();
+    let from = told.iter().rposition(|l| *l == "start").expect("a round");
+    let round = told.split_off(from);
+    assert!(told.contains(&"joined BOT [] 1"), "{told:#?}");
+    assert!(told.contains(&"end"), "the game that begins: {told:#?}");
+    let story = ["start", "suicide", "suicide", "ct CT \"1\"", "end"];
+    assert!(round.starts_with(&story), "{told:?} {round:?}");
 }
 
 #[test]
@@ -208,6 +233,7 @@ fn events_in_rust_and_go() {
         end_the_map(&mut b);
         let said = b.stored(id, "events").unwrap_or_default();
         assert!(said.contains("lamp"), "{id}: {said}");
+        assert!(said.contains("holds_"), "{id}: {said}");
         assert!(said.contains("TERRORIST"), "{id}: {said}");
         assert!(!said.contains("fan"), "{id}: {said}");
     }

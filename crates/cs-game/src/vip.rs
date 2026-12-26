@@ -206,7 +206,7 @@ pub(crate) fn make_vip(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     if eng.model_index(vip_model).is_some() {
         eng.set_model(id, vip_model);
     }
-    tracing::info!(slot, "Became_VIP");
+    crate::log::triggered(g, eng, slot, "Became_VIP");
     g.rules.vip_slot = Some(slot);
     g.rules.consecutive_vip = 1;
 }

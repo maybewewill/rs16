@@ -53,6 +53,10 @@ reads! {
     time_in_game: "player_time_in_game" -> f32;
     is_hltv: "player_hltv" -> bool;
     godmode: "player_godmode" -> bool;
+    /// The buttons (`IN_*` bits) of the command that ran last.
+    buttons: "player_buttons" -> i32;
+    /// In its think those of the command before: what is new was just pressed.
+    old_buttons: "player_old_buttons" -> i32;
     noclip: "player_noclip" -> bool;
     gravity: "player_gravity" -> f32;
     maxspeed: "player_maxspeed" -> f32;

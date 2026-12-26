@@ -84,17 +84,20 @@ pub(crate) fn split(line: &[u8]) -> Vec<Vec<u8>> {
 }
 
 impl LogEvent {
+    /// Of the conditions about the same argument one is enough.
     fn fits(&self, args: &[Vec<u8>]) -> bool {
+        let holds = |c: &Condition| {
+            let arg = args.get(c.arg).map_or(&b""[..], Vec::as_slice);
+            if c.equal {
+                arg == c.text
+            } else {
+                c.text.is_empty() || arg.windows(c.text.len()).any(|w| w == c.text)
+            }
+        };
+        let of = |arg| self.conditions.iter().filter(move |c| c.arg == arg);
         self.enabled
             && self.args == args.len()
-            && self.conditions.iter().all(|c| {
-                let arg = args.get(c.arg).map_or(&b""[..], Vec::as_slice);
-                if c.equal {
-                    arg == c.text
-                } else {
-                    c.text.is_empty() || arg.windows(c.text.len()).any(|w| w == c.text)
-                }
-            })
+            && self.conditions.iter().all(|c| of(c.arg).any(holds))
     }
 }
 

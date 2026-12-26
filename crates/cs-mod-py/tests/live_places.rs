@@ -82,11 +82,48 @@ fn a_plugin_reads_the_places_with_one_line() {
     );
 }
 
+const SEARCH: &str = r#"
+def names(places):
+    note("+".join([p.name for p in places]) or "none")
+
+@mod.timer(0.3, repeat=False)
+def look():
+    here = (10, 20, 36)
+    names(mod.places_near(here))
+    names(mod.places_near(here, 9))
+    names(mod.places_near(here, 9, 5))
+    names(mod.places_near(here, 9, name="lamp"))
+    names(mod.places_near(here, 9, kind="house"))
+    flag = mod.places("flag")[0]
+    note(f"{mod.place(flag.id).yaw} {mod.place(12345)}")
+    before = mod.places_revision()
+    note(str(mod.places_revision() == before))
+    for count in (-1, "many"):
+        try:
+            mod.places_near(here, count)
+        except (ValueError, TypeError):
+            note("no")
+"#;
+
+#[test]
+fn a_plugin_finds_the_places_around_a_point() {
+    let folder = Folder::new("search", FILE);
+    let mut b = folder.bench(host_with(&[("look", &plugin("look", SEARCH))]));
+    b.run(1.0);
+    assert!(b.active("look"));
+    assert_eq!(
+        b.stored("look", "said").as_deref(),
+        Some("shop shop+flag+start+lamp shop+flag lamp none 90.0 None True no no ")
+    );
+}
+
 const CHANGE: &str = r#"
 @mod.timer(0.3, repeat=False)
 def change():
     note(str(mod.unsaved_places()))
+    before = mod.places_revision()
     new = mod.add_place("box", "door", (50, 50, 50), (0, 0, 0))
+    note(str(mod.places_revision() == before))
     door = mod.places("door")[0]
     note(f"{door.id == new} {door.min[0]:.0f} {door.max[0]:.0f}")
     mod.note_place(new, "opens at noon")
@@ -105,7 +142,7 @@ fn a_change_is_there_at_once_and_after_the_next_map() {
     b.run(1.0);
     assert_eq!(
         b.stored("editor", "said").as_deref(),
-        Some("False True 0 50 0 1 True False de_dust2.toml False ")
+        Some("False False True 0 50 0 1 True False de_dust2.toml False ")
     );
     let text = folder.text();
     assert!(text.contains("name = \"gate\"\nnote = \"opens at noon\"\n"));
@@ -223,11 +260,17 @@ fn a_rust_and_a_go_plugin_do_the_same() {
         ("places_go", go_plugin("places_go")),
     ] {
         let folder = Folder::new(id, FILE);
-        let rights = r#""entities", "timers", "storage", "files""#;
+        let rights = r#""entities", "timers", "storage", "files", "traces""#;
         let mut b = folder.bench(host_with_wasm(id, rights, wasm));
         b.run(1.0);
         assert_eq!(b.status(id), Some(ModStatus::Active), "{id}");
         assert_eq!(b.stored(id, "said").as_deref(), Some(SAID), "{id}");
+        let near = b.stored(id, "near");
+        assert_eq!(
+            near.as_deref(),
+            Some("shop flag, start, true false"),
+            "{id}"
+        );
         let did = b.stored(id, "did");
         assert_eq!(did.as_deref(), Some("true false true false true"), "{id}");
         let text = folder.text();

@@ -39,6 +39,7 @@ pub mod inventory;
 pub mod io;
 pub mod items;
 pub mod kz;
+mod log;
 pub mod mapcycle;
 pub mod menus;
 mod messages;
@@ -1479,6 +1480,7 @@ impl GameDll for CsGame {
     }
 
     fn client_put_in_server(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        log::about(&self.state, eng, slot, "entered the game");
         player::put_in_server(&mut self.state, eng, slot);
     }
 

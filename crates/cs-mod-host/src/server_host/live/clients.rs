@@ -67,6 +67,12 @@ pub(super) const READS: &[Function] = &[
     read!("player_godmode", "godmode", |c, s| flag(
         c.vars_of(s, |v| v.flags & FL_GODMODE != 0)
     )),
+    player_fn!("player_buttons", "buttons", Entities, |c| {
+        c.held(|v| v.button)
+    }),
+    player_fn!("player_old_buttons", "old_buttons", Entities, |c| {
+        c.held(|v| v.oldbuttons)
+    }),
     read!("player_noclip", "noclip", |c, s| flag(
         c.vars_of(s, |v| v.movetype == MOVETYPE_NOCLIP)
     )),
@@ -350,6 +356,21 @@ impl Call<'_, '_> {
     fn vars_of<R: Default>(&self, slot: u8, read: impl FnOnce(&cs_engine::EntVars) -> R) -> R {
         let vars = self.eng.ent(self.eng.client_edict(slot));
         vars.map(read).unwrap_or_default()
+    }
+
+    /// Buttons of a player; who is not there holds none.
+    fn held(&self, read: impl FnOnce(&cs_engine::EntVars) -> i32) -> Answer {
+        match self.known_player(0) {
+            Ok(slot) => number(self.vars_of(slot, read).into()),
+            Err(why) => match self.arg(0) {
+                LiveValue::Int(x) | LiveValue::Entity(x)
+                    if (1..=i64::from(self.eng.max_clients())).contains(&(x & 0xffff)) =>
+                {
+                    number(0)
+                }
+                _ => Err(why),
+            },
+        }
     }
 
     fn silent(&self, slot: u8) -> bool {

@@ -28,8 +28,7 @@
 //!   to repair. Cuts to a byte count land on a character boundary, where the original may cut
 //!   a sequence in two.
 //! - `iswspace` of the C runtime is `char::is_whitespace` (assumption).
-//! - The echo to the server console is a `tracing` line; `UTIL_LogPrintf` (the `logmessages` log
-//!   of chat and name changes) is not ported.
+//! - The echo to the server console is a `tracing` line.
 //! - `Host_Say`'s branch for a command other than `say`/`say_team` (raw text) is unreachable here
 //!   (`Host_Say` is only ever called for those two) and is not ported.
 
@@ -421,7 +420,7 @@ pub(crate) fn host_say(
     if argv.len() < 2 {
         return;
     }
-    let joined = argv[1..].join(" ");
+    let joined = eng.command_args(argv);
     let mut text = truncate_bytes(&joined, SAY_BUFFER - 1);
     // Remove the quotes (a leading one, and then the last character, whatever it is).
     if let Some(rest) = text.strip_prefix('"') {
@@ -620,6 +619,7 @@ fn send_say_message(
     } else {
         tracing::info!("{console}{sender_name} : {line}", line = line.trim_end());
     }
+    crate::log::said(g, eng, slot, team_only, msg);
 }
 
 /// `ignoremsg`: cycles the player through hearing all, its own team only and nothing.
@@ -692,9 +692,10 @@ pub(crate) fn name_changed(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8)
         &CsUserMsg::SayText {
             sender_id: slot.wrapping_add(1),
             text: "#Cstrike_Name_Change".to_string(),
-            params: vec![old, name],
+            params: vec![old.clone(), name.clone()],
         },
     );
+    crate::log::renamed(g, eng, slot, &old, &name);
 }
 
 /// What `Spawn` does with a name asked for while dead: the player gets it, with no

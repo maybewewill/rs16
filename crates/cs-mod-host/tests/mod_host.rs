@@ -151,6 +151,68 @@ fn wasmi_runtime_enforces_fuel_and_memory_limits_and_isolates_faults() {
     assert!(healthy.total_fuel_used > 0);
 }
 
+/// The code of Go is longer, so the same number buys four times as much there.
+#[test]
+fn a_module_in_go_may_do_four_times_as_much() {
+    let count = |section: &str, limit: u64| {
+        let wat = format!(
+            r#"
+            (module {section}
+                (import "cs16_mod" "hook_register" (func $reg (param i32 i32 i32) (result i32)))
+                (func (export "cs_mod_init") (result i32)
+                    (drop (call $reg (i32.const 11) (i32.const 0) (i32.const 0)))
+                    (i32.const 0)
+                )
+                (func (export "cs_mod_hook") (param i32 i32) (result i32)
+                    (local $n i32)
+                    (loop $l
+                        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                        (br_if $l (i32.lt_s (local.get $n) (i32.const 800)))
+                    )
+                    (i32.const 0)
+                )
+            )"#
+        );
+        let mut host = ServerModHost::new();
+        host.load_package(make_pkg(
+            "counts",
+            &format!("fuel_per_frame = {limit}\n"),
+            Some(&wat),
+            None,
+        ))
+        .unwrap();
+        let mut server = Server::new(
+            ServerConfig::default(),
+            ServerMap::stub("de_dust2"),
+            ModdedGame::new(WalkGame::new(MoveParams::default()), host),
+            DeltaRegistry::cs16_default(),
+            CVarRegistry::new_with_defaults(),
+        );
+        server.frame(&mut LoopbackHub::new(), 0.01);
+        let host = &server.game_mut().host;
+        let of_it = host.resmon_snapshot().remove(0);
+        let a_call = of_it.fuel_used / of_it.hook_calls.max(1);
+        (host.list_mods().remove(0).status, a_call)
+    };
+    let of = |language: &str| {
+        let length = language.len();
+        format!(r#"(@custom "producers" "\01\08language\01\{length:02x}{language}\061.27.0")"#)
+    };
+    let (status, whole) = count("", 100_000);
+    assert_eq!(status, ModStatus::Active);
+    let half = whole / 2;
+    assert!(half > 1000, "the least that a manifest can give");
+    for other in [String::new(), of("Rust")] {
+        assert!(
+            matches!(count(&other, half).0, ModStatus::Faulted(_)),
+            "{other}"
+        );
+    }
+    let (status, fuel) = count(&of("Go"), half);
+    assert_eq!(status, ModStatus::Active);
+    assert!(fuel.abs_diff(whole / 4) <= whole / 20, "{fuel} of {whole}");
+}
+
 #[test]
 fn sandbox_denies_undeclared_permissions() {
     let mut host = ServerModHost::new();

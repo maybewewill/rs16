@@ -414,6 +414,8 @@ impl wasmi::errors::HostError for LiveCall {}
 /// Per-store host state accessible to `"cs16_mod"` and `"wasi_snapshot_preview1"` native imports.
 pub struct HostCallState {
     pub mod_id: String,
+    /// What one fuel of the manifest buys: more for a language whose code is longer.
+    pub instructions_per_fuel: u64,
     pub permissions: Permissions,
     /// The permissions this call needed and did not have, as bits.
     pub refused: std::cell::Cell<u32>,

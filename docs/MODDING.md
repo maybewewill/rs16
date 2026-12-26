@@ -120,7 +120,9 @@ cargo xtask mod new my_go_mod --lang go
 (cd mods/my_go_mod && GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o server.wasm .)
 ```
 
-`fuel_per_frame` in `mod.toml` (500000 unless set, 10000000 at most) is what one call of a hook, timer or command may use. A call that needs more ends there with an error. Test with a full server: what loops over players or entities needs more there. Give a Go module the most, because its garbage collector can run inside any call.
+`fuel_per_frame` in `mod.toml` (500000 unless set, 10000000 at most) is what one call of a hook, timer or command may use. A call that needs more ends there with an error. Test with a full server: what loops over players or entities needs more there. A Go module may do four times as much for the same number, because its code is longer; give it the most all the same, because its garbage collector can run inside any call.
+
+Fuel counts steps, not time. A few functions take much longer than they cost: `json.dumps` of a very long list, `mod.save_places()`, `in` on a long text. The server stands still while a call runs. When one takes more than 100 milliseconds, the log says so, once a minute for each plugin: `[shop] timer pay took 312 ms; the server stands still for so long`. Do such work seldom and in parts, a part in each frame.
 
 ---
 
@@ -157,12 +159,14 @@ All hooks are listed in the generated documentation and in `cs16.pyi`. The newer
 | `client_cvar_value` | post | `slot`, `request`; `cvar`, `value` | |
 | `entity_use` | both | `entity`, `activator` (-1 / `None` unknown), `caller`, `use_type` (0 off, 1 on, 2 set, 3 toggle); `value`; `classname` | stopped |
 | `set_model` | both | `entity`; `classname`, `model` | stopped |
-| `log_event` | post | `line`, `parts` (`log_parts`: split at quotes and brackets); with the next frame. Today the game writes only the final score of each team, `Team "CT" scored "3" with "5" players`; the rest are lines of plugins | |
+| `log_event` | post | `line`, `parts` (`log_parts`: split at quotes and brackets); with the next frame. The game writes the lines of the original: `World triggered "Round_Start"`, `"Ann<3><id><CT>" killed "Bob<4><id><TERRORIST>" with "ak47"`, `Team "CT" triggered "CTs_Win" (CT "1") (T "0")`, the bomb, hostages, chat and more, also with `log off` | |
 | `map_key_values` | pre | `ent_index`; `classname`; `keys` (`map_keys`) | keys changed |
 | `user_message` | both | `player` (the slot, or -1 / `None` for several), `name`, `values` (`message_args`), `place` | stopped, `values` changed |
 | `cvar_changed` | post | `cvar`, `old`, `new`; once a frame, without passwords | |
 
-A plugin that asks for a hook or a phase that never comes is named in the log.
+A plugin that asks for a hook or a phase that never comes is named in the log. When one thing sets off another, the `post` phase of the inner one comes first: a button that switches a camera is told after the camera.
+
+The function of a command in the chat gets `(player, args)` with `args` as **one string** (`"/light az"`: `"az"`; take `args.split()` for the words), the function of a console command gets a **list** of the words.
 
 ### Sounds
 
@@ -232,7 +236,7 @@ def no_headshots(ev):
 
 What AMX Mod X never had, with the same names in every language. The server does the work, so a feature needs a few lines. What a class has made belongs to the plugin and ends with it: when the plugin is unloaded, loaded anew or stopped by an error. Each class has a small example in `mods/examples/`, off in `configs/plugins.toml`.
 
-**`Scheduler`** (permission `timers`): functions that run later.
+**`Scheduler`** (permission `timers`): functions that run later. A function cannot wait in its middle: one with a `yield` is named in the log when the plugin is loaded, and never runs.
 
 ```python
 from cs16 import Scheduler
@@ -410,6 +414,7 @@ def who(player, args):
 | `userid`, `authorized`, `connecting`, `time_connected`, `time_in_game`, `is_hltv` | who it is and since when (seconds) | `if player.time_in_game > 60:` |
 | `godmode`, `noclip`, `gravity`, `maxspeed`, `footsteps`, `rendering` | what was set on it; `rendering` is `(fx, (r, g, b), mode, amount)` | `if player.noclip:` |
 | `model`, `submodel` | its look; `submodel` can be set | `player.submodel = 1` |
+| `buttons`, `old_buttons` | the keys it holds, by its last command; in `player_pre_think` `old_buttons` has those of the command before | `if player.buttons & Button.USE:` |
 | `in_buyzone`, `zones`, `can_plant`, `fov`, `zoom`, `has_primary`, `has_shield` | where it stands (`CS_MAPZONE_*` bits) and what it holds; `zoom` is the `CS_*_ZOOM` number | `if player.zoom == 2:` |
 | `vip`, `has_bomb`, `hostage_kills`, `last_activity` | read and set, as the `cs_*_user_*` functions | `player.has_bomb = True` |
 | `team_killer`, `set_team_killer(on, subtract=1)` | has just killed a teammate. Written as a field only the mark changes; the function takes frags too, as `cs_set_user_tked` | `player.set_team_killer(True, subtract=0)` |
@@ -459,7 +464,7 @@ if r.bomb == "planted" and mod.time_left:
 |---|---|
 | `mod.round.time_left` | seconds left on the round clock |
 | `mod.round.freeze` | whether players still cannot move |
-| `mod.round.number` | 1 in the first round |
+| `mod.round.number` | the round that is played, 1 for the first of a match; from the hook `round_start` on (also `pre`) the one that starts |
 | `mod.round.ct_score`, `t_score` | rounds won |
 | `mod.round.winner` | 1 terrorists, 2 counter-terrorists, 0 draw, `None` while it is played |
 | `mod.round.bomb` | `carried`, `dropped`, `planted`, `defused`, `exploded` or `None` |

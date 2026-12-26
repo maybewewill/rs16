@@ -132,7 +132,6 @@ pub struct Server<G: GameDll> {
     /// (`sync_client_movevars`); dropped at the start of every frame.
     pub(crate) frame_movevars: Option<cs_proto48::messages::MoveVarsMsg>,
     pub(crate) spawn_count: u32,
-    pub(crate) next_userid: i32,
     /// Real time of the latest frame, as the host gave it. Network timers (timeouts, rates,
     /// pings, challenge buckets) run on it; nothing the game sees does.
     pub(crate) real_time: f64,
@@ -430,6 +429,10 @@ impl<G: GameDll> Server<G> {
         {
             cvars.set("sv_maxupdaterate", cfg.max_update_rate.to_string());
         }
+        // A server for more than one player says so.
+        if cfg.max_clients > 1 {
+            cvars.set("deathmatch", "1");
+        }
         if cvars.get("sv_allow_legacy_queries").is_none() {
             cvars.register(
                 "sv_allow_legacy_queries",
@@ -480,7 +483,6 @@ impl<G: GameDll> Server<G> {
             oob_budget: TokenBucket::new(OOB_GLOBAL_REPLIES_PER_SEC, OOB_GLOBAL_REPLIES_PER_SEC),
             frame_movevars: None,
             spawn_count: 1,
-            next_userid: 1,
             real_time: 0.0,
             local_every_frame: false,
             listen_frame: false,
@@ -676,10 +678,13 @@ impl<G: GameDll> Server<G> {
                 self.logger
                     .open_log_file(self.real_time, &logsdir, &game_dir, build, mp_logfile);
         }
-        self.logger.log(
-            self.real_time,
-            &format!("Loading map \"{}\"", self.map.name),
-        );
+        let loading = format!("Loading map \"{}\"", self.map.name);
+        self.log_line(&loading);
+        if self.logger.enabled {
+            for line in crate::logging::server_cvar_lines(&self.cvars) {
+                self.log_line(&line);
+            }
+        }
         // ReHLDS builds the PAS at SV_SpawnServer, before the map entities exist.
         self.map.calc_pas(self.cfg.max_clients);
         // While the game spawns entities and activates the map, messages sent to
@@ -693,6 +698,35 @@ impl<G: GameDll> Server<G> {
         self.settle_physics();
         self.outbox.init_open = false;
         self.compute_baselines();
+        let (map, crc) = (&self.map.name, self.map.crc as i32);
+        let started = format!("Started map \"{map}\" (CRC \"{crc}\")");
+        self.log_line(&started);
+    }
+
+    /// `Log_Printf`: a line of the engine, after those the game wrote before it.
+    pub(crate) fn log_line(&mut self, text: &str) {
+        self.flush_log_lines();
+        if self.logger.wanted() {
+            self.logger.read_cvars(&self.cvars, self.cfg.max_clients);
+            self.logger.log(self.real_time, text);
+        }
+    }
+
+    /// `Log_Close`, after the lines the game still has.
+    pub(crate) fn close_log_file(&mut self) {
+        self.flush_log_lines();
+        self.logger.read_cvars(&self.cvars, self.cfg.max_clients);
+        self.logger.close_log_file(self.real_time);
+    }
+
+    fn flush_log_lines(&mut self) {
+        if self.outbox.log_lines.is_empty() {
+            return;
+        }
+        self.logger.read_cvars(&self.cvars, self.cfg.max_clients);
+        for line in std::mem::take(&mut self.outbox.log_lines) {
+            self.logger.log(self.real_time, line.trim_end_matches('\n'));
+        }
     }
 
     /// Syncs dynamic server rate & updaterate cvars (`sv_minupdaterate`, `sv_maxupdaterate`,
@@ -1008,7 +1042,15 @@ impl<G: GameDll> Server<G> {
     }
 
     pub fn set_cvar(&mut self, name: &str, value: &str) {
-        self.cvars.set(name, value);
+        let Some(told) = crate::logging::set_cvar(&mut self.cvars, name, value) else {
+            return;
+        };
+        self.log_line(&told.log);
+        for slot in 0..self.clients.len() {
+            if self.clients[slot].state.is_in_game() {
+                self.client_printf(slot as u8, crate::api_messages::clip_text(&told.notice));
+            }
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -1367,6 +1409,7 @@ impl<G: GameDll> Server<G> {
         time: f64,
         f: impl FnOnce(&mut G, &mut EngineApi<'_>) -> R,
     ) -> R {
+        self.outbox.log_wanted = self.logger.wanted();
         let mut eng = EngineApi::new(
             &mut self.edicts,
             &mut self.precache,
@@ -1397,9 +1440,7 @@ impl<G: GameDll> Server<G> {
     /// client why) and drops clients over the reliable backlog cap.
     pub(crate) fn drain_messages(&mut self) {
         self.adopt_fake_clients();
-        for line in std::mem::take(&mut self.outbox.log_lines) {
-            self.logger.log(self.real_time, line.trim_end_matches('\n'));
-        }
+        self.flush_log_lines();
         loop {
             self.net_stats.outbox_dropped += std::mem::take(&mut self.outbox.dropped);
             self.net_stats.fake_moves_dropped +=
@@ -2060,7 +2101,11 @@ impl<G: GameDll> Server<G> {
             // An HLTV proxy cannot reach the game's commands (`jointeam`, `joinclass`, `buy`,
             // `say`, ...): it is an observer that only takes part in the protocol.
             _ if self.is_proxy(slot) => {}
-            _ => self.with_game(|game, eng| game.client_command(eng, slot, &argv)),
+            _ => {
+                self.outbox.typed_args = crate::console::raw_args(line).to_string();
+                self.with_game(|game, eng| game.client_command(eng, slot, &argv));
+                self.outbox.typed_args.clear();
+            }
         }
         *stage_done |= is_stage_cmd;
         // Enforces the reliable backlog cap on what the stage wrote.

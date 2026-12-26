@@ -378,6 +378,7 @@ fn the_vip_cannot_buy() {
 fn vip_escape_ends_the_round() {
     let mut b = setup_vip_bench(vec![spawn_at("info_vip_start", "100 0 0")], 4, false);
     enter(&mut b, 1);
+    common::log_on(&mut b);
     join(&mut b, 0, 2, 1); // CT 0 VIP
     join(&mut b, 1, 1, 1); // T 1
     b.run(|game, eng| {
@@ -407,6 +408,17 @@ fn vip_escape_ends_the_round() {
         assert!(game.state().rules.restart_round_time() > 0.0);
     });
     assert!(centre_texts(&b).contains(&"#VIP_Escaped".to_string()));
+    let story = [
+        r#"<CT> triggered "Escaped_As_VIP""#,
+        r#"Team "CT" triggered "VIP_Escaped" (CT "1") (T "0")"#,
+        r#"World triggered "Round_End""#,
+    ];
+    let log = common::log_lines(&b);
+    assert!(log.ends_with(&story.map(String::from)), "{log:#?}");
+    assert!(
+        log.contains(&r#"<CT> triggered "Became_VIP""#.to_string()),
+        "{log:#?}"
+    );
     assert!(audio_codes(&b).contains(&"%!MRAD_ctwin".to_string()));
 
     let ct_before_restart = b.run(|game, _| game.state().players[0].as_ref().unwrap().money);
@@ -433,6 +445,7 @@ fn vip_killed_rewards_the_killer() {
     b.step(650);
     let killer_before = b.run(|game, _| game.state().players[0].as_ref().unwrap().money);
     b.probe.clear_messages();
+    common::log_on(&mut b);
 
     b.run(|game, eng| {
         assert!(!game.damage_player(eng, 1, Some(0), 500.0, dmg::BULLET));
@@ -448,6 +461,15 @@ fn vip_killed_rewards_the_killer() {
         assert_eq!(game.state().num_terrorist_wins, 1);
     });
     assert!(hints(&b).contains(&"#Hint_reward_for_killing_vip".to_string()));
+    assert_eq!(
+        common::log_lines(&b),
+        [
+            r#"<TERRORIST> killed <CT> with "glock18""#,
+            r#"<TERRORIST> triggered "Assassinated_The_VIP""#,
+            r#"Team "TERRORIST" triggered "VIP_Assassinated" (CT "0") (T "1")"#,
+            r#"World triggered "Round_End""#,
+        ]
+    );
     assert!(centre_texts(&b).contains(&"#VIP_Assassinated".to_string()));
     assert!(audio_codes(&b).contains(&"%!MRAD_terwin".to_string()));
 
@@ -547,6 +569,7 @@ fn escape_ratio_ends_the_round() {
     b.step(6);
     b.probe.clear_messages();
 
+    common::log_on(&mut b);
     // 1 of 2 Ts escapes -> 0.5 >= 0.5 -> `#Terrorists_Escaped`.
     b.run(|game, eng| {
         game.place_player(eng, 0, Vec3::new(1000.0, 0.0, 0.0));
@@ -557,6 +580,14 @@ fn escape_ratio_ends_the_round() {
     });
     b.step(12);
     assert!(centre_texts(&b).contains(&"#Terrorists_Escaped".to_string()));
+    assert_eq!(
+        common::log_lines(&b),
+        [
+            r#"Team "TERRORIST" triggered "Terrorists_Escaped" (CT "0") (T "1")"#,
+            r#"World triggered "Round_End""#,
+            r#"<TERRORIST> triggered "Terrorist_Escaped""#,
+        ]
+    );
     assert!(audio_codes(&b).contains(&"%!MRAD_terwin".to_string()));
 
     // Round 2: Ts get REWARD_TERRORISTS_ESCAPED (3150), CT gets default loser bonus (1400), T armor reset.

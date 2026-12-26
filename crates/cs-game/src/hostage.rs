@@ -7,8 +7,7 @@
 //! exact precache table.
 //!
 //! Not ported (read 2026-11-23): the `SVC_DIRECTOR` messages (`MSG_SPEC`: the HLTV events of a
-//! hostage's rescue and death) and the log lines (`Touched_A_Hostage`, `Rescued_A_Hostage`,
-//! `Killed_A_Hostage`): the server has no HLTV client and no log sink. The bots' (`TheBots->OnEvent`), the career tasks' and the Condition
+//! hostage's rescue and death): the server has no HLTV client. The bots' (`TheBots->OnEvent`), the career tasks' and the Condition
 //! Zero improv's (`m_improv`, `hostage_ai_enable`) hooks are not driven from here either.
 //! Quirk kept from `CHostage::Spawn`: the first think and the first full think are each
 //! `RANDOM_FLOAT(0.1, 0.2)` away and the first radar time `RANDOM_FLOAT(0, 1)`, and bone
@@ -299,6 +298,7 @@ impl Hostage {
             v.effects |= EF_NODRAW;
         }
         add_account(g, eng, leader_slot as u8, money::REWARD_TAKEN_HOSTAGE, true);
+        crate::log::triggered(g, eng, leader_slot as u8, "Rescued_A_Hostage");
         send_hostage_event_msg(g, eng, self.index);
         self.remove_self(eng, id);
         g.rules.hostages_rescued += 1;
@@ -556,6 +556,7 @@ impl Hostage {
         self.touched = true;
         g.rules.add_ct_account(money::REWARD_TOOK_HOSTAGE_ACC);
         add_account(g, eng, slot, money::REWARD_TOOK_HOSTAGE, true);
+        crate::log::triggered(g, eng, slot, "Touched_A_Hostage");
     }
 }
 
@@ -1122,6 +1123,7 @@ impl GameEntity for Hostage {
                 hint(g, eng, slot_u8, "#Hint_lost_money");
             }
             apply_hostage_penalty(g, eng, slot_u8);
+            crate::log::triggered(g, eng, slot_u8, "Killed_A_Hostage");
         }
 
         if !g.rules.is_restarting() {

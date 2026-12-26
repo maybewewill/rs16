@@ -752,6 +752,7 @@ version = "2.0.0"
 name = "cs-engine"
 version = "2.0.0"
 dependencies = [
+ "chrono",
  "crc32fast",
  "cs-assets",
  "cs-cvar",

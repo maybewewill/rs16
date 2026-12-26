@@ -203,7 +203,7 @@ pub(crate) fn lw_of(view: &crate::game::ClientView) -> bool {
 
 /// `text` cut at its first NUL byte and then to [`MAX_MESSAGE_TEXT`] bytes on a character
 /// boundary.
-fn clip_text(text: &str) -> &str {
+pub(crate) fn clip_text(text: &str) -> &str {
     let text = text.split('\0').next().unwrap_or_default();
     if text.len() <= MAX_MESSAGE_TEXT {
         return text;
@@ -614,6 +614,14 @@ impl EngineApi<'_> {
         let mut w = MsgWriter::new();
         write_svc_print(&mut w, clip_text(text));
         self.send(MsgDest::All, w.as_slice());
+    }
+
+    /// `SV_BroadcastPrintf` (`swds.dll:0x101d1c70`): prints `text` in the console of every
+    /// client in the game, at its place among the messages for that client alone.
+    pub(crate) fn print_to_active(&mut self, text: &str) {
+        let mut w = MsgWriter::new();
+        write_svc_print(&mut w, clip_text(text));
+        self.send_reliable_to_active(w.as_slice(), None);
     }
 
     /// Shows `text` in the middle of the screen of `slot` (`svc_centerprint`); cut and

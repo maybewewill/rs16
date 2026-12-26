@@ -45,7 +45,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
         LiveValue::Int(g.rules.is_freeze_period().into())
     }),
     rule!("round_number", |g, _now| {
-        LiveValue::Int(i64::from(g.rules.total_rounds_played()) + 1)
+        LiveValue::Int(g.rules.round_number().into())
     }),
     rule!("round_ct_score", |g, _now| LiveValue::Int(
         g.num_ct_wins.into()

@@ -78,6 +78,7 @@ use crate::webhook::WebhookClient;
 
 mod ham;
 mod live;
+mod slow;
 mod testing;
 mod typed;
 
@@ -295,6 +296,7 @@ struct ServerModHostCore {
     classes: live::Classes,
     /// Measures the calls while somebody wants to know.
     watch: Option<live::CallWatch>,
+    clock: slow::CallClock,
     services: SharedPlatformServices,
     webhooks: WebhookClient,
     rpc_side_effects: Arc<Mutex<Vec<(String, ModCallOutcome)>>>,
@@ -582,9 +584,17 @@ impl RpcDispatcher for HostRpcDispatcher {
             live: None,
         };
         inst.set_rng_seed(call_rng_seed);
+        let trigger = InvocationTrigger::Rpc {
+            cb_id: entry.callback_id,
+            fn_name: fn_name.to_string(),
+        };
+        let lock = || self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let before = lock().clock.begin();
         let timer = PerfTimer::start();
         let call_res = call_mod(&mut **inst, |i| i.call_rpc(entry.callback_id, &ctx));
         let elapsed_us = timer.elapsed_us();
+        let times = (before, elapsed_us);
+        lock().call_ended(times, &entry.owner_id, &**inst, &trigger, snap.time_secs);
         let mem_bytes = inst.memory_bytes();
         drop(inst);
         let (rc, outcome) = match call_res {
@@ -594,10 +604,7 @@ impl RpcDispatcher for HostRpcDispatcher {
                 let done = callback_failed(
                     &mut core,
                     &entry.owner_id,
-                    InvocationTrigger::Rpc {
-                        cb_id: entry.callback_id,
-                        fn_name: fn_name.to_string(),
-                    },
+                    trigger,
                     &ev,
                     &snap,
                     &storage,
@@ -729,7 +736,16 @@ impl AmxxExternalRpc for HostAmxxExternalRpc {
                 live: None,
             };
             inst.set_rng_seed(call_rng_seed);
+            let trigger = InvocationTrigger::RpcEvent {
+                cb_id: sub.callback_id,
+                event_name: event_name.to_string(),
+            };
+            let lock = || self.core.lock().unwrap_or_else(|e| e.into_inner());
+            let before = lock().clock.begin();
+            let timer = PerfTimer::start();
             let res = call_mod(&mut **inst, |i| i.call_event(sub.callback_id, &ctx));
+            let times = (before, timer.elapsed_us());
+            lock().call_ended(times, &sub.owner_id, &**inst, &trigger, snap.time_secs);
             drop(inst);
             let done = match res {
                 Ok(outcome) => Some(outcome),
@@ -738,10 +754,7 @@ impl AmxxExternalRpc for HostAmxxExternalRpc {
                     callback_failed(
                         &mut core,
                         &sub.owner_id,
-                        InvocationTrigger::RpcEvent {
-                            cb_id: sub.callback_id,
-                            event_name: event_name.to_string(),
-                        },
+                        trigger,
                         &ev,
                         &snap,
                         &storage,
@@ -846,6 +859,7 @@ impl ServerModHost {
             screens: Screens::default(),
             classes: live::Classes::default(),
             watch: None,
+            clock: slow::CallClock::default(),
             services,
             webhooks: WebhookClient::new(),
             rpc_side_effects: Arc::new(Mutex::new(Vec::new())),
@@ -3768,6 +3782,7 @@ fn call_once(
         let fuel = m.package.manifest.fuel_per_frame;
         (m.instance.clone()?, m.storage_cache.clone(), fuel, seed)
     };
+    let now = eng.time();
     let (res, elapsed_us, mem_bytes, mut touched) = {
         // Taken: the plugin is waiting for a live call, further up. It is never entered twice.
         let Ok(mut inst) = inst_arc.try_lock() else {
@@ -3791,15 +3806,11 @@ fn call_once(
         };
         inst.set_rng_seed(call_rng_seed);
         let lock = || core_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let watched = lock().watch.as_mut().map(|w| (w.begin(), trigger.what()));
+        let before = lock().clock.begin();
         let timer = PerfTimer::start();
         let res = call_mod(&mut **inst, |i| call(i, &ctx));
         let elapsed_us = timer.elapsed_us();
-        if let Some((before, what)) = watched
-            && let Some(watch) = &mut lock().watch
-        {
-            watch.end(before, mod_id, what, elapsed_us);
-        }
+        lock().call_ended((before, elapsed_us), mod_id, &**inst, &trigger, now);
         (res, elapsed_us, inst.memory_bytes(), live.touched())
     };
     let mut outcome = match res {
@@ -3819,7 +3830,6 @@ fn call_once(
             )?
         }
     };
-    let now = eng.time();
     let side_ops = finalize_outcome_core(core_arc, mod_id, now, elapsed_us, mem_bytes, &outcome);
     for (callee_id, ops) in side_ops {
         touched.add(apply_ops_core(

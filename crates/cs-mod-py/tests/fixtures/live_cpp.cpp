@@ -41,9 +41,13 @@ bool scenario() {
     gate.max = {8.0f, 8.0f, 64.0f};
     gate.id = cs16::add_place(gate);
     if (cs16::note_place(gate.id, "opens at noon") && cs16::change_place(gate) &&
-        cs16::unsaved_places() && cs16::save_places().ok) {
+        cs16::unsaved_places() && cs16::places_revision() > 0 && cs16::save_places().ok) {
         cs16::remove_place(gate.id);
     }
+    cs16::places_near("shop", {0.0f, 0.0f, 0.0f}, 1, 0.0f, [&](const cs16::Place &p) {
+        cs16::place_by_id(p.id, [&](const cs16::Place &) { ++shops; });
+    });
+    cs16::place_in_view(cs16::Player(0), [&](const cs16::Place &) { ++shops; });
     cs16::places("shop", [&](const cs16::Place &p) {
         if (p.kind == "box" && p.at.x < p.max.x) {
             ++shops;

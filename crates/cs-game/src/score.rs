@@ -45,8 +45,7 @@
 //!   `CBasePlayer::Killed` runs before it sets `deadflag = DEAD_DYING` (`player.cpp`). It is not
 //!   ported as a second call: the one at the end of `Killed` ([`crate::player`]) is the one
 //!   ported (the original's extra call is marked as probably unnecessary by its own TODO).
-//! - The `SVC_DIRECTOR` death event to `MSG_SPEC` (HLTV), the log lines (`UTIL_LogPrintf`),
-//!   the hints (`#Hint_careful_around_teammates`, `#Hint_win_round_by_killing_enemy` are sent by
+//! - The `SVC_DIRECTOR` death event to `MSG_SPEC` (HLTV), the hints (`#Hint_careful_around_teammates`, `#Hint_win_round_by_killing_enemy` are sent by
 //!   [`crate::money::killed_by`]),
 //!   the VIP kill reward and the decal timer are not ported.
 //! - `SCORE_STATUS_BOMB` and `SCORE_STATUS_VIP` come with the bomb and the VIP (2E); the
@@ -148,6 +147,7 @@ pub(crate) fn player_killed(
     // DeathNotice -> SendDeathMessage: `(pKiller && pKiller->IsPlayer()) ? entindex : 0`.
     let killer_index = raw_killer.map_or(0, |k| k as u16 + 1);
     messages::death_msg(eng, killer_index, victim_edict.index, headshot, &weapon);
+    crate::log::killed(g, eng, slot, raw_killer, &weapon);
     // `DeathNotice` ends with a `CheckWinConditions` (`mp.dll 0x100876e1`), the victim still
     // counted as alive (`deadflag` changes later in `Killed`, which checks again).
     crate::rules::check_win_conditions(g, eng);

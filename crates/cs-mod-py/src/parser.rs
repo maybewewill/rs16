@@ -15,6 +15,8 @@ pub fn parse_source(file: &str, src: &str) -> Result<Program, PyError> {
         tokens,
         pos: 0,
         depth: 0,
+        yields: Vec::new(),
+        with_yield: Vec::new(),
     };
     parser.parse_program()
 }
@@ -46,6 +48,8 @@ fn parse_expr_str_with_depth(
         tokens,
         pos: 0,
         depth: initial_depth,
+        yields: Vec::new(),
+        with_yield: Vec::new(),
     };
     let expr = parser.parse_expr()?;
     parser.skip_newlines();
@@ -60,6 +64,9 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    /// For each function the parser is in, the line of its first `yield`.
+    yields: Vec<Option<usize>>,
+    with_yield: Vec<(String, usize)>,
 }
 
 impl Parser {
@@ -138,7 +145,10 @@ impl Parser {
             body.extend(self.parse_stmt()?);
             self.skip_newlines();
         }
-        Ok(Program { body })
+        Ok(Program {
+            body,
+            with_yield: std::mem::take(&mut self.with_yield),
+        })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, PyError> {
@@ -221,7 +231,16 @@ impl Parser {
             let _ret_ann = self.parse_expr()?;
         }
         self.expect(&TokenKind::Colon)?;
-        let body = self.parse_block()?;
+        self.yields.push(None);
+        let mut body = self.parse_block()?;
+        if let Some(line) = self.yields.pop().flatten() {
+            // Python would only make a generator of it: nothing in it runs.
+            self.with_yield.push((name.clone(), line));
+            body = vec![Stmt {
+                line,
+                kind: StmtKind::Pass,
+            }];
+        }
         Ok(Stmt {
             line,
             kind: StmtKind::FuncDef {
@@ -1369,9 +1388,41 @@ impl Parser {
         })
     }
 
+    /// `yield`, `yield x` and `yield from x`: noted for the function they are in.
+    fn parse_yield(&mut self) -> Result<Expr, PyError> {
+        let line = self.peek().line;
+        match self.yields.last_mut() {
+            Some(first) => first.get_or_insert(line),
+            None => return Err(self.err("'yield' outside function")),
+        };
+        self.expect(&TokenKind::Yield)?;
+        if matches!(self.peek_kind(), TokenKind::From) {
+            self.bump();
+        }
+        if !matches!(
+            self.peek_kind(),
+            TokenKind::Newline
+                | TokenKind::Semi
+                | TokenKind::Dedent
+                | TokenKind::Eof
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBrace
+                | TokenKind::Comma
+                | TokenKind::Eq
+        ) {
+            self.with_depth(Self::parse_expr)?;
+        }
+        Ok(Expr {
+            line,
+            kind: ExprKind::None,
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, PyError> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::Yield => self.parse_yield(),
             TokenKind::None => {
                 self.bump();
                 Ok(Expr {

@@ -22,6 +22,10 @@ struct PlayerState {
     float gravity() const { return number("player_gravity"); }
     float maxspeed() const { return number("player_maxspeed"); }
     bool footsteps() const { return whole("player_footsteps") != 0; }
+    /// The buttons (`IN_*` bits) of the command that ran last.
+    int32_t buttons() const { return whole("player_buttons"); }
+    /// In its think those of the command before: what is new was just pressed.
+    int32_t old_buttons() const { return whole("player_old_buttons"); }
     int32_t submodel() const { return whole("player_submodel"); }
     /// `model().text()`.
     live::Answer model() const { return ask("player_model"); }

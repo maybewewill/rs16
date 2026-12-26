@@ -573,6 +573,7 @@ fn ct_defuses_in_ten_or_five_seconds_and_t_cannot() {
         eng.set_origin(eng.client_edict(0), ZONE_AT);
         ensure_c4(game, eng, 0);
     });
+    common::log_on(&mut b);
     let bomb = plant_bomb_at_zone(&mut b, 0);
 
     // Terrorist presses +USE facing bomb -> ignored.
@@ -633,6 +634,18 @@ fn ct_defuses_in_ten_or_five_seconds_and_t_cannot() {
         assert!(!game.state().players[1].as_ref().unwrap().is_defusing);
         assert!(eng.ent(bomb).is_none());
     });
+    let log = common::log_lines(&b);
+    assert_eq!(
+        log,
+        [
+            r#"<TERRORIST> triggered "Planted_The_Bomb""#,
+            r#"<CT> triggered "Begin_Bomb_Defuse_Without_Kit""#,
+            r#"<CT> triggered "Begin_Bomb_Defuse_Without_Kit""#,
+            r#"<CT> triggered "Defused_The_Bomb""#,
+            r#"Team "CT" triggered "Bomb_Defused" (CT "1") (T "0")"#,
+            r#"World triggered "Round_End""#,
+        ]
+    );
 
     // Subcase B: CT with defuse kit (`has_defuser = true`) defuses in ~5 s.
     b.run(|game, eng| {
@@ -665,6 +678,8 @@ fn ct_defuses_in_ten_or_five_seconds_and_t_cannot() {
         (490..=550).contains(&defused_frames),
         "defuser kit should finish at ~5 s (500 frames), took {defused_frames}"
     );
+    let with_kit = r#"<CT> triggered "Begin_Bomb_Defuse_With_Kit""#.to_string();
+    assert!(common::log_lines(&b).contains(&with_kit));
 }
 
 /// The bomb fires its site's target 0.1 s before its own blast. The crates of de_dust2 that blow

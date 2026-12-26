@@ -36,8 +36,6 @@ pub(in crate::server_host) struct CallWatch {
     now: Calls,
     /// The last whole window: its frames and calls.
     done: Option<(u32, Calls)>,
-    /// What calls inside of the call that runs took: they are counted for themselves.
-    inside_us: u64,
 }
 
 impl CallWatch {
@@ -48,21 +46,11 @@ impl CallWatch {
             frames: 0,
             now: BTreeMap::new(),
             done: None,
-            inside_us: 0,
         }
     }
 
-    /// A call begins; what this gives goes to [`end`](Self::end).
-    pub fn begin(&mut self) -> u64 {
-        std::mem::take(&mut self.inside_us)
-    }
-
-    pub fn end(&mut self, before: u64, plugin: &str, what: String, us: u64) {
-        self.add(plugin, what, us.saturating_sub(self.inside_us));
-        self.inside_us = before + us;
-    }
-
-    fn add(&mut self, plugin: &str, what: String, us: u64) {
+    /// `us` without the calls inside of the call: they are counted for themselves.
+    pub fn add(&mut self, plugin: &str, what: String, us: u64) {
         let times = self.now.entry((plugin.to_string(), what)).or_default();
         times.calls += 1;
         times.us += us;

@@ -99,6 +99,8 @@ fn a_fake_client_takes_a_slot_without_a_peer() {
         // A second bot of the same name is made unique as a connecting client's is.
         let second = eng.create_fake_client("Bot").expect("a free slot");
         log.push(eng.client_key(second, "name").map(str::to_string));
+        // The game may ask for the number at once.
+        log.push(Some(eng.client_userid(second).to_string()));
     });
     h.step(&mut [], 1);
     let bot = made.get().unwrap();
@@ -111,7 +113,9 @@ fn a_fake_client_takes_a_slot_without_a_peer() {
     };
     assert_eq!(
         *seen.borrow(),
-        strings(&["Bot", "gordon", "1", "1", "1", "true", "true", "(1)Bot"])
+        strings(&[
+            "Bot", "gordon", "1", "1", "1", "true", "true", "(1)Bot", "2"
+        ])
     );
 
     // The slot is in the game with no address: no `ClientConnect`, no put in by the engine.

@@ -852,11 +852,13 @@ fn get_player_attr(
             let flags = ent.map_or(0, |e| e.flags);
             Ok(PyVal::Bool((flags & (1 << 9)) != 0))
         }
-        "buttons" => {
-            let btn = host
-                .filter(|h| h.event.i32_args[0] == i32::from(slot))
-                .map_or(0, |h| i64::from(h.event.i32_args[1]));
-            Ok(PyVal::Int(btn))
+        // The command that is about to run; else the one that ran last, from the live table.
+        "buttons"
+            if let Some((_, buttons)) = host
+                .and_then(|h| h.command)
+                .filter(|c| c.0 == i32::from(slot)) =>
+        {
+            Ok(PyVal::Int(buttons.into()))
         }
         _ => native_method(vm, player_id, "player", methods::PLAYER, attr),
     }

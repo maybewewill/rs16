@@ -204,6 +204,10 @@ pub trait ModInstance: Send {
         None
     }
     fn memory_bytes(&self) -> usize;
+    /// The name of the function with this number, if the runtime knows names.
+    fn function(&self, _callback: i32) -> Option<String> {
+        None
+    }
     /// Seeds this guest instance's deterministic PRNG before the next invocation (used for
     /// per-call live seeding and exact offline fault-dump replay).
     fn set_rng_seed(&mut self, _seed: u64) {}
@@ -284,6 +288,7 @@ impl ModRuntime for WasmiRuntime {
 
         let state = HostCallState {
             mod_id: mod_id.to_string(),
+            instructions_per_fuel: if is_go(&module) { GO_PER_FUEL } else { 1 },
             permissions,
             refused: std::cell::Cell::new(0),
             http_hosts: Vec::new(),
@@ -349,6 +354,19 @@ impl ModRuntime for WasmiRuntime {
     }
 }
 
+/// The code that Go makes takes several times as many instructions as that of Rust for the same
+/// work, so a module in Go gets so many for the fuel of one.
+const GO_PER_FUEL: u64 = 4;
+
+/// The compiler of Go writes its name into the section `producers`, also when names are left out.
+fn is_go(module: &Module) -> bool {
+    let go = b"\x08language\x01\x02Go";
+    module
+        .custom_sections()
+        .filter(|s| s.name() == "producers")
+        .any(|s| s.data().windows(go.len()).any(|w| w == go))
+}
+
 struct WasmiInstance {
     store: Store<HostCallState>,
     instance: Instance,
@@ -376,8 +394,9 @@ impl WasmiInstance {
         s.wasi_logs.clear();
         s.live = ctx.live.is_some();
         s.live_result.clear();
+        let instructions = ctx.fuel_budget.saturating_mul(s.instructions_per_fuel);
         self.store
-            .set_fuel(ctx.fuel_budget)
+            .set_fuel(instructions)
             .map_err(|e| RuntimeError::Fault(e.to_string()))
     }
 
@@ -431,8 +450,8 @@ impl WasmiInstance {
     fn finish_call(&mut self, budget: u64, action: HookAction) -> ModCallOutcome {
         self.tell_refused();
         let remaining = self.store.get_fuel().unwrap_or(0);
-        let fuel_used = budget.saturating_sub(remaining);
         let s = self.store.data_mut();
+        let fuel_used = budget.saturating_sub(remaining / s.instructions_per_fuel);
         ModCallOutcome {
             action,
             ops: std::mem::take(&mut s.ops),
@@ -740,10 +759,11 @@ fn register_live_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi
          args_len: i32|
          -> Result<i32, wasmi::Error> {
             let fuel = caller.get_fuel()?;
-            if fuel < LIVE_CALL_FUEL {
+            let cost = LIVE_CALL_FUEL * caller.data().instructions_per_fuel;
+            if fuel < cost {
                 return Err(TrapCode::OutOfFuel.into());
             }
-            caller.set_fuel(fuel - LIVE_CALL_FUEL)?;
+            caller.set_fuel(fuel - cost)?;
             let bytes = read_guest_bytes(&caller, args, args_len, MAX_HOST_STR_BYTES);
             let args = bytes.and_then(|bytes| LiveValue::decode_all(&bytes));
             let (Some(name), Some(args)) = (read_guest_str(&caller, name, name_len), args) else {

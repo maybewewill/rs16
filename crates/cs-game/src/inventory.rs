@@ -1164,8 +1164,7 @@ pub(crate) fn drop_command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8,
 /// lives `ITEM_KILL_DELAY` seconds. Returns the box. The C4's extras are ported (`m_bHasC4`,
 /// the bomb icon and bar, `m_bBombDropped`, `#Game_bomb_drop` and `BombDrop` to the living
 /// terrorists while the round is not restarting), and the VIP cannot drop (`#Weapon_Cannot_Be_
-/// Dropped`). Not ported: `SVC_DIRECTOR`, the `Dropped_The_Bomb` log line, the bots' and the
-/// tutor's events.
+/// Dropped`). Not ported: `SVC_DIRECTOR`, the bots' and the tutor's events.
 pub(crate) fn drop_player_item(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -1239,6 +1238,7 @@ pub(crate) fn drop_player_item(
         crate::player::set_progress_bar_time(g, eng, slot, 0);
         if g.rules.restart_round_time() == 0.0 {
             g.rules.bomb_dropped = true;
+            crate::log::triggered(g, eng, slot, "Dropped_The_Bomb");
             let dropper_name = crate::teams::player_name(eng, slot);
             for other_slot in 0..MAX_PLAYERS {
                 let s = other_slot as u8;
@@ -1929,6 +1929,7 @@ impl GameEntity for WeaponBox {
                     } else {
                         client_print(eng, slot, HUD_PRINTCENTER, "#Got_bomb", &[]);
                     }
+                    crate::log::triggered(g, eng, slot, "Got_The_Bomb");
                     g.rules.bomb_dropped = false;
                     if let Some(p) = player_mut(g, slot) {
                         p.has_c4 = true;

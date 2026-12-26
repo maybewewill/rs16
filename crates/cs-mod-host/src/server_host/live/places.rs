@@ -1,12 +1,20 @@
 //! The named places of the map, see [`crate::map_places`].
 
-use cs_mod_api::Permission::{Entities, Files};
+use cs_engine::MoveFilter;
+use cs_mod_api::Permission::{Entities, Files, Traces};
+use cs_pm::pm::math::angle_vectors;
 
 use super::*;
-use crate::map_places::{Named, Place, PlaceTeam};
+use crate::map_places::{Named, Place, PlaceTeam, short_name};
 
 pub(super) const FUNCTIONS: &[Function] = &[
     ("place_list", Entities, Live, |c| c.place_list()),
+    ("place_get", Entities, Live, |c| {
+        let id = c.place_id()?;
+        c.with_places(|p| Ok(p.get(id).map_or(LiveValue::None, row)))
+    }),
+    ("place_near", Entities, Live, |c| c.place_near()),
+    ("place_in_view", Traces, Live, |c| c.place_in_view()),
     ("place_add", Files, Live, |c| c.place_add()),
     ("place_change", Files, Live, |c| c.place_change()),
     ("place_note", Files, Live, |c| c.place_note()),
@@ -15,7 +23,16 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("place_unsaved", Entities, Live, |c| {
         Ok(c.with_places(|p| Ok(p.unsaved()))?.into())
     }),
+    ("place_revision", Entities, Live, |c| {
+        let revision = c.with_places(|p| Ok(p.revision()))?;
+        Ok(LiveValue::Int(revision.cast_signed()))
+    }),
 ];
+
+/// Of the places in view so many are looked at closely.
+const IN_VIEW: usize = 5;
+/// The sight ends so far above a point, which may stand on the floor.
+const ABOVE: Vec3 = Vec3::new(0.0, 0.0, 8.0);
 
 /// `[id, kind, name, min or at, max or none, yaw, team or model, note]`
 fn row(p: &Named) -> LiveValue {
@@ -54,17 +71,67 @@ impl Call<'_, '_> {
         f(&mut core.places).map_err(LiveError::value)
     }
 
-    /// `(name or none, kind or none)`
-    fn place_list(&mut self) -> Answer {
+    /// Which places are meant: those with the name at `at`, of the kind after it, each may be none.
+    fn wanted(&self, at: usize) -> Result<impl Fn(&&Named) -> bool + use<>, LiveError> {
         let word = |at: usize| match self.arg(at) {
             LiveValue::None => Ok(None),
             _ => self.text(at).map(Some),
         };
-        let (name, kind) = (word(0)?, word(1)?);
-        let wanted = |p: &&Named| {
+        let (name, kind) = (word(at)?, word(at + 1)?);
+        Ok(move |p: &&Named| {
             name.as_ref().is_none_or(|n| *n == p.name)
                 && kind.as_ref().is_none_or(|k| k == p.place.kind())
+        })
+    }
+
+    /// `(point, count, radius or none, name or none, kind or none)`, the nearest first.
+    fn place_near(&mut self) -> Answer {
+        let at = self.vec3(0)?;
+        let count = match self.arg(1) {
+            LiveValue::None => 1,
+            _ => usize::try_from(self.int(1)?).map_err(|_| self.wrong(1, "how many places"))?,
         };
+        let radius = match self.arg(2) {
+            LiveValue::None => f32::INFINITY,
+            _ => self.float(2)?,
+        };
+        let wanted = self.wanted(3)?;
+        self.with_places(|places| {
+            let near = places.near(at, radius, wanted);
+            Ok(LiveValue::List(
+                near.into_iter().take(count).map(row).collect(),
+            ))
+        })
+    }
+
+    /// The place that a player looks at, or none. One in sight comes before one behind a wall or on
+    /// another level.
+    fn place_in_view(&mut self) -> Answer {
+        let slot = self.player(0)?;
+        let me = self.eng.client_edict(slot);
+        let Some(v) = self.eng.ent(me) else {
+            return Ok(LiveValue::None);
+        };
+        let (eye, view) = (v.origin + v.view_ofs, angle_vectors(v.v_angle).0);
+        let seen = self.with_places(|places| {
+            let seen = places.in_view(eye, view).into_iter().take(IN_VIEW);
+            Ok(seen
+                .map(|p| (p.place.middle() + ABOVE, row(p)))
+                .collect::<Vec<_>>())
+        })?;
+        let free = seen.iter().position(|(middle, _)| {
+            let hit = self
+                .eng
+                .trace_line(eye, *middle, MoveFilter::NoMonsters, Some(me));
+            hit.trace.fraction >= 1.0
+        });
+        let place = seen.into_iter().nth(free.unwrap_or(0));
+        Ok(place.map_or(LiveValue::None, |(_, place)| place))
+    }
+
+    /// `(name or none, kind or none)`
+    fn place_list(&mut self) -> Answer {
+        let wanted = self.wanted(0)?;
         self.with_places(|places| {
             let rows = places.all().iter().filter(wanted).map(row);
             Ok(LiveValue::List(rows.collect()))
@@ -140,10 +207,10 @@ impl Call<'_, '_> {
         Ok(self.with_places(|places| Ok(places.remove(id)))?.into())
     }
 
-    /// The file that was written.
+    /// The file that was written, without the folder of the server; the log has the whole path.
     fn place_save(&mut self) -> Answer {
         let file = self.with_places(crate::map_places::MapPlaces::save)?;
-        let file = file.to_string_lossy().replace('\\', "/");
-        Ok(LiveValue::Text(file))
+        info!("[{}] wrote {}", self.mod_id, file.display());
+        Ok(LiveValue::Text(short_name(&file)))
     }
 }

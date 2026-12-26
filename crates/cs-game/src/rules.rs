@@ -61,6 +61,7 @@ use crate::GameState;
 use crate::chat::{self, HUD_PRINTTALK};
 use crate::entity::GameEntity;
 use crate::hud_misc;
+use crate::log;
 use crate::menus::{self, Menu};
 use crate::messages;
 use crate::money::{self, Economy, read_economy, write_economy};
@@ -146,6 +147,8 @@ pub struct Rules {
     next_periodic_think: f64,
     /// `m_iTotalRoundsPlayed`.
     total_rounds_played: i32,
+    /// See [`Self::round_number`].
+    round_number: u32,
     /// `m_iMaxRounds` (`mp_maxrounds`).
     max_rounds: i32,
     /// `m_iMaxRoundsWon` (`mp_winlimit`).
@@ -264,6 +267,7 @@ impl Default for Rules {
             needed_players: false,
             next_periodic_think: 0.0,
             total_rounds_played: 0,
+            round_number: 1,
             max_rounds: 0,
             max_rounds_won: 0,
             win_difference: 1,
@@ -653,6 +657,12 @@ impl Rules {
         self.total_rounds_played
     }
 
+    /// The round that is played: 1 for the first of a match. From before the restart on it is that
+    /// of the round that starts.
+    pub fn round_number(&self) -> u32 {
+        self.round_number
+    }
+
     /// `m_flIntermissionStartTime`.
     pub fn intermission_start_time(&self) -> f64 {
         self.intermission_start_time
@@ -729,11 +739,12 @@ pub(crate) fn broadcast(eng: &mut EngineApi<'_>, sentence: &str) {
 }
 
 /// `EndRoundMessage` (the part that reaches the clients): the text of the end of the round in
-/// the middle of everyone's screen. The log lines are not written.
-fn end_round_message(eng: &mut EngineApi<'_>, sentence: &str) {
+/// the middle of everyone's screen, and the lines of the log.
+fn end_round_message(g: &GameState, eng: &mut EngineApi<'_>, winner: Option<Team>, sentence: &str) {
     if !sentence.is_empty() {
         menus::print_center_all(eng, sentence);
     }
+    log::round_end(g, eng, winner, sentence);
 }
 
 // ---- the state of the players ----
@@ -922,13 +933,13 @@ fn win_round(
             inc_win(g);
             update_team_scores(g, eng);
         }
-        end_round_message(eng, sentence);
+        end_round_message(g, eng, Some(winner), sentence);
         terminate_round_with(g, eng, delay, status, sentence, reward);
     } else {
         // Vanilla time-expiry outcomes update wins unconditionally and call `UpdateTeamScores`
         // after `TerminateRound` (`multiplay_gamerules.cpp` 2905-3014).
         inc_win(g);
-        end_round_message(eng, sentence);
+        end_round_message(g, eng, Some(winner), sentence);
         terminate_round_with(g, eng, delay, status, sentence, reward);
         update_team_scores(g, eng);
     }
@@ -959,7 +970,7 @@ fn round_cts(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
         g.num_ct_wins += 1;
         update_team_scores(g, eng);
     }
-    end_round_message(eng, "#CTs_Win");
+    end_round_message(g, eng, Some(Team::Ct), "#CTs_Win");
     terminate_round(g, eng, delay, WinStatus::Cts);
     eng.emit_stat_event(GameStatEvent::RoundEnd {
         winner: 2,
@@ -982,7 +993,7 @@ fn round_ts(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
         g.num_terrorist_wins += 1;
         update_team_scores(g, eng);
     }
-    end_round_message(eng, "#Terrorists_Win");
+    end_round_message(g, eng, Some(Team::Terrorist), "#Terrorists_Win");
     terminate_round(g, eng, delay, WinStatus::Terrorists);
     eng.emit_stat_event(GameStatEvent::RoundEnd {
         winner: 1,
@@ -994,7 +1005,7 @@ fn round_ts(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
 /// `Round_Draw`: nobody wins the round.
 fn round_draw(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
     tracing::info!("round is a draw");
-    end_round_message(eng, "#Round_Draw");
+    end_round_message(g, eng, None, "#Round_Draw");
     broadcast(eng, "rounddraw");
     terminate_round(g, eng, delay, WinStatus::Draw);
     eng.emit_stat_event(GameStatEvent::RoundEnd {
@@ -1010,7 +1021,8 @@ fn game_commence(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
     g.rules.freeze_period = false;
     g.rules.complete_reset = true;
     tracing::info!("game commencing");
-    end_round_message(eng, "#Game_Commencing");
+    log::world(eng, "Game_Commencing");
+    end_round_message(g, eng, None, "#Game_Commencing");
     terminate_round(g, eng, delay, WinStatus::Draw);
     g.rules.game_started = true;
     eng.emit_stat_event(GameStatEvent::RoundEnd {
@@ -1295,6 +1307,7 @@ pub(crate) fn check_win_conditions(g: &mut GameState, eng: &mut EngineApi<'_>) {
 /// runs last. The player is dormant, so `InitializePlayerCounts` no longer counts it: here it is
 /// removed from [`GameState::players`] before the check.
 pub(crate) fn on_disconnect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let leaver = eng.log_wanted().then(|| log::player(g, eng, slot));
     let has_c4 = if let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -1336,6 +1349,9 @@ pub(crate) fn on_disconnect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
         crate::entity::UseType::Toggle,
         0.0,
     );
+    if let Some(leaver) = leaver {
+        eng.log_print(&format!("{leaver} disconnected"));
+    }
     observer::on_target_left(g, eng, slot);
     check_win_conditions(g, eng);
 }
@@ -1360,6 +1376,7 @@ pub(crate) fn on_round_freeze_end(g: &mut GameState, eng: &mut EngineApi<'_>) {
     {
         return;
     }
+    log::world(eng, "Round_Start");
     // Freeze period expired: kill the flag.
     g.rules.freeze_period = false;
     let default_sentence = match g.random_range(0, 3) {
@@ -1488,7 +1505,7 @@ fn check_round_time_expired(g: &mut GameState, eng: &mut EngineApi<'_>) {
     } else if g.rules.map_has_escape_zone {
         broadcast(eng, "ctwin");
         g.num_ct_wins += 1;
-        end_round_message(eng, "#Terrorists_Not_Escaped");
+        end_round_message(g, eng, Some(Team::Ct), "#Terrorists_Not_Escaped");
         terminate_round(g, eng, ROUND_BEGIN_DELAY, WinStatus::Cts);
         update_team_scores(g, eng);
     } else if g.rules.map_has_vip_safety_zone {
@@ -1526,6 +1543,11 @@ fn restart_round_check(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
         format!("{}", delay as i32),
         if delay == 1.0 { "SECOND" } else { "SECONDS" },
     );
+    if eng.log_wanted() {
+        let unit = unit.to_ascii_lowercase();
+        log::world(eng, &format!("Restart_Round_({number}_{unit})"));
+        log::scores(g, eng);
+    }
     menus::print_all(
         eng,
         menus::HUD_PRINTCENTER,
@@ -1629,6 +1651,7 @@ fn switch_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     };
     let name = teams::player_name(eng, slot);
     menus::print_all_notify(eng, text, &name);
+    log::joined(g, eng, slot, old, true);
     if g.players[usize::from(slot)]
         .as_ref()
         .is_some_and(|p| p.has_defuser)
@@ -1733,6 +1756,7 @@ pub(crate) fn give_c4_to_terrorists(g: &mut GameState, eng: &mut EngineApi<'_>) 
         }
         temp += 1;
         if temp == g.rules.c4_guy && player::make_bomber(g, eng, slot_u8) {
+            log::triggered(g, eng, slot_u8, "Spawned_With_The_Bomb");
             chosen = Some(slot_u8);
             break;
         }
@@ -1749,6 +1773,7 @@ pub(crate) fn give_c4_to_terrorists(g: &mut GameState, eng: &mut EngineApi<'_>) 
                     .ent(eng.client_edict(slot_u8))
                     .is_some_and(|v| v.deadflag == DEAD_NO);
             if living_t && player::make_bomber(g, eng, slot_u8) {
+                log::triggered(g, eng, slot_u8, "Spawned_With_The_Bomb");
                 return Some(slot_u8);
             }
         }
@@ -1820,20 +1845,20 @@ fn balance_teams(g: &mut GameState, eng: &mut EngineApi<'_>) {
 /// a new match resets the scores, and every player on a team spawns again, frozen for
 /// `mp_freezetime`.
 pub(crate) fn restart_round(g: &mut GameState, eng: &mut EngineApi<'_>) {
-    // The number of the round that starts: 1 for the first of a match. `total_rounds_played`
-    // counts the rounds before it.
-    let played = if g.rules.complete_reset {
-        0
+    let before = g.rules.round_number;
+    g.rules.round_number = if g.rules.complete_reset {
+        1
     } else {
-        g.rules.total_rounds_played.max(0) as u32 + 1
+        g.rules.total_rounds_played.max(0) as u32 + 2
     };
     let mut round_ctx = cs_mod_api::RoundStartCtx {
-        round_num: played + 1,
+        round_num: g.rules.round_number,
     };
     if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_round_start(g, eng, cs_mod_api::HookPhase::Pre, &mut round_ctx)
     }) == cs_mod_api::HookAction::Supercede
     {
+        g.rules.round_number = before;
         return;
     }
     let now = eng.time();
@@ -1967,7 +1992,7 @@ pub(crate) fn restart_round(g: &mut GameState, eng: &mut EngineApi<'_>) {
         g.num_ct_wins = 0;
     }
     eng.emit_stat_event(GameStatEvent::RoundStart {
-        round_number: round_ctx.round_num,
+        round_number: g.rules.round_number,
     });
 
     for slot in 0..g.players.len() {
@@ -2151,14 +2176,7 @@ pub(crate) fn go_to_intermission(g: &mut GameState, eng: &mut EngineApi<'_>) {
         return;
     }
     // mp.dll `GoToIntermission` (0x10088580): the final scores go to the server log first.
-    eng.log_print(&format!(
-        "Team \"CT\" scored \"{}\" with \"{}\" players\n",
-        g.num_ct_wins as i16, g.rules.num_ct
-    ));
-    eng.log_print(&format!(
-        "Team \"TERRORIST\" scored \"{}\" with \"{}\" players\n",
-        g.num_terrorist_wins as i16, g.rules.num_terrorist
-    ));
+    log::scores(g, eng);
     // Only a career match also sends `MATCH` messages and runs `setpause`; there is no unpause.
     eng.send_engine_message(MsgDest::All, svc::INTERMISSION, &[]);
     let chat_time = clamp_chat_time(eng);

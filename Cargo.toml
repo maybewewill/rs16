@@ -95,6 +95,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# In more than one unit the interpreter of the plugins loses its tail calls, and a long loop in a
+# plugin overflows the stack of the server.
+[profile.release.package.wasmi]
+codegen-units = 1
+
 [profile.bench]
 inherits = "release"
 strip = false

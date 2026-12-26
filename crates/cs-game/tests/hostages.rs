@@ -481,6 +481,7 @@ fn killing_a_hostage_costs_money_and_sends_hostage_k() {
     spawn_and_ready(&mut b, 0, 2, 1); // Living CT probe in slot 0.
     enter(&mut b, 1);
     join(&mut b, 1, 1, 1); // T attacker in slot 1.
+    common::log_on(&mut b);
     // Let #Game_Commencing restart finish so `rules.is_restarting()` is false when killing.
     b.step(350);
 
@@ -560,6 +561,8 @@ fn killing_a_hostage_costs_money_and_sends_hostage_k() {
             state.players[1].as_ref().unwrap().money,
         )
     });
+    let killed = r#"<TERRORIST> triggered "Killed_A_Hostage""#.to_string();
+    assert!(common::log_lines(&b).contains(&killed));
     assert_eq!(deadflag, DEAD_DEAD);
     assert_eq!(solid, SOLID_NOT);
     assert_eq!(movetype, MOVETYPE_TOSS);
@@ -598,6 +601,7 @@ fn rescue_in_the_zone_pays_the_rescuer() {
     let mut b = Bench::on(floor_bsp(entities, &[Vec3::new(64.0, 64.0, 64.0)]));
     spawn_and_ready(&mut b, 0, 2, 1);
 
+    common::log_on(&mut b);
     let hostage = find_hostage_edicts(&mut b)[0];
     b.run(|_, eng| {
         let p = eng.client_edict(0);
@@ -629,6 +633,12 @@ fn rescue_in_the_zone_pays_the_rescuer() {
             )
         });
     assert_eq!(money_after_rescue, money_after_touch + 1000);
+    let log = common::log_lines(&b);
+    let story = [
+        r#"<CT> triggered "Touched_A_Hostage""#,
+        r#"<CT> triggered "Rescued_A_Hostage""#,
+    ];
+    assert!(log.starts_with(&story.map(String::from)), "{log:#?}");
     assert_eq!(rescued_count, 1);
     assert_ne!(hv_effects & EF_NODRAW, 0);
     assert_eq!(hv_solid, SOLID_NOT);

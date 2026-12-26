@@ -1,6 +1,8 @@
 //! Lines that who runs the server types, see `cs_mod_host::server_host::PythonLines`: the value of
 //! a line is shown, an error is short, and names stay until the next line.
 
+use std::time::Duration;
+
 use super::*;
 use crate::vm::RegisteredPyHook;
 
@@ -8,6 +10,8 @@ use crate::vm::RegisteredPyHook;
 const MAX_SHOWN: usize = 8 * 1024;
 /// Most objects of one value that get their names.
 const MAX_LABELS: usize = 1024;
+/// So long the server may stand still for one line. Without optimization everything takes longer.
+const MAX_TIME: Duration = Duration::from_millis(if cfg!(debug_assertions) { 2000 } else { 50 });
 
 impl PyModInstance {
     /// Runs `text` with the names of the lines before. An error is part of the answer, not an
@@ -19,7 +23,7 @@ impl PyModInstance {
         text: &str,
         ctx: &ModExecContext<'_>,
     ) -> ModCallOutcome {
-        self.vm.reset_fuel(ctx.fuel_budget);
+        self.vm.reset_fuel_and_time(ctx.fuel_budget, MAX_TIME);
         let mut bridge = make_bridge(
             &self.mod_id,
             self.permissions,
