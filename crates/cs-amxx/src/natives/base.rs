@@ -110,13 +110,9 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     ("read_args", |d, vm, params_addr| {
         let out_addr = vm.param(params_addr, 1)?;
         let max_len = vm.param(params_addr, 2)?.max(0) as usize;
-        let joined = if d.state.current_argv.len() > 1 {
-            d.state.current_argv[1..].join(" ")
-        } else {
-            String::new()
-        };
-        vm.set_amx_string(out_addr, &joined, max_len)?;
-        Ok(joined.len().min(max_len) as i32)
+        let typed = d.eng.command_args(&d.state.current_argv);
+        vm.set_amx_string(out_addr, &typed, max_len)?;
+        Ok(typed.len().min(max_len) as i32)
     }),
     // --- String / Conversion (`%L` LangCatalog aware!) ---
     // --- Float Natives ---

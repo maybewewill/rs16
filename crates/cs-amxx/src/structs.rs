@@ -33,7 +33,7 @@ pub(crate) struct Structs {
 }
 
 /// A member of a structure, to read or to write.
-pub(crate) enum Member<'a> {
+pub enum Member<'a> {
     U8(&'a mut u8),
     U16(&'a mut u16),
     I16(&'a mut i16),
@@ -158,7 +158,7 @@ pub(crate) fn command_member(c: &mut GoldSrcUserCmd, member: i32) -> Option<Memb
     })
 }
 
-fn client_member(c: &mut GoldSrcClientData, member: i32) -> Option<Member<'_>> {
+pub(crate) fn client_member(c: &mut GoldSrcClientData, member: i32) -> Option<Member<'_>> {
     use Member::*;
     Some(match member {
         0 => Vector(&mut c.origin),
@@ -201,7 +201,7 @@ fn client_member(c: &mut GoldSrcClientData, member: i32) -> Option<Member<'_>> {
     })
 }
 
-fn entity_member(e: &mut GoldSrcEntityState, member: i32) -> Option<Member<'_>> {
+pub(crate) fn entity_member(e: &mut GoldSrcEntityState, member: i32) -> Option<Member<'_>> {
     use Member::*;
     Some(match member {
         0 => U8(&mut e.entity_type),

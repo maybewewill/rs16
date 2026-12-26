@@ -26,7 +26,8 @@ pub(super) const FUNCTIONS: &[Function] = &[
 ];
 
 /// The hooks whose event has the class of an entity first.
-const CLASS_HOOKS: [HookId; 6] = [
+const CLASS_HOOKS: [HookId; 7] = [
+    HookId::AddToFullPack,
     HookId::EntityUse,
     HookId::MapKeyValues,
     HookId::SetModel,

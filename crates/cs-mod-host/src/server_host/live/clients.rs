@@ -73,6 +73,13 @@ pub(super) const READS: &[Function] = &[
     player_fn!("player_old_buttons", "old_buttons", Entities, |c| {
         c.held(|v| v.oldbuttons)
     }),
+    read!("player_view_angles", "view_angles", |c, s| Ok(
+        LiveValue::Vec3(c.vars_of(s, |v| v.v_angle.to_array()))
+    )),
+    read!("player_look_dir", "look_dir", |c, s| {
+        let (ahead, ..) = cs_pm::pm::math::angle_vectors(c.vars_of(s, |v| v.v_angle));
+        Ok(LiveValue::Vec3(ahead.to_array()))
+    }),
     read!("player_noclip", "noclip", |c, s| flag(
         c.vars_of(s, |v| v.movetype == MOVETYPE_NOCLIP)
     )),
@@ -140,6 +147,8 @@ pub(super) const FUNCTIONS: &[Function] = &[
             LiveValue::None => true,
             _ => c.int(2)? != 0,
         };
+        // Kept, or the game would work it out anew a moment later.
+        c.eng.let_hear(receiver, sender, Some(listen));
         flag(c.eng.voice_set_client_listening(receiver, sender, listen))
     }),
     player_fn!("player_set_info", "set_info", Entities, |c| {

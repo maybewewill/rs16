@@ -312,6 +312,8 @@ pub(crate) struct ClientView {
     /// The parts of each other player (bit `n` for hit group `n`) the client can hit; `None`
     /// while it can hit all ([`EngineApi::set_hit_zones`]).
     pub(crate) hit_zones: Option<Box<[u8; 32]>>,
+    /// The slots, one bit each, that this one always hears and never hears for a plugin.
+    pub(crate) hears: [u32; 2],
     /// `client_t::userid`; 0 for a free slot.
     pub(crate) userid: i32,
     /// Average round trip in milliseconds, refreshed before every call into the game.
@@ -593,8 +595,8 @@ impl EngineApi<'_> {
         Some(slot_u8)
     }
 
-    /// What follows the command of `argv` (`Cmd_Args`): as the client typed it, quotes and all,
-    /// while its command runs; the words with a space between them for any other command.
+    /// What follows the command of `argv` (`Cmd_Args`): as it was typed, quotes and all, while the
+    /// command of a client or the console runs; the words with a space between them for any other.
     pub fn command_args(&self, argv: &[String]) -> String {
         let words = argv.get(1..).unwrap_or_default();
         let typed = &self.outbox.typed_args;
@@ -705,8 +707,11 @@ impl EngineApi<'_> {
     }
 
     /// Whether `receiver` hears `sender` by [`speak_flags`](Self::speak_flags), where the game
-    /// says `listen`.
+    /// says `listen`; not for two of [`plugin_hears`](Self::plugin_hears).
     pub fn hears_by_flags(&self, receiver: u8, sender: u8, listen: bool) -> bool {
+        if self.plugin_hears(receiver, sender).is_some() {
+            return listen;
+        }
         match (self.speak_flags(sender), self.speak_flags(receiver)) {
             (sender, _) if sender & 1 != 0 => false,
             (sender, receiver) if sender & 2 != 0 || receiver & 4 != 0 => true,
@@ -759,6 +764,23 @@ impl EngineApi<'_> {
             view.voice_listeners &= !bit;
         }
         true
+    }
+
+    /// Whether `listener` hears `talker`, before the flags of the two; `None` leaves it to them.
+    pub fn let_hear(&mut self, listener: u8, talker: u8, hears: Option<bool>) {
+        let bit = 1u32.checked_shl(talker.into()).unwrap_or(0);
+        if let Some(view) = self.clients.get_mut(usize::from(listener)) {
+            for (mask, when) in view.hears.iter_mut().zip([true, false]) {
+                *mask = (*mask & !bit) | if hears == Some(when) { bit } else { 0 };
+            }
+        }
+    }
+
+    /// What plugins say about `listener` hearing `talker`; `None`: the rules of the game count.
+    pub fn plugin_hears(&self, listener: u8, talker: u8) -> Option<bool> {
+        let bit = 1u32.checked_shl(talker.into())?;
+        let [always, never] = self.clients.get(usize::from(listener))?.hears;
+        ((always | never) & bit != 0).then_some(always & bit != 0)
     }
 
     /// Queues a kick; a second kick of the same slot keeps the first reason.

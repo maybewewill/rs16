@@ -2,6 +2,7 @@
 //! `cargo test -p cs-mod-py --test speed -- --ignored --nocapture`
 
 mod bench;
+mod plain;
 
 use std::path::Path;
 use std::time::Instant;
@@ -90,11 +91,11 @@ fn memory() -> f64 {
 /// Runs `seconds` and gives the usual frame, the usual one of those in which the whole game is
 /// copied (one in fifty, always at the same distance), and the longest. The bots now and then need
 /// much longer than all the rest; a mean would show nothing else.
-fn frames(bench: &mut Bench, seconds: f64) -> [f64; 3] {
+fn frames(mut run: impl FnMut(f64), seconds: f64) -> [f64; 3] {
     let all: Vec<f64> = (0..(seconds * 100.0) as u32)
         .map(|_| {
             let start = Instant::now();
-            bench.run(0.01);
+            run(0.01);
             start.elapsed().as_secs_f64() * 1000.0
         })
         .collect();
@@ -140,14 +141,64 @@ fn the_past_with_32_bots() {
             bench.run(5.0);
             let before = memory();
             // The bots do the same in both, so the difference is the past.
-            let first = frames(&mut bench, 30.0);
+            let first = frames(|s| bench.run(s), 30.0);
             let grown = memory() - before;
-            let then = frames(&mut bench, 10.0);
+            let then = frames(|s| bench.run(s), 10.0);
             let kept = bench
                 .server
                 .outside_frame(|_, eng| (eng.past_kept(), eng.entity_ids().len()));
             println!("{name}, {what}: {} entities, {:.1} s kept", kept.1, kept.0);
             println!("  usual, with a copy, longest: {first:.3?} {then:.3?} ms; +{grown:.0} MB");
+        }
+    }
+}
+
+/// A player with the original client and 31 bots on a real map.
+#[test]
+#[ignore = "a measurement"]
+fn the_showpieces_with_31_bots() {
+    let Ok(vfs) = cs_vfs::Vfs::discover(None, cs_vfs::VfsConfig::default()) else {
+        println!("no game files");
+        return;
+    };
+    let nothing: &[&str] = &[];
+    let commander = ["say /commander", "menuselect 1"];
+    for name in ["de_dust2", "cs_assault"] {
+        for (plugin, line, says) in [
+            (None, "", nothing),
+            (Some("mods/show/commander"), "", &commander[..]),
+        ] {
+            let raw = vfs.read_bytes(&format!("maps/{name}.bsp")).unwrap();
+            let bsp = cs_assets::bsp::BspMap::load(&vfs, name).unwrap();
+            let map = cs_engine::ServerMap::from_bsp(name, &raw, std::sync::Arc::new(bsp));
+            let mut game = cs_game::CsGame::new();
+            game.load_bot_assets(&vfs);
+            let paths: Vec<&str> = plugin.into_iter().collect();
+            let files = cs_engine::ServerAssets::default();
+            let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+            let (host, map) = (host_with(&[]), map.unwrap());
+            let mut b = plain::Bench::with_game(game, host, &paths, files, map, &configs);
+            for line in [
+                "mp_autoteambalance 0",
+                "mp_limitteams 0",
+                "mp_roundtime 9",
+                line,
+            ] {
+                let _ = b.server.console_command(line);
+            }
+            let ann = b.join("Ann", 1, false);
+            for _ in 0..31 {
+                let _ = b.server.console_command("bot_add");
+            }
+            b.run(2.0);
+            let _ = b.server.console_command("sv_restart 1");
+            b.run(3.0);
+            for words in says {
+                b.send(ann, words);
+                b.run(0.5);
+            }
+            let ms = frames(|s| b.run(s), 20.0);
+            println!("{name}, {plugin:?}: usual, one of fifty, longest: {ms:.3?} ms");
         }
     }
 }

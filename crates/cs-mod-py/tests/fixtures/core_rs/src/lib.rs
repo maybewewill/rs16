@@ -1,7 +1,7 @@
 //! What plugins can do with the server itself, in Rust: each function does what the test of its
 //! topic expects. The plugin in Go does the same.
 
-use cs_mod_sdk::live::{Answer, events, map, messages};
+use cs_mod_sdk::live::{Answer, events, fields, map, messages};
 use cs_mod_sdk::{Entity, HookAction, HookId, HookPhase, HostBridge, Message, Player, Scheduler, Sound};
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
@@ -164,7 +164,33 @@ fn on_log(host: &mut impl HostBridge) -> HookAction {
     HookAction::Continue
 }
 
+fn fields_at_load(host: &mut impl HostBridge) -> Answer<()> {
+    host.hook_register(HookId::AddToFullPack, HookPhase::Post, 0);
+    host.hook_register(HookId::UpdateClientData, HookPhase::Post, 0);
+    events::only_class(host, HookId::AddToFullPack, "player")
+}
+
+fn on_pack(host: &mut impl HostBridge) -> HookAction {
+    let done = fields::set(host, "rendermode", 4)
+        .and_then(|()| fields::get::<i32>(host, "renderamt"))
+        .and_then(|_| fields::set(host, "renderamt", 77));
+    told(host, "fields", done);
+    let wrong = fields::set(host, "skin", -1).is_err();
+    if wrong && host.storage_get("fields").is_none() {
+        note(host, "fields", "refused");
+    }
+    HookAction::Continue
+}
+
+fn on_client_data(host: &mut impl HostBridge) -> HookAction {
+    let done = fields::set(host, "fov", 55.0);
+    told(host, "fields", done);
+    HookAction::Continue
+}
+
 fn init(host: &mut impl HostBridge) -> i32 {
+    let done = fields_at_load(host);
+    told(host, "fields", done);
     let done = events_at_load(host);
     told(host, "events", done);
     let done = map_at_load(host);
@@ -181,6 +207,8 @@ cs_mod_sdk::cs16_wasm_exports! {
     hooks: [
         (HookId::LogEvent, HookPhase::Post) => on_log,
         (HookId::Think, HookPhase::Pre) => on_think,
+        (HookId::AddToFullPack, HookPhase::Post) => on_pack,
+        (HookId::UpdateClientData, HookPhase::Post) => on_client_data,
         (HookId::MapKeyValues, HookPhase::Pre) => on_map_keys,
         (HookId::UserMessage, HookPhase::Pre) => before_message,
         (HookId::UserMessage, HookPhase::Post) => after_message,

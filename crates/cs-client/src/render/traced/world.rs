@@ -8,9 +8,8 @@ use cs_assets::bsp::{
 };
 use cs_assets::gamma::GammaTables;
 use cs_assets::materials::{MaterialTable, SurfaceMaterial};
-use cs_assets::mdl::{BoneEvalParams, STUDIO_NF_CHROME, STUDIO_NF_MASKED, StudioModel};
 use cs_assets::scheme::SkyboxTextures;
-use glam::{IVec3, Mat4, Vec3};
+use glam::{IVec3, Vec3};
 
 pub const F_SKY: u32 = 1;
 pub const F_CUT: u32 = 2;
@@ -88,12 +87,6 @@ pub struct Group {
     pub like: Option<usize>,
     /// Only its light on the map makes it a lamp.
     pub guess: bool,
-}
-
-/// `PATTERN:key=value,...` of `--mat`; the pattern is a part of the texture's name.
-pub struct Override {
-    pub pattern: String,
-    pub values: Vec<(String, f32)>,
 }
 
 #[derive(Default)]
@@ -346,25 +339,7 @@ impl World {
         pic
     }
 
-    fn material(&mut self, m: Material, overrides: &[Override]) -> u32 {
-        let mut m = m;
-        for o in overrides {
-            if !m.name.to_ascii_lowercase().contains(&o.pattern) {
-                continue;
-            }
-            for (key, v) in &o.values {
-                match key.as_str() {
-                    "rough" => m.rough = *v,
-                    "f0" => m.f0 = *v,
-                    "metal" => m.metal = *v,
-                    "bump" => m.bump = *v,
-                    "coat" => m.coat = *v,
-                    "crough" => m.coat_rough = *v,
-                    "through" => m.through = *v,
-                    _ => panic!("unknown material value {key}"),
-                }
-            }
-        }
+    fn material(&mut self, m: Material) -> u32 {
         self.mats.push(m);
         self.mats.len() as u32 - 1
     }
@@ -412,7 +387,7 @@ impl World {
         }
     }
 
-    pub fn add_map(&mut self, map: &BspMap, table: &MaterialTable, overrides: &[Override]) {
+    pub fn add_map(&mut self, map: &BspMap, table: &MaterialTable) {
         // Entity of each brush model, for its place and how it is drawn.
         let mut owner: HashMap<usize, &Entity> = HashMap::new();
         for e in &map.entities {
@@ -490,30 +465,27 @@ impl World {
                 }
                 SurfaceMaterial::Concrete => [0.9, 0.03, 0.0, 1.0, 0.0, 0.5],
             };
-            let mat = self.material(
-                Material {
-                    name: name.clone(),
-                    pic,
-                    rough,
-                    f0,
-                    metal,
-                    bump: if lamp { 0.0 } else { bump },
-                    coat,
-                    coat_rough,
-                    through: if see_through {
-                        1.0 - amount / 255.0 * 0.5
-                    } else if lamp {
-                        // How dull its picture is: grey metal that the map lets shine stays grey.
-                        let top = tex.rgba.as_chunks::<4>().0.iter();
-                        let top = top.map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
-                        (3.0 - f32::from(top) / 255.0 * 4.0).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    },
-                    group,
+            let mat = self.material(Material {
+                name: name.clone(),
+                pic,
+                rough,
+                f0,
+                metal,
+                bump: if lamp { 0.0 } else { bump },
+                coat,
+                coat_rough,
+                through: if see_through {
+                    1.0 - amount / 255.0 * 0.5
+                } else if lamp {
+                    // How dull its picture is: grey metal that the map lets shine stays grey.
+                    let top = tex.rgba.as_chunks::<4>().0.iter();
+                    let top = top.map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
+                    (3.0 - f32::from(top) / 255.0 * 4.0).clamp(0.0, 1.0)
+                } else {
+                    0.0
                 },
-                overrides,
-            );
+                group,
+            });
             // The brush model, so that one that moves can be left out.
             let mut flags = (batch.model_index as u32) << 16;
             if water {
@@ -528,6 +500,10 @@ impl World {
                     });
                 if !pane {
                     flags |= F_FILM;
+                }
+                // A fence that is blended has its holes all the same.
+                if name.starts_with('{') {
+                    flags |= F_CUT;
                 }
             } else if batch.render_mode == RenderMode::AlphaTest {
                 flags |= F_CUT;
@@ -661,132 +637,4 @@ impl World {
             self.sun_color = Vec3::ZERO;
         }
     }
-
-    /// A studio model in a pose; `body` picks the parts.
-    pub fn add_studio(
-        &mut self,
-        path: &str,
-        model: &StudioModel,
-        bones: &[Mat4],
-        place: Mat4,
-        body: i32,
-        overrides: &[Override],
-    ) {
-        let mut mats = HashMap::new();
-        for part in 0..model.bodyparts.len() {
-            let Some(sub) =
-                crate::render::mdl_renderer::bodypart_submodel(&model.bodyparts, part, body)
-            else {
-                continue;
-            };
-            for mesh in &sub.meshes {
-                let Some(tex) = model.textures.get(mesh.texture_index) else {
-                    continue;
-                };
-                let name = format!("{path}/{}", tex.name.to_ascii_lowercase());
-                let mat = if let Some(&m) = mats.get(&mesh.texture_index) {
-                    m
-                } else {
-                    let pic = self.picture(&name, tex.width, tex.height, &tex.rgba, true);
-                    let chrome = tex.flags & STUDIO_NF_CHROME != 0;
-                    let gun = path.contains("/v_") || path.contains("/p_");
-                    let m = self.material(
-                        Material {
-                            name: name.clone(),
-                            pic,
-                            rough: if chrome {
-                                0.15
-                            } else if gun {
-                                0.4
-                            } else {
-                                0.75
-                            },
-                            f0: 0.04,
-                            metal: if chrome { 0.9 } else { 0.0 },
-                            bump: 0.0,
-                            coat: if gun { 0.6 } else { 0.0 },
-                            coat_rough: 0.3,
-                            through: 0.0,
-                            group: None,
-                        },
-                        overrides,
-                    );
-                    mats.insert(mesh.texture_index, m);
-                    m
-                };
-                let mut flags = F_SMOOTH;
-                if tex.flags & STUDIO_NF_MASKED != 0 {
-                    flags |= F_CUT;
-                }
-                for t in mesh.vertices.as_chunks::<3>().0 {
-                    let bone =
-                        |i: u8| place * bones.get(usize::from(i)).copied().unwrap_or_default();
-                    let mut p = t.map(|v| bone(v.bone).transform_point3(v.pos));
-                    let mut n = t.map(|v| {
-                        bone(v.norm_bone)
-                            .transform_vector3(v.normal)
-                            .normalize_or(Vec3::Z)
-                    });
-                    let mut uv = t.map(|v| v.uv);
-                    let g = (p[1] - p[0]).cross(p[2] - p[0]);
-                    if g.length_squared() < 1e-10 {
-                        continue;
-                    }
-                    if g.dot(n[0] + n[1] + n[2]) < 0.0 {
-                        p.swap(1, 2);
-                        n.swap(1, 2);
-                        uv.swap(1, 2);
-                    }
-                    self.tris.push(Tri {
-                        p,
-                        uv,
-                        n: Some(n),
-                        mat,
-                        flags,
-                        lm: None,
-                    });
-                }
-            }
-        }
-    }
-
-    /// A flat picture: grass, or with `glow` the fire of a shot.
-    pub fn add_quad(
-        &mut self,
-        name: &str,
-        (w, h, rgba): (u32, u32, &[u8]),
-        corners: [(Vec3, [f32; 2]); 4],
-        overrides: &[Override],
-    ) {
-        let pic = self.picture(name, w, h, rgba, false);
-        let mat = self.material(
-            Material {
-                name: name.into(),
-                pic,
-                rough: 0.9,
-                f0: 0.02,
-                metal: 0.0,
-                bump: 0.0,
-                coat: 0.0,
-                coat_rough: 0.5,
-                through: 0.0,
-                group: None,
-            },
-            overrides,
-        );
-        for k in [[0, 1, 2], [0, 2, 3]] {
-            self.tris.push(Tri {
-                p: k.map(|i| corners[i].0),
-                uv: k.map(|i| corners[i].1),
-                n: None,
-                mat,
-                flags: F_CUT,
-                lm: None,
-            });
-        }
-    }
-}
-
-pub fn pose(model: &StudioModel, params: &BoneEvalParams) -> Vec<Mat4> {
-    model.evaluate_bones_full(params)
 }

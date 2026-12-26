@@ -1021,19 +1021,23 @@ impl Renderer {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = backends;
             let instance = wgpu::Instance::new(desc);
-            let adapter =
-                match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            // `WGPU_ADAPTER_NAME` names the card, to try another one than the fastest.
+            let named =
+                pollster::block_on(wgpu::util::initialize_adapter_from_env(&instance, None));
+            let adapter = match named.or_else(|_| {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: None,
                     force_fallback_adapter: false,
                     apply_limit_buckets: false,
-                })) {
-                    Ok(a) => a,
-                    Err(err) => {
-                        last_err = format!("find headless GPU adapter ({backends:?}): {err}");
-                        continue;
-                    }
-                };
+                }))
+            }) {
+                Ok(a) => a,
+                Err(err) => {
+                    last_err = format!("find headless GPU adapter ({backends:?}): {err}");
+                    continue;
+                }
+            };
 
             let adapter_info = adapter.get_info();
             let backend_name = format!("{:?}", adapter_info.backend);
@@ -1617,7 +1621,11 @@ impl Renderer {
     #[cfg(feature = "rtx")]
     pub fn set_traced_light(&mut self, level: i32) {
         let can = self.device.limits().max_storage_buffers_per_shader_stage >= 16;
-        self.live.set_level(if can { level } else { 0 });
+        if can {
+            self.live.set_level(level);
+        } else {
+            self.live.refuse(level > 0);
+        }
     }
 
     /// Shows only the light, on grey walls.

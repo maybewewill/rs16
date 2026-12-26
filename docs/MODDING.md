@@ -175,6 +175,35 @@ The function of a command in the chat gets `(player, args)` with `args` as **one
 
 `think`, `touch`, `entity_use`, `set_model`, `spawn_entity` and `map_key_values` come for every entity. Name the classes you want, then the server does not call the plugin for the others: `@mod.hook("touch", only="my_field")`, in Rust `only_class(host, HookId::Touch, "my_field")`, in Go `ClassOnly`, in C++ `class_only`, while the module is loaded; the permission is `entities`. For `log_event` the name is a part of the line: `@mod.hook("log_event", only="Round_Start")`.
 
+### Every field of a command and of what a client sees
+
+Three hooks give the whole structure they are about: `e.fields.name` in Python to read and write, `fields::get(host, "name")` and `fields::set` in Rust, `Field` and `SetField` in Go, `field` and `set_field` in C++. The permission is `entities`.
+
+```python
+@mod.hook("add_to_full_pack", 1, only="player")
+def pack(e):
+    e.fields.renderamt = 80        # only this viewer sees it
+    e.fields.rendermode = 5
+```
+
+- `run_usercmd`, to change before (phase 0): `lerp_msec`, `msec`, `viewangles`, `forwardmove`, `sidemove`, `upmove`, `lightlevel`, `buttons`, `impulse`, `weaponselect`, `impact_index`, `impact_position`.
+- `update_client_data`, what a client is told of its own player, to change after (phase 1): `origin`, `velocity`, `viewmodel`, `punchangle`, `flags`, `waterlevel`, `view_ofs`, `health`, `in_duck`, `weapons`, `time_step_sound`, `duck_time`, `swim_time`, `waterjumptime`, `maxspeed`, `fov`, `weaponanim`, `weapon_id`, `ammo_shells`, `ammo_nails`, `ammo_cells`, `ammo_rockets`, `next_attack`, `pushmsec`, `deadflag`, `physinfo`, `iuser1`, `iuser2`, `iuser3`, `iuser4`, `fuser1`, `fuser2`, `fuser3`, `vuser2`, `vuser3`, `vuser4`.
+- `add_to_full_pack`, what `viewer` is told of an entity, to change after (phase 1): `entity_type`, `number`, `origin`, `angles`, `modelindex`, `sequence`, `frame`, `colormap`, `skin`, `solid`, `effects`, `scale`, `eflags`, `rendermode`, `renderamt`, `rendercolor`, `renderfx`, `movetype`, `animtime`, `framerate`, `body`, `controller`, `blending`, `mins`, `maxs`, `aiment`, `owner`, `friction`, `gravity`, `spectator`, `weaponmodel`, `gaitsequence`, `basevelocity`, `usehull`, `startpos`, `endpos`, `impacttime`, `starttime`, `iuser4`. `entity_type` and `number` are only to read. Name the classes you need with `only`: the hook comes for every entity, viewer and frame.
+
+A model (`modelindex`, `weaponmodel`, `viewmodel`) can be given by its name. What the original client could not draw is refused. On the server nothing changes.
+
+### Where a player looks
+
+`player.view_angles` is where the player looks (pitch, with down as more; yaw; roll), `player.look_dir` the way there as a vector of length one, for a jump forward or something thrown; `player.aim_origin` is the point it aims at, and `player.set_angles(...)` turns it. In Rust `view::angles` and `view::look_dir`, in Go `player.ViewAngles` and `LookDir`, in C++ `view_angles` and `look_dir`.
+
+### What a player looks through
+
+`player.camera("behind")` shows the player itself from outside, `"left"` over its shoulder, `"above"` from above; `player.camera(None)` ends it. `player.view_entity = entity` lets it look through any entity that has a model, until the entity is gone; `None` gives its own eyes back. Both last over a spawn. In Rust `view::camera`, `view::attach` and `view::reset`, in Go `player.SetCamera`, `AttachView`, `ResetView`, in C++ `set_camera`, `attach_view`, `reset_view`. The permission is `entities`.
+
+### Who hears whom
+
+`player.voice` changes the rules of the game (`sv_alltalk`, teams, the dead) for one player: 0 by the rules, or a sum of 1 (nobody hears it), 2 (everybody hears it) and 4 (it hears everybody). `player.let_hear(other, True)` or `False` decides for these two first, `None` leaves it to the rest. It counts within 0.3 seconds and until the player leaves. What a player muted with its own client stays muted for `let_hear`, but not for 2 and 4 of `voice` (as with `set_speak` of AMX Mod X). The permission is `entities`. Rust: module `voice`, Go: `SetVoice`, `LetHear`, C++: `set_voice`, `let_hear`.
+
 ### Entities, traces and the order of things
 
 `player.entity`, `mod.entity(index)`, `mod.entities("func_door")`, `mod.entities_in_sphere(origin, radius)` and `mod.create_entity("info_target")` give entities, whose attributes are all fields of the original's `entvars_t`, to read and to write. `mod.trace_line` and `mod.trace_hull` say where a line or a box stops and at what. In Rust it is `Entity` with `get` and `set`, `trace_line` and `trace_hull`, in Go `Entity`, `TraceLineFull` and `TraceHullFull`, in C++ `live.hpp`.
@@ -380,7 +409,7 @@ past.watching(dead); past.unwatch(dead)
 | `player.sees(entity)` | |
 | `player.observe(origin, angles, keys=False)` | the player, alive or dead, leaves the body and flies about freely from there until the next spawn |
 
-The other languages have the same functions. The examples are `mods/examples/buttons.py` (a key that throws you forwards) and `mods/examples/hidden.py` (a player who hides the own team).
+The other languages have the same functions. The examples are `mods/examples/buttons.py` (a key that throws you forwards) and `mods/examples/hidden.py` (a player who hides the own team), and the commander of the [showpieces](SHOWPIECES.md) uses all of them.
 
 - The original client does not know that a button is taken. That does not matter for attack, attack2, use and reload; whoever loses jump, duck or a walking key is pulled back all the time, because the own client still walks.
 - When two plugins take the same button, both hear of it, and it is back when the last one lets go. It is the same with what is hidden. All of it ends when the plugin is unloaded, when the player leaves and with the map.
@@ -421,6 +450,8 @@ def guard(player, args):
 What a plugin asks for while it is loaded (`on_init`, `cs_mod_init`: a cvar, a command of the server) is done when the map starts, or with the next frame if one runs.
 
 A WASM plugin (Rust, C++, Go) that panics or traps cannot go on with its memory: it is started again with the next frame, with its `cs_mod_init` and what it keeps in `storage`, but without its variables, and the console says so. Its timers count from then. It is not compiled again: the server keeps the compiled module as long as a plugin has the same file. After five times within a minute it stays stopped until `mod_reload <id>`.
+
+Go needs memory for its collector: a plugin with a hook that runs many times a frame (`add_to_full_pack`, `run_usercmd`) reaches the 4 MB it gets without a word in `mod.toml`. Write `max_memory_bytes = 16777216` there; 32 MB is the most.
 
 A WASM plugin that calls a function without the permission gets -1, and the server's console names the permission, once.
 
@@ -488,7 +519,7 @@ def who(player, args):
 | `team_killer`, `set_team_killer(on, subtract=1)` | has just killed a teammate. Written as a field only the mark changes; the function takes frags too, as `cs_set_user_tked` | `player.set_team_killer(True, subtract=0)` |
 | `last_attacker` | `(Player or None, weapon, hit place)` of the last damage | `who = player.last_attacker[0]` |
 | `aiming_at(distance=9999)` | `(entity or None, hit group, distance)` of what it looks at | `player.aiming_at(100)[0]` |
-| `hears(other)`, `set_hears(other, listen=True)` | the voice between two players | `player.set_hears(other, False)` |
+| `hears(other)`, `set_hears(other, listen=True)` | the voice between two players; `set_hears` is `let_hear`, at once | `player.set_hears(other, False)` |
 | `info(key)`, `set_info(key, value)` | a key of its userinfo. `_pw` and `password` need the permission `admins`, `*` keys cannot be set | `player.info("lang")` |
 | `set_flags(f)`, `add_flags(f)`, `remove_flags(f)` | admin flags as letters or bits (permission `admins`); AMX Mod X plugins see the same | `player.add_flags("b")` |
 

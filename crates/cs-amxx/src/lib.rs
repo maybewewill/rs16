@@ -6,7 +6,7 @@
 //! `CPlugin.cpp`).
 
 pub mod amxxfile;
-mod camera;
+pub mod camera;
 mod chat;
 mod client_cvars;
 mod clients;
@@ -48,6 +48,7 @@ mod shared;
 mod sorting;
 mod strings;
 mod structs;
+pub mod subject;
 pub mod table;
 mod tasks;
 mod textparse;

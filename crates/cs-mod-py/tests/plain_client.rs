@@ -608,3 +608,21 @@ fn a_plugin_hears_what_a_client_asks_and_answers() {
     b.finish();
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn an_amxx_plugin_reads_the_quotes_of_a_command() {
+    let mut host = cs_mod_host::ServerModHost::new();
+    let amxx = include_bytes!("fixtures/args.amxx");
+    host.load_amxx_plugin("args.amxx", amxx).unwrap();
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    let who = b.join("One", 1, false);
+    let read = |b: &Bench| b.server.cvar_str("hostname").to_string();
+    b.send(who, r#"words "John Smith" hi"#);
+    assert_eq!(read(&b), "'John Smith' hi='John Smith' hi");
+    b.send(who, r#"say "hi there""#);
+    assert_eq!(read(&b), "'hi there'=hi there");
+    b.send(who, "words");
+    assert_eq!(read(&b), "=");
+    let _ = b.server.console_command(r#"words 5 "a  b""#);
+    assert_eq!(read(&b), "5 'a  b'=5 'a  b'");
+}

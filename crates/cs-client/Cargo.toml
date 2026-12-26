@@ -73,7 +73,3 @@ cs-bot.workspace = true
 cs-engine.workspace = true
 cs-game.workspace = true
 cs-probe.workspace = true
-
-[[example]]
-name = "pathtrace"
-required-features = ["rtx"]

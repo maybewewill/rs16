@@ -17,6 +17,7 @@ mod control;
 pub(crate) mod cvars;
 mod data;
 mod entities;
+mod fields;
 mod files;
 mod huds;
 mod looking;
@@ -29,9 +30,12 @@ pub(crate) mod round;
 mod skins;
 mod tasks;
 mod testing;
+mod view;
+mod voice;
 pub(crate) mod weapons;
 mod zones;
 
+pub(crate) use fields::fields;
 pub(crate) use made::{
     classes, decorate, get_attr, get_item, has_method, make, run_made, set_attr,
 };
@@ -43,6 +47,7 @@ const TOPICS: &[&Topic] = &[
     &cvars::TOPIC,
     &data::TOPIC,
     &entities::TOPIC,
+    &fields::TOPIC,
     &files::TOPIC,
     &map::TOPIC,
     &huds::TOPIC,
@@ -54,6 +59,8 @@ const TOPICS: &[&Topic] = &[
     &skins::TOPIC,
     &tasks::TOPIC,
     &testing::TOPIC,
+    &view::TOPIC,
+    &voice::TOPIC,
     &weapons::TOPIC,
     &zones::TOPIC,
 ];

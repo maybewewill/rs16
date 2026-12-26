@@ -1160,6 +1160,20 @@ class Player(
         mode: int = RenderMode.NORMAL,
         amount: int = 255,
     ) -> None: ...
+    # Where the player looks: pitch (down is more), yaw and roll; and the way there, of length one.
+    # `set_angles` turns the player.
+    view_angles: Vec3
+    look_dir: Vec3
+    # The entity the player looks through: its own, one with a model, or None for its own again.
+    view_entity: "Entity"
+    def camera(self, where: Optional[str]) -> bool:
+        """The player sees itself from "behind", "left" (over the shoulder) or "above"; None ends
+        it."""
+    # The voice of the player: 0 by the rules, or a sum of 1 nobody hears it, 2 everybody hears it,
+    # 4 it hears everybody.
+    voice: int
+    def let_hear(self, other: "Player", yes: Optional[bool]) -> None:
+        """Decides for these two, before ``voice``; None leaves it to that."""
     def set_model(self, model: str) -> None: ...
     def reset_model(self) -> None: ...
     def set_origin(self, origin: Vec3) -> None: ...
@@ -1231,6 +1245,15 @@ class Player(
     def kick(self, reason: str = "") -> None: ...
 
 
+class Fields:
+    """What a hook is about, field by field: in ``run_usercmd`` the command of the player (to change
+    in phase 0), in ``update_client_data`` what a client is told of its own player, in
+    ``add_to_full_pack`` what it is told of an entity (both to change in phase 1). The guide has the
+    names. A model can be given by its name; what the original client could not draw is refused."""
+
+    def __getattr__(self, name: str) -> Any: ...
+    def __setattr__(self, name: str, value: Any) -> None: ...
+
 class Event:
     """Mutable hook event context delivered to `@mod.hook(...)` callbacks."""
 
@@ -1276,6 +1299,8 @@ class Event:
     arg1: str
     args: str
     frametime: float
+    # `run_usercmd`, `update_client_data`, `add_to_full_pack`
+    fields: "Fields"
     # `eng_emit_sound`
     sample: str
     channel: int

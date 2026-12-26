@@ -575,6 +575,8 @@ pub struct Live {
     level: i32,
     state: State,
     trouble: Option<Trouble>,
+    /// The graphics card cannot do it at all, and that was told.
+    refused: bool,
     targets: Option<Targets>,
     movers: Movers,
     brushes: Vec<Brush>,
@@ -599,6 +601,7 @@ impl Live {
             level: 0,
             state: State::Idle,
             trouble: None,
+            refused: false,
             targets: None,
             movers: Movers::default(),
             brushes: Vec::new(),
@@ -621,6 +624,14 @@ impl Live {
         if (level == 0 || other) && !matches!(self.state, State::Idle) {
             self.forget_map();
         }
+    }
+
+    /// For a graphics card that cannot do it: stays off and says why once when it is wanted.
+    pub fn refuse(&mut self, wanted: bool) {
+        if wanted && !self.refused {
+            self.trouble = Some("the graphics card has too few inputs for its shaders");
+        }
+        self.refused = wanted;
     }
 
     pub fn is_on(&self) -> bool {

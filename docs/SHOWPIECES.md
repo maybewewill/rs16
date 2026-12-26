@@ -1,6 +1,6 @@
 # Showpieces
 
-Plugins that come with the server and change the whole game. They work with the original client of Steam, are off at first, and each one is a single file of Python that can be read in a few minutes: copy it and make your own. Turn one on in `configs/plugins.toml` (`enabled = true`), or put its file into the folder of the plugins while the server runs.
+Plugins that come with the server and change the whole game. They work with the original client of Steam, are off at first, and each one is a short file of Python that can be read in a few minutes: copy it and make your own. Turn one on in `configs/plugins.toml` (`enabled = true`), or put its file into the folder of the plugins while the server runs.
 
 ## Rewind
 
@@ -22,3 +22,27 @@ How it works:
 5. `past.watch(dead, killer, 4)` is the same for one player only, while the others play on.
 
 The rest of the file is the blue tint (`mod.screen_fade`), two sounds that every client has, the text that counts (`mod.hud`), and the hook `rewound`, which every plugin gets when the game goes on. A new round is a wall: nothing goes back into the round before it.
+
+## Commander
+
+`mods/show/commander`: one player leaves the body and leads the bots of the team from above, as in a strategy game. The other team can have a commander, too; without one its bots play as always.
+
+| | |
+|---|---|
+| `/commander` | the way up; once more, and you play yourself again from the next round on |
+| mouse, walking keys | look around and fly, also through walls and roofs |
+| left button | picks the bot under the crosshair; keep it down and sweep over more. Who listens has a green ring |
+| right button | sends them there, or after the enemy there |
+| use | they stay where they are and keep watch |
+| reload | the menu: everybody, think for yourselves, buy rifles, sniper rifles or grenades |
+| `commander 1` | who may: 0 nobody, 1 everybody, 2 admins with the flag `e` |
+| `commander_fog 1` | the commander sees only the enemies that somebody of the team sees; 0 shows all |
+
+How it works:
+
+1. `player.observe(place, angles)` lets the player out of the body. The flight is the free flight of spectators, which the own client works out itself, so it is smooth with any ping.
+2. **Roofs.** The game draws a wall only from the side it was made for. From outside of the map no ceiling is in the way, and one looks into the rooms as into a doll's house. Under the open sky houses have real roofs: a click on one goes through it to the floor of the room below, and one can fly in.
+3. `player.take_buttons(...)` keeps attack, use and reload from the game, and `player.taken_buttons()` says which are down. `mod.trace_line` from the eyes along the view finds the place under the crosshair.
+4. The rings are a sprite that the client itself keeps on a player (the message `temp_entity`), so they do not lag behind either. Only the commander is told of them.
+5. `bot.bot_go`, `bot_attack`, `bot_hold`, `bot_buy` and `bot_free` are the orders; the bots still shoot at whom they see.
+6. Four times a second `mod.trace_lines` looks who of the team sees which enemy, a few of them in each frame, and `player.set_sees` keeps the others from the commander: they are not even sent, so no cheat could show them.

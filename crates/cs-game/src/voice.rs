@@ -169,9 +169,9 @@ fn update_masks(g: &mut GameState, eng: &mut EngineApi<'_>) {
         let mut rules_mask = 0u32;
         if g.voice.mod_enable & bit != 0 {
             for talker in 0..players {
-                if g.players[talker].is_some()
-                    && (all_talk || can_player_hear_player(g, eng, listener, talker))
-                {
+                let hears = || all_talk || can_player_hear_player(g, eng, listener, talker);
+                let by_plugin = eng.plugin_hears(slot, talker as u8);
+                if g.players[talker].is_some() && by_plugin.unwrap_or_else(hears) {
                     rules_mask |= 1 << talker;
                 }
             }

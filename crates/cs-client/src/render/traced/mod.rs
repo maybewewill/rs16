@@ -10,8 +10,8 @@ pub mod scene;
 mod watch;
 pub mod world;
 
-/// The path tracer: all of the light, for still pictures and to fit the lamps.
-pub const PATH_SHADER: &str = concat!(
+/// The path tracer: all of the light, to fit the lamps.
+const PATH_SHADER: &str = concat!(
     include_str!("../shaders/traced/common.wgsl"),
     include_str!("../shaders/traced/path.wgsl")
 );

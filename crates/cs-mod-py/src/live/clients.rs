@@ -38,6 +38,8 @@ pub(super) const TOPIC: Topic = Topic {
         read("is_hltv", "player_hltv", yes_no),
         read("buttons", "player_buttons", from_live),
         read("old_buttons", "player_old_buttons", from_live),
+        read("view_angles", "player_view_angles", from_live),
+        read("look_dir", "player_look_dir", from_live),
         // Written by the old fields of a player, so no setter here.
         read("godmode", "player_godmode", yes_no),
         read("noclip", "player_noclip", yes_no),

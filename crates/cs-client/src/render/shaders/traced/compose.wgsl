@@ -273,24 +273,29 @@ fn behind_pane(o: Spot, tri: u32, px: vec2<i32>, s: i32, c: vec3<f32>) -> vec3<f
     mirror *= scale / max(weight, 1e-6);
     day *= scale / max(weight, 1e-6);
     let m = mats[bitcast<u32>(g0.w)];
-    let color = sample_color(m.tex, tri_uv(tri, part_of(tri, p))).rgb;
+    let paint = sample_color(m.tex, tri_uv(tri, part_of(tri, p)));
+    let color = paint.rgb;
     let behind = pow(c, vec3<f32>(2.2));
     let see = -normalize(rd);
     // How much of it the map paints over what is behind: all of it for the water of the world.
     let share = clamp(2.0 - 2.0 * m.b.z, 0.0, 1.0);
-    if (bitcast<u32>(geo[tri * 3u + 1u].w) & F_WATER) == 0u {
+    let flags = bitcast<u32>(geo[tri * 3u + 1u].w);
+    if (flags & F_WATER) == 0u {
+        // Nothing is where its picture has a hole.
+        let there = select(1.0, paint.a, (flags & F_CUT) != 0u);
         let f = glass_fresnel(abs(dot(ng, see)));
         let clean = shown(behind * glass_tint(color, m.b.z) * (1.0 - f) + mirror * f);
         // No glass, or hardly to be seen through: a wall, not a pane.
-        let film = (bitcast<u32>(geo[tri * 3u + 1u].w) & F_FILM) != 0u;
+        let film = (flags & F_FILM) != 0u;
         let wall = select(smoothstep(0.5, 0.75, share), 1.0, film);
         if wall <= 0.0 {
-            return clean;
+            return mix(c, clean, there);
         }
         // The pane of a lantern has the light of the lamp in it.
         let lantern = o.kind == WORLD && (bitcast<u32>(geo[o.tri * 3u + 1u].w) & F_EMIT) != 0u;
         let least = select(0.3, 1.0, lantern);
-        return mix(clean, mix(c, shown(color * max(day, vec3<f32>(least))), share), wall);
+        let painted = mix(c, shown(color * max(day, vec3<f32>(least))), share);
+        return mix(c, mix(clean, painted, wall), there);
     }
     let f = schlick(0.02, abs(dot(waves_of(p, ng), see)));
     if share < 1.0 {

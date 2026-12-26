@@ -492,7 +492,10 @@ impl<G: GameDll> Server<G> {
                 }
             };
         }
-        if let Some(text) = self.with_game(|game, eng| game.server_command(eng, &argv)) {
+        self.outbox.typed_args = raw_args(line).to_string();
+        let answer = self.with_game(|game, eng| game.server_command(eng, &argv));
+        self.outbox.typed_args.clear();
+        if let Some(text) = answer {
             return output(clean_multiline(&text));
         }
         output("")

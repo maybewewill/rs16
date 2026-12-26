@@ -728,9 +728,16 @@ fn mirrored(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-// How much of the sun is seen, which is a disc. More rays where its edge is in the way.
-fn sun_seen(p: vec3<f32>, n: vec3<f32>, least: u32) -> vec3<f32> {
-    if P.group[0].w <= 0.0 || dot(P.sun_dir.xyz, n) <= 0.0 {
+// Walls along the way of the sun face it by a rounding error: half of it would be seen from all of
+// them, at the cost of every ray, for light nobody can see.
+fn faces_sun(n: vec3<f32>) -> bool {
+    return P.group[0].w > 0.0 && dot(P.sun_dir.xyz, n) > 0.002;
+}
+
+// How much of the sun is seen, which is a disc. `least` rays, and up to `most` where its edge is in
+// the way.
+fn sun_seen(p: vec3<f32>, n: vec3<f32>, least: u32, most: u32) -> vec3<f32> {
+    if !faces_sun(n) {
         return vec3<f32>(0.0);
     }
     let m = frame(P.sun_dir.xyz);
@@ -742,7 +749,6 @@ fn sun_seen(p: vec3<f32>, n: vec3<f32>, least: u32) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     var count = 0.0;
     var open = 0.0;
-    let most = select(8u, 16u, own_free);
     for (var k = 0u; k < most; k++) {
         if k == least && (open == 0.0 || open == f32(least)) {
             break;
@@ -896,10 +902,10 @@ fn light_most(@builtin(global_invocation_id) id: vec3<u32>) {
         sum = probe_light(probe_at(mine), n);
     }
     let known = sum + lamps;
-    // Shadows of the sun have sharp edges: `sun_edges` draws them for every pixel.
+    // Shadows of the sun have sharp edges: `sun_edges` draws them for every pixel, and only has to
+    // know where. Things have no `sun_edges` after this.
     if sun > 0.0 {
-        // Things have no `sun_edges` after this.
-        let seen = sun_seen(p, n, select(8u, 3u, world));
+        let seen = sun_seen(p, n, select(8u, 3u, world), select(16u, 3u, world));
         sun = lum(seen);
         if !world {
             sum += P.group[0].rgb * seen * max(dot(P.sun_dir.xyz, n), 0.0) / PI;
@@ -964,7 +970,7 @@ fn sun_edges(@builtin(global_invocation_id) id: vec3<u32>) {
         work[to] = vec4<f32>(0.0);
         return;
     }
-    if dot(o.n, P.sun_dir.xyz) <= 0.0 {
+    if !faces_sun(o.n) {
         work[to] = vec4<f32>(0.0, 32.0, 262143.0, o.z);
         return;
     }
@@ -1017,7 +1023,8 @@ fn sun_edges(@builtin(global_invocation_id) id: vec3<u32>) {
     seed(i, 40503u);
     let v = normalize(P.eye.xyz - o.p);
     let count = min(hist.y + 1.0, 14.0);
-    let light = sun_seen(o.p + o.n * 0.1 + v * (0.05 + o.z * 0.0005), o.n, select(8u, 3u, count > 6.0));
+    let from_here = o.p + o.n * 0.1 + v * (0.05 + o.z * 0.0005);
+    let light = sun_seen(from_here, o.n, select(8u, 3u, count > 6.0), select(8u, 5u, count >= 14.0));
     var now = lum(light);
     // White where nothing came through: the places around may add some light.
     let through = select(vec3<f32>(1.0), light / max(max(light.r, light.g), max(light.b, 1e-4)), now > 0.01);

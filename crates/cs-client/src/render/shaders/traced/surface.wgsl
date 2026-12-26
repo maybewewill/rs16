@@ -28,7 +28,7 @@ fn corner(i: u32, panes: bool) -> Out {
         return o;
     }
     let e2 = geo[tri * 3u + 2u].xyz;
-    if !panes && dot(cross(g1.xyz, e2), P.eye.xyz - geo[tri * 3u].xyz) <= 0.0 {
+    if (!panes || (flags & F_CUT) != 0u) && dot(cross(g1.xyz, e2), P.eye.xyz - geo[tri * 3u].xyz) <= 0.0 {
         // Its back, which the game does not draw. It may lie in the plane of a wall that is drawn.
         return o;
     }
@@ -57,11 +57,18 @@ struct Ids {
 @fragment
 fn fs_surface(in: Out) -> Ids {
     let tri = in.tri - 1u;
-    if (bitcast<u32>(geo[tri * 3u + 1u].w) & F_CUT) != 0u {
+    let g0 = geo[tri * 3u];
+    let flags = bitcast<u32>(geo[tri * 3u + 1u].w);
+    if (flags & F_CUT) != 0u && (flags & F_GLASS) != 0u {
+        // What is blended leaves no trace in the depth.
+        if sample_color(mats[bitcast<u32>(g0.w)].tex, in.uv).a < 0.02 {
+            discard;
+        }
+    } else if (flags & F_CUT) != 0u {
         // The picture knows best where the wire of a fence is, and which of its two sides was drawn.
         let o = place_at(vec2<i32>(in.at.xy), 0);
         let n = normalize(cross(geo[tri * 3u + 1u].xyz, geo[tri * 3u + 2u].xyz));
-        if o.kind != THING || abs(dot(n, o.p - geo[tri * 3u].xyz)) > 0.2 + o.z * 0.002 {
+        if o.kind != THING || abs(dot(n, o.p - g0.xyz)) > 0.2 + o.z * 0.002 {
             discard;
         }
     }

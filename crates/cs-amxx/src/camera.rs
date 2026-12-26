@@ -1,10 +1,10 @@
-//! `set_view` of `engine.inc`: a player looks at itself from a camera behind, beside or above it.
+//! A player looks through something else than its own eyes: an entity, or a camera behind, beside or
+//! above it (`attach_view` and `set_view` of `engine.inc`).
 
 use cs_engine::{EdictId, EngineApi, MoveFilter};
 use cs_pm::pm::math::angle_vectors;
 use glam::Vec3;
 
-use crate::natives::AmxxHostState;
 use crate::table::NativeFn;
 use crate::vm::AmxError;
 
@@ -14,31 +14,111 @@ const MODEL: &str = "models/rpgrocket.mdl";
 const MOVETYPE_NOCLIP: u8 = 8;
 const RENDER_TRANS_COLOR: u8 = 1;
 
-#[derive(Debug, Clone, Copy)]
-enum Mode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
     Behind,
     UpLeft,
     TopDown,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Camera {
+struct Camera {
     entity: EdictId,
-    mode: Mode,
+    /// `None`: an entity of the plugin, which stays where it is.
+    mode: Option<Mode>,
 }
 
-/// Puts the camera of a player where its view is now.
-pub(crate) fn follow(state: &mut AmxxHostState, eng: &mut EngineApi<'_>, slot: u8) {
-    let Some(camera) = state.cameras[usize::from(slot)] else {
-        return;
-    };
-    let me = eng.client_edict(slot);
+/// What each player looks through, by slot.
+#[derive(Debug, Default)]
+pub struct Cameras([Option<Camera>; 32]);
+
+impl Cameras {
+    /// Looks through a camera of its own, for which any precached model will do: nobody sees it.
+    /// `false` if there is no room for one more entity.
+    pub fn look(&mut self, eng: &mut EngineApi<'_>, slot: u8, mode: Mode, model: &str) -> bool {
+        if let Some(camera) = &mut self.0[usize::from(slot)]
+            && camera.mode.is_some()
+            && eng.ent(camera.entity).is_some()
+        {
+            camera.mode = Some(mode);
+            return true;
+        }
+        let me = eng.client_edict(slot);
+        let Some(entity) = eng.create_entity("info_target") else {
+            return false;
+        };
+        eng.keep_out_of_past(entity);
+        eng.set_model(entity, model);
+        if let Some(v) = eng.ent_mut(entity) {
+            v.classname = "VexdCam".to_string();
+            v.movetype = MOVETYPE_NOCLIP;
+            v.owner = Some(me);
+            v.rendermode = RENDER_TRANS_COLOR;
+            v.renderamt = 0;
+        }
+        self.show(eng, slot, entity, Some(mode));
+        true
+    }
+
+    /// Looks through an entity, until [`end`](Self::end) or until it is gone.
+    pub fn attach(&mut self, eng: &mut EngineApi<'_>, slot: u8, entity: EdictId) {
+        self.drop_camera(eng, slot);
+        self.show(eng, slot, entity, None);
+    }
+
+    fn show(&mut self, eng: &mut EngineApi<'_>, slot: u8, entity: EdictId, mode: Option<Mode>) {
+        eng.set_view(eng.client_edict(slot), entity);
+        self.0[usize::from(slot)] = Some(Camera { entity, mode });
+    }
+
+    /// Looks through its own eyes again.
+    pub fn end(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        let me = eng.client_edict(slot);
+        eng.set_view(me, me);
+        self.drop_camera(eng, slot);
+    }
+
+    /// The player is gone, or looks through something else now.
+    pub fn drop_camera(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        let camera = self.0[usize::from(slot)].take();
+        if let Some(camera) = camera.filter(|c| c.mode.is_some()) {
+            eng.remove_entity(camera.entity);
+        }
+    }
+
+    /// The camera of the player, if it has one.
+    pub fn mode(&self, slot: u8) -> Option<Mode> {
+        self.0[usize::from(slot)]?.mode
+    }
+
+    /// Puts the camera of a player where its view is now.
+    pub fn follow(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        let Some(camera) = self.0[usize::from(slot)] else {
+            return;
+        };
+        let me = eng.client_edict(slot);
+        if eng.ent(camera.entity).is_none() {
+            self.0[usize::from(slot)] = None;
+            eng.set_view(me, me);
+            return;
+        }
+        if let Some(mode) = camera.mode {
+            place(eng, me, camera.entity, mode);
+        }
+        // The game sets the view back to the player when it spawns.
+        if eng.view_entity(slot) != Some(camera.entity) {
+            eng.set_view(me, camera.entity);
+        }
+    }
+}
+
+fn place(eng: &mut EngineApi<'_>, me: EdictId, camera: EdictId, mode: Mode) {
     let Some(v) = eng.ent(me) else {
         return;
     };
     let (eyes, view) = (v.origin + v.view_ofs, v.v_angle);
     let (forward, right, up) = angle_vectors(view);
-    let (to, filter) = match camera.mode {
+    let (to, filter) = match mode {
         Mode::Behind => (eyes - forward * 128.0, MoveFilter::NoMonsters),
         Mode::UpLeft => (
             eyes - (forward * 32.0 - (right * 15.0 + up * 15.0)),
@@ -48,23 +128,13 @@ pub(crate) fn follow(state: &mut AmxxHostState, eng: &mut EngineApi<'_>, slot: u
     };
     let mut at = eng.trace_line(eyes, to, filter, Some(me)).trace.end_pos;
     let mut angles = view;
-    if matches!(camera.mode, Mode::TopDown) {
+    if mode == Mode::TopDown {
         at.z -= 40.0;
         angles = Vec3::new(90.0, view.y, 0.0);
     }
-    eng.set_origin(camera.entity, at);
-    if let Some(c) = eng.ent_mut(camera.entity) {
+    eng.set_origin(camera, at);
+    if let Some(c) = eng.ent_mut(camera) {
         c.angles = angles;
-    }
-    // The game sets the view back to the player when it spawns.
-    if eng.view_entity(slot) != Some(camera.entity) {
-        eng.set_view(me, camera.entity);
-    }
-}
-
-pub(crate) fn remove(state: &mut AmxxHostState, eng: &mut EngineApi<'_>, slot: u8) {
-    if let Some(camera) = state.cameras[usize::from(slot)].take() {
-        eng.remove_entity(camera.entity);
     }
 }
 
@@ -74,43 +144,19 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[("set_view", |d, vm, p| {
         return Err(AmxError::Native(format!("Invalid player {id}")));
     };
     let mode = match vm.param(p, 2)? {
-        0 => None,
-        1 => Some(Mode::Behind),
-        2 => Some(Mode::UpLeft),
-        3 => Some(Mode::TopDown),
+        0 => {
+            d.state.cameras.end(d.eng, slot);
+            return Ok(1);
+        }
+        1 => Mode::Behind,
+        2 => Mode::UpLeft,
+        3 => Mode::TopDown,
         _ => return Ok(1),
     };
-    let me = d.eng.client_edict(slot);
-    let Some(mode) = mode else {
-        d.eng.set_view(me, me);
-        remove(d.state, d.eng, slot);
-        return Ok(1);
-    };
-    let place = usize::from(slot);
-    if let Some(camera) = &mut d.state.cameras[place]
-        && d.eng.ent(camera.entity).is_some()
-    {
-        camera.mode = mode;
-        return Ok(1);
-    }
-    if d.eng.model_index(MODEL).is_none() {
+    if d.state.cameras.mode(slot).is_none() && d.eng.model_index(MODEL).is_none() {
         return Err(AmxError::Native(format!(
             "set_view needs \"{MODEL}\": precache it in plugin_precache()"
         )));
     }
-    let Some(entity) = d.eng.create_entity("info_target") else {
-        return Ok(0);
-    };
-    d.eng.keep_out_of_past(entity);
-    d.eng.set_model(entity, MODEL);
-    if let Some(v) = d.eng.ent_mut(entity) {
-        v.classname = "VexdCam".to_string();
-        v.movetype = MOVETYPE_NOCLIP;
-        v.owner = Some(me);
-        v.rendermode = RENDER_TRANS_COLOR;
-        v.renderamt = 0;
-    }
-    d.eng.set_view(me, entity);
-    d.state.cameras[place] = Some(Camera { entity, mode });
-    Ok(1)
+    Ok(d.state.cameras.look(d.eng, slot, mode, MODEL).into())
 })];

@@ -743,7 +743,7 @@ impl AmxxRuntime {
                 }
             }
         } else {
-            crate::camera::follow(&mut self.state, eng, slot);
+            self.state.cameras.follow(eng, slot);
         }
         ham_ret
     }

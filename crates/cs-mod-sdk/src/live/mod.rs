@@ -18,6 +18,7 @@ pub mod cvars;
 pub mod data;
 pub mod entities;
 pub mod events;
+pub mod fields;
 pub mod files;
 pub mod huds;
 pub mod looking;
@@ -29,6 +30,8 @@ pub mod round;
 pub mod skins;
 pub mod sounds;
 pub mod tasks;
+pub mod view;
+pub mod voice;
 pub mod weapons;
 pub mod zones;
 

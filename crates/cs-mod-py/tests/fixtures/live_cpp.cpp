@@ -70,6 +70,25 @@ bool scenario() {
            !gone.error().empty();
 }
 
+bool fields() {
+    return cs16::field("fov").number() > 0 && cs16::set_field("viewmodel", "models/v_ak47.mdl").ok &&
+           cs16::set_field("fov", 55.0f).ok && cs16::set_field("origin", Vec3{0, 0, 0}).ok &&
+           cs16::set_field("iuser1", 4).ok;
+}
+
+bool views() {
+    cs16::Player p(0);
+    return cs16::set_camera(p, "behind").integer() == 1 && cs16::view_entity(p).entity() > 32 &&
+           cs16::attach_view(p, cs16::Entity{40}).ok && cs16::reset_view(p).ok &&
+           cs16::view_angles(p).ok && cs16::look_dir(p).ok;
+}
+
+bool voices() {
+    cs16::Player p(0);
+    return cs16::set_voice(p, cs16::kVoiceMuted).ok && cs16::voice(p).integer() == 1 &&
+           cs16::let_hear(p, p, true).ok && cs16::hear_by_rules(p, p).ok;
+}
+
 bool sounds() {
     cs16::Sound sound("own/a.wav");
     sound.channel(3).volume(0.5f).attenuation(2.0f).pitch(140);
@@ -116,7 +135,7 @@ CS16_ON_HOOK(cs16::HookId::UserMessage, cs16::HookPhase::Pre, on_message) {
 }
 
 CS16_ON_HOOK(cs16::HookId::RoundStart, cs16::HookPhase::Post, on_round) {
-    return scenario() && messages() && sounds() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
+    return scenario() && messages() && sounds() && fields() && views() && voices() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
 }
 
 CS16_EXPORT_PLUGIN()

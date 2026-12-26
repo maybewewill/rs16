@@ -34,7 +34,7 @@ fn oct(n: Vec3) -> u32 {
     q(x) | (q(y) << 16)
 }
 
-/// The arrays of the binding order of `pathtrace.wgsl`.
+/// The arrays of the binding order of `common.wgsl`.
 pub struct Packed {
     pub nodes: Vec<u32>,
     pub geo: Vec<u32>,

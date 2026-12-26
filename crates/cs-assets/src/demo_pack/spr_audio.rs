@@ -559,6 +559,31 @@ fn build_radial_spr(size: u32, tint: [u8; 3], tex_format: i32, power: f32) -> Ve
     )
 }
 
+/// A ring with a dark edge, with nothing inside and around it, that always faces the viewer: the
+/// mark that a plugin puts around a player.
+pub fn build_ring_spr(color: [u8; 3]) -> Vec<u8> {
+    const SIZE: i32 = 96;
+    const EDGE: u8 = 1;
+    const NOTHING: u8 = 255;
+    let mut palette = [[0u8; 3]; 256];
+    palette[0] = color;
+    // Twice the distance from the middle, so that all numbers are whole.
+    let within = |far: i32, radius: i32| far <= 4 * radius * radius;
+    let from_middle = |at: i32| 2 * at - (SIZE - 1);
+    let pixels: Vec<u8> = (0..SIZE * SIZE)
+        .map(|i| {
+            let (x, y) = (from_middle(i % SIZE), from_middle(i / SIZE));
+            match x * x + y * y {
+                far if within(far, 40) || !within(far, 47) => NOTHING,
+                far if within(far, 41) || !within(far, 46) => EDGE,
+                _ => 0,
+            }
+        })
+        .collect();
+    let frame = (-SIZE / 2, SIZE / 2, SIZE as u32, SIZE as u32, &pixels[..]);
+    encode_spr_v2(2, 3, SIZE as u32, SIZE as u32, &palette, &[frame])
+}
+
 /// Synthesize all clean-room retro 22,050 Hz 16-bit mono PCM `.wav` files for `dm_rusthouse`.
 pub fn build_demo_audio() -> Vec<(String, Vec<u8>)> {
     const SR: u32 = 22_050;
@@ -988,4 +1013,21 @@ fn encode_wav_pcm16_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
         out.extend_from_slice(&s.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rings_of_the_commander_are_our_own() {
+        let folder = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mods/show/commander/assets/sprites/commander/"
+        );
+        for (name, color) in [("mine.spr", [60, 255, 90]), ("foe.spr", [255, 60, 40])] {
+            let file = std::fs::read(format!("{folder}{name}")).unwrap();
+            assert!(file == build_ring_spr(color), "{name} is another picture");
+        }
+    }
 }

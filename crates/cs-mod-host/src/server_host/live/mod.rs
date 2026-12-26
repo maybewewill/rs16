@@ -21,6 +21,7 @@ mod control;
 mod cvars;
 mod data;
 mod entities;
+pub(super) mod fields;
 mod files;
 mod huds;
 mod looking;
@@ -34,6 +35,8 @@ mod round;
 mod skins;
 mod sounds;
 mod tasks;
+mod view;
+mod voice;
 mod weapons;
 mod zones;
 
@@ -49,6 +52,7 @@ const TOPICS: &[&[Function]] = &[
     cvars::FUNCTIONS,
     data::FUNCTIONS,
     entities::FUNCTIONS,
+    fields::FUNCTIONS,
     files::FUNCTIONS,
     map::FUNCTIONS,
     huds::FUNCTIONS,
@@ -61,6 +65,8 @@ const TOPICS: &[&[Function]] = &[
     sounds::FUNCTIONS,
     tasks::FUNCTIONS,
     weapons::READS,
+    view::FUNCTIONS,
+    voice::FUNCTIONS,
     weapons::FUNCTIONS,
     zones::FUNCTIONS,
 ];

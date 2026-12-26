@@ -45,7 +45,7 @@ pub fn go_plugin(name: &str) -> Vec<u8> {
 pub fn host_with_wasm(id: &str, permissions: &str, wasm: Vec<u8>) -> ServerModHost {
     let manifest = format!(
         "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = 2\npermissions = [{permissions}]\n\
-         fuel_per_frame = 10000000\n"
+         fuel_per_frame = 10000000\nmax_memory_bytes = 16777216\n"
     );
     let mut host = host_with(&[]);
     host.load_package(LoadedPackage {

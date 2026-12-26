@@ -178,9 +178,8 @@ impl Fit<'_> {
         let table = self.cells.table(self.lights, &share);
         let table = storage(device, "lamp chances", bytemuck::cast_slice(&table));
         let sums = blank(device, "lamp fit", (probes.len() * n * 16) as u64);
-        let unused = blank(device, "lamp fit", 64);
         let list = storage(device, "lamp fit", bytemuck::cast_slice(&list));
-        let own = layout(device, 12, &[9, 10]);
+        let own = layout(device, 11, &[9]);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("path tracer"),
             source: wgpu::ShaderSource::Wgsl(super::PATH_SHADER.into()),
@@ -196,7 +195,7 @@ impl Fit<'_> {
                 let params = uniform(device, bytemuck::bytes_of(&self.params));
                 let all: Vec<_> = std::iter::once(&params)
                     .chain(self.fixed)
-                    .chain([&table, &sums, &unused, &list])
+                    .chain([&table, &sums, &list])
                     .map(|b| b.as_entire_binding())
                     .collect();
                 let group = bind(device, &own, &all);
@@ -214,6 +213,15 @@ impl Fit<'_> {
         }
         let got = read(device, self.queue, &sums)?;
         let part = std::f32::consts::PI / (Self::ROUNDS * Self::SAMPLES) as f32;
+        // A wall cannot get more from a painted lamp of brightness one than one. A driver that got
+        // the shader wrong has counted every lamp many times.
+        let painted = |g: &usize| *g > 1 && !self.world.groups[*g].name.starts_with('(');
+        let too_much = got
+            .chunks(n)
+            .filter(|of| (0..n).filter(painted).any(|g| of[g][1] * part > 3.0));
+        if too_much.count() > 2 {
+            return None;
+        }
         let mut strength = vec![Vec3::ZERO; n];
         let steady = |i: &usize| probes[*i].style == 0;
         let there: Vec<_> = (0..probes.len()).filter(steady).collect();
@@ -232,6 +240,22 @@ impl Fit<'_> {
             for (&g, x) in groups.iter().zip(fit(&rows, &want, &clipped)) {
                 strength[g][c] = x;
             }
+        }
+        // Places in the sun tell how strong it is. The dark ones may be lit by something unknown,
+        // which the fit would take for its bounces.
+        let in_sun: Vec<_> = there
+            .iter()
+            .map(|&i| (luminance(Vec3::from_slice(&got[i * n])) * part, &probes[i]))
+            .filter(|(unit, _)| *unit > 0.3)
+            .collect();
+        if in_sun.len() >= 16 {
+            let seen = middle_ratio(in_sun.iter().map(|(u, p)| (*u, luminance(p.baked))));
+            let is = luminance(strength[0]);
+            tracing::debug!(
+                "sun {is} by the fit, {seen} by {} places in it",
+                in_sun.len()
+            );
+            strength[0] *= (2.0 * seen / is.max(1e-6)).min(1.0);
         }
         // Lights that can be switched have a layer of the map for themselves, so each place tells
         // how strong the lamp is that gives most of it.
@@ -678,7 +702,7 @@ impl Scene {
         world.group("(sun)");
         world.group("(sky)");
         world.add_sky(&input.sky, map);
-        world.add_map(map, &input.materials, &[]);
+        world.add_map(map, &input.materials);
         world.add_lights(map);
         let packed = pack(&mut world);
         let lights = &packed.lights;

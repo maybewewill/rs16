@@ -120,6 +120,12 @@ path = "../mods/show/rewind.py"
 enabled = false
 runtime = "python"
 
+# /commander: a player leads the bots of the team from above.
+[[plugins]]
+path = "../mods/show/commander"
+enabled = false
+runtime = "python"
+
 # --- Part F: Tools for admins with the flag `l`, see docs/MODDING-TOOLS.md ---
 # /inspect describes what you look at, /inspect hooks measures the plugins.
 [[plugins]]

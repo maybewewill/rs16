@@ -148,7 +148,25 @@ func onLog() sdk.HookAction {
 	return sdk.Continue
 }
 
+func onPack() sdk.HookAction {
+	told("fields", sdk.SetField("rendermode", 4))
+	told("fields", sdk.SetField("renderamt", 77))
+	if _, err := sdk.Field("nothing"); err != nil && sdk.SetField("skin", -1) != nil {
+		if _, there := sdk.StorageGet("fields"); !there {
+			note("fields", "refused")
+		}
+	}
+	return sdk.Continue
+}
+
+func onClientData() sdk.HookAction {
+	told("fields", sdk.SetField("fov", float32(55)))
+	return sdk.Continue
+}
+
 func init() {
+	sdk.OnHook(sdk.HookAddToFullPack, sdk.PhasePost, 0, onPack)
+	sdk.OnHook(sdk.HookUpdateClientData, sdk.PhasePost, 0, onClientData)
 	sdk.OnHook(sdk.HookThink, sdk.PhasePre, 0, onThink)
 	sdk.OnHook(sdk.HookLogEvent, sdk.PhasePost, 0, onLog)
 	sdk.OnHook(sdk.HookMapKeyValues, sdk.PhasePre, 0, onMapKeys)
@@ -157,6 +175,7 @@ func init() {
 	sdk.OnInit(func() int32 {
 		soundsAtLoad()
 		eventsAtLoad()
+		told("fields", sdk.ClassOnly("add_to_full_pack", "player"))
 		mapAtLoad()
 		messages()
 		return 0

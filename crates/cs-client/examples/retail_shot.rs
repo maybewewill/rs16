@@ -1153,7 +1153,6 @@ fn main() {
     let hud = args.iter().any(|a| a == "--hud");
     cs_assets::vgui_font::set_font_language(arg(&args, "--lang").unwrap_or("russian"));
     let scene_def = hud_scene(arg(&args, "--scene").unwrap_or("spawn"));
-    #[cfg_attr(not(feature = "rtx"), expect(unused_mut))]
     let mut settings = RenderSettings {
         gamma: opt("--gamma", 2.5),
         brightness: opt("--brightness", 1.0),
@@ -1528,13 +1527,18 @@ fn main() {
                     all.push(ms(start));
                 }
             }
+            let mut slow = times[1].1.clone();
+            slow.sort_by(f64::total_cmp);
+            let slowest = slow[slow.len() - 1];
+            let slow = slow[(slow.len() * 99 / 100).min(slow.len() - 1)];
             let [wet, dry] = times.map(|(mut cpu, mut all)| {
                 (!cpu.is_empty()).then(|| (median(&mut cpu), median(&mut all)))
             });
             let stats = renderer.last_frame_stats();
             let (cpu, all) = dry.expect("frames");
             println!(
-                "{frames} frames: {cpu:.3} ms to submit, {all:.3} ms with the GPU (medians), {} draws, {} kB up",
+                "{frames} frames: {cpu:.3} ms to submit, {all:.3} ms with the GPU (medians), \
+                 slowest 1 % {slow:.3}, slowest {slowest:.3}, {} draws, {} kB up",
                 stats.draw_calls,
                 stats.bytes_uploaded / 1024
             );

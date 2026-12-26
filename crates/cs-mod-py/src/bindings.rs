@@ -4108,6 +4108,9 @@ pub fn build_hook_event(
                 _ => "msec",
             };
             fields.insert(third.to_string(), PyVal::Int(i64::from(ev.i32_args[2])));
+            if hook == HookId::RunUsercmd {
+                fields.insert("fields".to_string(), crate::live::fields(vm)?);
+            }
         }
         HookId::PlayersShouldCollide => {
             fields.insert("slot_a".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
@@ -4367,6 +4370,7 @@ pub fn build_hook_event(
                 PyVal::Int(i64::from(ev.i32_args[2])),
             );
             fields.insert("fov".to_string(), PyVal::Float(f64::from(ev.f32_args[0])));
+            fields.insert("fields".to_string(), crate::live::fields(vm)?);
         }
         HookId::GetWeaponData => {
             if let Ok(s) = u8::try_from(ev.i32_args[0]) {
@@ -4399,6 +4403,8 @@ pub fn build_hook_event(
             fields.insert("in_pvs".to_string(), PyVal::Bool(ev.i32_args[3] != 0));
             fields.insert("is_self".to_string(), PyVal::Bool(ev.i32_args[4] != 0));
             fields.insert("included".to_string(), PyVal::Bool(ev.i32_args[5] != 0));
+            fields.insert("classname".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("fields".to_string(), crate::live::fields(vm)?);
         }
         _ => {
             if hook == HookId::Think {
@@ -4475,7 +4481,8 @@ fn emit_sound(
 fn only_call(hook: HookId) -> Option<(&'static str, Vec<LiveValue>)> {
     match hook {
         HookId::UserMessage => Some(("message_only", Vec::new())),
-        HookId::EntityUse
+        HookId::AddToFullPack
+        | HookId::EntityUse
         | HookId::MapKeyValues
         | HookId::SetModel
         | HookId::SpawnEntity

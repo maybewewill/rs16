@@ -561,7 +561,7 @@ impl AmxxRuntime {
     ) {
         let id = i32::from(slot) + 1;
         self.with_host(eng, hooks, |host, vm| host.drop_menu(vm, slot));
-        crate::camera::remove(&mut self.state, eng, slot);
+        self.state.cameras.drop_camera(eng, slot);
         self.dispatch_forward_all(eng, hooks, "client_disconnect", &[id]);
         let mut args = [
             Arg::Cell(id),

@@ -326,8 +326,17 @@ impl Bench {
         for m in host.list_mods() {
             assert_eq!(m.status, ModStatus::Active, "{}", m.id);
         }
-        assert!(host.list_faults().is_empty(), "{}", host.list_faults_json());
+        let faults = host.list_faults();
+        assert!(faults.is_empty(), "{faults:#?}");
     }
+}
+
+/// The last line an AMXX plugin wrote into the console of `who`.
+pub fn console_line(b: &Bench, who: usize) -> String {
+    let lines = seen(b, who, "text 2: %s [\"");
+    let line = lines.last().expect("a line in the console");
+    let text = line.split('"').nth(1).unwrap();
+    text.split("\\n").next().unwrap().to_string()
 }
 
 /// The lines of `who` since the last command that start with `kind`.

@@ -112,7 +112,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | register_impulse, unregister_impulse, pfn_touch, server_frame, client_PreThink, client_PostThink, client_impulse, client_cmdStart, pfn_think, pfn_spawn | 10 | have | hooks `run_usercmd`, `touch`, `think`, `start_frame`, `player_pre_think`, `player_post_think`, `spawn_entity` |
 |  | client_kill | 1 | have | hook `client_command` sees `kill` |
 |  | DispatchKeyValue, get_keyvalue, copy_keyvalue, pfn_keyvalue | 4 | have | hook `map_key_values`, `ent.key_value` |
-|  | set_speak, get_speak | 2 | tier 1 | voice and `hears` |
+|  | set_speak, get_speak | 2 | have | `player.voice`, `player.let_hear` |
 |  | drop_to_floor, force_use, call_think, fake_touch, DispatchSpawn | 5 | tier 1 | `ent.drop_to_floor`, `use`, `think`, `touch`, `spawn` |
 |  | get_info_keybuffer, get_global_float, get_global_int, get_global_string, get_global_vector, get_global_edict, get_global_edict2, eng_get_string | 8 | not done | globals of the engine library; each has its own function here |
 |  | entity_set_size, entity_get_int, entity_set_int, entity_get_float, entity_set_float, entity_get_vector, entity_set_vector, entity_get_edict, entity_get_edict2, entity_set_edict, entity_get_string, entity_set_string, entity_get_byte, entity_set_byte, entity_set_origin, entity_set_model, set_ent_rendering | 17 | have | fields of `Entity` |
@@ -125,7 +125,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | set_lights | 1 | have | `mod.set_lights` |
 |  | attach_view, set_view | 2 | tier 1 | `player.view_entity` |
 |  | playback_event, pfn_playbackevent | 2 | tier 2 | client events (`PLAYBACK_EVENT`) |
-|  | get_usercmd, set_usercmd | 2 | tier 1 | reading and changing the whole command |
+|  | get_usercmd, set_usercmd | 2 | have | `e.fields` in `run_usercmd` |
 |  | get_decal_index | 1 | have | `vfx.world_decal` by name |
 | `engine_stocks` | fakedamage, get_user_button, get_entity_flags, set_entity_flags, set_user_velocity, get_user_velocity | 6 | have | fields of `Player` and `Entity`, `damage` |
 |  | get_entity_distance, get_speed, VelocityByAim | 3 | language | arithmetic |
@@ -136,7 +136,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | register_forward, unregister_forward, forward_return, get_orig_retval | 4 | have | `@mod.hook` with a return value |
 |  | engfunc, dllfunc, get_tr, set_tr, get_tr2, set_tr2, create_tr2, free_tr2, get_kvd, set_kvd, create_kvd, free_kvd, copy_infokey_buffer | 13 | tier 1 | one named function each, see `engine` and `fakemeta_stocks` |
 |  | global_get | 1 | not done | see `engine`: globals |
-|  | get_cd, set_cd, get_es, set_es, get_uc, set_uc | 6 | tier 1 | fields of the events `update_client_data`, `add_to_full_pack`, `run_usercmd`: today only some |
+|  | get_cd, set_cd, get_es, set_es, get_uc, set_uc | 6 | have | `e.fields` in `update_client_data`, `add_to_full_pack`, `run_usercmd` |
 |  | lookup_sequence, set_controller, GetModelBoundingBox | 3 | tier 1 | `ent.play(sequence)`, controllers |
 | `fakemeta_util` | fm_fakedamage, fm_set_entity_flags, fm_set_user_velocity, fm_set_user_godmode, fm_set_user_armor, fm_set_user_health, fm_set_user_origin, fm_set_user_rendering, fm_give_item, fm_set_user_maxspeed, fm_set_user_gravity, fm_set_user_noclip, fm_strip_user_weapons, fm_set_user_frags, fm_cs_user_spawn, fm_get_aim_origin, fm_user_kill | 17 | have | fields and methods of `Player` |
 |  | fm_entity_range, fm_get_speed, fm_distance_to_box, fm_boxes_distance, fm_distance_to_boxent, fm_boxents_distance, fm_get_view_angle_diff | 7 | language | arithmetic |
@@ -174,19 +174,34 @@ Names in the right column of a tier 1 row are the names planned for Python.
 | `file` | read_dir, read_file, write_file, delete_file, file_exists, rename_file, dir_exists, file_size, fopen, fclose, fread, fread_blocks, fread_raw, fwrite, fwrite_blocks, fwrite_raw, feof, fgets, fputs, fprintf, fseek, ftell, fgetc, fputc, fungetc, fflush, filesize, rmdir, mkdir, unlink, open_dir, next_file, close_dir, GetFileTime, FileReadInt8, FileReadUint8, FileReadInt16, FileReadUint16, FileReadInt32, FileWriteInt8, FileWriteInt16, FileWriteInt32 | 42 | tier 1 | `mod.files` in the plugin's data folder, permission `files`: read, write, append, lines, list, delete, rename, exists, size, time, folders |
 |  | LoadFileForMe, SetFilePermissions | 2 | not done | files outside the plugin's folder, rights of the system |
 | `sqlx` | all | 30 | tier 2 | needs a new dependency |
+| `dbi` | all | 14 | tier 2 | needs a new dependency (older form of `sqlx`) |
+| `sockets` | all | 8 | tier 2 | raw sockets: needs its own guard against the server's network; `http_post_json` is there |
+| `geoip` | all | 15 | tier 2 | needs a database and a new dependency |
+| `regex` | all | 10 | language | Rust, C++ and Go have it; the Python here gets module `re` from `cs-amxx/regex.rs` (tier 1 work, no dependency) |
+| `json` | all | 58 | language | `json` of the language; Rust, Go: their libraries |
 | `time` | get_time_length | 1 | language | text of a duration |
+| `float` | all | 59 | language | numbers of the language |
+| `string` | all | 50 | language | strings of the language |
+| `string_stocks` | all | 10 | language | strings of the language |
+| `sorting` | all | 6 | language | `sort` with a key of the language |
+| `cellarray` | all | 29 | language | lists of the language |
+| `cellstack` | all | 10 | language | lists of the language |
+| `celltrie` | all | 26 | language | dictionaries of the language |
+| `datapack` | all | 12 | language | a function keeps its values of the language |
 | `textparse_ini` | INI_CreateParser, INI_DestroyParser, INI_ParseFile, INI_SetParseStart, INI_SetParseEnd, INI_SetReaders, INI_SetRawLine | 7 | language | a few lines with `mod.files`; or TOML/JSON |
 | `textparse_smc` | SMC_CreateParser, SMC_DestroyParser, SMC_ParseFile, SMC_SetParseStart, SMC_SetParseEnd, SMC_SetReaders, SMC_SetRawLine, SMC_GetErrorString | 8 | language | a few lines with `mod.files`; or TOML/JSON |
 | `gameconfig` | LoadGameConfigFile, GameConfGetOffset, GameConfGetClassOffset, GameConfGetKeyValue, GameConfGetAddress, CloseGameConfigFile | 6 | not done | addresses and offsets of the original libraries |
 | `vector` | get_distance, get_distance_f, velocity_by_aim, vector_to_angle, angle_vector, vector_length, vector_distance, IVecFVec, FVecIVec | 9 | language | arithmetic; helpers in the SDK |
+| `xs` | all | 83 | language | arithmetic, strings, tasks with values |
+| `dodfun + dodstats + dodx + esf + ns + tfcstats + tfcx + tsfun + tsstats + tsx` | all | 323 | not done | other games (Day of Defeat, Natural Selection, Team Fortress, ...) |
 
 ### Counts
 
 | | have | language | tier 1 | tier 2 | not done | sum |
 |---|---|---|---|---|---|---|
-| natives and forwards | 249 | 284 | 315 | 104 | 396 | 1348 |
-| stocks | 66 | 143 | 96 | 31 | 45 | 381 |
-| together | 315 | 427 | 411 | 135 | 441 | 1729 |
+| natives and forwards | 436 | 284 | 128 | 104 | 396 | 1348 |
+| stocks | 67 | 143 | 95 | 31 | 45 | 381 |
+| together | 503 | 427 | 223 | 135 | 441 | 1729 |
 
 All 1348 lines with `native` or `forward` of the include files are in the table. Of 394 lines with
 `stock`, 13 are variables and constants and are not counted. Of the 396 "not done" natives and

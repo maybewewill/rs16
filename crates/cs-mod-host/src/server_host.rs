@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use cs_amxx::camera::Cameras;
 use cs_amxx::entities::SharedEntityMemory;
 use cs_amxx::fakemeta::fm_forward;
 use cs_amxx::messages::{
     args_to_wire_payload, cs_usermsg_to_args, msg_dest_to_amxx, raw_usermsg_to_args,
 };
+use cs_amxx::subject::Subject;
 use cs_amxx::{
     AmxxCsHooks, AmxxExternalRpc, AmxxMsgArg, AmxxRuntime, HAM_SUPERCEDE, HamFunction,
     HudMessageStyle, MENU_EXIT, NoCsHooks, PLUGIN_HANDLED, PendingAmxxEvent, StructForwards,
@@ -314,6 +316,10 @@ struct ServerModHostCore {
     /// What happened to plugins that were waiting for a live call.
     late: BTreeMap<String, VecDeque<(HookId, ActiveEvent)>>,
     messages: live::messages::Messages,
+    /// What players look through for a plugin.
+    cameras: Cameras,
+    /// What the hooks that run now are about, and whether that may be changed.
+    subjects: Vec<(Subject, bool)>,
     /// The keys of the entry of the map that plugins are asked about.
     map_keys: Option<Vec<(String, String)>>,
     /// The players of whom `client_authorized` was told.
@@ -883,6 +889,8 @@ impl ServerModHost {
             acting: None,
             late: BTreeMap::new(),
             messages: Default::default(),
+            cameras: Cameras::default(),
+            subjects: Vec::new(),
             map_keys: None,
             authorized: BTreeSet::new(),
             entities: SharedEntityMemory::default(),
@@ -5779,6 +5787,10 @@ impl CsHookSink for ServerModHostSink {
             return HookAction::Supercede;
         }
         let post = phase == HookPhase::Post;
+        if post {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.cameras.follow(eng, ctx.slot);
+        }
         let amxx_ret = with_amxx_core(&self.core, Some(g), eng, |amxx, eng, hooks| {
             amxx.dispatch_client_pre_think(eng, hooks, ctx.slot, post)
         })
@@ -6778,6 +6790,32 @@ impl<G: GameDll + 'static> ModdedGame<G> {
         }
     }
 
+    /// `run_usercmd`; before the game runs the command plugins can change it.
+    fn ask_about_command(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        slot: u8,
+        cmd: &GoldSrcUserCmd,
+        phase: HookPhase,
+    ) -> (HookDispatchResult, Option<Subject>) {
+        let ev = ActiveEvent {
+            i32_args: [slot.into(), cmd.buttons.into(), cmd.msec.into(), 0, 0, 0],
+            ..Default::default()
+        };
+        let core = self.host.core_arc();
+        let subject = Subject::Command(Box::new(cmd.clone()));
+        live::fields::about(&core, subject, phase == HookPhase::Pre, || {
+            dispatch_hook_core(
+                &core,
+                self.cs_state_mut(),
+                eng,
+                HookId::RunUsercmd,
+                phase,
+                &ev,
+            )
+        })
+    }
+
     /// `FM_CmdStart` before (`post` false) or after the game has started the command.
     fn amxx_command(
         &mut self,
@@ -7127,6 +7165,8 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
 
     fn server_deactivate(&mut self, eng: &mut EngineApi<'_>) {
         self.host.core().authorized.clear();
+        // Their entities go with the map.
+        self.host.core().cameras = Cameras::default();
         let ev = ActiveEvent::default();
         let core_arc = self.host.core_arc();
         let _ = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
@@ -7435,6 +7475,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
         core.tracks.gone(slot);
         core.classes.client_left(slot);
+        core.cameras.drop_camera(eng, slot);
         drop(core);
         cache_snapshot_core(&core_arc, self.cs_state_mut().map(|g| &*g), eng);
         self.flush_amxx_post_call(eng);
@@ -7707,26 +7748,17 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             self.amxx_command(eng, slot, &mut own, random_seed, true);
             cmd = &own;
         }
-        let ev = ActiveEvent {
-            i32_args: [
-                i32::from(slot),
-                i32::from(cmd.buttons),
-                i32::from(cmd.msec),
-                0,
-                0,
-                0,
-            ],
-            ..Default::default()
-        };
         let core_arc = self.host.core_arc();
-        let pre = dispatch_hook_core(
-            &core_arc,
-            self.cs_state_mut(),
-            eng,
-            HookId::RunUsercmd,
-            HookPhase::Pre,
-            &ev,
-        );
+        let asked = self.has_hook(HookId::RunUsercmd);
+        let mut pre = HookDispatchResult::default();
+        if asked {
+            let subject;
+            (pre, subject) = self.ask_about_command(eng, slot, cmd, HookPhase::Pre);
+            if let Some(Subject::Command(changed)) = subject {
+                own = *changed;
+                cmd = &own;
+            }
+        }
         let non_cs = !self.is_cs_game();
         let mut amxx_superceded = false;
         if non_cs && pre.action != HookAction::Supercede {
@@ -7748,14 +7780,9 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
                 });
             }
         }
-        let _ = dispatch_hook_core(
-            &core_arc,
-            self.cs_state_mut(),
-            eng,
-            HookId::RunUsercmd,
-            HookPhase::Post,
-            &ev,
-        );
+        if asked {
+            let _ = self.ask_about_command(eng, slot, cmd, HookPhase::Post);
+        }
         self.flush_amxx_post_call(eng);
     }
 
@@ -8110,14 +8137,20 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             f32_args: [cd.fov, 0.0, 0.0, 0.0],
             ..Default::default()
         };
-        let post = dispatch_hook_core(
-            &core_arc,
-            self.cs_state_mut(),
-            eng,
-            HookId::UpdateClientData,
-            HookPhase::Post,
-            &ev_post,
-        );
+        let subject = Subject::Client(Box::new(cd.clone()));
+        let (post, changed) = live::fields::about(&core_arc, subject, true, || {
+            dispatch_hook_core(
+                &core_arc,
+                self.cs_state_mut(),
+                eng,
+                HookId::UpdateClientData,
+                HookPhase::Post,
+                &ev_post,
+            )
+        });
+        if let Some(Subject::Client(changed)) = changed {
+            cd = *changed;
+        }
         if matches!(post.action, HookAction::Override | HookAction::Supercede) {
             if let Some(fov) = post.override_f32
                 && fov.is_finite()
@@ -8316,6 +8349,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             return self.game_full_pack(eng, ctx, state);
         }
         let core_arc = self.host.core_arc();
+        let class = eng.ent(ctx.ent_id).map(|v| v.classname.clone());
         let mut ev = ActiveEvent {
             i32_args: [
                 i32::from(ctx.viewer),
@@ -8325,6 +8359,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
                 i32::from(ctx.ent_id == ctx.viewer_id),
                 0,
             ],
+            str_args: [class.unwrap_or_default(), String::new(), String::new()],
             ..Default::default()
         };
         let pre = dispatch_hook_core(
@@ -8348,14 +8383,20 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             }
         };
         ev.i32_args[5] = i32::from(include);
-        let post = dispatch_hook_core(
-            &core_arc,
-            self.cs_state_mut(),
-            eng,
-            HookId::AddToFullPack,
-            HookPhase::Post,
-            &ev,
-        );
+        let subject = Subject::Entity(Box::new(state.clone()));
+        let (post, changed) = live::fields::about(&core_arc, subject, true, || {
+            dispatch_hook_core(
+                &core_arc,
+                self.cs_state_mut(),
+                eng,
+                HookId::AddToFullPack,
+                HookPhase::Post,
+                &ev,
+            )
+        });
+        if let Some(Subject::Entity(changed)) = changed {
+            *state = *changed;
+        }
         if matches!(post.action, HookAction::Override | HookAction::Supercede)
             && let Some(v) = post.override_i32
         {
