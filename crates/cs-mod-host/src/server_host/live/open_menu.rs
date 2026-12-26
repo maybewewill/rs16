@@ -89,6 +89,37 @@ fn leave_menu(
     }
 }
 
+/// The menu of one of our plugins is not open any more, and the plugin hears it.
+fn drop_menu(core: &mut ServerModHostCore, slot: u8) {
+    let closed = {
+        let menus = &mut core.services.lock().menus;
+        let Some((id, _)) = menus.player_menu_info(slot) else {
+            return;
+        };
+        let closed = menus.menu(id).map(|menu| Closed {
+            slot,
+            menu: id,
+            owner: menu.owner_id.clone(),
+            runtime: menu.owner_runtime,
+            cb: menu.callback_id,
+        });
+        menus.clear_slot(slot);
+        closed
+    };
+    core.classes.closed_menus.extend(closed);
+}
+
+/// A message to a player: a menu of somebody else takes the place of ours on the screen.
+pub(in crate::server_host) fn note_menu(core_arc: &Arc<Mutex<ServerModHostCore>>, dest: MsgDest) {
+    if let MsgDest::One(slot) = dest
+        && !crate::menu::is_managed()
+        // Taken while the host does something itself; it shows no menu of others then.
+        && let Ok(mut core) = core_arc.try_lock()
+    {
+        drop_menu(&mut core, slot);
+    }
+}
+
 impl Call<'_, '_> {
     fn open_menu(&mut self, slot: u8) -> Option<Open> {
         let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,23 +170,7 @@ impl Call<'_, '_> {
             self.with_hooks(|eng, h| h.set_ent_data(id, eng, "m_iMenu", 0, 0));
         } else {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            let closed = {
-                let menus = &mut core.services.lock().menus;
-                let shown = menus.player_menu_info(slot);
-                let closed = shown.and_then(|(id, _)| {
-                    let menu = menus.menu(id)?;
-                    Some(Closed {
-                        slot,
-                        menu: id,
-                        owner: menu.owner_id.clone(),
-                        runtime: menu.owner_runtime,
-                        cb: menu.callback_id,
-                    })
-                });
-                menus.clear_slot(slot);
-                closed
-            };
-            core.classes.closed_menus.extend(closed);
+            drop_menu(&mut core, slot);
         }
         // AMX Mod X sees this and closes its own menu.
         crate::menu::close_client_menu(self.eng, slot);

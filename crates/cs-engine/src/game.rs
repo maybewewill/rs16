@@ -283,6 +283,40 @@ impl Outbox {
     }
 }
 
+/// The parts of every player that the shots of one may hit, each with the number of who said so.
+#[derive(Debug)]
+pub(crate) struct HitZones(pub(crate) [(u8, u32); 32]);
+
+impl Default for HitZones {
+    fn default() -> Self {
+        Self([(255, 0); 32])
+    }
+}
+
+impl ClientView {
+    /// The slot has another player now: the rules for shots at the one before are over.
+    pub(crate) fn nobody_spares(views: &mut [Self], slot: u8) {
+        for view in views {
+            view.open_hit_zones(|target, _| target == usize::from(slot));
+        }
+    }
+
+    fn open_hit_zones(&mut self, which: impl Fn(usize, u32) -> bool) {
+        let all = self.hit_zones.iter_mut().flat_map(|of| &mut of.0);
+        for (_, zone) in all.enumerate().filter(|(i, zone)| which(*i, zone.1)) {
+            *zone = (255, 0);
+        }
+        self.tidy_hit_zones();
+    }
+
+    fn tidy_hit_zones(&mut self) {
+        let of = self.hit_zones.as_ref();
+        if of.is_some_and(|of| of.0.iter().all(|zone| zone.0 == 255)) {
+            self.hit_zones = None;
+        }
+    }
+}
+
 /// What the game may see and change of one client slot.
 #[derive(Debug, Default)]
 pub(crate) struct ClientView {
@@ -318,7 +352,7 @@ pub(crate) struct ClientView {
     pub(crate) speak_flags: i32,
     /// The parts of each other player (bit `n` for hit group `n`) the client can hit; `None`
     /// while it can hit all ([`EngineApi::set_hit_zones`]).
-    pub(crate) hit_zones: Option<Box<[u8; 32]>>,
+    pub(crate) hit_zones: Option<Box<HitZones>>,
     /// The slots, one bit each, that this one always hears and never hears for a plugin.
     pub(crate) hears: [u32; 2],
     /// `client_t::userid`; 0 for a free slot.
@@ -617,6 +651,7 @@ impl EngineApi<'_> {
         userinfo.set("bottomcolor", "1");
         userinfo.set("*bot", "1");
         let edict = self.edicts.client(slot_u8);
+        ClientView::nobody_spares(self.clients, slot_u8);
         let vars = &mut self.edicts.get_mut(edict)?.vars;
         vars.flags = crate::world::consts::FL_FAKECLIENT | crate::world::consts::FL_CLIENT;
         vars.colormap = edict.index;
@@ -762,29 +797,46 @@ impl EngineApi<'_> {
     }
 
     /// Lets the shots of `attacker` hit only these parts of `target` (bit `n` for hit group
-    /// `n`, 255 for all); `None` stands for every player. The rules of an attacker end with its
-    /// connection.
+    /// `n`, 255 for all); `None` stands for every player who is there. The rules of a player,
+    /// as attacker and as target, end with its connection, and all of them with the map.
     pub fn set_hit_zones(&mut self, attacker: Option<u8>, target: Option<u8>, zones: u8) {
+        self.set_hit_zones_for(0, attacker, target, zones);
+    }
+
+    /// [`set_hit_zones`](Self::set_hit_zones), until [`drop_hit_zones`](Self::drop_hit_zones) of
+    /// the same number.
+    pub fn set_hit_zones_for(
+        &mut self,
+        owner: u32,
+        attacker: Option<u8>,
+        target: Option<u8>,
+        zones: u8,
+    ) {
         let attackers = attacker.map(usize::from);
         for (i, view) in self.clients.iter_mut().enumerate() {
             if attackers.is_some_and(|a| a != i) || (zones == 255 && view.hit_zones.is_none()) {
                 continue;
             }
-            let of = view.hit_zones.get_or_insert_with(|| Box::new([255; 32]));
+            let of = view.hit_zones.get_or_insert_default();
             match target {
-                Some(target) => of[usize::from(target) % 32] = zones,
-                None => of.fill(zones),
+                Some(target) => of.0[usize::from(target) % 32] = (zones, owner),
+                None => of.0.fill((zones, owner)),
             }
-            if of.iter().all(|&z| z == 255) {
-                view.hit_zones = None;
-            }
+            view.tidy_hit_zones();
+        }
+    }
+
+    /// Opens the parts again that were closed under this number.
+    pub fn drop_hit_zones(&mut self, owner: u32) {
+        for view in self.clients.iter_mut() {
+            view.open_hit_zones(|_, by| by == owner);
         }
     }
 
     pub fn hit_zones(&self, attacker: u8, target: u8) -> u8 {
         let view = self.clients.get(usize::from(attacker));
         let of = view.and_then(|view| view.hit_zones.as_ref());
-        of.map_or(255, |of| of[usize::from(target) % 32])
+        of.map_or(255, |of| of.0[usize::from(target) % 32].0)
     }
 
     /// `pfnVoice_SetClientListening` (`PF_Voice_SetClientListening`): whether the client in slot

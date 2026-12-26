@@ -15,7 +15,8 @@ const (
 )
 
 // LetHit lets shots hit only these parts; nil is every part, an empty slice none. Without an
-// attacker or a target (nil) it goes for every player.
+// attacker or a target (nil) it goes for every player who is there now, not for those who join
+// later. A shot that meets a closed part ends there.
 func LetHit(parts []int, attacker, target *Player) error {
 	var list any
 	if parts != nil {

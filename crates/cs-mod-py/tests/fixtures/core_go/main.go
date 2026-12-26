@@ -72,6 +72,17 @@ func afterMessage() sdk.HookAction {
 	return sdk.Continue
 }
 
+// Answers one of the sounds below.
+func onSound() sdk.HookAction {
+	if sdk.HookText(1) == "own/a.wav" && sdk.HookInt(1) == 3 {
+		sent, err := sdk.Sound{Sample: "own/a.wav", Channel: 5, Pitch: 90}.Emit(sdk.NewPlayer(0))
+		if !sent || err != nil {
+			note("sounds", fmt.Sprint(sent, err))
+		}
+	}
+	return sdk.Continue
+}
+
 func soundsAtLoad() {
 	sdk.PrecacheSound("own/a.wav")
 	_, err := sdk.Scheduler{}.After(0.5, func() {
@@ -448,6 +459,7 @@ func init() {
 	sdk.OnHook(sdk.HookAddToFullPack, sdk.PhasePost, 0, onPack)
 	sdk.OnHook(sdk.HookUpdateClientData, sdk.PhasePost, 0, onClientData)
 	sdk.OnHook(sdk.HookThink, sdk.PhasePre, 0, onThink)
+	sdk.OnHook(sdk.HookEntitySound, sdk.PhasePre, 0, onSound)
 	sdk.OnHook(sdk.HookLogEvent, sdk.PhasePost, 0, onLog)
 	sdk.OnHook(sdk.HookMapKeyValues, sdk.PhasePre, 0, onMapKeys)
 	sdk.OnHook(sdk.HookUserMessage, sdk.PhasePre, 0, beforeMessage)

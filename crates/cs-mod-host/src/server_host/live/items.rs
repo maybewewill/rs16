@@ -23,8 +23,9 @@ impl Call<'_, '_> {
             return Ok(LiveValue::None);
         };
         let weapon = u8::try_from(item.id).unwrap_or_default();
-        let (shop, held) =
-            self.with_hooks(|_, h| (h.weapon_info(weapon), h.weapon_item_info(weapon)));
+        // The game has these in tables that do not change.
+        let shop = cs_game::amxx_hooks::weapon_info(weapon);
+        let held = cs_game::amxx_hooks::weapon_item_info(weapon);
         let [price, clip_price, bought, clip, reserve, _] = shop.unwrap_or_default();
         let held = held.unwrap_or_default();
         Ok(LiveValue::List(vec![

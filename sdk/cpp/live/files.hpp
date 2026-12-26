@@ -95,9 +95,10 @@ inline live::Answer rename_file(StrView path, StrView to) {
 }
 
 /// `list()`, then as many `text()`: the names in a folder, those of folders with a `/` behind.
-/// Without a name it is the folder of the plugin.
-inline live::Answer list_files(StrView folder = "") {
-    return {"file_list", live::Args().text(folder)};
+/// Without a name it is the folder of the plugin. At most 4000 bytes of names come at once: the
+/// next ones come with `from`, the number of names you have, until `list()` is 0.
+inline live::Answer list_files(StrView folder = "", int64_t from = 0) {
+    return {"file_list", live::Args().text(folder).integer(from).integer(4000)};
 }
 
 /// `list()` is 2 if there is such a file: its bytes and when it was written, in seconds since 1970,
@@ -112,8 +113,8 @@ inline live::Answer read_game_file(StrView path, int64_t from = 0) {
 }
 
 /// As `list_files`, for a folder of the game: the names that can be read.
-inline live::Answer list_game_files(StrView folder = "") {
-    return {"game_file_list", live::Args().text(folder)};
+inline live::Answer list_game_files(StrView folder = "", int64_t from = 0) {
+    return {"game_file_list", live::Args().text(folder).integer(from).integer(4000)};
 }
 
 /// As `file_info`, for a file of the game.

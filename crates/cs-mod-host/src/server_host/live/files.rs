@@ -47,7 +47,8 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
     ("game_file_list", Permission::GameFiles, Live, |c| {
         let path = c.folder(0)?;
-        c.read_names(game_files::list(&c.game_dirs()?, &path))
+        let names = game_files::list(&c.game_dirs()?, &path);
+        c.read_names(names, 1)
     }),
     ("game_file_info", Permission::GameFiles, Live, |c| {
         let path = c.text(0)?;
@@ -95,11 +96,25 @@ impl Call<'_, '_> {
         Ok(bytes.map_or(LiveValue::None, LiveValue::Bytes))
     }
 
-    fn read_names(&self, names: Result<Option<Vec<String>>, String>) -> Answer {
+    /// The names from the one with the number in argument `at` on, as many as go into the bytes of
+    /// the next argument.
+    fn read_names(&self, names: Result<Option<Vec<String>>, String>, at: usize) -> Answer {
+        /// What goes over with a text, and more.
+        const HEAD: u64 = 8;
         let names = names.map_err(LiveError::value)?;
         self.worked(LOOK + names.as_ref().map_or(0, Vec::len) as u64);
-        let list = |names: Vec<String>| names.into_iter().map(LiveValue::Text).collect();
-        Ok(names.map_or(LiveValue::None, |names| LiveValue::List(list(names))))
+        let from = usize::try_from(self.bytes(at)?.unwrap_or(0)).unwrap_or(usize::MAX);
+        let mut room = self.bytes(at + 1)?.unwrap_or(u64::MAX);
+        let mut fits = |name: &String| {
+            let left = room.checked_sub(name.len() as u64 + HEAD);
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let list = |names: Vec<String>| {
+            let names = names.into_iter().skip(from).take_while(&mut fits);
+            LiveValue::List(names.map(LiveValue::Text).collect())
+        };
+        Ok(names.map_or(LiveValue::None, list))
     }
 
     /// The folders of the game, the first one first.
@@ -172,7 +187,7 @@ impl Call<'_, '_> {
 
     /// `file_list(folder)`: without a folder the plugin's own.
     fn file_list(&mut self) -> Answer {
-        self.files(|c, id, files| c.read_names(files.list(id, &c.folder(0)?)))
+        self.files(|c, id, files| c.read_names(files.list(id, &c.folder(0)?), 1))
     }
 
     /// `file_info(path)`: its bytes, and when it was written.

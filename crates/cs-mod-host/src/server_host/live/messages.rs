@@ -82,13 +82,27 @@ pub(in crate::server_host) struct Messages {
     /// Sent, and to be told of when the game is at hand.
     sent: Vec<(ActiveEvent, Vec<AmxxMsgArg>)>,
     /// What plugins asked for while the game was not at hand.
-    waiting: Vec<(String, Vec<EngineOp>)>,
+    waiting: Vec<Waiting>,
+    /// The plugins whose answers led to what happens now. They are not asked about it: a hook that
+    /// plays a sound would hear that one, too, and never end.
+    causes: Vec<String>,
+    /// How many calls of plugins the answers to answers have led to since the game was at hand.
+    echoes: usize,
     /// How many messages plugins are asked about.
     asking: u32,
     /// What plugins send when they are told of a message is not told of again, or two plugins that
     /// answer each other would never end.
     quiet: bool,
 }
+
+struct Waiting {
+    mod_id: String,
+    ops: Vec<EngineOp>,
+    causes: Vec<String>,
+}
+
+/// As [`MAX_HOOK_CHAIN`], for answers that other plugins answer.
+const MAX_ECHOES: usize = MAX_HOOK_CHAIN as usize;
 
 struct Current {
     name: String,
@@ -99,7 +113,7 @@ struct Current {
 
 impl Messages {
     pub fn forget_mod(&mut self, mod_id: &str) {
-        self.waiting.retain(|(owner, _)| owner != mod_id);
+        self.waiting.retain(|w| w.mod_id != mod_id);
     }
 
     /// Whether the game is out of reach because plugins are asked about a message.
@@ -108,8 +122,49 @@ impl Messages {
     }
 
     pub fn wait(&mut self, mod_id: &str, ops: Vec<EngineOp>) {
-        self.waiting.push((mod_id.to_string(), ops));
+        self.waiting.push(Waiting {
+            mod_id: mod_id.to_string(),
+            ops,
+            causes: with(&self.causes, mod_id),
+        });
     }
+}
+
+fn with(causes: &[String], mod_id: &str) -> Vec<String> {
+    let others = causes.iter().filter(|cause| *cause != mod_id).cloned();
+    others.chain([mod_id.to_string()]).collect()
+}
+
+/// Whom to ask about something, without those who are the cause of it. The second value is for
+/// [`stop_asking`].
+fn start_asking(
+    core: &mut ServerModHostCore,
+    hook: HookId,
+    mut mods: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let outer = core.messages.causes.clone();
+    // A plugin that does it at once, inside of such a hook.
+    if core.messages.asking()
+        && let Some(cause) = &core.acting
+    {
+        core.messages.causes = with(&outer, cause);
+    }
+    let messages = &mut core.messages;
+    messages.asking += 1;
+    mods.retain(|id| !messages.causes.contains(id));
+    if messages.causes.len() > 1 {
+        messages.echoes += mods.len();
+        if messages.echoes > MAX_ECHOES {
+            mods.clear();
+            core.tell_chain(hook);
+        }
+    }
+    (mods, outer)
+}
+
+fn stop_asking(core: &mut ServerModHostCore, outer: Vec<String>) {
+    core.messages.asking -= 1;
+    core.messages.causes = outer;
 }
 
 /// The plugins that want to hear of the message.
@@ -174,7 +229,7 @@ pub(in crate::server_host) fn ask(
     args: &mut Vec<AmxxMsgArg>,
 ) -> Told {
     let name = known_name(name);
-    let mods = {
+    let (mods, outer) = {
         // Taken when the host itself sends something in the middle of its own work.
         let Ok(mut core) = core_arc.try_lock() else {
             return Told::Pass;
@@ -186,20 +241,19 @@ pub(in crate::server_host) fn ask(
         if mods.is_empty() {
             return Told::Pass;
         }
-        core.messages.asking += 1;
         core.messages.current.push(Current {
             name: name.to_string(),
             args: args.clone(),
             changed: false,
             sent: false,
         });
-        mods
+        start_asking(&mut core, HookId::UserMessage, mods)
     };
     let ev = event(dest, name, args);
     let hook = (HookId::UserMessage, HookPhase::Pre);
     let result = dispatch_to(core_arc, None, eng, hook, &ev, mods);
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-    core.messages.asking -= 1;
+    stop_asking(&mut core, outer);
     let current = core.messages.current.pop();
     if result.action == HookAction::Supercede {
         return Told::Block;
@@ -224,11 +278,12 @@ pub(in crate::server_host) fn ask_plugins(
     let Ok(mut core) = core_arc.try_lock() else {
         return HookAction::Continue;
     };
-    core.messages.asking += 1;
+    let mods = core.hooks.listeners(hook, phase, &ev.str_args);
+    let (mods, outer) = start_asking(&mut core, hook, mods);
     drop(core);
-    let result = dispatch_hook_core(core_arc, None, eng, hook, phase, ev);
+    let result = dispatch_to(core_arc, None, eng, (hook, phase), ev, mods);
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-    core.messages.asking -= 1;
+    stop_asking(&mut core, outer);
     result.action
 }
 
@@ -267,13 +322,21 @@ pub(in crate::server_host) fn catch_up(
             return;
         }
         messages.quiet = true;
+        messages.echoes = 0;
         (
             std::mem::take(&mut messages.waiting),
             std::mem::take(&mut messages.sent),
         )
     };
-    for (mod_id, ops) in waiting {
+    for Waiting {
+        mod_id,
+        ops,
+        causes,
+    } in waiting
+    {
+        lock().messages.causes = causes;
         apply_ops_core(core_arc, game.as_deref_mut(), eng, &mod_id, ops);
+        lock().messages.causes.clear();
     }
     for (ev, args) in sent {
         let mods = {

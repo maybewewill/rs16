@@ -447,6 +447,7 @@ impl<G: GameDll> Server<G> {
         userinfo.set("*sid", auth_id.clone());
         userinfo.set("name", self.unique_name(&request.name, None));
         // Nobody is told yet: `sendinfo` is set by `SV_WriteSpawn` (`stage_spawn`), not at connect.
+        ClientView::nobody_spares(&mut self.views, slot);
         self.views[index] = ClientView {
             userinfo,
             in_use: true,

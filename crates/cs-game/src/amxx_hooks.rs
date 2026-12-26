@@ -14,7 +14,7 @@ use cs_amxx::natives_modules::{decode_packed_weapon, decode_weapon_ent};
 use cs_engine::{EdictId, EngineApi, EntTrace};
 use cs_mod_api::{ArmorKind, DhudMessageSpec, HudMessageSpec, TeamKind};
 
-pub use crate::amxx_ham::weapon_info;
+pub use crate::amxx_ham::{weapon_info, weapon_item_info};
 use crate::entity::{GameEntity, create_entity};
 use crate::mod_hooks;
 use crate::player::ArmorType;

@@ -55,3 +55,91 @@ fn the_same_in_rust_and_go() {
         assert_eq!(all.get("hits").map(|s| s.trim()), Some("[1, 7] 8"), "{id}");
     }
 }
+
+const RULES: &str = r#"
+@mod.console_command("guard")
+def guard(p, args):
+    mod.let_hit([], target=p)
+
+@mod.console_command("none")
+def none(p, args):
+    mod.let_hit([])
+"#;
+const LOOKS: &str = r#"
+@mod.console_command("look")
+def look(p, args):
+    everybody = mod.players()
+    note("".join([str(len(a.can_hit(b))) for a in everybody for b in everybody if a.slot != b.slot]))
+"#;
+
+fn ruled() -> Bench {
+    let (rules, looks) = (plugin("rules", RULES), plugin("looks", LOOKS));
+    let host = host_with(&[("rules", &rules), ("looks", &looks)]);
+    Bench::with_host(host, &[], ServerAssets::default())
+}
+
+fn looked(b: &mut Bench, who: usize) -> String {
+    b.send(who, "look");
+    let all = b.server.game().host.stored("looks").unwrap();
+    let said = all.get("said").cloned().unwrap_or_default();
+    said.split_whitespace().last().unwrap().to_string()
+}
+
+#[test]
+fn the_rules_for_a_target_end_when_it_leaves() {
+    let mut b = ruled();
+    let one = b.join("One", 1, false);
+    let two = b.join("Two", 2, false);
+    b.send(two, "guard");
+    assert_eq!(looked(&mut b, one), "08");
+    b.leave(two);
+    b.join("Three", 2, false);
+    assert_eq!(looked(&mut b, one), "88");
+}
+
+#[test]
+fn who_joins_later_has_no_rules() {
+    let mut b = ruled();
+    let one = b.join("One", 1, false);
+    b.send(one, "none");
+    b.join("Two", 2, false);
+    assert_eq!(looked(&mut b, one), "88");
+}
+
+#[test]
+fn the_rules_end_with_the_map() {
+    let mut b = ruled();
+    let one = b.join("One", 1, false);
+    b.join("Two", 2, false);
+    b.send(one, "none");
+    assert_eq!(looked(&mut b, one), "00");
+    b.server.change_map(plain::map("de_dust2"));
+    b.run(5.0);
+    assert_eq!(looked(&mut b, one), "88");
+}
+
+#[test]
+fn the_rules_go_with_the_plugin() {
+    let file = std::env::temp_dir().join(format!("live-hits-{}.py", std::process::id()));
+    std::fs::write(&file, plugin("rules", RULES)).unwrap();
+    for command in ["mod_unload rules", "mod_reload rules"] {
+        let mut host = host_with(&[("looks", &plugin("looks", LOOKS))]);
+        host.load_python_file(&file).unwrap();
+        let mut b = Bench::with_host(host, &[], ServerAssets::default());
+        let one = b.join("One", 1, false);
+        b.join("Two", 2, false);
+        b.send(one, "none");
+        assert_eq!(looked(&mut b, one), "00", "{command}");
+        let _ = b.server.console_command(command);
+        b.run(0.2);
+        assert_eq!(looked(&mut b, one), "88", "{command}");
+        b.send(one, "none");
+        let again = if command.contains("reload") {
+            "00"
+        } else {
+            "88"
+        };
+        assert_eq!(looked(&mut b, one), again, "{command}");
+    }
+    let _ = std::fs::remove_file(&file);
+}

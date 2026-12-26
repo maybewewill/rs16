@@ -92,7 +92,7 @@ pub fn weapon_info(weapon: u8) -> Option<[i32; 6]> {
     ])
 }
 
-pub(crate) fn weapon_item_info(weapon: u8) -> Option<HamItemInfo> {
+pub fn weapon_item_info(weapon: u8) -> Option<HamItemInfo> {
     let info = item_info(WeaponId::from_i32(i32::from(weapon))?)?;
     Some(HamItemInfo {
         slot: info.slot,

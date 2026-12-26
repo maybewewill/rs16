@@ -84,11 +84,25 @@ fn after_message(host: &mut impl HostBridge) -> HookAction {
 
 fn sounds_at_load(host: &mut impl HostBridge) -> Answer<()> {
     host.precache_sound("own/a.wav");
+    host.hook_register(HookId::EntitySound, HookPhase::Pre, 0);
     Scheduler::after(0.5).run(host, |host| {
         let done = sounds(host);
         told(host, "sounds", done);
     })?;
     Ok(())
+}
+
+/// Answers one of the sounds below.
+fn on_sound(host: &mut impl HostBridge) -> HookAction {
+    let sample = host.hook_arg_str(1).unwrap_or_default();
+    if sample == "own/a.wav" && host.hook_arg_i32(1) == 3 {
+        let answer = Sound::new("own/a.wav").channel(5).pitch(90);
+        let sent = answer.emit(host, Player::new(0));
+        if sent != Ok(true) {
+            note(host, "sounds", &format!("{sent:?}"));
+        }
+    }
+    HookAction::Continue
 }
 
 fn sounds(host: &mut impl HostBridge) -> Answer<()> {
@@ -483,6 +497,7 @@ cs_mod_sdk::cs16_wasm_exports! {
     hooks: [
         (HookId::LogEvent, HookPhase::Post) => on_log,
         (HookId::Think, HookPhase::Pre) => on_think,
+        (HookId::EntitySound, HookPhase::Pre) => on_sound,
         (HookId::AddToFullPack, HookPhase::Post) => on_pack,
         (HookId::UpdateClientData, HookPhase::Post) => on_client_data,
         (HookId::MapKeyValues, HookPhase::Pre) => on_map_keys,

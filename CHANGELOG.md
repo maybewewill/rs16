@@ -66,6 +66,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- A key pressed in a menu of the game (radio, buying, team) no longer chooses in the menu of a plugin that was open before: the plugin hears that its menu was left.
+- An admin who is taken out of `admins.toml` or `users.ini` loses the rights as soon as the web admin saves the file, not at the next start, and a new one gets them at once.
+- The info of a player keeps to the 256 bytes of the original when the game or an AMX Mod X plugin sets a key. A longer one stopped the player's own `setinfo`.
 - Thrown grenades tumble as in the original game: the server starts their animation anew every tenth of a second.
 - The glowing lamps of a map (`env_glow`) were missing on our server when nothing else used their sprite, on 13 of the original maps, among them de_train, de_nuke, cs_italy and cs_havana.
 - A dropped shield belongs to the player who dropped it, as in the original game, and so flies through them.

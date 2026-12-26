@@ -168,8 +168,8 @@ impl Call<'_, '_> {
         };
         let keys = !matches!(self.arg(3), LiveValue::None) && self.int(3)? != 0;
         self.touched.all = true;
-        Ok(match self.game.as_deref_mut() {
-            Some(g) => cs_game::observer::fly_about(g, self.eng, slot, at, angles, keys),
+        Ok(match self.the_game_mut() {
+            Some((g, eng)) => cs_game::observer::fly_about(g, eng, slot, at, angles, keys),
             None => false,
         }
         .into())

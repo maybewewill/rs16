@@ -16,11 +16,14 @@ const KINDS: [&str; 19] = [
 ];
 /// Folders with what the server and other plugins keep: chat, addresses, ids of players.
 const PRIVATE_FOLDERS: [&str; 5] = ["data", "logs", "demos", "mods", "plugins"];
-/// The passwords of admins and players in AMX Mod X, and what looks like such a file.
-const PRIVATE_NAMES: [&str; 2] = ["users.ini", "vault.ini"];
-const PRIVATE_WORDS: [&str; 9] = [
-    "pass", "rcon", "sql", "secret", "token", "account", "banned", "admin", "condump",
+/// Where AMX Mod X keeps the passwords of admins and players, what looks like such a file, and
+/// copies of it or of a configuration under another name (`users.ini.txt`, `server.cfg.txt`).
+const PRIVATE_WORDS: [&str; 16] = [
+    "users", "vault", "admin", "pass", "pwd", "rcon", "sql", "secret", "token", "apikey",
+    "account", "bans", "banned", "condump", ".cfg", ".rc",
 ];
+/// The configurations of a server, whatever their kind is.
+const PRIVATE_STEMS: [&str; 5] = ["server", "listenserver", "autoexec", "config", "userconfig"];
 
 /// The most names of one folder that are given.
 const MAX_NAMES: usize = 4000;
@@ -46,7 +49,10 @@ fn refused(path: &str, is_folder: bool) -> Option<&'static str> {
     if !KINDS.contains(&kind) {
         return Some("plugins do not read files of this kind");
     }
-    let secret = PRIVATE_NAMES.contains(name) || PRIVATE_WORDS.iter().any(|w| name.contains(w));
+    // `server_old.txt` and `config (2).txt`, but not `servers.lst`.
+    let stem = name.split(|c: char| !c.is_ascii_alphabetic()).next();
+    let secret = stem.is_some_and(|stem| PRIVATE_STEMS.contains(&stem))
+        || PRIVATE_WORDS.iter().any(|w| name.contains(w));
     secret.then_some("it may hold passwords")
 }
 
@@ -242,6 +248,20 @@ mod tests {
             "addons/amxmodx/configs/users.ini",
             "addons/amxmodx/configs/Users.INI",
             "addons\\amxmodx\\configs\\users.ini",
+            "addons/amxmodx/configs/users.ini.txt",
+            "addons/amxmodx/configs/users_old.ini",
+            "addons/amxmodx/configs/users-backup.ini",
+            "addons/amxmodx/configs/my_users.lst",
+            "addons/amxmodx/configs/copy of Users.txt",
+            "server.cfg.txt",
+            "server_old.txt",
+            "Server (2).ini",
+            "autoexec.txt",
+            "config.ini",
+            "valve.rc.txt",
+            "rcon.txt",
+            "pwd.ini",
+            "bans.txt",
             "addons/amxmodx/configs/u\u{17f}ers.ini",
             "addons/amxmodx/configs/sql.ini",
             "addons/amxmodx/configs/admins.ini",
@@ -271,6 +291,14 @@ mod tests {
         ] {
             assert!(read(&dirs, path, 0, None).is_err(), "{path:?}");
             assert!(info(&dirs, path).is_err(), "{path:?}");
+        }
+        for path in [
+            "servers.lst",
+            "configs.ini",
+            "motd.txt",
+            "maps/de_dust2.nav",
+        ] {
+            assert_eq!(read(&dirs, path, 0, None), Ok(None), "{path:?}");
         }
         for path in ["logs", "..", "maps/..", "addons/amxmodx/data", "/", "C:"] {
             assert!(list(&dirs, path).is_err(), "{path:?}");

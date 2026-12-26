@@ -19,7 +19,7 @@ macro_rules! rule {
     ($live:literal, |$g:ident, $now:ident| $value:expr) => {
         round_fn!($live, |c| {
             let $now = c.eng.time();
-            Ok(match c.game.as_deref() {
+            Ok(match c.the_game() {
                 Some($g) => $value,
                 None => LiveValue::None,
             })
@@ -30,7 +30,7 @@ macro_rules! rule {
 pub(super) const FUNCTIONS: &[Function] = &[
     // As `get_timeleft`: seconds until `mp_timelimit` ends the map, 0 without a limit.
     round_fn!("map_time_left", |c| {
-        Ok(match c.game.as_deref() {
+        Ok(match c.the_game() {
             Some(g) => LiveValue::Int(g.rules.time_left(c.eng).into()),
             None => LiveValue::None,
         })
@@ -69,7 +69,7 @@ const C4: u32 = 6;
 impl Call<'_, '_> {
     /// Where the bomb of this round is; nothing when there is none.
     fn bomb_state(&mut self) -> LiveValue {
-        let Some(g) = self.game.as_deref() else {
+        let Some(g) = self.the_game() else {
             return LiveValue::None;
         };
         let playing: Vec<u8> = (0..self.eng.max_clients())

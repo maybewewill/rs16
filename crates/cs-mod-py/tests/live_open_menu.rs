@@ -99,3 +99,24 @@ fn the_same_in_rust_and_go() {
         b.finish();
     }
 }
+
+#[test]
+fn a_menu_of_somebody_else_ends_that_of_a_plugin() {
+    for other in ["radio1", "theirs", "chooseteam"] {
+        let mut b = bench("menus");
+        let who = b.join("One", 1, false);
+        for command in ["own", other, "look", "menuselect 2", "look"] {
+            b.send(who, command);
+        }
+        let said = said(&b, "menus", "said");
+        // It hears that its menu was left, and not what was chosen in the other one.
+        let shown = match other {
+            "radio1" => "None radio1 0",
+            "theirs" => "open_menu.amxx Theirs 0",
+            _ => "None team 0",
+        };
+        let start = format!("chosen  {shown} ");
+        assert!(said.starts_with(&start), "{other}: {said}");
+        assert_eq!(said.matches("chosen").count(), 1, "{other}: {said}");
+    }
+}

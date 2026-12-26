@@ -285,3 +285,32 @@ def flags(p, args):
     let expected = "One True,Two False,Three False One False,Two True,Three True";
     assert_eq!(said.trim(), expected);
 }
+
+const STUBBORN: &str = r#"
+@mod.on_pause
+def rest():
+    note("rest")
+
+@mod.timer(0.01)
+def tick():
+    mod.server_exec("mod_unpause stubborn")
+"#;
+
+#[test]
+fn a_plugin_does_not_take_back_its_own_pause() {
+    let host = host_with(&[("stubborn", &plugin("stubborn", STUBBORN))]);
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    b.run(0.5);
+    for _ in 0..3 {
+        let _ = b.server.console_command("mod_pause stubborn");
+        b.run(0.03);
+    }
+    b.run(0.3);
+    let mods = b.server.game().host.list_mods();
+    let status = mods
+        .into_iter()
+        .find(|m| m.id == "stubborn")
+        .map(|m| m.status);
+    assert_eq!(status, Some(cs_mod_host::ModStatus::Paused));
+    assert_eq!(stored(&b, "stubborn", "said"), "rest ");
+}

@@ -19,7 +19,8 @@ type Sound struct {
 }
 
 // Emit lets a Player or an Entity make the sound. It says whether it went out: not if a plugin
-// stopped it, or the clients do not have it.
+// stopped it, or the clients do not have it. In a hook in the middle of the game, like
+// HookEntitySound, it goes out when the game is back.
 func (s Sound) Emit(from any) (bool, error) {
 	or := func(set bool, x any) any {
 		if set {

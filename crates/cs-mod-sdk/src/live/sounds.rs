@@ -54,7 +54,8 @@ impl Sound {
         self
     }
 
-    /// Whether it went out: not if a plugin stopped it, or the clients do not have it.
+    /// Whether it went out: not if a plugin stopped it, or the clients do not have it. In a hook in
+    /// the middle of the game, like `EntitySound`, it goes out when the game is back.
     pub fn emit(self, host: &mut impl HostBridge, from: impl Into<LiveValue>) -> Answer<bool> {
         let Self {
             sample,

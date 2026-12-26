@@ -96,7 +96,7 @@ pub(super) const READS: &[Function] = &[
     read!("player_rendering", "rendering", |c, s| c.rendering(s)),
     read!("player_footsteps", "footsteps", |c, s| flag(!c.silent(s))),
     read!("player_model", "model", |c, s| Ok(LiveValue::Text(
-        c.with_hooks(|eng, h| h.get_user_model(s, eng))
+        c.with_hooks_or_none(|eng, h| h.get_user_model(s, eng))
     ))),
     read!("player_in_buyzone", "in_buyzone", |c, s| flag(
         c.with_hooks(|_, h| h.get_user_buyzone(s))
@@ -325,12 +325,15 @@ impl Call<'_, '_> {
             return Err(LiveError::value(format!("Invalid player id {number}")));
         }
         let slot = (number - 1) as u8;
-        let playing = self.game.as_deref().is_some_and(|g| {
+        if !self.eng.client_auth_id(slot).is_empty() {
+            return Ok(slot);
+        }
+        let playing = self.the_game().is_some_and(|g| {
             g.players
                 .get(usize::from(slot))
                 .is_some_and(Option::is_some)
         });
-        if playing || !self.eng.client_auth_id(slot).is_empty() {
+        if playing {
             return Ok(slot);
         }
         Err(LiveError::value(format!(
@@ -414,7 +417,7 @@ impl Call<'_, '_> {
     }
 
     fn silent(&self, slot: u8) -> bool {
-        self.game.as_deref().is_some_and(|g| {
+        self.the_game().is_some_and(|g| {
             let player = g.players.get(usize::from(slot)).and_then(Option::as_ref);
             player.is_some_and(|p| p.silent_footsteps)
         })

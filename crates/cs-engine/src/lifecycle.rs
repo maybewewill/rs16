@@ -166,6 +166,9 @@ impl<G: GameDll> Server<G> {
             self.call_game(|game, eng| game.client_disconnect(eng, slot));
         }
         self.outbox.changing_map = false;
+        for view in &mut self.views {
+            view.hit_zones = None;
+        }
         self.drain_outbox();
         // These lines still belong into the log file of the old map.
         self.flush_log_lines();
@@ -350,6 +353,7 @@ impl<G: GameDll> Server<G> {
         if let Some(addr) = old_addr {
             self.clear_peer_ip(&addr);
         }
+        ClientView::nobody_spares(&mut self.views, slot);
         self.views[index] = ClientView {
             userinfo_dirty: true,
             userinfo_at_once: false,

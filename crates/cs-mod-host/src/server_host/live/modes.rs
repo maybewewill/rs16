@@ -940,6 +940,7 @@ impl Call<'_, '_> {
             return Ok(false.into());
         }
         self.touched.all = true;
+        self.the_game();
         with_hooks(self.core, self.game.as_deref_mut(), self.eng, |g, eng| {
             if let Some(g) = g {
                 finish(self.core, g, eng, end);
@@ -956,6 +957,7 @@ impl Call<'_, '_> {
             return Err(LiveError::value(format!("the mode has no side `{side}`")));
         }
         self.touched.all = true;
+        self.the_game();
         with_hooks(self.core, self.game.as_deref_mut(), self.eng, |g, eng| {
             if let Some(g) = g {
                 put(self.core, g, eng, slot, &side);
@@ -983,7 +985,7 @@ impl Call<'_, '_> {
             let now = c.modes.now.as_ref().filter(|_| runs);
             now.map(|now| now.sides.clone()).unwrap_or_default()
         });
-        let Some(g) = self.game.as_deref() else {
+        let Some(g) = self.the_game() else {
             return Ok(LiveValue::List(Vec::new()));
         };
         let mut all = sides.into_iter().filter(|(slot, name)| {

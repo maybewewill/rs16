@@ -21,6 +21,7 @@ public:
     Sound &pitch(int32_t pitch) { return pitch_ = pitch, *this; }
 
     /// `integer()` is 1 if it went out: not if a plugin stopped it, or the clients do not have it.
+    /// In a hook in the middle of the game, like `entity_sound`, it goes out when the game is back.
     live::Answer emit(Player player) const { return send(live::Args().entity(player.edict_index())); }
     live::Answer emit(Entity entity) const { return send(live::Args().entity(entity.handle)); }
 

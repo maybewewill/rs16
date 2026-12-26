@@ -2,6 +2,8 @@
 //! authentic CS 1.6 `\y`/`\w`/`\r`/`\d`/`\R` styling) with multi-part wire chunking so menus
 //! never truncate on the 175-byte `ShowMenu` packet limit.
 
+use std::cell::Cell;
+
 use cs_engine::{EngineApi, MsgDest};
 use cs_proto48::usermsg::CsUserMsg;
 
@@ -11,8 +13,18 @@ pub use cs_mod_api::services::{ManagedMenu, MenuManager, MenuSelectOutcome, Rend
 /// HLSDK `ShowMenu` 175-byte safety ceiling so 255-byte usermsg limit is never exceeded).
 const MAX_SHOW_MENU_CHUNK_BYTES: usize = 175;
 
+thread_local! {
+    static MANAGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the menu that goes out is one of [`MenuManager`].
+pub(crate) fn is_managed() -> bool {
+    MANAGED.get()
+}
+
 /// Emits a [`RenderedMenu`] to its target slot.
 pub fn send_rendered_menu(eng: &mut EngineApi<'_>, rendered: &RenderedMenu) {
+    let outer = MANAGED.replace(true);
     send_menu_text(
         eng,
         rendered.slot,
@@ -20,6 +32,7 @@ pub fn send_rendered_menu(eng: &mut EngineApi<'_>, rendered: &RenderedMenu) {
         rendered.time_sec,
         &rendered.text,
     );
+    MANAGED.set(outer);
 }
 
 /// Sends a menu as `ShowMenu`: a longer text goes in parts, all but the last marked `multipart`.

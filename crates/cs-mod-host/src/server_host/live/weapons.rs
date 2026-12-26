@@ -54,7 +54,7 @@ pub(super) const READS: &[Function] = &[
     // The id given to `register_custom_weapon`; nothing for a weapon of the game.
     of_weapon!("weapon_custom", "weapon.custom", |c, slot, id| {
         let id = WeaponId::from_i32(id.into());
-        let name = c.game.as_deref().zip(id);
+        let name = c.the_game().zip(id);
         let name = name.and_then(|(g, id)| g.custom_weapons.active_name_for(slot, id));
         Ok(name.map_or(LiveValue::None, |n| LiveValue::Text(n.to_string())))
     }),

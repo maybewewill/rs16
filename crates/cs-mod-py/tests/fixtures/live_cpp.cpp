@@ -194,6 +194,7 @@ bool files() {
     bool good = text.ok && text.text() == "one\ntwo\n" && cs16::read_file("a.txt", 4000).ok;
     auto names = cs16::list_files("logs");
     good = good && names.list() == 1 && names.text() == "day.txt" && cs16::list_files().ok;
+    good = good && cs16::list_files("logs", 1).list() == 0;
     auto info = cs16::file_info("logs/day.txt");
     good = good && info.list() == 2 && info.integer() == 8 && info.integer() > 0;
     good = good && cs16::rename_file("logs/day.txt", "old.txt").integer() == 1;

@@ -15,6 +15,42 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
 ];
 
+/// The rules of the plugins go when they go.
+#[derive(Default)]
+pub(in crate::server_host) struct Hits {
+    /// The number of a plugin that has made rules, a new one each time it is loaded.
+    owners: Vec<(String, u32)>,
+    gone: Vec<u32>,
+    last: u32,
+}
+
+impl Hits {
+    fn number(&mut self, mod_id: &str) -> u32 {
+        if let Some((_, number)) = self.owners.iter().find(|(owner, _)| owner == mod_id) {
+            return *number;
+        }
+        // 0 is for those of AMX Mod X.
+        self.last += 1;
+        self.owners.push((mod_id.to_string(), self.last));
+        self.last
+    }
+
+    pub fn forget_mod(&mut self, mod_id: &str) {
+        let of_it = self.owners.extract_if(.., |(owner, _)| owner == mod_id);
+        self.gone.extend(of_it.map(|(_, number)| number));
+    }
+}
+
+pub(super) fn tick(core_arc: &Arc<Mutex<ServerModHostCore>>, eng: &mut EngineApi<'_>) {
+    let gone = {
+        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut core.classes.hits.gone)
+    };
+    for number in gone {
+        eng.drop_hit_zones(number);
+    }
+}
+
 impl Call<'_, '_> {
     /// `hits_let(parts, attacker, target)`: every part, every player without them.
     fn hits_let(&mut self) -> Answer {
@@ -36,7 +72,8 @@ impl Call<'_, '_> {
             }
         };
         let (attacker, target) = (self.player_or_all(1)?, self.player_or_all(2)?);
-        self.eng.set_hit_zones(attacker, target, zones);
+        let owner = self.classes(|c| c.hits.number(self.mod_id));
+        self.eng.set_hit_zones_for(owner, attacker, target, zones);
         Ok(LiveValue::None)
     }
 

@@ -17,6 +17,7 @@ pub(in crate::server_host) struct Classes {
     pub data: data::Data,
     pub past: past::Past,
     pub(super) pauses: super::pauses::Pauses,
+    pub(super) hits: super::hits::Hits,
     pub(in crate::server_host) game_name: super::server::GameName,
     pub huds: huds::Huds,
     pub looks: looks::Looks,
@@ -53,6 +54,7 @@ impl Classes {
         self.data.forget_mod(mod_id);
         self.past.forget_mod(mod_id);
         self.pauses.forget_mod(mod_id);
+        self.hits.forget_mod(mod_id);
         self.game_name.forget_mod(mod_id);
         self.huds.forget_mod(mod_id);
         self.skins.forget_mod(mod_id);
@@ -181,6 +183,7 @@ pub(in crate::server_host) fn tick(
     eng: &mut EngineApi<'_>,
 ) {
     super::pauses::tick(core_arc, game.as_deref_mut(), eng);
+    super::hits::tick(core_arc, eng);
     control::tick(core_arc, eng);
     past::tick(core_arc, eng);
     super::open_menu::tick(core_arc, game.as_deref_mut(), eng);

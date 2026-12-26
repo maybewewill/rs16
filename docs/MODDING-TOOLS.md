@@ -223,8 +223,6 @@ Players with the original game join and use it at once. It needs no file that th
 - **They do not get** its name or a picture of its own. The kill feed, the icon and the crosshair are those of the Desert Eagle, and "Thunder" stands only where the plugin writes it. The buy menu belongs to their game, too, and takes no new line: `/thunder` sells the weapon, anywhere and at any time. `--kind menu` makes a menu with prices.
 - **Who shoots** may hear the Desert Eagle as well, because their own game plays its shot. What else that game does on its own, with a high ping for example, stands in [the modding guide](MODDING.md) under "Weapons of your own", with all the values of a weapon.
 
-If `on_hit` does more harm itself, with `victim.damage(10, player)`, that is one more hit of this weapon: it is multiplied by `damage` and calls `on_hit` again.
-
 ## Named places of a map
 
 `configs/places/<map>.toml` keeps boxes, points, spawns and models under names of your choice. A plugin reads them with one line, at any time while the map runs:

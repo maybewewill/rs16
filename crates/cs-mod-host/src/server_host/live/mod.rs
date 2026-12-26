@@ -137,6 +137,7 @@ pub(super) use looking::{CallWatch, tick_watch};
 pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as player_spawned};
 pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
 pub(super) use modes::{holds_round, infected, is_peace, stops_end};
+pub(super) use open_menu::note_menu;
 pub(super) use pauses::{pause, unpause};
 pub(super) use player_class::{knife_damage, may_have};
 pub(super) use stats::count_shots;
@@ -199,7 +200,7 @@ impl LiveHost for HostLive<'_, '_> {
         let mut reach = self.reach.borrow_mut();
         let Reach { game, eng, touched } = &mut *reach;
         let mut new = apply_ops_core(self.core, game.as_deref_mut(), eng, self.mod_id, ops);
-        let (function, memory) = {
+        let (function, memory, asking) = {
             let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
             let permissions = core.mods.get(self.mod_id);
             let permissions = permissions.map(|m| m.package.manifest.permissions);
@@ -221,7 +222,7 @@ impl LiveHost for HostLive<'_, '_> {
                         || allowed(f.1),
                 )
             });
-            (function, Arc::clone(&core.entities))
+            (function, Arc::clone(&core.entities), core.messages.asking())
         };
         let mut work = 0;
         let result = match function {
@@ -243,8 +244,12 @@ impl LiveHost for HostLive<'_, '_> {
                             args,
                             touched: Touched::default(),
                             work: Cell::new(0),
+                            missed: Cell::new(false),
                         };
-                        let result = (f.3)(&mut call);
+                        let result = match (f.3)(&mut call) {
+                            _ if asking && call.missed.get() => Err(LiveError::Now(AWAY.into())),
+                            result => result,
+                        };
                         work = call.work.get();
                         (result, call.touched)
                     },
@@ -279,7 +284,12 @@ struct Call<'a, 'e> {
     touched: Touched,
     /// What it did with files, in KB: the plugin pays for it.
     work: Cell<u64>,
+    /// It looked for the game, which was not there.
+    missed: Cell<bool>,
 }
+
+const AWAY: &str = "the game is in the middle of something in this hook and cannot answer; ask \
+                    before, or a moment later from a timer";
 
 fn entity_value(id: Option<EdictId>) -> LiveValue {
     id.map_or(LiveValue::None, |id| {
@@ -287,8 +297,36 @@ fn entity_value(id: Option<EdictId>) -> LiveValue {
     })
 }
 
+impl<'e> Call<'_, 'e> {
+    fn the_game_mut(&mut self) -> Option<(&mut GameState, &mut EngineApi<'e>)> {
+        self.the_game();
+        Some((self.game.as_deref_mut()?, self.eng))
+    }
+}
+
 impl<'a> Call<'a, '_> {
+    /// The game, for calls that are wrong without it.
+    fn the_game(&self) -> Option<&GameState> {
+        self.missed.set(self.missed.get() || self.game.is_none());
+        self.game.as_deref()
+    }
+
+    /// Whether plugins are asked about something in the middle of a call of the game.
+    fn asking(&self) -> bool {
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.messages.asking()
+    }
+
     fn with_hooks<R>(
+        &mut self,
+        f: impl FnOnce(&mut EngineApi<'_>, &mut dyn AmxxCsHooks) -> R,
+    ) -> R {
+        self.the_game();
+        self.with_hooks_or_none(f)
+    }
+
+    /// As `with_hooks`, for what the engine alone can answer as well.
+    fn with_hooks_or_none<R>(
         &mut self,
         f: impl FnOnce(&mut EngineApi<'_>, &mut dyn AmxxCsHooks) -> R,
     ) -> R {

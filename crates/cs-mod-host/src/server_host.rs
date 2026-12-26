@@ -3329,11 +3329,18 @@ impl UserMsgInterceptor for ServerHostUserMsgInterceptor {
         dest: MsgDest,
         msg: &CsUserMsg,
     ) -> UserMsgIntercept {
-        if !self.wanted() {
-            return UserMsgIntercept::Pass;
+        let answer = match self.wanted() {
+            true => {
+                let (name, args) = cs_usermsg_to_args(msg);
+                self.intercept(eng, dest, name, || args)
+            }
+            false => UserMsgIntercept::Pass,
+        };
+        let is_menu = matches!(msg, CsUserMsg::ShowMenu { .. } | CsUserMsg::VguiMenu { .. });
+        if is_menu && !matches!(answer, UserMsgIntercept::Block) {
+            live::note_menu(&self.core, dest);
         }
-        let (name, args) = cs_usermsg_to_args(msg);
-        self.intercept(eng, dest, name, || args)
+        answer
     }
 
     fn on_raw_usermsg(
@@ -3343,10 +3350,14 @@ impl UserMsgInterceptor for ServerHostUserMsgInterceptor {
         name: &str,
         payload: &[u8],
     ) -> UserMsgIntercept {
-        if !self.wanted() {
-            return UserMsgIntercept::Pass;
+        let answer = match self.wanted() {
+            true => self.intercept(eng, dest, name, || raw_usermsg_to_args(name, payload)),
+            false => UserMsgIntercept::Pass,
+        };
+        if matches!(name, "ShowMenu" | "VGUIMenu") && !matches!(answer, UserMsgIntercept::Block) {
+            live::note_menu(&self.core, dest);
         }
-        self.intercept(eng, dest, name, || raw_usermsg_to_args(name, payload))
+        answer
     }
 }
 

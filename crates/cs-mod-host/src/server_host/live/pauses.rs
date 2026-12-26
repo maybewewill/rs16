@@ -54,8 +54,12 @@ fn stop(core: &mut ServerModHostCore, mod_id: &str) {
     }
 }
 
-/// Lets a paused plugin go on. False if it is not paused.
+/// Lets a paused plugin go on. False if it is not paused, or if it is the one that asks: nobody
+/// takes back the pause that waits for it.
 pub(in crate::server_host) fn unpause(core: &mut ServerModHostCore, mod_id: &str) -> bool {
+    if core.acting.as_deref() == Some(mod_id) {
+        return false;
+    }
     let due = &mut core.classes.pauses.due;
     if let Some(at) = due.iter().position(|d| d.0 == mod_id && d.1) {
         due.remove(at);

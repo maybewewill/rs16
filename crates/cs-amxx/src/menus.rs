@@ -353,7 +353,6 @@ impl AmxxNativeDispatch<'_, '_> {
         if self.hooks.ent_data(id, self.eng, "m_iJoiningState", 0) == Some(0) {
             self.hooks.set_ent_data(id, self.eng, "m_iMenu", 0, 0);
         }
-        self.state.services.lock().menus.clear_slot(slot);
     }
 
     fn display(&mut self, vm: &mut PawnVm, slot: u8, id: i32, page: usize) -> bool {

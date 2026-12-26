@@ -103,6 +103,9 @@ impl Call<'_, '_> {
                 "this is for entities; a player is spawned with `respawn`",
             ));
         }
+        if self.the_game().is_none() && self.asking() {
+            return Err(LiveError::Now(AWAY.into()));
+        }
         self.touched.all = true;
         let memory = self.memory;
         let ok = self.with_hooks(|eng, hooks| entities::spawn(eng, hooks, memory, id));
@@ -119,7 +122,8 @@ impl Call<'_, '_> {
     fn ent_get(&mut self) -> Answer {
         let (id, var) = (self.entity(0)?, self.field(1)?);
         let memory = self.memory;
-        let value = self.with_hooks(|eng, hooks| entities::get(eng, hooks, memory, id, var));
+        let value =
+            self.with_hooks_or_none(|eng, hooks| entities::get(eng, hooks, memory, id, var));
         Ok(match value {
             Value::Int(x) => LiveValue::Int(x.into()),
             Value::Byte(x) => LiveValue::Int(x.into()),
@@ -324,12 +328,12 @@ impl Call<'_, '_> {
             _ => {}
         }
         let memory = self.memory;
-        let old = self.with_hooks(|eng, hooks| entities::get(eng, hooks, memory, id, var));
+        let old = self.with_hooks_or_none(|eng, hooks| entities::get(eng, hooks, memory, id, var));
         let mut value = self.like(&old, at)?;
         if let (Var::Flags, Value::Int(new), Value::Int(old)) = (var, &mut value, &old) {
             *new = allowed_flags(*old as u32, *new as u32) as i32;
         }
-        self.with_hooks(|eng, hooks| entities::set(eng, hooks, memory, id, var, value));
+        self.with_hooks_or_none(|eng, hooks| entities::set(eng, hooks, memory, id, var, value));
         // `solid` and the boxes count from when the entity is put into the world again.
         if matches!(var, Var::Solid | Var::Mins | Var::Maxs) {
             self.eng.link_entity(id, false);

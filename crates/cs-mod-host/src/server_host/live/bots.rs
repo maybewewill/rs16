@@ -39,8 +39,8 @@ impl Call<'_, '_> {
 
     fn order(&mut self, function: &str, order: BotOrder) -> Answer {
         let slot = self.slot_for(function, 0)?;
-        let taken = match self.game.as_deref_mut() {
-            Some(game) => bot_orders::give(game, self.eng, slot, order),
+        let taken = match self.the_game_mut() {
+            Some((game, eng)) => bot_orders::give(game, eng, slot, order),
             None => Ok(false),
         };
         taken
@@ -73,8 +73,8 @@ impl Call<'_, '_> {
 
     fn bot_free(&mut self) -> Answer {
         let slot = self.slot_for("bot_free", 0)?;
-        let had = match self.game.as_deref_mut() {
-            Some(game) => bot_orders::free(game, slot),
+        let had = match self.the_game_mut() {
+            Some((game, _)) => bot_orders::free(game, slot),
             None => Ok(false),
         };
         had.map(LiveValue::from)
@@ -83,8 +83,8 @@ impl Call<'_, '_> {
 
     fn bot_buy(&mut self) -> Answer {
         let (slot, item) = (self.slot_for("bot_buy", 0)?, self.text(1)?);
-        let paid = match self.game.as_deref_mut() {
-            Some(game) => bot_orders::buy(game, self.eng, slot, &item),
+        let paid = match self.the_game_mut() {
+            Some((game, eng)) => bot_orders::buy(game, eng, slot, &item),
             None => Ok(false),
         };
         self.touched.all = true;
@@ -94,7 +94,7 @@ impl Call<'_, '_> {
 
     fn bot_task(&mut self) -> Answer {
         let slot = self.slot_for("bot_task", 0)?;
-        let task = self.game.as_deref().and_then(|g| bot_orders::task(g, slot));
+        let task = self.the_game().and_then(|g| bot_orders::task(g, slot));
         Ok(task.map_or(LiveValue::None, |word| LiveValue::Text(word.into())))
     }
 }

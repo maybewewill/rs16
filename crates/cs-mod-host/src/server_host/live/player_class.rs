@@ -682,6 +682,7 @@ impl Call<'_, '_> {
     /// Puts the class of the player on at once.
     pub(super) fn class_apply(&mut self, slot: u8) {
         self.touched.all = true;
+        self.the_game();
         with_hooks(self.core, self.game.as_deref_mut(), self.eng, |g, eng| {
             if let Some(g) = g {
                 apply(self.core, g, eng, slot);

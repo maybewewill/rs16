@@ -228,8 +228,10 @@ impl EngineApi<'_> {
         let Some(zones) = shooter.and_then(|s| s.hit_zones.as_ref()) else {
             return false;
         };
-        let zones = t.ent.and_then(slot).and_then(|hit| zones.get(hit));
-        zones.is_some_and(|&z| z != 255 && u32::from(z) & (1 << t.trace.hitgroup.clamp(0, 31)) == 0)
+        let zones = t.ent.and_then(slot).and_then(|hit| zones.0.get(hit));
+        zones.is_some_and(|&(z, _)| {
+            z != 255 && u32::from(z) & (1 << t.trace.hitgroup.clamp(0, 31)) == 0
+        })
     }
 
     /// `TraceHull`: traces the box of `hull` (see [`Hull::half_extents`]) from `start` to
