@@ -55,7 +55,7 @@ jobs:
       - name: Clippy (cs-game test-hooks)
         run: cargo clippy -p cs-game --all-targets --features test-hooks -- -D warnings
 
-      - name: Clippy (opt-in Tier 2 features: rtx/fsr, mod-py, xtask/gpu)
+      - name: Clippy (opt-in features rtx, fsr, mod-py and gpu)
         run: |
           cargo clippy -p cs-client --all-targets --features "rtx,fsr" -- -D warnings
           cargo clippy -p cs-server --all-targets --features "mod-py" -- -D warnings
@@ -91,6 +91,21 @@ jobs:
 
       - name: Build polyglot reference mods
         run: cargo xtask mod build
+
+      # The step before has put its own builds beside the sources, also of the plugins in C++.
+      - name: The plugins built here work
+        run: cargo test -p cs-mod-py --test plain_client
+
+      # Made from the source beside them, by a compiler that not every author has.
+      - name: Keep the C++ plugins built here
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpp-plugins
+          path: |
+            mods/gamemodes/semiclip/server.wasm
+            mods/std/restmenu/server.wasm
+          if-no-files-found: error
 
       - name: New plugins pass their own tests
         shell: bash

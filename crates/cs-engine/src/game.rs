@@ -113,9 +113,11 @@ pub(crate) struct Outbox {
     /// appends it to the datagram of every client in the game at the end of the frame, behind
     /// the sounds and effects written to the clients one by one.
     pub(crate) unreliable_all: MsgWriter,
-    /// Server-side round `.dem` replay-only reliable messages (`HealthInfo`, `Account`, etc.)
-    /// captured for HLDEMO playback without leaking to live player connections.
+    /// What only the round recording gets besides what everyone is told: the messages for its
+    /// watcher ([`EngineApi::send_replay_usermsg`]), and every sound and effect, wherever it is.
     pub(crate) replay_reliable: MsgWriter,
+    /// The events for the recording, `None` while there is none.
+    pub(crate) replay_events: Option<Box<crate::events::EventQueue>>,
     /// Slots `EngineApi::create_fake_client` took since the server last looked: the game sees the
     /// slot taken at once (its `ClientView`), the server gives it its `Client` before the next
     /// call into the game and before it drains (`Server::adopt_fake_clients`).
@@ -189,6 +191,7 @@ impl Outbox {
             reliable_all: MsgWriter::new(),
             unreliable_all: MsgWriter::new(),
             replay_reliable: MsgWriter::new(),
+            replay_events: None,
             fake_created: Vec::new(),
             typed_args: String::new(),
             next_userid: 1,
@@ -260,7 +263,7 @@ impl Outbox {
 
     /// Appends `bytes` to [`replay_reliable`](Self::replay_reliable) under the same cap.
     pub(crate) fn push_replay_reliable(&mut self, bytes: &[u8]) {
-        if self.replay_reliable.len() <= MAX_RELIABLE_BACKLOG {
+        if self.replay_events.is_some() && self.replay_reliable.len() <= MAX_RELIABLE_BACKLOG {
             self.replay_reliable.write_bytes(bytes);
         }
     }
@@ -1082,6 +1085,9 @@ pub trait GameDll {
     fn game_description(&mut self, _eng: &mut EngineApi<'_>) -> Option<String> {
         None
     }
+    /// A round recording starts. Its watcher is told about the match here, with
+    /// [`EngineApi::send_replay_usermsg`], as a player is that joins.
+    fn recording_started(&mut self, _eng: &mut EngineApi<'_>) {}
     /// The frag count of the client in `slot`, as `status` prints it.
     fn client_frags(&self, _slot: u8) -> i32 {
         0

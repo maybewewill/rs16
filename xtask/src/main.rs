@@ -616,6 +616,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// GitHub starts nothing of a file that is not valid, and says so only there.
+    #[test]
+    fn no_plain_value_in_the_workflows_holds_a_colon() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, line) in text.lines().enumerate() {
+                let key = line.trim_start().trim_start_matches("- ");
+                let Some(value) = key.strip_prefix("name: ") else {
+                    continue;
+                };
+                let is_quoted = value.starts_with(['"', '\'']);
+                assert!(
+                    is_quoted || !value.contains(": "),
+                    "{}:{}: {line}",
+                    path.display(),
+                    at + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn gap_214_dockerfile_release_plugins_toml_and_scripts_are_consistent() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))

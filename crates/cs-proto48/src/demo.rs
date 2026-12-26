@@ -258,7 +258,7 @@ impl From<&MoveVarsMsg> for DemoMoveVars {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DemoClientData {
     pub origin: Vec3,
     pub viewangles: Vec3,

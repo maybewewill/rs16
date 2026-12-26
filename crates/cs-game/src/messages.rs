@@ -611,6 +611,10 @@ pub(crate) fn set_scoreboard_attributes(g: &GameState, eng: &mut EngineApi<'_>, 
             score_attrib(eng, dest as u8, entity_index(slot), p);
         }
     }
+    eng.send_replay_usermsg(&CsUserMsg::ScoreAttrib {
+        player_id: entity_index(slot),
+        flags: score_flags(p),
+    });
 }
 
 /// `SetScoreboardAttributes` as `Spawn()` of `ClientPutInServer` runs it: `Spawn` has just set
@@ -788,6 +792,73 @@ fn init_hud(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
     }
 }
 
+/// What [`init_hud`] tells about the match, for the watcher of a round recording. HLTV gets it as
+/// the player it is on the server, and the health of everyone in `gmsgHLTV`.
+pub(crate) fn tell_recording(g: &GameState, eng: &mut EngineApi<'_>) {
+    let shadow = eng.model_index("sprites/shadow_circle.spr").unwrap_or(0);
+    let mut told = vec![
+        CsUserMsg::GameMode(1),
+        CsUserMsg::ShadowIdx(i32::from(shadow)),
+        // Turns on the part of the original's HUD that also reads the names of all players for
+        // the death notices (client.dll `0x1004d9e0`).
+        CsUserMsg::Health(100),
+    ];
+    for (i, p) in g.players.iter().enumerate() {
+        let Some(p) = p else { continue };
+        let player_id = entity_index(i);
+        let health = eng.ent(eng.client_edict(i as u8)).map_or(0.0, |v| v.health);
+        told.extend([
+            CsUserMsg::ScoreInfo {
+                player_id,
+                frags: clamp_i16(p.frags),
+                deaths: clamp_i16(p.deaths),
+                class_id: 0,
+                team_id: i16::from(p.team.id()),
+            },
+            CsUserMsg::TeamInfo {
+                player_id,
+                team_name: team_name(p.team).to_string(),
+            },
+            CsUserMsg::ScoreAttrib {
+                player_id,
+                flags: score_flags(p),
+            },
+            hltv_health(player_id, health),
+        ]);
+    }
+    for (team, wins) in [
+        (Team::Terrorist, g.num_terrorist_wins),
+        (Team::Ct, g.num_ct_wins),
+    ] {
+        told.push(CsUserMsg::TeamScore {
+            team_name: team_name(team).to_string(),
+            score: clamp_i16(wins),
+        });
+    }
+    if g.rules.bomb_dropped
+        && let Some(origin) = crate::inventory::dropped_bomb_origin(eng)
+    {
+        let planted = false;
+        told.push(CsUserMsg::BombDrop { origin, planted });
+    }
+    for msg in &told {
+        eng.send_replay_usermsg(msg);
+    }
+    replay_round_timer(g, eng);
+}
+
+/// `gmsgHLTV` with the health of a player: who only watches hears of it this way.
+pub(crate) fn hltv_health(client: u8, health: f32) -> CsUserMsg {
+    let flags = health.clamp(0.0, 127.0) as u8 | 0x80;
+    CsUserMsg::Hltv { client, flags }
+}
+
+/// [`sync_round_timer`] for the round recording.
+pub(crate) fn replay_round_timer(g: &GameState, eng: &mut EngineApi<'_>) {
+    let remaining = g.rules.round_remaining(eng.time()).max(0.0);
+    eng.send_replay_usermsg(&CsUserMsg::RoundTime(remaining as u16));
+}
+
 /// The ammo hint of `UpdateClientData` (player.cpp:7893, read 2026-11-22): the first time the
 /// active weapon, one that is not used up by firing (`ITEM_FLAG_EXHAUSTIBLE`: the grenades and
 /// the C4), has no ammo in the clip and none in reserve, the player is told
@@ -937,7 +1008,8 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
         if !p.back_to_held_zoom() {
             eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(p.fov));
         }
-        // `MSG_SPEC` `HLTV` follows: there is no HLTV.
+        let (client, flags) = (entity_index(index), p.fov);
+        eng.send_replay_usermsg(&CsUserMsg::Hltv { client, flags });
     }
     if health_now as i32 != p.client_health {
         let mut shown = (health_now as i32).clamp(0, 255) as u8;

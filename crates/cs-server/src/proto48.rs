@@ -4497,6 +4497,159 @@ def on_hang(player, args):
         assert!(!carries_c4(2, 1, 22) && !carries_c4(1, 0, 28));
     }
 
+    /// As a recording of HLTV: the watcher follows a living player, and another when that one
+    /// died, and knows how the match stands.
+    #[test]
+    fn a_round_recording_is_watched_like_one_of_hltv() {
+        use cs_assets::bsp::Entity;
+        use cs_proto48::messages::drc;
+        let place = |class: &str, x: i32| Entity {
+            properties: vec![
+                ("classname".into(), class.into()),
+                ("origin".into(), format!("{x} 0 64")),
+            ],
+        };
+        let mut entities = vec![place("worldspawn", 0)];
+        entities.extend((0..4).map(|i| place("info_player_deathmatch", i * 100)));
+        entities.extend((4..8).map(|i| place("info_player_start", i * 100)));
+        let mut server = Server::new(
+            ServerConfig::default(),
+            ServerMap::stub_with_entities("de_dust2", entities),
+            CsGame::new(),
+            DeltaRegistry::cs16_default(),
+            CVarRegistry::new_with_defaults(),
+        );
+        let mut runtime = Phase13Runtime::new("de_dust2", 4, 0.0, 27015, None, vec![], None);
+        let mut hub = cs_transport::LoopbackHub::new();
+        let mut now = 0.0;
+        let mut run = |server: &mut Server<CsGame>, runtime: &mut Phase13Runtime, secs: f64| {
+            for _ in 0..(secs * 100.0) as u32 {
+                now += 0.01;
+                server.frame(&mut hub, now);
+                runtime.step_from_server(server, now);
+            }
+            now
+        };
+        for line in [
+            "bot_join_after_player 0",
+            "bot_stop 1",
+            "mp_freezetime 1",
+            "bot_add_t",
+            "bot_add_ct",
+            "bot_add_t",
+        ] {
+            let _ = server.console_command(line);
+        }
+        let alive = |server: &Server<CsGame>| -> Vec<u16> {
+            let living = |n: &u16| {
+                let edict = server.edicts().by_index(*n);
+                edict.is_some_and(|(_, e)| e.vars.health > 0.0 && e.vars.deadflag == 0)
+            };
+            (1..=3).filter(living).collect()
+        };
+        // The first round starts when both teams have somebody.
+        run(&mut server, &mut runtime, 10.0);
+        assert_eq!(alive(&server), [1, 2, 3]);
+        let name = server.client_names().next().unwrap().1.to_string();
+        let _ = server.console_command(&format!("bot_kill \"{name}\""));
+        assert_eq!(alive(&server), [2, 3]);
+        let end = run(&mut server, &mut runtime, 4.0);
+        runtime
+            .replays
+            .finish_round(RoundWinner::Terrorist, "", end, 0, 1, None)
+            .unwrap()
+            .expect("a recording");
+        let id = runtime.replays.list().last().unwrap().id.clone();
+        let bytes = runtime.replays.get_demo(&id).unwrap();
+
+        // What HLTV writes: that the client only watches before everything else, in a slot of its
+        // own, and the number of the client data without the data in every update.
+        let demo = cs_proto48::demo::parse_demo(bytes).unwrap();
+        let mut ctx = SvcParseContext::new();
+        let mut section = |i: usize| {
+            let mut packets = Vec::new();
+            for frame in &demo.directory[i].frames {
+                if let cs_proto48::demo::DemoFrameData::NetMsg(packet) = &frame.data {
+                    let (msgs, error) = parse_svc_stream_partial(&packet.msg, &mut ctx);
+                    assert!(error.is_none(), "{error:?}");
+                    packets.push(msgs);
+                }
+            }
+            packets
+        };
+        let signon = section(0).concat();
+        assert_eq!(signon[0], SvcMessage::Hltv(drc::HLTV_ACTIVE));
+        let slot = signon.iter().find_map(|m| match m {
+            SvcMessage::ServerInfo(info) => Some(info.player_slot),
+            _ => None,
+        });
+        assert!(slot.unwrap() > 2, "the slot of a bot");
+        let play = section(1);
+        let told: Vec<_> = play[0]
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::UserMsg { decoded, .. } => Some(decoded.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(play[0][1], SvcMessage::Director(vec![drc::CMD_START]));
+        assert!(told.contains(&CsUserMsg::Health(100)));
+        for player in 1..=3 {
+            assert!(told.iter().any(
+                |m| matches!(m, CsUserMsg::TeamInfo { player_id, .. } if *player_id == player)
+            ));
+            assert!(told.iter().any(
+                |m| matches!(m, CsUserMsg::ScoreInfo { player_id, .. } if *player_id == player)
+            ));
+            let health = CsUserMsg::Hltv {
+                client: player,
+                flags: 100 | 0x80,
+            };
+            assert!(told.contains(&health));
+        }
+        assert!(told.iter().any(|m| matches!(m, CsUserMsg::RoundTime(_))));
+        let scores = told
+            .iter()
+            .filter(|m| matches!(m, CsUserMsg::TeamScore { .. }));
+        assert_eq!(scores.count(), 2);
+        let updates: Vec<_> = play
+            .iter()
+            .filter(|p| p.iter().any(|m| matches!(m, SvcMessage::PacketEntities(_))))
+            .collect();
+        let bare = updates.iter().filter(|p| p[1] == SvcMessage::Nop).count();
+        assert!(bare > 100, "{bare}");
+        assert_eq!(bare, updates.len());
+        let heard = |m: &SvcMessage| matches!(m, SvcMessage::Sound(_));
+        assert!(play.iter().flatten().any(heard), "a silent round");
+
+        // The HUD of the original thinks with every client data frame of the file.
+        let kinds = demo.directory[1].frames.iter();
+        let kinds: Vec<_> = kinds.map(|f| f.frame_type_raw).collect();
+        assert!(kinds.windows(2).all(|w| w[0] != 1 || w[1] == 4));
+
+        // Our own player follows the first, and two seconds after its death the next.
+        let mut player = cs_clientcore::DemoPlayer::from_bytes(bytes).unwrap();
+        player.set_force_hltv(false);
+        let mut targets = Vec::new();
+        while !player.is_finished() {
+            player.advance(0.01);
+            let seen = player.hltv_client_data().expect("a watcher");
+            assert_eq!(seen.fov, 90.0);
+            if targets.last() != Some(&seen.iuser2) {
+                targets.push(seen.iuser2);
+            }
+        }
+        targets.retain(|&t| t != 0);
+        assert_eq!(targets, [1, 2]);
+        assert!(player.hud().players[&1].attrib & 1 != 0, "shown as dead");
+        player.hltv_follow(true);
+        assert_eq!(player.hltv_target(), Some(3));
+        player.hltv_follow(true);
+        assert_eq!(player.hltv_target(), Some(2), "the dead are left out");
+        player.seek(1.5);
+        assert_eq!(player.hltv_target(), Some(1));
+    }
+
     #[test]
     fn statistics_know_a_new_player_a_name_and_a_team_at_once() {
         use cs_assets::bsp::Entity;

@@ -12,7 +12,7 @@ Tools for writing plugins, such as Python on the server console: [MODDING-TOOLS.
 
 ## Built-In Plugins (`configs/plugins.toml`)
 
-Build and validate all 16 plugins with `cargo xtask mod build`:
+Build and validate all 16 plugins with `cargo xtask mod build`. It also replaces the `.wasm` files beside the sources; with `--as-is` it packs those that are there.
 
 | Category | Plugin | Language | Summary |
 |---|---|---|---|
@@ -112,6 +112,8 @@ Unit-test natively without running the server via `cs_mod_sdk::MockHostBridge`.
 ---
 
 ## 3. C++20 (`sdk/cpp/cs16_mod.hpp`) & Go/WASI (`sdk/go/cs16mod`)
+
+The headers for C++ are checked by a compiler in our tests, but far fewer plugins have run in C++ than in the other languages. The `server.wasm` files of `semiclip` and `restmenu` in this repository were not made from the C++ source beside them: they are an earlier version of the same plugins in Rust. `cargo xtask mod build` makes them from the source when `clang++` for WASM is installed.
 
 ```bash
 # C++20 (header-only, no stdlib/RTTI/exceptions)

@@ -64,13 +64,17 @@ fn server(mode: &str, teams: &[u8]) -> Bench {
 }
 
 fn server_on(map: ServerMap, mode: &str, teams: &[u8]) -> Bench {
+    let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    server_with(&configs, map, mode, teams)
+}
+
+fn server_with(configs: &Path, map: ServerMap, mode: &str, teams: &[u8]) -> Bench {
     let mut host = ServerModHost::new();
     attach_python_runtime(&mut host);
     host.load_python_source("hand", "hand.py", HAND, None)
         .unwrap();
-    let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
     let files = ServerAssets::default();
-    let mut b = Bench::on_map(host, &[mode], files, map, &configs);
+    let mut b = Bench::on_map(host, &[mode], files, map, configs);
     for line in ["mp_freezetime 0", "mp_friendlyfire 1", "mp_roundtime 1"] {
         let _ = b.server.console_command(line);
     }
@@ -423,4 +427,23 @@ fn a_plugin_ends_the_round() {
     b.expect(0, "say /end 1", "chat", "ended False");
     assert_eq!(wins(&b), (WinStatus::Cts, 0, 1));
     wait(&mut b, 10, "the next round", goes_on);
+}
+
+/// Who updates may keep the language files of an older version, with own changes.
+#[test]
+fn the_arenas_know_their_texts_with_old_language_files() {
+    let configs = std::env::temp_dir().join(format!("old_language_files_{}", std::process::id()));
+    std::fs::create_dir_all(configs.join("lang")).unwrap();
+    let old =
+        "[en]\nM1V1_CHAMP_TAG = \"<Ring of the best>\"\nM1V1_ARENA_TAG = \"<Ring {arena}>\"\n";
+    std::fs::write(configs.join("lang/gamemodes.toml"), old).unwrap();
+    let mut b = server_with(&configs, map(), ARENAS, &[T, CT, T, CT]);
+    std::fs::remove_dir_all(&configs).unwrap();
+    b.expect(1, "arena_start", "chat", ONLY_ADMINS);
+    let told: String = (0..4)
+        .flat_map(|who| lines(&b, who, "vs"))
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(told.contains("<Ring of the best>"), "{told}");
+    assert!(!told.contains("M1V1_"), "{told}");
 }

@@ -264,3 +264,39 @@ def work():
         assert!(start.elapsed().as_secs_f32() < 5.0, "{lookup}");
     }
 }
+
+/// The letters of a long text, one by one, cost what they take.
+#[test]
+fn a_loop_over_the_letters_of_a_long_text_does_not_hold_the_server() {
+    let (said, took) = work(
+        "letters",
+        r#"
+word, plain = "aéb", "abcd"
+note(word[0], word[1], word[-1], word[-2], word[1:], word[::-1], word[1::9223372036854775807])
+note(plain[0], plain[-1], plain[1:3], plain[::-1], plain[1::9223372036854775807])
+for text in (word, plain):
+    for i in (4, -5):
+        try:
+            note(text[i])
+        except IndexError:
+            note("none")
+text, n = "x" * 19800, 0
+for i in range(len(text)):
+    if text[i] == "x":
+        n += 1
+note(n)
+"#,
+    );
+    assert_eq!(
+        said,
+        "a é b é éb béa é a d bc dcba b none none none none 19800 "
+    );
+    assert!(took.as_millis() < 2500, "{took:?}");
+    for look in ["text[i]", "text[i:i + 1]"] {
+        let body =
+            format!("text = \"é\" * 30000\nfor i in range(30000):\n    {look}\nnote(\"never\")");
+        let (said, took) = work("long", &body);
+        assert_eq!(said, "", "{look}");
+        assert!(took.as_millis() < 2500, "{look}: {took:?}");
+    }
+}

@@ -1109,6 +1109,12 @@ impl RoundReplayStore {
                 DemoNetMsgInfo::default(),
                 [seq; 7],
             );
+            if !is_signon {
+                // As HLTV does it (Core.dll `0x10015bf0`): the original's HUD thinks, and shows
+                // the spectator bars and the scores, only when it reads client data.
+                let nobody = DemoClientData::default();
+                active.recorder.record_client_data(host_time, nobody);
+            }
         }
     }
 

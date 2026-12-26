@@ -236,6 +236,9 @@ impl EngineApi<'_> {
         if bytes.is_empty() || bytes.len() > MAX_SEND_BYTES {
             return;
         }
+        if matches!(dest, MsgDest::Broadcast | MsgDest::Pvs(_) | MsgDest::Pas(_)) {
+            self.outbox.push_replay_reliable(bytes);
+        }
         match dest {
             MsgDest::One(slot) => {
                 let slot = usize::from(slot);
@@ -979,7 +982,10 @@ impl EngineApi<'_> {
         let except = self.outbox.unseen.by(ent) | except.map_or(0, |slot| 1 << slot);
         if channel != CHAN_STATIC && extra_flags & SND_FL_STOP == 0 {
             self.send_except(MsgDest::Pas(origin), w.as_slice(), except);
-        } else if self.clients.len() > 1 {
+            return true;
+        }
+        self.outbox.push_replay_reliable(w.as_slice());
+        if self.clients.len() > 1 {
             self.send_reliable_to_active(w.as_slice(), except);
         } else {
             self.send_unreliable_to_active(w.as_slice(), except);

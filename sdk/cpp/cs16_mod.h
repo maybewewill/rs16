@@ -33,6 +33,54 @@ extern "C" {
 #define CS16_EXPORT_NAME(name)
 #endif
 
+/*
+ * Clang turns copies of structures, buffers full of zeros and loops that count letters into calls
+ * of these, and without a standard library nobody else has them. Your own ones, or those of a
+ * library, come first. `no_builtin` keeps it from turning their loops into calls of themselves.
+ */
+#if defined(__wasm__) && !defined(__wasi__)
+#define CS16_MEMORY __attribute__((weak, visibility("hidden"), no_builtin))
+
+CS16_MEMORY void* memcpy(void* to, const void* from, size_t count) {
+    unsigned char* t = (unsigned char*)to;
+    const unsigned char* f = (const unsigned char*)from;
+    for (size_t i = 0; i < count; ++i) t[i] = f[i];
+    return to;
+}
+
+CS16_MEMORY void* memmove(void* to, const void* from, size_t count) {
+    unsigned char* t = (unsigned char*)to;
+    const unsigned char* f = (const unsigned char*)from;
+    if (t < f) {
+        for (size_t i = 0; i < count; ++i) t[i] = f[i];
+    } else {
+        for (size_t i = count; i > 0; --i) t[i - 1] = f[i - 1];
+    }
+    return to;
+}
+
+CS16_MEMORY void* memset(void* to, int value, size_t count) {
+    unsigned char* t = (unsigned char*)to;
+    for (size_t i = 0; i < count; ++i) t[i] = (unsigned char)value;
+    return to;
+}
+
+CS16_MEMORY int memcmp(const void* a, const void* b, size_t count) {
+    const unsigned char* x = (const unsigned char*)a;
+    const unsigned char* y = (const unsigned char*)b;
+    for (size_t i = 0; i < count; ++i) {
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+CS16_MEMORY size_t strlen(const char* text) {
+    size_t count = 0;
+    while (text[count] != '\0') ++count;
+    return count;
+}
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* ABI v1 + v2 Constants (matching crates/cs-mod-api/src/{abi,ops,services}.rs) */
 /* ------------------------------------------------------------------------- */

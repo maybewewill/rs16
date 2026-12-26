@@ -135,7 +135,10 @@ impl SpectatorTarget {
         let team_id = score.map_or(0, |p| p.team_number());
         let health = match hud.spec_health {
             Some((health, target)) if target == 0 || target == slot => i32::from(health),
-            _ => hud.player_health.get(&slot).copied().unwrap_or(0),
+            _ => {
+                let seen = hud.seen_health.get(&slot);
+                seen.or(hud.player_health.get(&slot)).copied().unwrap_or(0)
+            }
         };
         Some(Self {
             name: name.clone(),
@@ -399,7 +402,7 @@ pub fn collect_spec_sidebar_players(
         } else if observed && let Some((hp, _)) = hud.spec_health {
             i32::from(hp)
         } else {
-            100
+            hud.seen_health.get(&player_id).copied().unwrap_or(100)
         };
         let money = hud.player_money.get(&player_id).copied();
         let (armor, has_helmet, has_defuser) = if observed {

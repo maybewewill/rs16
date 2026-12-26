@@ -871,7 +871,9 @@ impl Cs16App {
 
     /// A movement key of a spectator goes down (`HandleButtonsDown`).
     fn spectator_key(&mut self, name: &str) {
-        let Some(key) = SpecKey::from_action(name).filter(|_| !self.session.is_demo()) else {
+        let watching = self.session.watches_hltv();
+        let usable = watching || !self.session.is_demo();
+        let Some(key) = SpecKey::from_action(name).filter(|_| usable) else {
             return;
         };
         let (state, now) = (self.spec_state(), self.host_seconds());
@@ -882,7 +884,14 @@ impl Cs16App {
             self.spectator_ui.menu_visible = true;
             self.sync_cursor_capture();
         }
-        self.spec_set_modes(-1, press.pip);
+        match cs_client::spectator_keys::watcher_key(key, state.main_mode) {
+            Some(("specmode", main)) if watching => self.spec_set_modes(main, press.pip),
+            Some((follow, back)) if watching => {
+                self.session.send_stringcmd(&format!("{follow} {back}"));
+                self.cvars.set("spec_autodirector_internal", "0");
+            }
+            _ => self.spec_set_modes(-1, press.pip),
+        }
         if press.moves_map {
             self.session.view.map_camera.press(key);
         }
@@ -3029,6 +3038,8 @@ impl Cs16App {
                 Ok(mut sess) => {
                     if let Some(p) = sess.demo_player_mut() {
                         p.set_force_hltv(self.demo_force_hltv);
+                        // `CHudSpectator::Reset`: a watcher starts in the mode of the last time.
+                        p.hltv_set_mode(self.cvars.get_i32("spec_mode_internal"));
                         if timedemo {
                             p.start_timedemo();
                         }
@@ -5243,7 +5254,8 @@ impl Cs16App {
                 // main view the inset is the overview map (drawn by the HUD), over the overview main
                 // modes it is a real 3D scene from the inset camera, rendered into the inset target.
                 let local_ent = self.session.local_slot().map_or(0, |s| u16::from(s) + 1);
-                let inset_plan = if !alive && observer_mode != 0 && !self.session.is_demo() {
+                let watches = self.session.watches_hltv() || !self.session.is_demo();
+                let inset_plan = if !alive && observer_mode != 0 && watches {
                     cs_client::spectator_inset::plan_inset(
                         observer_mode,
                         self.cvars.get_i32("spec_pip"),

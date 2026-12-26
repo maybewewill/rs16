@@ -13,7 +13,7 @@ use cs_proto48::demo::{
 };
 use cs_proto48::event::EventArgs;
 use cs_proto48::messages::{
-    MoveVarsMsg, ServerInfoMsg, SvcMessage, SvcParseContext, parse_svc_stream_partial,
+    MoveVarsMsg, ServerInfoMsg, SvcMessage, SvcParseContext, drc, parse_svc_stream_partial,
 };
 use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
@@ -590,6 +590,8 @@ struct DemoSnapshotState {
     clock: f64,
     /// The clock at which the time of the demo was 0.
     clock_start: f64,
+    /// The player the auto director looks at (`DRC_CMD_EVENT`), 0 before the first.
+    director_target: u16,
     cursor: usize,
     playback_time: f64,
     finished: bool,
@@ -695,6 +697,7 @@ impl Default for DemoSnapshotState {
             section_messages: 0,
             clock: 0.0,
             clock_start: 0.0,
+            director_target: 0,
             cursor: 0,
             playback_time: 0.0,
             finished: false,
@@ -872,10 +875,31 @@ impl DemoPlayer {
 
     /// `dem_forcehltv` as the demo loads: spectator camera (chase free) instead of the
     /// recorded player's own view.
+    ///
+    /// A recording of HLTV (or of a round, by our server) always plays so (`svc_hltv`).
     pub fn set_force_hltv(&mut self, force: bool) {
-        if force != self.hltv.is_some() {
-            self.hltv = force.then(HltvCamera::default);
+        let on = force || self.state.ctx.is_watching();
+        if on != self.hltv.is_some() {
+            self.hltv = on.then(HltvCamera::default);
         }
+    }
+
+    /// With the auto director on, the camera goes where it looks (client.dll `0x10054b70`).
+    fn follow_director(&mut self) {
+        if self.cvars.float("spec_autodirector_internal") != 0.0
+            && self.state.director_target != 0
+            && let Some(cam) = self.hltv.as_mut()
+        {
+            cam.target = self.state.director_target;
+        }
+    }
+
+    /// Those of [`Self::hltv_players`] that are alive: a dead one is not solid (client.dll
+    /// `0x100575d0`).
+    fn living_players(&self) -> Vec<u16> {
+        let mut players = self.hltv_players();
+        players.retain(|n| self.state.latest_entities[n].solid != 0);
+        players
     }
 
     pub fn hltv_camera(&self) -> Option<HltvCamera> {
@@ -898,14 +922,14 @@ impl DemoPlayer {
     }
 
     /// The entity the camera follows: the chosen one while it is still around, else the first
-    /// player.
+    /// living player.
     pub fn hltv_target(&self) -> Option<u16> {
         let cam = self.hltv?;
         let players = self.hltv_players();
         if players.contains(&cam.target) {
             Some(cam.target)
         } else {
-            players.first().copied()
+            self.living_players().first().or(players.first()).copied()
         }
     }
 
@@ -914,12 +938,18 @@ impl DemoPlayer {
         if self.hltv.is_none() || !(1..=6).contains(&mode) {
             return false;
         }
-        // Roaming starts where the camera was looking from.
-        let start = self.hltv_client_data().map(|cd| cd.origin);
+        // Roaming starts in the eyes of the watched player (client.dll `0x1006d000`).
+        let watched = self.hltv_target();
+        let start = watched.and_then(|t| self.state.latest_entities.get(&t));
         if let Some(cam) = self.hltv.as_mut() {
-            if mode == 3 && cam.mode != 3 {
-                cam.free_origin = start.unwrap_or(cam.free_origin);
+            if mode == 3
+                && cam.mode != 3
+                && let Some(player) = start
+            {
+                cam.free_origin = player.origin;
                 cam.free_velocity = Vec3::ZERO;
+                let angles = player.angles * Vec3::new(-3.0, 1.0, 1.0);
+                self.pending_view_angles.push(ViewAngleUpdate::Set(angles));
             }
             cam.mode = mode;
         }
@@ -967,23 +997,21 @@ impl DemoPlayer {
         );
     }
 
-    /// `follownext` / `followprev`: the next or previous player.
+    /// `follownext` / `followprev`: the next or previous living player.
     pub fn hltv_follow(&mut self, forward: bool) {
-        let players = self.hltv_players();
-        let Some(cur) = self.hltv_target() else {
-            return;
-        };
-        let Some(i) = players.iter().position(|&n| n == cur) else {
-            return;
-        };
-        let len = players.len();
+        let players = self.living_players();
+        let cur = self.hltv_target().unwrap_or(0);
         let next = if forward {
-            (i + 1) % len
+            players.iter().find(|&&n| n > cur).or(players.first())
         } else {
-            (i + len - 1) % len
+            players.iter().rfind(|&&n| n < cur).or(players.last())
         };
-        if let Some(cam) = self.hltv.as_mut() {
-            cam.target = players[next];
+        if let (Some(cam), Some(&next)) = (self.hltv.as_mut(), next) {
+            cam.target = next;
+            // The free camera jumps to the player.
+            if cam.mode == 3 {
+                cam.free_origin = self.state.latest_entities[&next].origin;
+            }
         }
     }
 
@@ -1053,6 +1081,18 @@ impl DemoPlayer {
         cd.punchangle = Vec3::ZERO;
         cd.viewmodel = 0;
         cd.weaponanim = 0;
+        cd.fov = 90.0;
+        if cam.mode == 4
+            && let Some(t) = target
+        {
+            cd.viewmodel = self.gun_of(t).map_or(0, i32::from);
+            // client.dll `0x100545a0`: the zoom of the player whose eyes these are.
+            if let Some(&fov) = self.hud().player_fov.get(&(t as u8))
+                && fov != 0
+            {
+                cd.fov = f32::from(fov);
+            }
+        }
         if cd.view_ofs == Vec3::ZERO {
             cd.view_ofs = Vec3::new(0.0, 0.0, 17.0);
         }
@@ -1062,6 +1102,17 @@ impl DemoPlayer {
             cd.origin = e.origin;
         }
         Some(cd)
+    }
+
+    /// The gun in the hands of player `number` as that player sees it: the `v_` model beside the
+    /// `p_` model the others see (client.dll `0x1006bdb0`).
+    fn gun_of(&self, number: u16) -> Option<u16> {
+        let held = self.state.latest_entities.get(&number)?.weaponmodel;
+        let models = &self.state.precache;
+        let (folder, name) = models.model(held)?.split_once("/p_")?;
+        let gun = format!("{folder}/v_{name}");
+        let mut all = models.models.iter();
+        all.find(|(_, m)| m.name == gun).map(|(&index, _)| index)
     }
 
     /// `dem_save`: the demo as `HLDEMO` bytes.
@@ -1273,6 +1324,7 @@ impl DemoPlayer {
         self.state.playback_time = clamped;
         self.state.clock = clamped;
         self.state.finished = self.state.cursor >= self.timeline.len();
+        self.follow_director();
         self.show_hltv_crosshair();
     }
 
@@ -1532,6 +1584,19 @@ impl DemoPlayer {
             SvcMessage::NewMoveVars(mv) => {
                 self.state.movevars = Some(*mv);
             }
+            SvcMessage::Hltv(drc::HLTV_ACTIVE) => self.set_force_hltv(self.force_hltv()),
+            SvcMessage::Director(cmd) => match cmd[..] {
+                [drc::CMD_EVENT, lo, hi, ..] => {
+                    self.state.director_target = u16::from_le_bytes([lo, hi]);
+                    self.follow_director();
+                }
+                [drc::CMD_MODE, mode, ..]
+                    if self.cvars.float("spec_autodirector_internal") != 0.0 =>
+                {
+                    self.hltv_set_mode(i32::from(mode));
+                }
+                _ => {}
+            },
             SvcMessage::ClientData { parsed, .. } => {
                 self.state.client_data = Some(parsed);
             }
@@ -1661,8 +1726,8 @@ impl DemoPlayer {
         self.state.demo_client_data
     }
 
-    /// What the HUD knows of the client data. A demo without recorded client data (a server's
-    /// replay) and one shown as a spectator tell it with every message.
+    /// What the HUD knows of the client data. A demo without recorded client data and one shown as
+    /// a spectator tell it with every message.
     pub fn hud_client_data(&self) -> HudClientData {
         let live = |cd: &GoldSrcClientData| HudClientData::new(cd.weapons, cd.iuser1);
         if let Some(cd) = self.hltv_client_data() {
@@ -2398,6 +2463,7 @@ mod tests {
                 GoldSrcEntityState {
                     number: n,
                     origin: Vec3::new(x, 0.0, 0.0),
+                    solid: 3,
                     ..Default::default()
                 },
             );
@@ -2437,9 +2503,31 @@ mod tests {
         // specmode: in eye, roaming, and an invalid mode is refused.
         assert!(player.hltv_command("specmode 4"));
         assert_eq!(player.hltv_client_data().unwrap().iuser1, 4);
+        assert_eq!(player.hltv_client_data().unwrap().fov, 90.0);
+        player.fx_mut().hud.player_fov.insert(5, 40);
+        assert_eq!(player.hltv_client_data().unwrap().fov, 40.0);
         assert_eq!(player.hud().crosshair, 0);
+        let model = |index, name: &str| {
+            let entry = crate::precache::PrecacheEntry {
+                name: name.into(),
+                download_size: 0,
+                flags: 0,
+            };
+            (index, entry)
+        };
+        player
+            .state
+            .precache
+            .models
+            .extend([model(8, "models/v_ak47.mdl"), model(9, "models/p_ak47.mdl")]);
+        let watched = player.state.latest_entities.get_mut(&5).unwrap();
+        (watched.weaponmodel, watched.angles) = (9, Vec3::new(-10.0, 50.0, 0.0));
+        assert_eq!(player.hltv_client_data().unwrap().viewmodel, 8);
         assert!(player.hltv_command("specmode 3"));
+        assert_eq!(player.take_view_angles(), [Vec3::new(30.0, 50.0, 0.0)]);
+        assert_eq!(player.hltv_client_data().unwrap().viewmodel, 0);
         assert_eq!(player.hltv_camera().unwrap().mode, 3);
+        assert_eq!(player.hltv_client_data().unwrap().fov, 90.0);
         assert_eq!(player.hud().crosshair, 1, "only the free look has one");
         assert!(!player.hltv_command("specmode 9"));
         assert_eq!(player.hltv_camera().unwrap().mode, 3);

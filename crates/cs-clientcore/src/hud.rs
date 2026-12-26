@@ -827,6 +827,11 @@ pub struct HudState {
     pub spectator_updates: u32,
     /// `HealthInfo` (build 10210): per-player health keyed by 1-based `player_id`.
     pub player_health: BTreeMap<u8, i32>,
+    /// The health the spectator bars show beside a name (client.dll `0x1012581c`), from the line
+    /// about whoever is in the crosshair and from `HLTV`. The scores do not show it.
+    pub seen_health: BTreeMap<u8, i32>,
+    /// The fields of view of the players for a watcher of HLTV, 0 for the default.
+    pub player_fov: BTreeMap<u8, u8>,
     /// `Account` (build 10210): per-player money keyed by 1-based `player_id`.
     pub player_money: BTreeMap<u8, i32>,
     /// `ForceCam` (`mp_forcecamera`, `mp_forcechasecam`, `mp_fadetoblack`).
@@ -956,6 +961,8 @@ impl Default for HudState {
             spec_health: None,
             spectator_updates: 0,
             player_health: BTreeMap::new(),
+            seen_health: BTreeMap::new(),
+            player_fov: BTreeMap::new(),
             player_money: BTreeMap::new(),
             force_cam: None,
             director_stopped: false,
@@ -1230,8 +1237,7 @@ impl HudState {
                 match part {
                     StatusPart::Player(number) => self.last_player = number,
                     StatusPart::Number(health) => {
-                        self.player_health
-                            .insert(self.last_player, i32::from(health));
+                        self.seen_health.insert(self.last_player, i32::from(health));
                     }
                     _ => {}
                 }
@@ -1807,11 +1813,24 @@ impl HudState {
                 self.hud_texts.clear();
                 self.screen_texts.clear();
             }
+            // client.dll `0x10051960`: what a watcher of HLTV hears of the health of a player, or
+            // of everyone's for 0. Without the high bit it is the field of view.
+            CsUserMsg::Hltv { client, flags } => {
+                let whose = match client {
+                    0 => 1..=32,
+                    &one => one..=one,
+                };
+                if flags & 0x80 == 0 {
+                    self.player_fov.extend(whose.map(|id| (id, *flags)));
+                } else {
+                    let health = i32::from(flags & 0x7F);
+                    self.seen_health.extend(whose.map(|id| (id, health)));
+                }
+            }
             CsUserMsg::ViewMode
             | CsUserMsg::GameTitle(_)
             | CsUserMsg::GameMode(_)
             | CsUserMsg::Spectator { .. }
-            | CsUserMsg::Hltv { .. }
             | CsUserMsg::TaskTime { .. }
             | CsUserMsg::BotVoice { .. }
             | CsUserMsg::Location { .. } => {}
@@ -3060,13 +3079,14 @@ mod tests {
         }
         assert_eq!(h.last_player, 0, "not before the next picture");
         h.drawn(1.0);
-        assert_eq!((h.last_player, h.player_health.get(&7)), (7, Some(&64)));
+        assert_eq!((h.last_player, h.seen_health.get(&7)), (7, Some(&64)));
 
         h.handle(&text(0, "1 %c1  %h: %i3%%"), 1.0);
         h.handle(&value(1, 3), 1.0);
         h.handle(&value(3, 20), 1.0);
         h.drawn(1.1);
-        assert_eq!((h.last_player, h.player_health.get(&7)), (7, Some(&20)));
+        assert_eq!((h.last_player, h.seen_health.get(&7)), (7, Some(&20)));
+        assert!(h.player_health.is_empty(), "not for the scores");
 
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 2.0);
         assert!(h.status_bar.parts(h.status_bar.format()).is_empty());
@@ -4030,6 +4050,12 @@ mod tests {
         assert_eq!(h.player_money.get(&2).copied(), Some(4250));
         assert_eq!(h.req_state_count, 1);
         assert_eq!(h.force_cam, Some((1, 0, 0)));
+        // `gmsgHLTV`: without the high bit it is a field of view, and 0 is for everyone.
+        for (client, flags, health) in [(2, 50 | 0x80, 50), (2, 90, 50), (0, 100 | 0x80, 100)] {
+            h.handle(&um("HLTV", CsUserMsg::Hltv { client, flags }), 1.0);
+            assert_eq!(h.seen_health[&2], health);
+        }
+        assert_eq!(h.player_fov, BTreeMap::from([(2, 90)]));
     }
 
     /// A director's colour is `0x00RRGGBB` whatever the top byte says, for both colours.

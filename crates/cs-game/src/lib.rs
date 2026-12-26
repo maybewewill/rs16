@@ -1584,6 +1584,10 @@ impl GameDll for CsGame {
         player::disconnect(&mut self.state, eng, slot);
     }
 
+    fn recording_started(&mut self, eng: &mut EngineApi<'_>) {
+        messages::tell_recording(&self.state, eng);
+    }
+
     fn client_frags(&self, slot: u8) -> i32 {
         let player = self.state.players.get(usize::from(slot));
         player.and_then(Option::as_ref).map_or(0, |p| p.frags)

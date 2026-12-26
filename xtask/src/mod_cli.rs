@@ -18,7 +18,7 @@ pub const DEFAULT_MOD_OUT: &str = "dist/mods";
 
 const MOD_USAGE: &str = "\
 usage: cargo xtask mod new <id> --lang rust|cpp|go|py [--kind weapon|gamemode|menu|entity|command] [--dir <parent>] [--name <title>] [--side server|client|both]
-       cargo xtask mod build [dir] [--out <dir>]
+       cargo xtask mod build [dir] [--out <dir>] [--as-is]
        cargo xtask mod test <plugin> [--release] [--test <name>] [--map <name>]
        cargo xtask mod replay <dump.json> [--mod-path <override>] [--json]
        cargo xtask mod-build [--out <dir>]";
@@ -137,12 +137,14 @@ fn run_mod_build_args(mut args: impl Iterator<Item = String>) -> Result<ExitCode
     let mut out_dir = PathBuf::from(DEFAULT_MOD_OUT);
     let mut source_dir = PathBuf::from("mods");
     let mut got_dir = false;
+    let mut wasm = Wasm::Build { in_place: true };
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => {
                 out_dir = PathBuf::from(args.next().ok_or("--out needs a value")?);
             }
+            "--as-is" => wasm = Wasm::AsIs,
             other if other.starts_with('-') => {
                 return Err(format!("unknown argument `{other}`\n{MOD_USAGE}"));
             }
@@ -158,7 +160,7 @@ fn run_mod_build_args(mut args: impl Iterator<Item = String>) -> Result<ExitCode
         }
     }
 
-    let built = build_mods_in(&source_dir, &out_dir, &workspace_root())?;
+    let built = build_mods_in_with_options(&source_dir, &out_dir, &workspace_root(), wasm)?;
     for item in &built {
         println!(
             "[{}] {} ({} bytes, sha256={})",
@@ -758,14 +760,24 @@ pub fn build_mods_in(
     out_dir: &Path,
     repo_root: &Path,
 ) -> Result<Vec<BuiltModArtifact>, String> {
-    build_mods_in_with_options(source_dir, out_dir, repo_root, true)
+    let wasm = Wasm::Build { in_place: true };
+    build_mods_in_with_options(source_dir, out_dir, repo_root, wasm)
+}
+
+/// Where the WASM of a package comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wasm {
+    /// Compiled now, and `in_place` also written over the one beside the source.
+    Build { in_place: bool },
+    /// The one beside the source, which the tests have run (`--as-is`).
+    AsIs,
 }
 
 fn build_mods_in_with_options(
     source_dir: &Path,
     out_dir: &Path,
     repo_root: &Path,
-    write_in_place_wasm: bool,
+    wasm: Wasm,
 ) -> Result<Vec<BuiltModArtifact>, String> {
     fs::create_dir_all(out_dir).map_err(|e| io_err(out_dir, &e))?;
 
@@ -807,12 +819,7 @@ fn build_mods_in_with_options(
 
     let mut artifacts = Vec::new();
     for dir in mod_dirs {
-        artifacts.push(build_and_pack_mod_dir(
-            &dir,
-            out_dir,
-            repo_root,
-            write_in_place_wasm,
-        )?);
+        artifacts.push(build_and_pack_mod_dir(&dir, out_dir, repo_root, wasm)?);
     }
     for py_path in standalone_py {
         let src = fs::read_to_string(&py_path).map_err(|e| io_err(&py_path, &e))?;
@@ -863,7 +870,7 @@ fn build_and_pack_mod_dir(
     dir: &Path,
     out_dir: &Path,
     repo_root: &Path,
-    write_in_place_wasm: bool,
+    wasm: Wasm,
 ) -> Result<BuiltModArtifact, String> {
     let manifest_path = dir.join("mod.toml");
     let toml_src = fs::read_to_string(&manifest_path).map_err(|e| io_err(&manifest_path, &e))?;
@@ -893,14 +900,12 @@ fn build_and_pack_mod_dir(
         entries.push((entry_rel, py_src.into_bytes()));
     } else {
         if let Some(server_rel) = manifest.entry_server.clone() {
-            let wasm_bytes =
-                build_or_resolve_wasm(dir, &server_rel, repo_root, write_in_place_wasm)?;
+            let wasm_bytes = build_or_resolve_wasm(dir, &server_rel, repo_root, wasm)?;
             manifest.entry_server = Some("server.wasm".to_string());
             entries.push(("server.wasm".to_string(), wasm_bytes));
         }
         if let Some(client_rel) = manifest.entry_client.clone() {
-            let wasm_bytes =
-                build_or_resolve_wasm(dir, &client_rel, repo_root, write_in_place_wasm)?;
+            let wasm_bytes = build_or_resolve_wasm(dir, &client_rel, repo_root, wasm)?;
             manifest.entry_client = Some("client.wasm".to_string());
             entries.push(("client.wasm".to_string(), wasm_bytes));
         }
@@ -950,9 +955,15 @@ fn build_or_resolve_wasm(
     dir: &Path,
     entry_rel: &str,
     repo_root: &Path,
-    write_in_place_wasm: bool,
+    wasm: Wasm,
 ) -> Result<Vec<u8>, String> {
     let entry_path = dir.join(entry_rel);
+    let Wasm::Build {
+        in_place: write_in_place_wasm,
+    } = wasm
+    else {
+        return ready_wasm(dir, entry_rel);
+    };
 
     // 1. Rust crate (`Cargo.toml` or `client/Cargo.toml` for side="both" client HUD modules)
     if entry_rel == "client.wasm" && dir.join("client").join("Cargo.toml").is_file() {
@@ -986,7 +997,12 @@ fn build_or_resolve_wasm(
         return build_cpp_wasm(dir, &src_path, &entry_path, repo_root, write_in_place_wasm);
     }
 
-    // 4. Existing `.wasm` or `.wat` (legacy compatibility)
+    ready_wasm(dir, entry_rel)
+}
+
+/// The module that lies in the folder, as `.wasm` or `.wat` (legacy compatibility).
+fn ready_wasm(dir: &Path, entry_rel: &str) -> Result<Vec<u8>, String> {
+    let entry_path = dir.join(entry_rel);
     if entry_path.is_file() {
         let bytes = fs::read(&entry_path).map_err(|e| io_err(&entry_path, &e))?;
         if entry_rel.ends_with(".wat") || bytes.trim_ascii_start().starts_with(b"(") {
@@ -1311,6 +1327,33 @@ mod tests {
         base
     }
 
+    const NOT_IN_PLACE: Wasm = Wasm::Build { in_place: false };
+
+    /// A release holds what the tests have run, not what its machine makes of the source.
+    #[test]
+    fn as_is_takes_the_module_beside_the_source() {
+        let root = workspace_root();
+        let tmp = temp_test_dir("as_is");
+        for dir in [
+            "mods/gamemodes/semiclip",
+            "mods/std/mapmanager",
+            "mods/std/admin",
+        ] {
+            let dir = root.join(dir);
+            let built = build_mods_in_with_options(&dir, &tmp, &root, Wasm::AsIs).unwrap();
+            let package = fs::read(&built[0].output_path).unwrap();
+            let package = CsModArchive::read_zip(&package).unwrap();
+            let module = fs::read(dir.join("server.wasm")).unwrap();
+            assert_eq!(
+                package.get("server.wasm"),
+                Some(&module),
+                "{}",
+                dir.display()
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn scaffold_generates_valid_manifests_and_ide_configs_for_all_languages() {
         let tmp = temp_test_dir("scaffold");
@@ -1478,7 +1521,7 @@ mod tests {
         assert!(rel_semiclip.is_relative());
         assert!(rel_semiclip.is_dir());
 
-        let built = build_mods_in_with_options(rel_semiclip, &tmp, &root, false).unwrap();
+        let built = build_mods_in_with_options(rel_semiclip, &tmp, &root, NOT_IN_PLACE).unwrap();
         assert_eq!(built.len(), 1);
         assert_eq!(built[0].mod_id, "semiclip");
         assert!(tmp.join("semiclip.csmod").is_file());
@@ -1493,7 +1536,8 @@ mod tests {
         let root = workspace_root();
         let admin_wasm = root.join("mods/std/admin/server.wasm");
         let admin_before = fs::read(&admin_wasm).ok();
-        let built = build_mods_in_with_options(&root.join("mods"), &tmp, &root, false).unwrap();
+        let built =
+            build_mods_in_with_options(&root.join("mods"), &tmp, &root, NOT_IN_PLACE).unwrap();
         assert!(!built.is_empty());
         for item in &built {
             assert!(item.output_path.is_file());
@@ -1723,7 +1767,7 @@ def on_dmg(ev):
         )
         .unwrap();
 
-        let built = build_mods_in_with_options(&mod_dir, &out_dir, &tmp, false)
+        let built = build_mods_in_with_options(&mod_dir, &out_dir, &tmp, NOT_IN_PLACE)
             .expect("build minimal Rust wasm32 mod in --release mode");
         assert_eq!(built.len(), 1);
         assert!(out_dir.join("tiny_rs_mod.csmod").is_file());

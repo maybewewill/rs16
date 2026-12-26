@@ -89,7 +89,8 @@ jobs:
           cargo build --locked --release --target ${{ matrix.target }} -p cs-server --features mod-py
 
       - name: Build showcase .csmod bundles
-        run: cargo xtask mod build
+        # The modules that the tests have run, not new ones of this machine.
+        run: cargo xtask mod build --as-is
 
       - name: Stage and package archive
         shell: bash

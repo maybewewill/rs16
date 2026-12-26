@@ -713,6 +713,10 @@ pub struct SvcParseContext {
     pub update_load: UpdateLoad,
     /// How much of the message being read are the deltas of players.
     player_bits: u32,
+    /// Whether the stream is one of HLTV, whose `svc_clientdata` is the number alone (hw.dll
+    /// `0x1019eb50`): what comes first of `svc_hltv` and `svc_serverinfo` decides. Our own proxy
+    /// says it late and writes the client data.
+    watching: Option<bool>,
 }
 
 /// Bytes of one update by kind (hw.dll `0x101a7cb0`). `svc_clientdata` starts it anew.
@@ -784,6 +788,11 @@ impl Default for MessageLoad {
 }
 
 impl SvcParseContext {
+    /// Whether the stream is one of HLTV, so the client has no player in it.
+    pub fn is_watching(&self) -> bool {
+        self.watching == Some(true)
+    }
+
     pub fn new() -> Self {
         Self {
             deltas: DeltaRegistry::cs16_default(),
@@ -949,6 +958,7 @@ fn parse_one_svc(
             com_unmunge3(&mut map_crc_bytes, (-1 - (player_slot as i32)) & 0xFF);
             let map_crc = u32::from_le_bytes(map_crc_bytes);
             ctx.max_clients = max_clients;
+            ctx.watching.get_or_insert(false);
             // A new `svc_serverinfo` starts a fresh signon: nothing from the previous map's
             // baselines or delta history may leak into it.
             ctx.baselines.clear();
@@ -994,6 +1004,7 @@ fn parse_one_svc(
             ctx.deltas.insert(schema.clone());
             Ok(SvcMessage::DeltaDescription(Box::new(schema)))
         }
+        svc::CLIENTDATA if ctx.is_watching() => Ok(SvcMessage::Nop),
         svc::CLIENTDATA => {
             let schema = ctx
                 .deltas
@@ -1375,7 +1386,13 @@ fn parse_one_svc(
             fade_in: r.read_u8()?,
         })),
         svc::FILETXFERFAILED => Ok(SvcMessage::FileTxferFailed(r.read_str()?)),
-        svc::HLTV => Ok(SvcMessage::Hltv(r.read_u8()?)),
+        svc::HLTV => {
+            let subcmd = r.read_u8()?;
+            if subcmd == drc::HLTV_ACTIVE {
+                ctx.watching.get_or_insert(true);
+            }
+            Ok(SvcMessage::Hltv(subcmd))
+        }
         svc::DIRECTOR => {
             let len = r.read_u8()? as usize;
             let bytes = r.read_bytes(len)?.to_vec();
@@ -2131,6 +2148,15 @@ pub fn write_svc_director(w: &mut MsgWriter, payload: &[u8]) {
     w.write_u8(svc::DIRECTOR);
     w.write_u8(clamped.len() as u8);
     w.write_bytes(clamped);
+}
+
+/// `DRC_CMD_EVENT`: the auto director looks at entity `target`.
+pub fn write_svc_director_event(w: &mut MsgWriter, target: u16) {
+    let mut payload = vec![drc::CMD_EVENT];
+    payload.extend(target.to_le_bytes());
+    // No second entity, and a priority without flags.
+    payload.extend([0, 0, 5, 0, 0, 0]);
+    write_svc_director(w, &payload);
 }
 
 pub fn write_svc_sendcvarvalue(w: &mut MsgWriter, cvar_name: &str) {
@@ -3377,6 +3403,40 @@ pub fn entity_delta_differs(schema: &DeltaSchema, a: &DeltaRecord, b: &DeltaReco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Our proxy says that it is HLTV at the end of the sign-on and writes the client data.
+    #[test]
+    fn only_a_stream_that_begins_as_hltv_has_client_data_without_data() {
+        let mut stream = MsgWriter::new();
+        write_svc_hltv(&mut stream, drc::HLTV_ACTIVE);
+        stream.write_u8(svc::CLIENTDATA);
+        write_svc_time(&mut stream, 5.0);
+        let mut ctx = SvcParseContext::new();
+        let msgs = parse_svc_stream(stream.as_slice(), &mut ctx).unwrap();
+        assert!(ctx.is_watching());
+        assert_eq!(msgs[1..], [SvcMessage::Nop, SvcMessage::Time(5.0)]);
+
+        let mut late = MsgWriter::new();
+        let info = ServerInfoMsg {
+            protocol: 48,
+            spawn_count: 1,
+            map_crc: 0,
+            client_dll_md5: [0; 16],
+            max_clients: 16,
+            player_slot: 15,
+            is_deathmatch: true,
+            game_dir: "cstrike".into(),
+            hostname: String::new(),
+            map_path: "maps/de_dust2.bsp".into(),
+            map_cycle: String::new(),
+            vac_secure: false,
+        };
+        write_svc_serverinfo(&mut late, &info);
+        write_svc_hltv(&mut late, drc::HLTV_ACTIVE);
+        let mut ctx = SvcParseContext::new();
+        parse_svc_stream(late.as_slice(), &mut ctx).unwrap();
+        assert!(!ctx.is_watching());
+    }
 
     #[test]
     fn a_bright_sun_keeps_its_colour() {

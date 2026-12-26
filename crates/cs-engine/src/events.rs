@@ -100,6 +100,19 @@ impl EventQueue {
         *self = Self::default();
     }
 
+    /// Queues an event as `EV_Playback` does: `update` puts it in the place of the invoker's own
+    /// one of the same index. A full queue drops it.
+    fn add(&mut self, index: u16, invoker: i32, args: EventArgs, delay: f32, update: bool) {
+        let same = |ei: &EventInfo| {
+            update && invoker >= 0 && ei.index == index && ei.entity_index == invoker
+        };
+        let place = self.ei.iter().position(same);
+        let place = place.or_else(|| self.ei.iter().position(|ei| ei.index == 0));
+        if let Some(place) = place {
+            self.ei[place].set(index, invoker, args, delay);
+        }
+    }
+
     /// `SV_EmitEvents_internal` without the writing (`rehlds/engine/sv_main.cpp`, read
     /// 2026-11-22): empties the queue and returns what the update carries, in queue order, the
     /// first 31 only (the rest are discarded unsent). `entities` are the numbers of the packet
@@ -306,6 +319,12 @@ impl EngineApi<'_> {
         self.outbox
             .past
             .note_event(now, from, event_index, invoker_num, eargs);
+        let update = flags & FEV_UPDATE != 0;
+        if flags & FEV_HOSTONLY == 0
+            && let Some(queue) = &mut self.outbox.replay_events
+        {
+            queue.add(event_index, invoker_num, eargs, delay, update);
+        }
         let row = self.map.pas_row(event_origin);
         let unseen = invoker.map_or(0, |id| self.outbox.unseen.by(id));
         for slot in 0..max_clients {
@@ -345,18 +364,7 @@ impl EngineApi<'_> {
                 );
                 continue;
             }
-            let queue = &mut self.outbox.events[slot];
-            if flags & FEV_UPDATE != 0
-                && let Some(ei) = queue.ei.iter_mut().find(|ei| {
-                    ei.index == event_index && invoker.is_some() && ei.entity_index == invoker_num
-                })
-            {
-                ei.set(event_index, invoker_num, eargs, delay);
-                continue;
-            }
-            if let Some(ei) = queue.ei.iter_mut().find(|ei| ei.index == 0) {
-                ei.set(event_index, invoker_num, eargs, delay);
-            }
+            self.outbox.events[slot].add(event_index, invoker_num, eargs, delay, update);
         }
     }
 

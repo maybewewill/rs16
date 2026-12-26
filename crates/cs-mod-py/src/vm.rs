@@ -31,8 +31,28 @@ const FUEL_PART: u64 = 100;
 const MAX_COMPARED: u64 = 200_000;
 /// How many keys are compared for one fuel where a key is looked for in a set or dict.
 const KEYS_PER_FUEL: u64 = 64;
+/// How many letters of a text are read one by one for one fuel.
+const LETTERS_PER_FUEL: u64 = 64;
 /// How deep comparisons go into lists in lists.
 const MOST_LEVELS: usize = 100;
+
+/// What it costs to find a letter of a text by its number. In a text with nothing but ASCII the
+/// place is known, and only that has to be looked at.
+fn reading(text: &str) -> u64 {
+    let faster = if text.is_ascii() { 64 } else { 1 };
+    text.len() as u64 / (LETTERS_PER_FUEL * faster)
+}
+
+fn letter_at(text: &str, index: i64) -> Option<char> {
+    if text.is_ascii() {
+        let place = normalize_index(index, text.len())?;
+        return Some(char::from(text.as_bytes()[place]));
+    }
+    match usize::try_from(index) {
+        Ok(place) => text.chars().nth(place),
+        Err(_) => text.chars().nth_back(usize::try_from(-(index + 1)).ok()?),
+    }
+}
 
 /// What it costs to look for each of `a` keys among `b` others.
 fn lookups(a: usize, b: usize) -> u64 {
@@ -2580,10 +2600,10 @@ impl PyVm {
                 let i = idx.as_int().ok_or_else(|| {
                     self.runtime_err("TypeError", "string indices must be integers")
                 })?;
-                let chars: Vec<char> = s.chars().collect();
-                let pos = normalize_index(i, chars.len())
+                self.consume_fuel(reading(s))?;
+                let letter = letter_at(s, i)
                     .ok_or_else(|| self.runtime_err("IndexError", "string index out of range"))?;
-                Ok(PyVal::Str(chars[pos].to_string()))
+                Ok(PyVal::Str(letter.to_string()))
             }
             PyVal::Tuple(items) => {
                 let i = idx.as_int().ok_or_else(|| {
@@ -2880,9 +2900,17 @@ impl PyVm {
 
         match obj {
             PyVal::Str(s) => {
-                let chars: Vec<char> = s.chars().collect();
-                let indices = compute_slice_indices(chars.len(), lo, hi, st);
-                let out: String = indices.into_iter().map(|i| chars[i]).collect();
+                self.consume_fuel(reading(s))?;
+                let out = if s.is_ascii() {
+                    let picked = compute_slice_indices(s.len(), lo, hi, st);
+                    self.consume_fuel(picked.len() as u64 / LETTERS_PER_FUEL)?;
+                    let letters = s.as_bytes();
+                    picked.into_iter().map(|i| letters[i] as char).collect()
+                } else {
+                    let letters: Vec<char> = s.chars().collect();
+                    let picked = compute_slice_indices(letters.len(), lo, hi, st);
+                    picked.into_iter().map(|i| letters[i]).collect()
+                };
                 Ok(PyVal::Str(out))
             }
             PyVal::Tuple(items) => {
@@ -4091,7 +4119,7 @@ fn compute_slice_indices(
         let mut i = start;
         while i < stop {
             out.push(i as usize);
-            i += step;
+            i = i.saturating_add(step);
         }
     } else {
         let mut start = lower.unwrap_or(n - 1);

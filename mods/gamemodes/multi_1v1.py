@@ -117,10 +117,16 @@ stats_cache = {}
 def ensure_lang():
     global _lang_loaded
     if not _lang_loaded:
-        # Ensure built-in bilingual keys are always present even in isolated unit runs.
-        if mod.tr("M1V1_ARENA_TAG") == "M1V1_ARENA_TAG":
-            mod.load_lang_toml(FALLBACK_LANG_TOML)
+        # Only what the language files of the server lack: their texts may have been changed, and
+        # files of an older version do not know all of them.
+        lines = FALLBACK_LANG_TOML.split("\n")
+        mod.load_lang_toml("\n".join([line for line in lines if not _is_known(line)]))
         _lang_loaded = True
+
+
+def _is_known(line):
+    key = line.split(" = ")[0]
+    return key.startswith("M1V1_") and mod.tr(key) != key
 
 
 def _sanitize_key(raw):

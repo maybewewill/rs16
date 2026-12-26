@@ -78,6 +78,20 @@ impl SpecKeys {
     }
 }
 
+/// What jump and the attacks do for the watcher of an HLTV recording (`IsSpectateOnly`), where no
+/// server answers them: the next main mode, or `follownext` with this argument (1 goes back).
+pub fn watcher_key(key: SpecKey, main_mode: i32) -> Option<(&'static str, i32)> {
+    match key {
+        SpecKey::Jump => Some((
+            "specmode",
+            [2, 4, 5, 3, 6, 2][(main_mode - 1).clamp(0, 5) as usize],
+        )),
+        SpecKey::Attack => Some(("follownext", 0)),
+        SpecKey::Attack2 => Some(("follownext", 1)),
+        _ => None,
+    }
+}
+
 /// The key is bound to duck, so it closes the menu it opened (`0x100b05d0`).
 pub fn is_duck_key(cvars: &CVarRegistry, key: &str) -> bool {
     let bound = cvars.bind_for_key(key);
@@ -125,6 +139,21 @@ mod tests {
         assert!(press.opens_menu && !press.moves_map);
         assert_eq!(press.pip, 3, "the little picture stays");
         assert!(SpecKey::from_action("reload").is_none());
+    }
+
+    #[test]
+    fn a_watcher_of_hltv_goes_through_the_modes_and_players_alone() {
+        let mut mode = 1;
+        let modes = [2, 4, 3, 5, 6, 2].map(|next| {
+            let (command, to) = watcher_key(SpecKey::Jump, mode).unwrap();
+            mode = to;
+            command == "specmode" && to == next
+        });
+        assert_eq!(modes, [true; 6]);
+        let follow = |key| watcher_key(key, 4);
+        assert_eq!(follow(SpecKey::Attack), Some(("follownext", 0)));
+        assert_eq!(follow(SpecKey::Attack2), Some(("follownext", 1)));
+        assert_eq!(follow(SpecKey::Duck), None);
     }
 
     #[test]

@@ -1065,11 +1065,12 @@ pub(crate) fn first_person_source(g: &GameState, eng: &EngineApi<'_>, slot: u8) 
 }
 
 /// `Observer_FindNextPlayer`'s other caller: the `SpecHealth` of a player that took damage goes
-/// to the observers that follow it (`TakeDamage`).
+/// to the observers that follow it (`TakeDamage`), and as `gmsgHLTV` to who only watches.
 pub(crate) fn notify_spec_health(g: &GameState, eng: &mut EngineApi<'_>, victim: u8) {
     let health = eng
         .ent(eng.client_edict(victim))
         .map_or(0.0, |v| v.health.max(0.0));
+    eng.send_replay_usermsg(&crate::messages::hltv_health(victim + 1, health));
     for (i, p) in g.players.iter().enumerate() {
         if p.as_ref().is_some_and(|p| p.obs.target == Some(victim)) {
             send_raw(

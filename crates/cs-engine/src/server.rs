@@ -7,10 +7,12 @@ use std::net::IpAddr;
 use cs_cvar::CVarRegistry;
 use cs_proto48::bitbuf::{MsgWriter, ProtoError};
 use cs_proto48::delta::{DeltaRecord, DeltaRegistry, DeltaSchema, GoldSrcEntityState};
+use cs_proto48::event::write_svc_event;
 use cs_proto48::handshake::tokenize_goldsrc_line;
 use cs_proto48::messages::{
-    ClcMessage, ServerInfoMsg, entity_schema_name, parse_clc_stream, wire_entity_type,
-    write_svc_newmovevars, write_svc_stufftext, write_svc_voicedata,
+    ClcMessage, ServerInfoMsg, drc, entity_schema_name, parse_clc_stream, svc, wire_entity_type,
+    write_svc_director, write_svc_director_event, write_svc_hltv, write_svc_newmovevars,
+    write_svc_stufftext, write_svc_voicedata,
 };
 use cs_proto48::netchan::{SPLIT_MAX_DATAGRAM, encode_split_packets, next_split_seq};
 use cs_proto48::usermsg::UserMsgRegistry;
@@ -199,6 +201,7 @@ pub struct Server<G: GameDll> {
     pub(crate) replay_capture: bool,
     pub(crate) replay_svc_packets: Vec<Vec<u8>>,
     pub(crate) next_replay_snapshot_at: f64,
+    pub(crate) replay_director: ReplayDirector,
     pub(crate) info: crate::info::InfoSettings,
     /// Names and texts of `alias`, the newest first.
     pub(crate) aliases: Vec<(String, String)>,
@@ -206,6 +209,18 @@ pub struct Server<G: GameDll> {
     pub(crate) available_maps: Vec<String>,
     pub(crate) voice_bridge: Option<Box<dyn crate::voice_bridge::VoiceBridge>>,
 }
+
+/// Whom a round recording shows by itself: a living player, and some time after the death of
+/// that one the next.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ReplayDirector {
+    /// The entity number, 0 for nobody yet.
+    target: u16,
+    lost_at: Option<f64>,
+}
+
+/// How long a watcher still sees a player that died, in seconds.
+const REPLAY_DEATH_VIEW: f64 = 2.0;
 
 /// Rolling runtime metrics backing the `stats` console command (`Host_Stats_f`,
 /// `swds.dll:0x101cd570..0x101cd710`).
@@ -525,6 +540,7 @@ impl<G: GameDll> Server<G> {
             replay_capture: false,
             replay_svc_packets: Vec::new(),
             next_replay_snapshot_at: 0.0,
+            replay_director: ReplayDirector::default(),
             aliases: Vec::new(),
             perf_stats: ServerPerfStats::default(),
             available_maps: Vec::new(),
@@ -1180,8 +1196,11 @@ impl<G: GameDll> Server<G> {
     /// server-side round `.dem` replay recording.
     pub fn enable_replay_capture(&mut self, enabled: bool) {
         self.replay_capture = enabled;
-        if !enabled {
+        if enabled {
+            self.outbox.replay_events.get_or_insert_default();
+        } else {
             self.replay_svc_packets.clear();
+            self.outbox.replay_events = None;
         }
     }
 
@@ -1195,15 +1214,20 @@ impl<G: GameDll> Server<G> {
         std::mem::take(&mut self.replay_svc_packets)
     }
 
-    /// Builds a valid HLDEMO signon `svc_*` packet stream for the current map and server state.
+    /// Builds a valid HLDEMO signon `svc_*` packet stream for the current map and server state,
+    /// as HLTV begins a recording (`Core.dll` `0x100176b0`): who plays it is a spectator. The
+    /// first captured packet then tells how the match stands.
     pub fn encode_replay_signon(&mut self) -> Vec<u8> {
+        // The client treats the player of its own slot differently, so it gets one nobody has.
+        let free = self.clients.iter().rposition(Client::is_free);
+        let watcher = free.unwrap_or(self.clients.len().saturating_sub(1));
         let info = ServerInfoMsg {
             protocol: 48,
             spawn_count: self.spawn_count,
             map_crc: self.map.crc,
             client_dll_md5: [0; 16],
             max_clients: self.cfg.max_clients,
-            player_slot: 0,
+            player_slot: watcher as u8,
             is_deathmatch: true,
             game_dir: self.cfg.game_dir.clone(),
             hostname: self.hostname(),
@@ -1215,6 +1239,7 @@ impl<G: GameDll> Server<G> {
         let movevars = move_vars(&self.cvars, &self.map.entities);
         let resources = self.base_resources();
         let mut w = MsgWriter::new();
+        write_svc_hltv(&mut w, drc::HLTV_ACTIVE);
         write_new_stage(
             &mut w,
             &info,
@@ -1246,7 +1271,58 @@ impl<G: GameDll> Server<G> {
         let voice_codec = self.cvars.get_str("sv_voicecodec").to_string();
         let voice_quality = self.cvars.get_i32("sv_voicequality").clamp(0, 5) as u8;
         write_spawn_tail_with_voice(&mut w, &voice_codec, voice_quality);
+        self.capture_replay_start();
         w.into_bytes()
+    }
+
+    /// The first packet behind the sign-on. `DRC_CMD_START` empties the HUD, so it comes first.
+    fn capture_replay_start(&mut self) {
+        if !self.replay_capture {
+            return;
+        }
+        self.outbox.replay_reliable = MsgWriter::new();
+        self.outbox.replay_events = Some(Default::default());
+        self.call_game(|game, eng| game.recording_started(eng));
+        let told = std::mem::replace(&mut self.outbox.replay_reliable, MsgWriter::new());
+        let mut w = MsgWriter::new();
+        cs_proto48::messages::write_svc_time(&mut w, self.clock() as f32);
+        write_svc_director(&mut w, &[drc::CMD_START]);
+        w.write_bytes(told.as_slice());
+        self.replay_director = ReplayDirector::default();
+        self.direct_replay(&mut w);
+        self.replay_svc_packets.push(w.into_bytes());
+        self.next_replay_snapshot_at = 0.0;
+    }
+
+    /// Whether the player of entity `number` is alive and plays.
+    fn plays(&self, number: u16) -> bool {
+        self.edicts.by_index(number).is_some_and(|(_, edict)| {
+            let v = &edict.vars;
+            v.modelindex != 0 && v.deadflag == 0 && v.health > 0.0 && v.iuser1 == 0
+        })
+    }
+
+    /// Tells the watcher of the recording whom to look at when that changes.
+    fn direct_replay(&mut self, w: &mut MsgWriter) {
+        let now = self.clock();
+        let director = &mut self.replay_director;
+        let last = director.target;
+        if self.plays(last) {
+            self.replay_director.lost_at = None;
+            return;
+        }
+        if last != 0 && now - *self.replay_director.lost_at.get_or_insert(now) < REPLAY_DEATH_VIEW {
+            return;
+        }
+        let players = u16::from(self.cfg.max_clients);
+        let next = (last + 1..=players).chain(1..last).find(|&n| self.plays(n));
+        if let Some(target) = next {
+            self.replay_director = ReplayDirector {
+                target,
+                lost_at: None,
+            };
+            write_svc_director_event(w, target);
+        }
     }
 
     fn record_replay_snapshot_if_due(&mut self) {
@@ -1268,6 +1344,8 @@ impl<G: GameDll> Server<G> {
             .collect();
         let mut w = MsgWriter::new();
         cs_proto48::messages::write_svc_time(&mut w, self.clock() as f32);
+        // A watcher has no client data, but the original client begins the frame with it.
+        w.write_u8(svc::CLIENTDATA);
         cs_proto48::messages::write_svc_packetentities_full_encoded(
             &mut w,
             &self.deltas,
@@ -1277,6 +1355,14 @@ impl<G: GameDll> Server<G> {
             self.clock(),
             None,
         );
+        let numbers: Vec<u16> = entities.iter().map(|s| s.number).collect();
+        if let Some(queue) = &mut self.outbox.replay_events
+            && let Some(schema) = self.deltas.get("event_t")
+        {
+            let events = queue.take_wire_events(&numbers);
+            write_svc_event(&mut w, schema, &events, self.sv_time);
+        }
+        self.direct_replay(&mut w);
         if self.replay_svc_packets.len() < 1024 {
             self.replay_svc_packets.push(w.into_bytes());
         }

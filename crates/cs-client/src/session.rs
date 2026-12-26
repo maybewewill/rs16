@@ -269,6 +269,11 @@ impl Session {
         matches!(self.kind, Kind::Demo { .. })
     }
 
+    /// A demo that is played as one of HLTV: the user is a spectator in it (`IsSpectateOnly`).
+    pub fn watches_hltv(&self) -> bool {
+        self.demo_player().is_some_and(DemoPlayer::force_hltv)
+    }
+
     pub fn demo_player(&self) -> Option<&DemoPlayer> {
         match &self.kind {
             Kind::Demo { player, .. } => Some(player),

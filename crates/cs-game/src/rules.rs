@@ -1462,6 +1462,7 @@ pub(crate) fn on_round_freeze_end(g: &mut GameState, eng: &mut EngineApi<'_>) {
         }
         messages::sync_round_timer(g, eng, slot);
     }
+    messages::replay_round_timer(g, eng);
     let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_freeze_time_end(g, eng, cs_mod_api::HookPhase::Post)
     });

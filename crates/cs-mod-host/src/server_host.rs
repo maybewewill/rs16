@@ -8604,6 +8604,10 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         })
     }
 
+    fn recording_started(&mut self, eng: &mut EngineApi<'_>) {
+        self.inner.recording_started(eng);
+    }
+
     fn client_frags(&self, slot: u8) -> i32 {
         self.inner.client_frags(slot)
     }
