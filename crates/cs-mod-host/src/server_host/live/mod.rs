@@ -28,6 +28,8 @@ mod data;
 mod entities;
 pub(super) mod fields;
 mod files;
+mod hashes;
+mod hits;
 mod huds;
 mod looking;
 mod looks;
@@ -35,7 +37,9 @@ pub(super) mod map;
 mod menus;
 pub(super) mod messages;
 mod modes;
+mod open_menu;
 mod past;
+mod pauses;
 mod places;
 mod player_class;
 mod props;
@@ -71,17 +75,23 @@ const TOPICS: &[&[Function]] = &[
     entities::FUNCTIONS,
     fields::FUNCTIONS,
     files::FUNCTIONS,
+    hashes::FUNCTIONS,
+    hashes::READS,
     map::FUNCTIONS,
+    hits::FUNCTIONS,
     huds::FUNCTIONS,
     looking::FUNCTIONS,
     messages::FUNCTIONS,
     modes::FUNCTIONS,
+    open_menu::FUNCTIONS,
     past::FUNCTIONS,
+    pauses::FUNCTIONS,
     places::FUNCTIONS,
     player_class::FUNCTIONS,
     props::FUNCTIONS,
     round::FUNCTIONS,
     server::FUNCTIONS,
+    server::READS,
     shop::FUNCTIONS,
     stats::FUNCTIONS,
     stats::READS,
@@ -120,6 +130,7 @@ pub(super) use looking::{CallWatch, tick_watch};
 pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as player_spawned};
 pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
 pub(super) use modes::{holds_round, infected, is_peace, stops_end};
+pub(super) use pauses::{pause, unpause};
 pub(super) use player_class::{knife_damage, may_have};
 pub(super) use stats::count_shots;
 pub(super) use zones::{after_move, before_move};
@@ -195,6 +206,8 @@ impl LiveHost for HostLive<'_, '_> {
                         || round::is_read(name)
                         || clock::is_read(name)
                         || stats::is_read(name)
+                        || server::is_read(name)
+                        || hashes::is_read(name)
                         || allowed(f.1),
                 )
             });

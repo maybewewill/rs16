@@ -959,6 +959,11 @@ pub trait GameDll {
     ) -> bool {
         false
     }
+    /// What the list of servers shows as the game (`pfnGetGameDescription`), asked for with every
+    /// query of the server; `None` for the name of the game itself.
+    fn game_description(&mut self, _eng: &mut EngineApi<'_>) -> Option<String> {
+        None
+    }
     /// The frag count of the client in `slot`, as `status` prints it.
     fn client_frags(&self, _slot: u8) -> i32 {
         0

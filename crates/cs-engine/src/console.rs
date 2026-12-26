@@ -722,7 +722,7 @@ impl<G: GameDll> Server<G> {
         let Some(index) = found else {
             return String::new();
         };
-        if self.listen_server && loopback(self, index) {
+        if self.info.listen && loopback(self, index) {
             return "The local player cannot be kicked!\n".to_string();
         }
         let name_of = |server: &Self, slot: usize| {
@@ -730,7 +730,8 @@ impl<G: GameDll> Server<G> {
         };
         // At a listen server's console it is the host who kicks, by name.
         let host = asker.or_else(|| {
-            self.listen_server
+            self.info
+                .listen
                 .then(|| (0..self.clients.len()).find(|&i| loopback(self, i)))
                 .flatten()
         });
@@ -1307,7 +1308,7 @@ impl<G: GameDll> Server<G> {
     fn console_version(&self) -> ConsoleOutcome {
         output(cs_cvar::engine_texts::version(
             self.cfg.build,
-            !self.listen_server,
+            !self.info.listen,
         ))
     }
 

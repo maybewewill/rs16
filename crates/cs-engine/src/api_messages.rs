@@ -81,8 +81,9 @@ const CHAN_NETWORKVOICE_BASE: u8 = 4;
 const SND_FIELD_MASK: u32 = 0x1FF;
 /// `CHAN_STATIC`: a sound on this channel is broadcast, not limited to the PAS.
 const CHAN_STATIC: u8 = 6;
-/// Highest sound attenuation (the byte on the wire is `attenuation * 64`).
-const MAX_ATTENUATION: f32 = 3.98;
+/// Highest sound attenuation (hw.dll `0x101e6dfe`). The byte on the wire is `attenuation * 64`,
+/// at most 255.
+const MAX_ATTENUATION: f32 = 4.0;
 /// Volume byte of a sound at full volume, the default on the wire.
 const FULL_VOLUME: u8 = 255;
 
@@ -645,7 +646,7 @@ impl EngineApi<'_> {
 
     /// Plays the precached sound `sample` on `channel` (0 to 7) from the centre of `ent`'s
     /// bounds, `origin + (mins + maxs) * 0.5`, to every client that can hear that point
-    /// (`MsgDest::Pas`), with `volume` clamped to 0.0..=1.0, `attenuation` to 0.0..=3.98 and
+    /// (`MsgDest::Pas`), with `volume` clamped to 0.0..=1.0, `attenuation` to 0.0..=4.0 and
     /// `pitch` as is (100 is normal). The wire origin is that same point, so a brush entity
     /// (origin zero, bounds around its model) sounds from the middle of the brush.
     ///

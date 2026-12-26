@@ -847,6 +847,28 @@ pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
     }),
 ];
 
+impl AmxxRuntime {
+    /// Plugin, title and page of the menu of a plugin that a client looks at.
+    pub fn shown_menu(&self, slot: u8, now: f64) -> Option<(String, String, usize)> {
+        let menus = &self.state.menus;
+        let shown = menus.shown.get(usize::from(slot))?;
+        if now > shown.expires {
+            return None;
+        }
+        let (plugin, title, page) = match menus.get(shown.new_menu) {
+            Some(menu) => (menu.plugin, &menu.title, shown.page),
+            None => {
+                let id = menus
+                    .ids
+                    .get(usize::try_from(shown.menu).ok()?.checked_sub(1)?)?;
+                (id.plugin?, &id.title, 0)
+            }
+        };
+        let file = &self.state.plugin_metas.get(plugin)?.file_name;
+        Some((file.clone(), title.clone(), page))
+    }
+}
+
 impl AmxxHostState {
     /// Number and page of the menu of `menu_create` a client looks at.
     pub fn open_menu(&self, slot: u8) -> Option<(i32, usize)> {

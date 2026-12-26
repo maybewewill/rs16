@@ -24,12 +24,14 @@ mod data;
 mod entities;
 mod fields;
 mod files;
+mod hits;
 mod huds;
 mod looking;
 mod made;
 pub(crate) mod map;
 mod messages;
 mod modes;
+mod open_menu;
 mod past;
 mod places;
 mod player_class;
@@ -69,10 +71,12 @@ const TOPICS: &[&Topic] = &[
     &fields::TOPIC,
     &files::TOPIC,
     &map::TOPIC,
+    &hits::TOPIC,
     &huds::TOPIC,
     &looking::TOPIC,
     &messages::TOPIC,
     &modes::TOPIC,
+    &open_menu::TOPIC,
     &past::TOPIC,
     &player_class::TOPIC,
     &props::TOPIC,

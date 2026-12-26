@@ -507,6 +507,9 @@ pub fn discover_goldsrc_lan_servers(timeout: Duration) -> Vec<ServerQueryInfo> {
 }
 
 /// Build a default CS 1.6 `ServerQueryInfo` template for `cs-server`.
+/// `pfnGetGameDescription` of Counter-Strike.
+pub const GAME_NAME: &str = "Counter-Strike";
+
 pub fn cs16_server_query_info(
     hostname: &str,
     map: &str,
@@ -520,7 +523,7 @@ pub fn cs16_server_query_info(
         name: hostname.to_string(),
         map: map.to_string(),
         folder: "cstrike".to_string(),
-        game: "Counter-Strike".to_string(),
+        game: GAME_NAME.to_string(),
         app_id: 10,
         players: players.min(255) as u8,
         max_players: max_players.min(255) as u8,

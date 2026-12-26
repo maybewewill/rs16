@@ -1,6 +1,7 @@
 //! Natives of the amxmodx, messages, menus, string, cstrike, fun, engine and fakemeta modules, by name.
 
 use super::*;
+use crate::fakemeta::FMV_STRING;
 use crate::table::NativeFn;
 
 pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
@@ -1004,7 +1005,10 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("forward_return", |d, vm, params_addr| {
         let argc = vm.param_count(params_addr)?;
-        if argc >= 2 {
+        if argc >= 2 && vm.param(params_addr, 1)? == FMV_STRING {
+            let text = vm.param_string(params_addr, 2)?;
+            d.state.fakemeta.forward_return_text = Some(text);
+        } else if argc >= 2 {
             d.state.fakemeta.forward_return_val = Some(vm.arg(params_addr, 2)?);
         }
         Ok(1)

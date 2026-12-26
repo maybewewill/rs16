@@ -274,7 +274,6 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
         let text = format_amxx_flags(vm.param(p, 1)?);
         put(vm, p, 2, &text)
     }),
-    ("is_dedicated_server", |_, _, _| Ok(1)),
     ("is_linux_server", |_, _, _| {
         Ok(i32::from(cfg!(target_os = "linux")))
     }),

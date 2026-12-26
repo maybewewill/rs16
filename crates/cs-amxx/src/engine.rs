@@ -276,6 +276,9 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         let text = d.info_string(of);
         put(vm, p, 2, text.as_bytes())
     }),
+    ("is_dedicated_server", |d, _, _| {
+        Ok(i32::from(d.eng.is_dedicated()))
+    }),
     ("get_speak", |d, vm, p| {
         Ok(d.eng.speak_flags(d.player(vm, p, 1)?))
     }),

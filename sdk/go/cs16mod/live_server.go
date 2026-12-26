@@ -24,3 +24,27 @@ func SetLocalInfo(key, value string) error {
 
 // IsMapValid says whether the server has this map.
 func IsMapValid(name string) (bool, error) { return liveBool("map_valid", name) }
+
+// IsDedicatedServer is false in a game that a player hosts in its own client.
+func IsDedicatedServer() (bool, error) { return liveBool("server_dedicated") }
+
+// GameName is what the list of servers shows as the game.
+func GameName() (string, error) { return liveAs[string]("game_name") }
+
+// SetGameName takes at most 63 bytes. The name lasts until the module is unloaded; an empty one
+// gives the game its own again.
+func SetGameName(name string) error {
+	_, err := Live("game_name_set", name)
+	return err
+}
+
+// OnPause calls fn before this module is paused.
+func OnPause(fn func()) error { return hear("on_pause", fn) }
+
+// OnUnpause calls fn when this module goes on after a pause.
+func OnUnpause(fn func()) error { return hear("on_unpause", fn) }
+
+func hear(call string, fn func()) error {
+	_, err := liveFunc(call, 0, func([]any) Reply { fn(); return nil })
+	return err
+}

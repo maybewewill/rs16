@@ -48,6 +48,39 @@ inline live::Answer list_files(StrView folder = "") {
 /// both `integer()`.
 inline live::Answer file_info(StrView path) { return {"file_info", live::Args().text(path)}; }
 
+/// The text of a file of the game, like `maps/de_dust2.txt`, in pieces as `read_file` (permission
+/// `game_files`). Maps, lists, sprites, `.ini` and `.txt` can be read; configuration, logs and what
+/// may hold passwords cannot.
+inline live::Answer read_game_file(StrView path, int64_t from = 0) {
+    return {"game_file_read", live::Args().text(path).integer(from).integer(4000)};
+}
+
+/// As `list_files`, for a folder of the game: the names that can be read.
+inline live::Answer list_game_files(StrView folder = "") {
+    return {"game_file_list", live::Args().text(folder)};
+}
+
+/// As `file_info`, for a file of the game.
+inline live::Answer game_file_info(StrView path) {
+    return {"game_file_info", live::Args().text(path)};
+}
+
+/// The hash of a text of at most 900 bytes in hexadecimal digits: `text()`. The kinds are `crc32`,
+/// `md5`, `sha1`, `sha256`, `sha3_224` to `sha3_512` and `keccak_224` to `keccak_512`.
+inline live::Answer hash(StrView text, StrView kind = "sha256") {
+    return {"hash_text", live::Args().text(text).text(kind)};
+}
+
+/// The hash of a file in the folder of the plugin; no text if there is no such file.
+inline live::Answer hash_file(StrView path, StrView kind = "sha256") {
+    return {"hash_file", live::Args().text(path).text(kind)};
+}
+
+/// The hash of a file of the game (permission `game_files`) of at most 64 MB.
+inline live::Answer hash_game_file(StrView path, StrView kind = "sha256") {
+    return {"hash_game_file", live::Args().text(path).text(kind)};
+}
+
 /// A line in the log of the server, with its date and time.
 inline live::Answer log_event(StrView line) { return {"log_event", live::Args().text(line)}; }
 

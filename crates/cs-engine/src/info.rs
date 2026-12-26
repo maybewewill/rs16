@@ -15,6 +15,8 @@ const MAX_LOCAL_INFO: usize = 32768;
 #[derive(Debug, Default)]
 pub(crate) struct InfoSettings {
     pub game_dir: String,
+    /// A server in the process of a player's game. It runs `lservercfgfile` again on every map.
+    pub listen: bool,
     pub server: BTreeMap<String, String>,
     pub local: BTreeMap<String, String>,
 }
@@ -90,6 +92,11 @@ impl EngineApi<'_> {
         self.info
             .as_ref()
             .map_or_else(String::new, |i| text(&i.local))
+    }
+
+    /// Whether the server runs by itself, not in the game of one of its players.
+    pub fn is_dedicated(&self) -> bool {
+        self.info.as_ref().is_none_or(|info| !info.listen)
     }
 
     pub fn server_info(&self, key: &str) -> Option<&str> {

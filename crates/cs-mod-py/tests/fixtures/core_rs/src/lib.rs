@@ -3,7 +3,7 @@
 
 use cs_mod_sdk::live::acts::{self, Harm, UseType};
 use cs_mod_sdk::live::vaults::Vault;
-use cs_mod_sdk::live::{Answer, clock, events, fields, files, map, messages};
+use cs_mod_sdk::live::{Answer, clock, events, fields, files, hits, map, messages, server};
 use cs_mod_sdk::{
     Entity, HookAction, HookId, HookPhase, HostBridge, Message, Player, Scheduler, Sound,
 };
@@ -274,6 +274,71 @@ fn use_files(host: &mut impl HostBridge) -> Answer<()> {
             if refused { "refused" } else { "written" }
         ),
     );
+    let text = files::read_game(host, "mapcycle.txt")?.unwrap_or_default();
+    let maps = files::list_game(host, "maps")?
+        .unwrap_or_default()
+        .join(",");
+    let size = files::game_info(host, "maps/de_own.nav")?.map_or(0, |i| i.0);
+    let refused = files::read_game(host, "server.cfg").is_err();
+    note(host, "files", &format!("{text} {maps} {size} {refused}"));
+    files::write(host, "note.txt", "abc")?;
+    let hashes = [
+        files::hash(host, "abc", "md5")?,
+        files::hash_game(host, "mapcycle.txt", "crc32")?.unwrap_or_default(),
+        files::hash_file(host, "note.txt", "crc32")?.unwrap_or_default(),
+    ];
+    note(host, "files", &hashes.join(" "));
+    Ok(())
+}
+
+fn server_at_load(host: &mut impl HostBridge) -> Answer<()> {
+    server::set_game_name(host, "Own game")?;
+    server::on_pause(host, |host| note(host, "server", "rest"))?;
+    server::on_unpause(host, |host| note(host, "server", "back"))?;
+    Scheduler::after(0.5).run(host, |host| {
+        let done = use_server(host);
+        told(host, "server", done);
+    })?;
+    Ok(())
+}
+
+fn close_parts(host: &mut impl HostBridge, p: Player) -> Answer<()> {
+    hits::let_hit(host, Some(&[1, 7]), Some(p), Some(p))?;
+    let few = hits::can_hit(host, p, p)?;
+    hits::let_hit(host, None, None, None)?;
+    let all = hits::can_hit(host, p, p)?.len();
+    note(host, "hits", &format!("{few:?} {all}"));
+    p.close_menu(host)?;
+    Ok(())
+}
+
+/// Closes the first radio menu of the first player; the second one stands for another test.
+fn menu_at_load(host: &mut impl HostBridge) -> Answer<()> {
+    Scheduler::every(0.1, 0).run(host, |host| {
+        let p = Player::new(0);
+        let Ok(Some(open)) = p.open_menu(host) else {
+            return;
+        };
+        if open.title == "radio2" {
+            let done = close_parts(host, p);
+            told(host, "hits", done);
+        } else if open.title == "radio1" {
+            let closed = p.close_menu(host).unwrap_or(false);
+            let still = p.open_menu(host).is_ok_and(|open| open.is_some());
+            let line = format!("{} {} {closed} {still}", open.plugin.is_none(), open.page);
+            note(host, "menu", &line);
+        }
+    })?;
+    Ok(())
+}
+
+fn use_server(host: &mut impl HostBridge) -> Answer<()> {
+    let line = format!(
+        "{} {}",
+        server::game_name(host)?,
+        server::is_dedicated(host)?
+    );
+    note(host, "server", &line);
     Ok(())
 }
 
@@ -324,6 +389,10 @@ fn act(host: &mut impl HostBridge) -> Answer<()> {
 }
 
 fn init(host: &mut impl HostBridge) -> i32 {
+    let done = menu_at_load(host);
+    told(host, "menu", done);
+    let done = server_at_load(host);
+    told(host, "server", done);
     let done = clock_at_load(host);
     told(host, "clock", done);
     let done = files_at_load(host);

@@ -38,10 +38,12 @@ pub enum Permission {
     Files = 1 << 18,
     /// Messages to the clients field by field.
     RawMessages = 1 << 19,
+    /// Reading the files of the game.
+    GameFiles = 1 << 20,
 }
 
 impl Permission {
-    pub const ALL_VARIANTS: [Self; 20] = [
+    pub const ALL_VARIANTS: [Self; 21] = [
         Self::Entities,
         Self::Messages,
         Self::Cvars,
@@ -62,6 +64,7 @@ impl Permission {
         Self::ClientCmd,
         Self::Files,
         Self::RawMessages,
+        Self::GameFiles,
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -94,6 +97,7 @@ impl Permission {
             Self::ClientCmd => "client_cmd",
             Self::Files => "files",
             Self::RawMessages => "raw_messages",
+            Self::GameFiles => "game_files",
         }
     }
 }

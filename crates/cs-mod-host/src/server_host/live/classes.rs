@@ -16,9 +16,12 @@ pub(in crate::server_host) struct Classes {
     pub control: control::Control,
     pub data: data::Data,
     pub past: past::Past,
+    pub(super) pauses: super::pauses::Pauses,
+    pub(in crate::server_host) game_name: super::server::GameName,
     pub huds: huds::Huds,
     pub looks: looks::Looks,
     pub menus: menus::Menus,
+    pub(super) closed_menus: Vec<super::open_menu::Closed>,
     pub modes: modes::Modes,
     pub player_classes: player_class::PlayerClasses,
     pub cameras: camera::Cameras,
@@ -49,6 +52,8 @@ impl Classes {
         self.asks.forget_mod(mod_id);
         self.data.forget_mod(mod_id);
         self.past.forget_mod(mod_id);
+        self.pauses.forget_mod(mod_id);
+        self.game_name.forget_mod(mod_id);
         self.huds.forget_mod(mod_id);
         self.skins.forget_mod(mod_id);
         self.looks.all_changed();
@@ -175,8 +180,10 @@ pub(in crate::server_host) fn tick(
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
+    super::pauses::tick(core_arc, game.as_deref_mut(), eng);
     control::tick(core_arc, eng);
     past::tick(core_arc, eng);
+    super::open_menu::tick(core_arc, game.as_deref_mut(), eng);
     menus::tick(core_arc, game.as_deref_mut(), eng);
     tasks::tick(core_arc, game.as_deref_mut(), eng);
     super::asks::tick(core_arc, game.as_deref_mut(), eng);

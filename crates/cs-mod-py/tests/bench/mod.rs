@@ -189,8 +189,17 @@ from cs16 import mod, HookId, HookAction
 def _meta():
     pass
 
-def note(word):
-    mod.storage.set("said", mod.storage.get("said", "") + word + " ")
+def note(*words):
+    line = " ".join([str(word) for word in words])
+    mod.storage.set("said", mod.storage.get("said", "") + line + " ")
+
+# Notes nothing if it is refused for the reason `why`.
+def refused(what, why):
+    try:
+        note("not refused:", what())
+    except ValueError as error:
+        if why not in str(error):
+            note(error)
 
 {body}
 "#

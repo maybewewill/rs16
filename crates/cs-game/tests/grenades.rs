@@ -274,6 +274,49 @@ fn a_flashbang_and_a_smoke_grenade_fly_as_the_source_makes_them() {
 }
 
 #[test]
+fn a_flying_grenade_starts_its_tumble_anew_with_every_think() {
+    // `StudioFrameAdvance` in `TumbleThink` and `SG_TumbleThink`, as the original server sends it:
+    // no `animtime` up to the first think, then the time of each, and always frame 0.
+    let mut b = arena(Vec3::new(5000.0, 0.0, 0.0));
+    let thrown = b.run(|game, eng| {
+        for weapon in [
+            WeaponId::HeGrenade,
+            WeaponId::Flashbang,
+            WeaponId::SmokeGrenade,
+        ] {
+            arm(game, eng, weapon, 1);
+            throw(game, eng, weapon);
+        }
+        let all = game.grenades(eng);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|&id| eng.ent(id).unwrap().animtime == 0.0));
+        all
+    });
+    let mut times = vec![vec![0.0]; 3];
+    for _ in 0..100 {
+        let ids = thrown.clone();
+        let seen: Vec<_> = b.run(move |_, eng| {
+            ids.iter()
+                .map(|&id| eng.ent(id).map(|v| (v.animtime, v.frame)))
+                .collect()
+        });
+        for (times, seen) in times.iter_mut().zip(seen) {
+            let (animtime, frame) = seen.expect("still in the air");
+            assert_eq!(frame, 0.0);
+            if times.last() != Some(&animtime) {
+                times.push(animtime);
+            }
+        }
+    }
+    for times in times {
+        assert!(times.len() > 8, "{times:?}");
+        for pair in times[1..].windows(2) {
+            assert!(approx(pair[1] - pair[0], 0.1, 0.011), "{times:?}");
+        }
+    }
+}
+
+#[test]
 fn a_fuse_under_a_tenth_of_a_second_stops_the_flashbang_and_goes_off_at_once() {
     // `ShootTimed` and `ShootSmokeGrenade` (not `ShootTimed2`) stop a grenade with `time < 0.1`
     // and think at once.

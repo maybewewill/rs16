@@ -27,9 +27,7 @@
 //!   more with the direction of a puff ([`Grenade::sg_smoke`]); the client draws the cloud.
 //!
 //! Not ported, and named:
-//! - `StudioFrameAdvance` of the tumble thinks (it moves `pev->frame` and `pev->animtime` along
-//!   the model's sequence; the client animates the model by `sequence` and `framerate` by
-//!   itself) and the world's sound list (`CSoundEnt::InsertSound`, only the monsters listen).
+//! - The world's sound list (`CSoundEnt::InsertSound`, only the monsters listen).
 //! - The bots (`TheBots->OnEvent`, `AddGrenade`, `RemoveGrenade`) and the career task
 //!   (`REGAMEDLL_ADD`'s `RecordDamage`).
 //! - `pev->takedamage = DAMAGE_NO` of an exploding grenade: the entity variables of the engine
@@ -217,6 +215,16 @@ impl Default for Grenade {
 /// `gpGlobals->time`, the `float` it is in C.
 fn now_f32(eng: &EngineApi<'_>) -> f32 {
     eng.time() as f32
+}
+
+/// `CBaseAnimating::StudioFrameAdvance` (`mp.dll 0x100567f0`) of a flying grenade. Nothing calls
+/// `ResetSequenceInfo` for it, so its rate is 0 and `pev->frame` stays. Its animation starts anew
+/// at the client with every think.
+fn frame_advance(eng: &mut EngineApi<'_>, id: EdictId) {
+    let now = now_f32(eng);
+    if let Some(v) = eng.ent_mut(id) {
+        v.animtime = now;
+    }
 }
 
 /// `pev->nextthink = gpGlobals->time + delay`, in `float`s.
@@ -1192,7 +1200,7 @@ impl Grenade {
             eng.remove_entity(id);
             return;
         }
-        // `StudioFrameAdvance()`: not ported (see the module notes).
+        frame_advance(eng, id);
         schedule(eng, id, 0.1);
         let now = now_f32(eng);
         let Some(v) = eng.ent_mut(id) else {
@@ -1226,7 +1234,7 @@ impl Grenade {
         if v.flags & FL_ONGROUND != 0 {
             v.velocity *= 0.95;
         }
-        // `StudioFrameAdvance()`: not ported (see the module notes).
+        frame_advance(eng, id);
         schedule(eng, id, 0.1);
         let now = now_f32(eng);
         let Some(v) = eng.ent_mut(id) else {

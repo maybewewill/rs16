@@ -25,11 +25,13 @@ pub mod entities;
 pub mod events;
 pub mod fields;
 pub mod files;
+pub mod hits;
 pub mod huds;
 pub mod looking;
 pub mod map;
 pub mod messages;
 pub mod modes;
+pub mod open_menu;
 pub mod past;
 pub mod places;
 pub mod player_class;
@@ -60,6 +62,7 @@ pub use huds::Hud;
 pub use looking::{CallTime, call_times, trace_texture};
 pub use messages::Message;
 pub use modes::{GameMode, Side};
+pub use open_menu::OpenMenu;
 pub use past::Rewind;
 pub use places::{
     Place, Spot, add_place, change_place, note_place, place, place_in_view, places, places_near,

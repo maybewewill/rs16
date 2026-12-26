@@ -92,7 +92,24 @@ bool voices() {
 bool server() {
     return cs16::set_server_info("a", "b").ok && cs16::server_info("a").text() == "b" &&
            cs16::set_local_info("a", "b").ok && cs16::local_info("a").text() == "b" &&
-           cs16::is_map_valid("de_dust2").integer() == 1;
+           cs16::is_map_valid("de_dust2").integer() == 1 && cs16::is_dedicated_server().ok &&
+           cs16::set_game_name("Own game").ok && cs16::game_name().text() == "Own game" &&
+           cs16::on_pause([] {}) && cs16::on_unpause([] {});
+}
+
+bool menus() {
+    cs16::Player p(0);
+    auto open = cs16::open_menu(p);
+    bool good = open.ok && (open.list() != 3 || (open.text().empty() && open.text() == "radio1"));
+    return good && open.integer() == 0 && cs16::close_menu(p).ok;
+}
+
+bool hits() {
+    cs16::Player p(0);
+    if (!cs16::let_hit(cs16::kHitHead | cs16::kHitChest, &p, &p).ok) return false;
+    auto open = cs16::can_hit(p, p);
+    if (open.list() != 2 || open.integer() != 1 || open.integer() != 2) return false;
+    return cs16::let_hit(cs16::kHitAll).ok;
 }
 
 bool sounds() {
@@ -140,6 +157,10 @@ bool files() {
     auto info = cs16::file_info("logs/day.txt");
     good = good && info.list() == 2 && info.integer() == 8 && info.integer() > 0;
     good = good && cs16::rename_file("logs/day.txt", "old.txt").integer() == 1;
+    good = good && cs16::read_game_file("mapcycle.txt").ok && cs16::list_game_files("maps").ok;
+    good = good && cs16::game_file_info("maps/de_dust2.nav").ok;
+    good = good && cs16::hash("abc", "md5").text() == "900150983cd24fb0d6963f7d28e17f72";
+    good = good && cs16::hash_file("old.txt").ok && cs16::hash_game_file("mapcycle.txt").ok;
     return good && cs16::delete_file("logs").integer() == 1 && cs16::log_event("a line").ok;
 }
 
@@ -191,7 +212,7 @@ CS16_ON_HOOK(cs16::HookId::UserMessage, cs16::HookPhase::Pre, on_message) {
 }
 
 CS16_ON_HOOK(cs16::HookId::RoundStart, cs16::HookPhase::Post, on_round) {
-    return scenario() && clocks() && files() && acts() && messages() && sounds() && fields() && views() && voices() && server() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
+    return scenario() && clocks() && files() && acts() && messages() && sounds() && fields() && views() && voices() && server() && menus() && hits() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
 }
 
 CS16_EXPORT_PLUGIN()

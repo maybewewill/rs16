@@ -1,11 +1,12 @@
-//! Server info, local info and the maps of the server.
+//! What the server says about itself, and plugins that are paused.
 
 mod bench;
 mod plain;
 
 use std::sync::Arc;
 
-use bench::plugin;
+use bench::wasm::{go_plugin, host_with_wasm, rust_plugin};
+use bench::{host_with, plugin};
 use cs_engine::ServerAssets;
 use cs_mod_host::ServerModHost;
 use cs_mod_py::attach_python_runtime;
@@ -67,4 +68,128 @@ fn plugins_share_the_info_of_the_server_with_its_console() {
     let said = b.server.game().host.stored("info").unwrap()["said"].clone();
     let expected = "theirs None example 700 refused refused refused refused None True False ";
     assert_eq!(said, expected);
+}
+
+const NAMED: &str = r#"
+def on_init():
+    mod.set_game_name("Own game")
+
+@mod.console_command("named")
+def named(p, args):
+    note(f"{mod.game_name()} {mod.is_dedicated_server()}")
+    try:
+        mod.set_game_name("x" * 64)
+    except ValueError:
+        note("refused")
+    mod.set_game_name()
+    note(mod.game_name())
+"#;
+
+#[test]
+fn a_plugin_names_the_game() {
+    let named = plugin("named", NAMED);
+    let host = host_with(&[("named", &named)]);
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    assert_eq!(b.game_in_list(), "Own game");
+    let who = b.join("One", 1, false);
+    b.send(who, "named");
+    assert_eq!(b.game_in_list(), "Counter-Strike");
+    b.finish();
+    let said = b.server.game().host.stored("named").unwrap()["said"].clone();
+    assert_eq!(said, "Own game True refused Counter-Strike ");
+}
+
+#[test]
+fn the_name_goes_with_its_plugin() {
+    let named = plugin("named", NAMED);
+    let mut b = Bench::with_host(
+        host_with(&[("named", &named)]),
+        &[],
+        ServerAssets::default(),
+    );
+    assert_eq!(b.game_in_list(), "Own game");
+    assert!(b.server.game_mut().host.unload_mod("named"));
+    assert_eq!(b.game_in_list(), "Counter-Strike");
+}
+
+#[test]
+fn an_amxx_plugin_names_the_game_and_knows_the_server() {
+    for listen_server in [false, true] {
+        let mut host = host_with(&[]);
+        let amxx = include_bytes!("fixtures/game_name.amxx");
+        host.load_amxx_plugin("game_name.amxx", amxx).unwrap();
+        let assets = ServerAssets {
+            listen_server,
+            ..Default::default()
+        };
+        let mut b = Bench::with_host(host, &[], assets);
+        assert_eq!(b.game_in_list(), "Zombies");
+        let who = b.join("One", 1, false);
+        b.send(who, "kind");
+        let dedicated = i32::from(!listen_server);
+        assert_eq!(console_line(&b, who), format!("Counter-Strike {dedicated}"));
+    }
+}
+
+const PAUSED: &str = r#"
+@mod.on_pause
+def rest():
+    note("rest")
+
+@mod.on_unpause
+def back():
+    note("back")
+
+@mod.timer(0.1)
+def tick():
+    mod.storage.set("ticks", str(int(mod.storage.get("ticks", "0")) + 1))
+"#;
+
+fn stored(b: &Bench, id: &str, key: &str) -> String {
+    let all = b.server.game().host.stored(id).unwrap();
+    all.get(key).cloned().unwrap_or_default()
+}
+
+#[test]
+fn a_plugin_hears_that_it_is_paused() {
+    let paused = plugin("paused", PAUSED);
+    let host = host_with(&[("paused", &paused)]);
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    b.run(0.5);
+    assert!(b.server.game_mut().host.pause_mod("paused"));
+    assert!(!b.server.game_mut().host.pause_mod("paused"));
+    b.run(0.1);
+    let ticks = stored(&b, "paused", "ticks");
+    b.run(0.5);
+    assert_eq!(stored(&b, "paused", "said"), "rest ");
+    assert_eq!(stored(&b, "paused", "ticks"), ticks);
+    let _ = b.server.console_command("mod_unpause paused");
+    b.run(0.5);
+    assert_eq!(stored(&b, "paused", "said"), "rest back ");
+    assert_ne!(stored(&b, "paused", "ticks"), ticks);
+    // On and off within one frame: nothing happened.
+    assert!(b.server.game_mut().host.pause_mod("paused"));
+    assert!(b.server.game_mut().host.unpause_mod("paused"));
+    b.run(0.3);
+    assert_eq!(stored(&b, "paused", "said"), "rest back ");
+}
+
+#[test]
+fn the_same_in_rust_and_go() {
+    for (id, wasm) in [
+        ("core_rs", rust_plugin("core_rs")),
+        ("core_go", go_plugin("core_go")),
+    ] {
+        let needs = r#""timers", "storage", "messages", "raw_messages", "entities", "cvars""#;
+        let host = host_with_wasm(id, needs, wasm);
+        let mut b = Bench::with_host(host, &[], ServerAssets::default());
+        b.run(1.0);
+        assert_eq!(b.game_in_list(), "Own game", "{id}");
+        assert!(b.server.game_mut().host.pause_mod(id));
+        b.run(0.1);
+        assert!(b.server.game_mut().host.unpause_mod(id));
+        b.run(0.1);
+        let said = stored(&b, id, "server");
+        assert_eq!(said.trim(), "Own game true rest back", "{id}");
+    }
 }

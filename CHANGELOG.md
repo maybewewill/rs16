@@ -66,6 +66,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Thrown grenades tumble as in the original game: the server starts their animation anew every tenth of a second.
 - The CS2 radar repeated its five colours in teams of more than five, so two players could both be yellow. There are 16 colours now, none twice in a team.
 - `sv_showhitboxes` drew the box of a shield around players who carry none.
 - Reloading a Python plugin checked its text three times; it now takes about a third of the time.
@@ -132,6 +133,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Files for plugins:** each has a folder of its own, `data/plugins/<id>/`, to read, write, list, rename and delete text files (permission `files`). No name and no link leads out of it, and there is a limit. `mod.log_event` writes a line into the log of the server.
 - Plugins can show a player from behind, over the shoulder or from above, or let it look through an entity: `player.camera(...)`, `player.view_entity`. `player.view_angles` and `player.look_dir` tell where a player looks.
 - Plugins decide who hears whose voice: `player.voice`, `player.let_hear(other, yes)`; in AMXX `set_speak` and `get_speak` work.
+- Plugins decide which parts of whom a player's shots hit: `mod.let_hit([1])` is headshots only.
+- Plugins see which menu a player looks at, whoever shows it, and close it: `player.open_menu`, `player.close_menu()`.
+- Plugins ask for the hash of a text or a file: `mod.hash`, `mod.hash_file`, `mod.hash_game_file`, with the twelve kinds of AMX Mod X.
+- Plugins hear that they are paused and go on (`mod.on_pause`, `mod.on_unpause`), name the game in the list of servers (`mod.set_game_name`), read the files of the game folder with the new permission `game_files`, and ask whether the server is a dedicated one. For AMX Mod X plugins `is_dedicated_server` tells the truth in a local game, and the forward `FM_GetGameDescription` is called.
 - Plugins read and set the server info and the local info, together with the console, and ask whether a map is there: `mod.server_info`, `mod.local_info`, `mod.is_map_valid`.
 - **Messages of the game for plugins:** send any message the original client knows by its name, temporary entities too; hear, change and stop those the game sends (hook `user_message`). What an original client could not read is refused with the reason.
 - **Sixteen more hooks for plugins:** hits before armour counts (`player_trace_attack`), ducking, idle, holstered and secondary fire of weapons, their animations, the speed of a player, respawn, buying, the choice of the spawn point, whether the round is won, a change of the team, a dropped weapon, a known Steam id, the answer of a client about a cvar, a changed cvar. A plugin that asks for a hook that never comes is told so in the log.

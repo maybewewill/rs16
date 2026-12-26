@@ -20,6 +20,7 @@ use cs_probe::{ProbeClient, ProbeConfig, ProbeState};
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::{DeltaRegistry, GoldSrcUserCmd};
 use cs_proto48::messages::SvcMessage;
+use cs_proto48::query::{A2sInfoReply, decode_a2s_info_reply, encode_a2s_info_request};
 use cs_transport::{LoopbackEndpoint, LoopbackHub, PacketTransport, PeerAddr, TransportError};
 
 /// The longest name there is.
@@ -197,6 +198,23 @@ impl Bench {
         let kick = format!("kick \"{}\"", name.unwrap());
         let _ = self.server.console_command(&kick);
         self.run(0.5);
+    }
+
+    /// What a list of servers shows as the game.
+    pub fn game_in_list(&mut self) -> String {
+        let mut browser = self.net.hub.connect();
+        let mut challenge = None;
+        for _ in 0..3 {
+            let query = encode_a2s_info_request(challenge);
+            browser.send(PeerAddr::Loopback(0), &query).unwrap();
+            self.run(0.5);
+            let (_, reply) = browser.recv().unwrap();
+            match decode_a2s_info_reply(&reply, "", 0).unwrap() {
+                A2sInfoReply::Challenge(number) => challenge = Some(number),
+                A2sInfoReply::Info(info) => return info.game,
+            }
+        }
+        panic!("the server does not say what it is");
     }
 
     /// A player with the original client, or with ours, which takes the panels of the mods.

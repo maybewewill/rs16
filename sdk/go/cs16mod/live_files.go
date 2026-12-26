@@ -34,10 +34,12 @@ const filePiece = 3 * 1024
 
 // ReadFile gives the text of a file in the plugin's own folder. It is false if there is no such
 // file.
-func ReadFile(path string) (string, bool, error) {
+func ReadFile(path string) (string, bool, error) { return readWith("file_read", path) }
+
+func readWith(call, path string) (string, bool, error) {
 	var all strings.Builder
 	for {
-		piece, err := Live("file_read", path, int64(all.Len()), int32(filePiece))
+		piece, err := Live(call, path, int64(all.Len()), int32(filePiece))
 		text, there := piece.(string)
 		if err != nil || !there {
 			return "", false, err
@@ -79,8 +81,10 @@ func RenameFile(path, to string) (bool, error) { return liveBool("file_rename", 
 
 // ListFiles gives the names in a folder in their order, those of folders with a / behind. An empty
 // folder is the one of the plugin. It is false if there is no such folder.
-func ListFiles(folder string) ([]string, bool, error) {
-	value, err := Live("file_list", folder)
+func ListFiles(folder string) ([]string, bool, error) { return listWith("file_list", folder) }
+
+func listWith(call, folder string) ([]string, bool, error) {
+	value, err := Live(call, folder)
 	all, there := value.([]any)
 	if err != nil || !there {
 		return nil, false, err
@@ -97,7 +101,11 @@ func ListFiles(folder string) ([]string, bool, error) {
 // FileInfo gives the bytes of a file and when it was written, in seconds since 1970. It is false if
 // there is no such file.
 func FileInfo(path string) (bytes, written int64, there bool, err error) {
-	all, err := liveAs[[]any]("file_info", path)
+	return infoWith("file_info", path)
+}
+
+func infoWith(call, path string) (bytes, written int64, there bool, err error) {
+	all, err := liveAs[[]any](call, path)
 	if err != nil || len(all) != 2 {
 		return 0, 0, false, err
 	}
@@ -106,8 +114,37 @@ func FileInfo(path string) (bytes, written int64, there bool, err error) {
 	return bytes, written, true, nil
 }
 
+// ReadGameFile gives the text of a file of the game, like maps/de_dust2.txt (permission
+// game_files). Maps, lists, sprites, .ini and .txt can be read; configuration, logs and what may
+// hold passwords cannot. It is false if there is no such file.
+func ReadGameFile(path string) (string, bool, error) { return readWith("game_file_read", path) }
+
+// ListGameFiles gives the names in a folder of the game that can be read, those of folders with a /
+// behind. It is false if there is no such folder.
+func ListGameFiles(folder string) ([]string, bool, error) {
+	return listWith("game_file_list", folder)
+}
+
+// GameFileInfo gives the bytes of a file of the game and when it was written. It is false if there
+// is no such file.
+func GameFileInfo(path string) (bytes, written int64, there bool, err error) {
+	return infoWith("game_file_info", path)
+}
+
 // LogEvent writes a line into the log of the server, with its date and time.
 func LogEvent(line string) error {
 	_, err := Live("log_event", line)
 	return err
+}
+
+// Hash is the hash of a text of at most 4000 bytes in hexadecimal digits. The kinds are crc32, md5,
+// sha1, sha256, sha3_224 to sha3_512 and keccak_224 to keccak_512.
+func Hash(text, kind string) (string, error) { return liveAs[string]("hash_text", text, kind) }
+
+// HashFile is the hash of a file in the folder of the plugin, "" if there is no such file.
+func HashFile(path, kind string) (string, error) { return liveAs[string]("hash_file", path, kind) }
+
+// HashGameFile is the hash of a file of the game (permission game_files) of at most 64 MB.
+func HashGameFile(path, kind string) (string, error) {
+	return liveAs[string]("hash_game_file", path, kind)
 }

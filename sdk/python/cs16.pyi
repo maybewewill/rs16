@@ -319,6 +319,18 @@ class Menu:
     def destroy(self) -> None: ...
 
 
+class OpenMenu:
+    """The menu a player looks at."""
+
+    # The id of the plugin that shows it, the file name of an AMX Mod X plugin, or ``None`` for a
+    # menu of the game.
+    plugin: Optional[str]
+    # Of a menu of the game it is "team", "class", "buy", "buy_pistol", "buy_shotgun", "buy_smg",
+    # "buy_rifle", "buy_machinegun", "buy_item", "buy_window", "radio1", "radio2" or "radio3".
+    title: str
+    page: int
+
+
 # One class per topic and kind of object, so that each topic is in one place; `Mod`, `Player` and
 # `Entity` are made of them.
 
@@ -408,6 +420,15 @@ class _ModEntities:
         skip: Optional[Union["Entity", "Player", int]] = None,
     ) -> list[Trace]:
         """Many lines of start and end at once, much cheaper than one after another."""
+    def let_hit(
+        self,
+        parts: Optional[Sequence[int]] = None,
+        attacker: Optional[Union["Player", int]] = None,
+        target: Optional[Union["Player", int]] = None,
+    ) -> None:
+        """Lets shots hit only these hit groups: 0 the rest, 1 head, 2 chest, 3 stomach, 4 left arm,
+        5 right arm, 6 left leg, 7 right leg. ``None`` is every part, and without an attacker or a
+        target it goes for every player. The rules of an attacker end when they leave."""
     def radius_damage(
         self,
         origin: Vec3,
@@ -538,6 +559,32 @@ class _ModFiles:
     def file_info(self, path: str) -> Optional[tuple[int, int]]:
         """The bytes of a file and when it was written, in seconds since 1970."""
         ...
+
+    # Files of the game folder, and of ``valve`` for what is not there (permission
+    # ``game_files``), to read only: maps, lists, sprites, ``.ini`` and ``.txt``. Configuration
+    # (``.cfg``, ``.rc``), logs and what may hold passwords are refused.
+    def read_game_file(self, path: str) -> Optional[str]:
+        """The text of ``maps/de_dust2.txt``; ``None`` if there is no such file."""
+        ...
+    def list_game_files(self, folder: Optional[str] = None) -> Optional[list[str]]:
+        """The names in a folder like ``maps`` that can be read, those of folders with a ``/``
+        behind. ``None`` if there is no such folder."""
+        ...
+    def game_file_info(self, path: str) -> Optional[tuple[int, int]]:
+        """The bytes of a file and when it was written; ``None`` if it is not there."""
+        ...
+
+
+    # Hashes in hexadecimal digits. The kinds are ``crc32``, ``md5``, ``sha1``, ``sha256``,
+    # ``sha3_224`` to ``sha3_512`` and ``keccak_224`` to ``keccak_512``.
+    def hash(self, text: str, kind: str = "sha256") -> str: ...
+    def hash_file(self, path: str, kind: str = "sha256") -> Optional[str]:
+        """Of a file in the folder of the plugin (permission ``files``); ``None`` without it."""
+        ...
+    def hash_game_file(self, path: str, kind: str = "sha256") -> Optional[str]:
+        """Of a file of the game (permission ``game_files``) of at most 64 MB."""
+        ...
+
     def log_event(self, text: str) -> None:
         """A line in the log of the server, with its date and time."""
         ...
@@ -1706,6 +1753,14 @@ class Player(
     def camera(self, where: Optional[str]) -> bool:
         """The player sees itself from "behind", "left" (over the shoulder) or "above"; None ends
         it."""
+    # The menu the player looks at, or None (permission ``menus``). One that is shown for some
+    # seconds counts until a key is pressed.
+    open_menu: Optional[OpenMenu]
+    def close_menu(self) -> bool:
+        """Its plugin hears it as if the player had left the menu. False if none is open, and for
+        the panels of the game: "team", "class" and "buy_window"."""
+    def can_hit(self, target: "Player") -> List[int]:
+        """The parts of ``target`` that shots of the player hit, see ``mod.let_hit``."""
     # The voice of the player: 0 by the rules, or a sum of 1 nobody hears it, 2 everybody hears it,
     # 4 it hears everybody.
     voice: int
@@ -2238,6 +2293,17 @@ class Mod(
     def set_local_info(self, key: str, value: str) -> None: ...
     def is_map_valid(self, name: str) -> bool:
         """Whether the server has this map."""
+    def is_dedicated_server(self) -> bool:
+        """False in a game that a player hosts in its own client."""
+    def game_name(self) -> str:
+        """What the list of servers shows as the game."""
+    def set_game_name(self, name: Optional[str] = None) -> None:
+        """At most 63 bytes, until the plugin is unloaded; without a name it is the game's own
+        again. Permission ``cvars``."""
+    def on_pause(self, func: _F) -> _F:
+        """Called before this plugin is paused (``mod_pause``, web admin). Permission ``timers``."""
+    def on_unpause(self, func: _F) -> _F:
+        """Called when this plugin goes on after a pause. Permission ``timers``."""
     def cvar_float(self, name: str, default: float = 0.0) -> float: ...
     def cvar_int(self, name: str, default: int = 0) -> int: ...
     def set_cvar(self, name: str, value: Any) -> None: ...

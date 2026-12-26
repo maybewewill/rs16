@@ -1,4 +1,4 @@
-//! The folder of files that a plugin has for itself.
+//! The folder of files that a plugin has for itself, and the files of the game.
 
 mod bench;
 
@@ -34,6 +34,7 @@ def start(e):
     note("+".join(mod.read_file("logs/day.txt").splitlines()))
     note(str(mod.file_info("logs/day.txt")[0]))
     note(str(mod.list_files()) + str(mod.list_files("logs")) + str(mod.list_files("none")))
+    note(mod.hash_file("logs/day.txt", "crc32") + str(mod.hash_file("none.txt")))
     note(f"{mod.rename_file('logs/day.txt', 'old.txt')} {mod.delete_file('logs')}")
     note(f"{mod.delete_file('logs')} {mod.file_info('logs/day.txt')}")
     try:
@@ -59,7 +60,7 @@ fn a_plugin_reads_and_writes_in_its_folder() {
     });
     let errors: Vec<&String> = lines.iter().filter(|l| l.contains("Error")).collect();
     assert!(errors.is_empty(), "{errors:#?}");
-    let expected = "None [] one+zwei 9 ['logs/']['day.txt']None True True False None refused 5000";
+    let expected = "None [] one+zwei 9 ['logs/']['day.txt']None 87dbf806None True True False None refused 5000";
     assert_eq!(said.trim(), expected);
     let old = std::fs::read_to_string(dir.0.join("notes/old.txt")).unwrap();
     assert_eq!(old, "one\nzwei\n");
@@ -104,6 +105,60 @@ fn without_a_folder_or_the_permission_there_are_no_files() {
     assert!(lines.iter().any(told), "{lines:#?}");
 }
 
+const GAME: &str = r#"
+@mod.timer(0.2, repeat=False)
+def later():
+    note(str(mod.read_game_file("mapcycle.txt")))
+    note(str(mod.list_game_files("maps")) + str(mod.list_game_files("none")))
+    note(f"{mod.game_file_info('maps/de_own.nav')[0]} {mod.game_file_info('maps/a.nav')}")
+    note(mod.hash("abc", "md5") + " " + str(mod.hash_game_file("mapcycle.txt", "crc32")))
+    for path in ("server.cfg", "../own.txt"):
+        try:
+            mod.read_game_file(path)
+        except ValueError:
+            note("refused")
+"#;
+
+/// A folder of the game, which the plugins on `host` may read.
+fn game(name: &str, host: &mut cs_mod_host::ServerModHost) -> Folder {
+    let dir = Folder::new(name);
+    std::fs::create_dir_all(dir.0.join("cstrike/maps")).unwrap();
+    for (file, text) in [
+        ("cstrike/mapcycle.txt", "de_own"),
+        ("cstrike/server.cfg", "rcon_password x"),
+        ("cstrike/maps/de_own.nav", "nav"),
+        ("own.txt", "own"),
+    ] {
+        std::fs::write(dir.0.join(file), text).unwrap();
+    }
+    host.set_game_dirs(vec![dir.0.join("cstrike"), dir.0.join("valve")]);
+    dir
+}
+
+#[test]
+fn a_plugin_reads_files_of_the_game_when_it_may() {
+    let source = plugin("game", GAME);
+    let allowed = source.replace("\"files\"", "\"game_files\"");
+    for (source, expected) in [
+        (
+            allowed,
+            "de_own ['de_own.nav']None 3 None 900150983cd24fb0d6963f7d28e17f72 69e42455 refused refused",
+        ),
+        (source, ""),
+    ] {
+        let mut host = host_with(&[("game", &source)]);
+        let _dir = game("game", &mut host);
+        let (said, lines) = logged(|| {
+            let mut b = Bench::with_host(host);
+            b.run(0.5);
+            b.stored("game", "said").unwrap_or_default()
+        });
+        assert_eq!(said.trim(), expected, "{lines:#?}");
+        let refused = lines.iter().any(|l| l.contains("'game_files'"));
+        assert_eq!(refused, expected.is_empty(), "{lines:#?}");
+    }
+}
+
 #[test]
 fn the_same_in_rust_and_go() {
     for (id, wasm) in [
@@ -111,13 +166,16 @@ fn the_same_in_rust_and_go() {
         ("core_go", go_plugin("core_go")),
     ] {
         let dir = Folder::new(id);
-        let needs = r#""timers", "storage", "messages", "raw_messages", "entities", "files""#;
+        let needs =
+            r#""timers", "storage", "messages", "raw_messages", "entities", "files", "game_files""#;
         let mut host = host_with_wasm(id, needs, wasm);
         host.set_files_dir(&dir.0);
+        let _game = game(&format!("game-{id}"), &mut host);
         let mut b = Bench::with_host(host);
         b.run(1.0);
         let done = b.stored(id, "files").unwrap_or_default();
-        let expected = "false 10003 true 10004 logs/ day.txt true true refused";
+        let expected = "false 10003 true 10004 logs/ day.txt true true refused de_own de_own.nav 3 true \
+                        900150983cd24fb0d6963f7d28e17f72 69e42455 352441c2";
         assert_eq!(done.trim(), expected, "{id}");
         // A letter of two bytes lies where a piece ends.
         let text = std::fs::read_to_string(dir.0.join(id).join("old.txt")).unwrap();

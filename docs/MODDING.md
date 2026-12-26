@@ -213,6 +213,16 @@ A model (`modelindex`, `weaponmodel`, `viewmodel`) can be given by its name. Wha
 
 `mod.server_info(key)` and `mod.set_server_info(key, value)` are the console command `serverinfo`: what a server browser and everybody else can ask for. A cvar of the same name changes with it; passwords and keys that begin with `*` are refused. `mod.local_info` and `mod.set_local_info` are `localinfo`, which only the server and its plugins see (AMXX: `get_localinfo`, `set_localinfo`); it lasts over map changes. `mod.is_map_valid(name)` says whether the server has a map. The permission is `cvars`. Rust: module `server`, Go: `ServerInfo`, `LocalInfo`, `IsMapValid`, C++: `server_info`, `local_info`, `is_map_valid`.
 
+`mod.set_game_name("Zombie Escape")` changes what the list of servers shows as the game, until the plugin is unloaded (permission `cvars`); `mod.game_name()` reads it. `mod.is_dedicated_server()` is false in a game that a player hosts in its own client. `@mod.on_pause` and `@mod.on_unpause` (permission `timers`) are functions that hear that their own plugin is paused with `mod_pause` or in the web admin, and that it goes on: to take its entities away and bring them back. The plugin is paused with the next frame, after its function has run.
+
+### Which parts a shot can hit
+
+`mod.let_hit([1])` lets the shots of everybody hit only heads, `mod.let_hit([], attacker=p)` lets those of one player pass through everybody, and `target=` does it for one victim. The numbers are the hit groups: 0 the rest, 1 head, 2 chest, 3 stomach, 4 left arm, 5 right arm, 6 left leg, 7 right leg. `mod.let_hit()` opens every part again, and the rules of an attacker end when they leave. `p.can_hit(target)` is the list that counts now. Rust: `live::hits`, Go: `LetHit`, `player.CanHit`, C++: `let_hit`, `can_hit`.
+
+### The menu a player looks at
+
+`player.open_menu` is `None`, or it has `plugin` (the id of the plugin that shows it, the file name of an AMXX plugin, `None` for the game), `title` and `page`. Ask before you show a menu that nobody asked for. `player.close_menu()` closes it, and its plugin hears it as if the player had left the menu; the panels of the game for team, class and the buy window stay. The permission is `menus`. Rust: `player.open_menu(host)`, Go: `player.OpenMenu()`, C++: `open_menu(player)`.
+
 ### Entities, traces and the order of things
 
 `player.entity`, `mod.entity(index)`, `mod.entities("func_door")`, `mod.entities_in_sphere(origin, radius)` and `mod.create_entity("info_target")` give entities, whose attributes are all fields of the original's `entvars_t`, to read and to write. `mod.trace_line` and `mod.trace_hull` say where a line or a box stops and at what. In Rust it is `Entity` with `get` and `set`, `trace_line` and `trace_hull`, in Go `Entity`, `TraceLineFull` and `TraceHullFull`, in C++ `live.hpp`.
@@ -742,6 +752,8 @@ def joined(ev):
 - A path is below the folder of the plugin, with `/` between its parts, the same on every system. `..`, absolute paths, names that start with a dot, names Windows has for devices (`con`, `nul.txt`) and the characters `< > : " | ? * \` are refused, and links are not followed. Folders are made when they are needed.
 - A plugin has at most 64 MB in 1024 files and folders, a file at most 4 MB of text in UTF-8.
 - The disk is asked at once, in the middle of the game. Read a file once and keep what is in it, and do not write large files during a round. For values of players there is `mod.storage` and `PlayerData`.
+- With the permission `game_files` a plugin also reads the files of the game folder, and of `valve` for what is not there: `mod.read_game_file("maps/de_dust2.txt")`, `mod.list_game_files("maps")`, `mod.game_file_info("maps/de_dust2.nav")`. It cannot write them. Maps, `.nav`, lists, sprites, models, sounds, `.ini` and `.txt` can be read. Refused are configuration (every `.cfg` and `.rc`), the folders `data`, `logs`, `demos`, `mods` and `plugins`, and names that look like passwords, admins or accounts (`users.ini`, `admins.ini`, `sql.ini`). Rust: `files::read_game`, `list_game`, `game_info`, Go: `ReadGameFile` and so on, C++: `read_game_file` and so on.
+- `mod.hash("text")`, `mod.hash_file("words.txt")` and, with `game_files`, `mod.hash_game_file("maps/de_dust2.bsp")` give a hash in hexadecimal digits: `sha256`, or with a second argument `crc32`, `md5`, `sha1`, `sha3_224` to `sha3_512`, `keccak_224` to `keccak_512`. A hash without a secret in it does not keep a password safe.
 - `mod.log_event(text)` writes a line into the log of the server (`log on`), with its date and time.
 - While the plugin is loaded there are no files yet: use the hook `server_activate`. A local game of `cs-client` and the browser have none.
 

@@ -1,23 +1,34 @@
 //! Files of a plugin and what the clients download, and lines in the log of the server.
 
 use super::*;
+use crate::game_files;
 use crate::plugin_files::PluginFiles;
 
 pub(super) const FUNCTIONS: &[Function] = &[
     ("file_read", Permission::Files, Live, |c| c.file_read()),
     ("file_write", Permission::Files, Live, |c| c.file_write()),
     ("file_delete", Permission::Files, Live, |c| {
-        c.files(|c, id, files| Ok(files.delete(id, &c.text(0)?).map(LiveValue::from)))
+        c.files(|c, id, files| done(files.delete(id, &c.text(0)?)))
     }),
     ("file_rename", Permission::Files, Live, |c| {
-        c.files(|c, id, files| {
-            Ok(files
-                .rename(id, &c.text(0)?, &c.text(1)?)
-                .map(LiveValue::from))
-        })
+        c.files(|c, id, files| done(files.rename(id, &c.text(0)?, &c.text(1)?)))
     }),
     ("file_list", Permission::Files, Live, |c| c.file_list()),
     ("file_info", Permission::Files, Live, |c| c.file_info()),
+    ("game_file_read", Permission::GameFiles, Live, |c| {
+        let (path, from, most) = (c.text(0)?, c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
+        let dirs = c.game_dirs()?;
+        // Room for any one letter.
+        text_or_none(game_files::read(&dirs, &path, from, most.map(|n| n.max(4))))
+    }),
+    ("game_file_list", Permission::GameFiles, Live, |c| {
+        let path = c.folder(0)?;
+        names_or_none(game_files::list(&c.game_dirs()?, &path))
+    }),
+    ("game_file_info", Permission::GameFiles, Live, |c| {
+        let path = c.text(0)?;
+        info_or_none(game_files::info(&c.game_dirs()?, &path))
+    }),
     ("log_event", Permission::Files, Live, |c| {
         let line = c.text(0)?;
         c.eng.log_print_unwatched(&line);
@@ -25,13 +36,49 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
 ];
 
+fn done(result: Result<bool, String>) -> Answer {
+    result.map(LiveValue::from).map_err(LiveError::value)
+}
+
+fn text_or_none(text: Result<Option<String>, String>) -> Answer {
+    let text = text.map_err(LiveError::value)?;
+    Ok(text.map_or(LiveValue::None, LiveValue::Text))
+}
+
+fn names_or_none(names: Result<Option<Vec<String>>, String>) -> Answer {
+    let list = |names: Vec<String>| names.into_iter().map(LiveValue::Text).collect();
+    let names = names.map_err(LiveError::value)?;
+    Ok(names.map_or(LiveValue::None, |names| LiveValue::List(list(names))))
+}
+
+fn info_or_none(info: Result<Option<(u64, i64)>, String>) -> Answer {
+    let info = info.map_err(LiveError::value)?;
+    Ok(info.map_or(LiveValue::None, |(bytes, at)| {
+        LiveValue::List(vec![LiveValue::Int(bytes as i64), LiveValue::Int(at)])
+    }))
+}
+
 impl Call<'_, '_> {
-    fn files(
-        &self,
-        act: impl FnOnce(&Self, &str, &mut PluginFiles) -> Result<Result<LiveValue, String>, LiveError>,
-    ) -> Answer {
+    /// The folders of the game, the first one first.
+    pub(super) fn game_dirs(&self) -> Result<Vec<PathBuf>, LiveError> {
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        match core.game_dirs.is_empty() {
+            true => Err(LiveError::value("there is no folder of the game here")),
+            false => Ok(core.game_dirs.clone()),
+        }
+    }
+
+    /// The path of a folder, empty when it is left out.
+    fn folder(&self, at: usize) -> Result<String, LiveError> {
+        match self.arg(at) {
+            LiveValue::None => Ok(String::new()),
+            _ => self.text(at),
+        }
+    }
+
+    fn files(&self, act: impl FnOnce(&Self, &str, &mut PluginFiles) -> Answer) -> Answer {
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        act(self, self.mod_id, &mut core.files)?.map_err(LiveError::value)
+        act(self, self.mod_id, &mut core.files)
     }
 
     /// A number of bytes, `None` when it is not given.
@@ -50,8 +97,7 @@ impl Call<'_, '_> {
         self.files(|c, id, files| {
             let (from, most) = (c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
             // Room for any one letter.
-            let text = files.read(id, &c.text(0)?, from, most.map(|n| n.max(4)));
-            Ok(text.map(|text| text.map_or(LiveValue::None, LiveValue::Text)))
+            text_or_none(files.read(id, &c.text(0)?, from, most.map(|n| n.max(4))))
         })
     }
 
@@ -62,36 +108,19 @@ impl Call<'_, '_> {
         };
         let append = !matches!(self.arg(2), LiveValue::None | LiveValue::Int(0));
         self.files(|c, id, files| {
-            let done = files.write(id, &c.text(0)?, text, append);
-            Ok(done.map(|()| LiveValue::None))
+            let written = files.write(id, &c.text(0)?, text, append);
+            written.map_err(LiveError::value)?;
+            Ok(LiveValue::None)
         })
     }
 
     /// `file_list(folder)`: without a folder the plugin's own.
     fn file_list(&mut self) -> Answer {
-        self.files(|c, id, files| {
-            let path = match c.arg(0) {
-                LiveValue::None => String::new(),
-                _ => c.text(0)?,
-            };
-            let names = files.list(id, &path);
-            Ok(names.map(|names| {
-                names.map_or(LiveValue::None, |names| {
-                    LiveValue::List(names.into_iter().map(LiveValue::Text).collect())
-                })
-            }))
-        })
+        self.files(|c, id, files| names_or_none(files.list(id, &c.folder(0)?)))
     }
 
     /// `file_info(path)`: its bytes, and when it was written.
     fn file_info(&mut self) -> Answer {
-        self.files(|c, id, files| {
-            let info = files.info(id, &c.text(0)?);
-            Ok(info.map(|info| {
-                info.map_or(LiveValue::None, |(bytes, at)| {
-                    LiveValue::List(vec![LiveValue::Int(bytes as i64), LiveValue::Int(at)])
-                })
-            }))
-        })
+        self.files(|c, id, files| info_or_none(files.info(id, &c.text(0)?)))
     }
 }

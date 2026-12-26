@@ -1862,14 +1862,8 @@ impl ServerModHost {
     pub fn pause_mod(&mut self, mod_id: &str) -> bool {
         let amxx_opt = {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = core.mods.get_mut(mod_id) {
-                if m.status == ModStatus::Active {
-                    m.status = ModStatus::Paused;
-                    core.sync_hook_mask();
-                    core.screens.clear_mod(mod_id);
-                    return true;
-                }
-                return false;
+            if core.mods.contains_key(mod_id) {
+                return live::pause(&mut core, mod_id);
             }
             core.amxx.clone()
         };
@@ -1884,13 +1878,8 @@ impl ServerModHost {
     pub fn unpause_mod(&mut self, mod_id: &str) -> bool {
         let amxx_opt = {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = core.mods.get_mut(mod_id) {
-                if m.status == ModStatus::Paused {
-                    m.status = ModStatus::Active;
-                    core.sync_hook_mask();
-                    return true;
-                }
-                return false;
+            if core.mods.contains_key(mod_id) {
+                return live::unpause(&mut core, mod_id);
             }
             core.amxx.clone()
         };
@@ -5463,24 +5452,13 @@ fn execute_server_exec_single(
         "mod_pause" => {
             if let Some(target) = argv.get(1) {
                 let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(m) = core.mods.get_mut(target)
-                    && m.status == ModStatus::Active
-                {
-                    m.status = ModStatus::Paused;
-                    core.sync_hook_mask();
-                    core.screens.clear_mod(target);
-                }
+                live::pause(&mut core, target);
             }
         }
         "mod_unpause" => {
             if let Some(target) = argv.get(1) {
                 let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(m) = core.mods.get_mut(target)
-                    && m.status == ModStatus::Paused
-                {
-                    m.status = ModStatus::Active;
-                    core.sync_hook_mask();
-                }
+                live::unpause(&mut core, target);
             }
         }
         "mod_unload" => {
@@ -8391,6 +8369,17 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         }
         self.flush_amxx_post_call(eng);
         sent
+    }
+
+    fn game_description(&mut self, eng: &mut EngineApi<'_>) -> Option<String> {
+        let core_arc = self.host.core_arc();
+        let hooked = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
+            amxx.forward_game_description(eng, hooks)
+        });
+        hooked.flatten().or_else(|| {
+            let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+            core.classes.game_name.current()
+        })
     }
 
     fn client_frags(&self, slot: u8) -> i32 {

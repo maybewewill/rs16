@@ -330,12 +330,12 @@ fn sound_requires_precache_and_reaches_listeners() {
                 .max_element()
                 <= 0.125
         );
-        // Volume 7.0 is 1.0, attenuation 9.0 is 3.98 (254 / 64 on the wire).
+        // Volume 7.0 is 1.0, attenuation 9.0 is 4.0 (255 on the wire).
         assert_eq!(
             (heard[1].volume, heard[1].channel, heard[1].pitch),
             (255, 7, 100)
         );
-        assert_eq!(heard[1].attenuation, 254.0 / 64.0);
+        assert_eq!(heard[1].attenuation, 255.0 / 64.0);
     }
 }
 

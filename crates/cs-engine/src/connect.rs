@@ -243,7 +243,11 @@ impl<G: GameDll> Server<G> {
             }
         }
         let (players, query) = if is_query {
-            self.query_answers()
+            let (players, mut query) = self.query_answers();
+            if let Some(game) = self.call_game(|game, eng| game.game_description(eng)) {
+                query.game = game;
+            }
+            (players, query)
         } else {
             (Vec::new(), cs16_server_query_info("", "", 0, 0, 0))
         };

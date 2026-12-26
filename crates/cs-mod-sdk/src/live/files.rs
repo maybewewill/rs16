@@ -10,11 +10,14 @@ const PIECE: usize = 3 * 1024;
 
 /// The text of a file, `None` if there is no such file.
 pub fn read(host: &mut impl HostBridge, path: &str) -> Answer<Option<String>> {
+    read_with(host, "file_read", path)
+}
+
+fn read_with(host: &mut impl HostBridge, call: &str, path: &str) -> Answer<Option<String>> {
     let mut all = String::new();
     loop {
         let (from, most) = (all.len() as i64, PIECE as i32);
-        let piece: Option<String> =
-            ask(host, "file_read", &[path.into(), from.into(), most.into()])?;
+        let piece: Option<String> = ask(host, call, &[path.into(), from.into(), most.into()])?;
         match piece {
             None => return Ok(None),
             Some(piece) if piece.is_empty() => return Ok(Some(all)),
@@ -67,11 +70,47 @@ pub fn list(host: &mut impl HostBridge, folder: &str) -> Answer<Option<Vec<Strin
 
 /// The bytes of a file and when it was written, in seconds since 1970.
 pub fn info(host: &mut impl HostBridge, path: &str) -> Answer<Option<(u64, i64)>> {
-    let info: Option<Vec<i64>> = ask(host, "file_info", &[path.into()])?;
+    info_with(host, "file_info", path)
+}
+
+fn info_with(host: &mut impl HostBridge, call: &str, path: &str) -> Answer<Option<(u64, i64)>> {
+    let info: Option<Vec<i64>> = ask(host, call, &[path.into()])?;
     Ok(info.and_then(|i| Some((u64::try_from(*i.first()?).ok()?, *i.get(1)?))))
+}
+
+/// The text of a file of the game, like `maps/de_dust2.txt` (permission `game_files`). Maps, lists,
+/// sprites, `.ini` and `.txt` can be read; configuration, logs and what may hold passwords cannot.
+pub fn read_game(host: &mut impl HostBridge, path: &str) -> Answer<Option<String>> {
+    read_with(host, "game_file_read", path)
+}
+
+/// The names in a folder of the game that can be read, those of folders with a `/` behind.
+pub fn list_game(host: &mut impl HostBridge, folder: &str) -> Answer<Option<Vec<String>>> {
+    ask(host, "game_file_list", &[folder.into()])
+}
+
+/// The bytes of a file of the game and when it was written, in seconds since 1970.
+pub fn game_info(host: &mut impl HostBridge, path: &str) -> Answer<Option<(u64, i64)>> {
+    info_with(host, "game_file_info", path)
 }
 
 /// A line in the log of the server, with its date and time.
 pub fn log_event(host: &mut impl HostBridge, line: &str) -> Answer<()> {
     ask(host, "log_event", &[LiveValue::from(line)])
+}
+
+/// The hash of a text of at most 4000 bytes in hexadecimal digits. The kinds are `crc32`, `md5`,
+/// `sha1`, `sha256`, `sha3_224` to `sha3_512` and `keccak_224` to `keccak_512`.
+pub fn hash(host: &mut impl HostBridge, text: &str, kind: &str) -> Answer<String> {
+    ask(host, "hash_text", &[text.into(), kind.into()])
+}
+
+/// The hash of a file in the folder of the plugin; `None` if there is no such file.
+pub fn hash_file(host: &mut impl HostBridge, path: &str, kind: &str) -> Answer<Option<String>> {
+    ask(host, "hash_file", &[path.into(), kind.into()])
+}
+
+/// The hash of a file of the game (permission `game_files`) of at most 64 MB.
+pub fn hash_game(host: &mut impl HostBridge, path: &str, kind: &str) -> Answer<Option<String>> {
+    ask(host, "hash_game_file", &[path.into(), kind.into()])
 }

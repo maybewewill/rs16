@@ -10,6 +10,8 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+/// The most bytes of one file that are read at once.
+pub(crate) const MAX_READ: u64 = 4 << 20;
 const MAX_PATH_BYTES: usize = 200;
 const MAX_DEPTH: usize = 8;
 
@@ -27,7 +29,7 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            file: 4 << 20,
+            file: MAX_READ,
             all: 64 << 20,
             entries: 1024,
         }
@@ -55,7 +57,7 @@ pub struct PluginFiles {
     limits: Limits,
 }
 
-type Result<T> = std::result::Result<T, String>;
+pub(crate) type Result<T> = std::result::Result<T, String>;
 
 /// Whether Windows takes the name for a device, whatever comes after the first dot.
 fn is_device(name: &str) -> bool {
@@ -74,7 +76,7 @@ fn is_device(name: &str) -> bool {
 }
 
 /// Why a name of a file or folder cannot be used.
-fn wrong_name(name: &str) -> Option<&'static str> {
+pub(crate) fn wrong_name(name: &str) -> Option<&'static str> {
     let refused = |c: char| c.is_control() || "<>:\"|?*\\".contains(c);
     if name.is_empty() {
         Some("a part of it is empty")
@@ -108,7 +110,7 @@ fn parts(path: &str) -> Result<Vec<&str>> {
 }
 
 /// What is at a place, never what a link there leads to.
-fn look(at: &Path, path: &str) -> Result<Option<Metadata>> {
+pub(crate) fn look(at: &Path, path: &str) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(at) {
         Ok(meta) if meta.is_file() || meta.is_dir() => Ok(Some(meta)),
         Ok(_) => Err(format!("`{path}` goes over a link, which is not followed")),
@@ -117,8 +119,82 @@ fn look(at: &Path, path: &str) -> Result<Option<Metadata>> {
     }
 }
 
-fn failed(path: &str, what: &str, error: &io::Error) -> String {
+pub(crate) fn failed(path: &str, what: &str, error: &io::Error) -> String {
     format!("`{path}` cannot be {what}: {error}")
+}
+
+/// The place of `path` below `home`, and what is there.
+pub(crate) fn find_below(home: PathBuf, path: &str) -> Result<(PathBuf, Option<Metadata>)> {
+    let mut at = home;
+    let mut found = None;
+    for part in parts(path)? {
+        at.push(part);
+        found = look(&at, path)?;
+    }
+    Ok((at, found))
+}
+
+/// The bytes of the file `at` from the byte `from` on, at most `most` and never more than `limit`.
+/// Without `most` a larger file is refused.
+pub(crate) fn read_bytes(
+    at: &Path,
+    path: &str,
+    meta: &Metadata,
+    from: u64,
+    most: Option<u64>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    if most.is_none() && meta.len() > limit {
+        return Err(format!("`{path}` is larger than {} MB", limit >> 20));
+    }
+    let mut bytes = Vec::new();
+    File::open(at)
+        .and_then(|mut file| {
+            file.seek(SeekFrom::Start(from))?;
+            file.take(most.unwrap_or(limit).min(limit))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| failed(path, "read", &e))?;
+    Ok(bytes)
+}
+
+/// The text in `bytes`, which start at the byte `from` of a file with `len` bytes. A letter that is
+/// cut off at the end is left out.
+pub(crate) fn text_of(bytes: Vec<u8>, path: &str, from: u64, len: u64) -> Result<String> {
+    String::from_utf8(bytes).or_else(|e| {
+        let good = e.utf8_error();
+        let cut = good.error_len().is_none() && from + e.as_bytes().len() as u64 != len;
+        let mut bytes = e.into_bytes();
+        bytes.truncate(good.valid_up_to());
+        match cut {
+            true => Ok(String::from_utf8(bytes).unwrap_or_default()),
+            false => Err(format!(
+                "`{path}` is no text in UTF-8 (byte {})",
+                from + good.valid_up_to() as u64
+            )),
+        }
+    })
+}
+
+/// The names in the folder `at`, those of folders with a `/` behind, without order. Links and
+/// names that no plugin can use are left out.
+pub(crate) fn names_in(at: &Path, path: &str) -> Result<impl Iterator<Item = String>> {
+    let entries = fs::read_dir(at).map_err(|e| failed(path, "read", &e))?;
+    Ok(entries.flatten().filter_map(|entry| {
+        let (name, kind) = (
+            entry.file_name().into_string().ok()?,
+            entry.file_type().ok()?,
+        );
+        let usable = wrong_name(&name).is_none() && (kind.is_file() || kind.is_dir());
+        usable.then(|| name + if kind.is_dir() { "/" } else { "" })
+    }))
+}
+
+/// How large a file is and when it was written, in seconds since 1970.
+pub(crate) fn size_and_time(meta: &Metadata) -> (u64, i64) {
+    let written = meta.modified().ok();
+    let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    (meta.len(), written.map_or(0, |at| at.as_secs() as i64))
 }
 
 /// Everything below `dir`, links left out.
@@ -162,13 +238,7 @@ impl PluginFiles {
 
     /// The place of `path`, and what is there.
     fn find(&self, id: &str, path: &str) -> Result<(PathBuf, Option<Metadata>)> {
-        let mut at = self.home(id)?;
-        let mut found = None;
-        for part in parts(path)? {
-            at.push(part);
-            found = look(&at, path)?;
-        }
-        Ok((at, found))
+        find_below(self.home(id)?, path)
     }
 
     fn find_file(&self, id: &str, path: &str) -> Result<(PathBuf, Option<Metadata>)> {
@@ -246,32 +316,22 @@ impl PluginFiles {
         let (at, Some(meta)) = self.find_file(id, path)? else {
             return Ok(None);
         };
-        if most.is_none() && meta.len() > self.limits.file {
-            let most = self.limits.file >> 20;
-            return Err(format!("`{path}` is larger than {most} MB"));
-        }
-        let most = most.unwrap_or(self.limits.file).min(self.limits.file);
-        let mut bytes = Vec::new();
-        File::open(&at)
-            .and_then(|mut file| {
-                file.seek(SeekFrom::Start(from))?;
-                file.take(most).read_to_end(&mut bytes)
-            })
-            .map_err(|e| failed(path, "read", &e))?;
-        let text = String::from_utf8(bytes).or_else(|e| {
-            let good = e.utf8_error();
-            let cut = good.error_len().is_none() && from + e.as_bytes().len() as u64 != meta.len();
-            let mut bytes = e.into_bytes();
-            bytes.truncate(good.valid_up_to());
-            match cut {
-                true => Ok(String::from_utf8(bytes).unwrap_or_default()),
-                false => Err(format!(
-                    "`{path}` is no text in UTF-8 (byte {})",
-                    from + good.valid_up_to() as u64
-                )),
-            }
-        });
-        text.map(Some)
+        let bytes = read_bytes(&at, path, &meta, from, most, self.limits.file)?;
+        text_of(bytes, path, from, meta.len()).map(Some)
+    }
+
+    /// The bytes of a file from the byte `from` on, at most `most`; `None` if there is no such file.
+    pub fn read_raw(
+        &self,
+        id: &str,
+        path: &str,
+        from: u64,
+        most: Option<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        let (at, Some(meta)) = self.find_file(id, path)? else {
+            return Ok(None);
+        };
+        read_bytes(&at, path, &meta, from, most, self.limits.file).map(Some)
     }
 
     /// Puts `text` in the place of the file, or behind what is in it. Makes the folders of the path.
@@ -354,21 +414,9 @@ impl PluginFiles {
             Some(meta) if meta.is_dir() => {}
             _ => return Ok(None),
         }
-        let entries = fs::read_dir(&at).map_err(|e| failed(path, "read", &e))?;
-        let mut names: Vec<String> = Vec::new();
-        for entry in entries.flatten() {
-            let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else {
-                continue;
-            };
-            if wrong_name(&name).is_some() || !(kind.is_file() || kind.is_dir()) {
-                continue;
-            }
-            names.push(name + if kind.is_dir() { "/" } else { "" });
-            // Somebody else put more there than a plugin may.
-            if names.len() == self.limits.entries {
-                break;
-            }
-        }
+        // Somebody else may have put more there than a plugin may.
+        let names = names_in(&at, path)?.take(self.limits.entries);
+        let mut names: Vec<String> = names.collect();
         names.sort();
         Ok(Some(names))
     }
@@ -376,11 +424,8 @@ impl PluginFiles {
     /// How large a file is and when it was written, in seconds since 1970.
     pub fn info(&self, id: &str, path: &str) -> Result<Option<(u64, i64)>> {
         let (_, found) = self.find(id, path)?;
-        Ok(found.filter(Metadata::is_file).map(|meta| {
-            let written = meta.modified().ok();
-            let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-            (meta.len(), written.map_or(0, |at| at.as_secs() as i64))
-        }))
+        let file = found.filter(Metadata::is_file);
+        Ok(file.as_ref().map(size_and_time))
     }
 }
 

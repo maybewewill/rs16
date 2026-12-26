@@ -31,6 +31,7 @@ pub(crate) const CALLED: &[i32] = &[
     fm_forward::FM_ADD_TO_FULL_PACK,
     fm_forward::FM_CMD_START,
     fm_forward::FM_CMD_END,
+    fm_forward::FM_GET_GAME_DESCRIPTION,
 ];
 
 /// The forwards a game wrapper asks for before it takes the way through the plugins.
@@ -213,6 +214,23 @@ impl AmxxRuntime {
             *data = changed;
         }
         res >= FMRES_SUPERCEDE
+    }
+
+    /// `FM_GetGameDescription`: the name a plugin gives in the place of the game's.
+    pub fn forward_game_description(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        hooks: &mut dyn AmxxCsHooks,
+    ) -> Option<String> {
+        let forward = fm_forward::FM_GET_GAME_DESCRIPTION;
+        let mut name = None;
+        for (post, least) in [(false, FMRES_SUPERCEDE), (true, FMRES_OVERRIDE)] {
+            self.state.fakemeta.forward_return_text = None;
+            let res = self.dispatch_fm_forward(eng, hooks, forward, post, &[]);
+            let given = self.state.fakemeta.forward_return_text.take();
+            name = given.filter(|_| res >= least).or(name);
+        }
+        name
     }
 
     /// `FM_AddToFullPack`. `sent`: what the game answered (after it has run). `Some` is the

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use cs_engine::consts::FL_ONGROUND;
 use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
 use cs_proto48::info::InfoString;
+use cs_proto48::query::GAME_NAME;
 use glam::Vec3;
 
 use crate::entities;
@@ -19,6 +20,9 @@ use crate::vm::{AmxError, PawnVm};
 /// Fakemeta forward return codes (`fakemeta_const.inc`).
 /// The last number of a message of the engine; higher ones belong to messages of the game.
 const LAST_ENGINE_MESSAGE: u8 = 59;
+
+/// The kind of the value in `forward_return`; the others are one cell.
+pub(crate) const FMV_STRING: i32 = 1;
 
 pub const FMRES_IGNORED: i32 = 1;
 pub const FMRES_HANDLED: i32 = 2;
@@ -97,6 +101,7 @@ pub mod dll_func {
     pub const PLAYER_PRE_THINK: i32 = 14;
     pub const PLAYER_POST_THINK: i32 = 15;
     pub const START_FRAME: i32 = 16;
+    pub const GET_GAME_DESCRIPTION: i32 = 19;
 }
 
 /// Fakemeta `FM_*` forward identifiers (`fakemeta_const.inc`).
@@ -204,6 +209,8 @@ pub(crate) struct FakemetaState {
     pub next_tr_handle: i32,
     pub alloc_strings: Vec<String>,
     pub forward_return_val: Option<i32>,
+    /// The same for `FMV_STRING`.
+    pub forward_return_text: Option<String>,
     pub orig_retval: i32,
     pub structs: crate::structs::Structs,
     /// `v_forward`, `v_right`, `v_up` since the last `MakeVectors`.
@@ -220,6 +227,7 @@ impl FakemetaState {
             next_tr_handle: 1,
             alloc_strings: vec![String::new()],
             forward_return_val: None,
+            forward_return_text: None,
             orig_retval: 0,
             structs: crate::structs::Structs::default(),
             axes: [Vec3::ZERO; 3],
@@ -876,6 +884,14 @@ impl AmxxNativeDispatch<'_, '_> {
     ) -> Result<i32, AmxError> {
         let argc = vm.param_count(params_addr)?;
         let func = vm.param(params_addr, 1)?;
+        if func == dll_func::GET_GAME_DESCRIPTION {
+            // The game's own name, whatever plugins make of it.
+            if argc >= 3 {
+                let (out, max) = (vm.param(params_addr, 2)?, vm.arg(params_addr, 3)?);
+                vm.set_bytes(out, GAME_NAME.as_bytes(), max.max(0) as usize)?;
+            }
+            return Ok(1);
+        }
         let ent = if argc >= 2 {
             vm.arg(params_addr, 2)?
         } else {

@@ -170,8 +170,6 @@ pub struct Server<G: GameDll> {
     pub(crate) exec_depth: u8,
     /// What the file for the kind of this map changed.
     pub(crate) kind_settings: Vec<crate::cfgexec::KindSetting>,
-    /// A listen server re-runs `lservercfgfile` on every map change.
-    pub(crate) listen_server: bool,
     /// The address players connect to, as `status` prints it; `loopback` without one.
     pub(crate) net_address: Option<std::net::SocketAddr>,
     pub(crate) consistency_rules: BTreeMap<String, crate::downloads::ConsistencyRule>,
@@ -468,6 +466,7 @@ impl<G: GameDll> Server<G> {
             clients: (0..slots).map(|_| Client::free()).collect(),
             info: crate::info::InfoSettings {
                 game_dir: cfg.game_dir.clone(),
+                listen: assets.listen_server,
                 ..Default::default()
             },
             cfg,
@@ -507,7 +506,6 @@ impl<G: GameDll> Server<G> {
             file_provider: assets.file_provider,
             exec_depth: 0,
             kind_settings: Vec::new(),
-            listen_server: assets.listen_server,
             net_address: None,
             consistency_rules: BTreeMap::new(),
             map_consistency_rules: None,

@@ -5265,6 +5265,9 @@ fn permission_description(perm: Permission) -> &'static str {
         }
         Permission::Files => "Read and write files in the plugin's own folder",
         Permission::RawMessages => "Build messages to the clients field by field",
+        Permission::GameFiles => {
+            "Read the files of the game folder: maps, lists, sprites, but no configuration"
+        }
     }
 }
 

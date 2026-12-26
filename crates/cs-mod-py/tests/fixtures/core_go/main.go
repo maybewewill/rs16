@@ -235,6 +235,62 @@ func useFiles() {
 	if sdk.WriteFile("../a.txt", "x") != nil {
 		note("files", "refused")
 	}
+	cycle, _, err := sdk.ReadGameFile("mapcycle.txt")
+	told("files", err)
+	maps, _, err := sdk.ListGameFiles("maps")
+	told("files", err)
+	size, _, _, err = sdk.GameFileInfo("maps/de_own.nav")
+	told("files", err)
+	_, _, err = sdk.ReadGameFile("server.cfg")
+	note("files", fmt.Sprintf("%s %s %d %v", cycle, strings.Join(maps, ","), size, err != nil))
+	told("files", sdk.WriteFile("note.txt", "abc"))
+	hash, err := sdk.Hash("abc", "md5")
+	told("files", err)
+	ofGame, err := sdk.HashGameFile("mapcycle.txt", "crc32")
+	told("files", err)
+	ofFile, err := sdk.HashFile("note.txt", "crc32")
+	told("files", err)
+	note("files", hash+" "+ofGame+" "+ofFile)
+}
+
+func closeParts(p sdk.Player) {
+	told("hits", sdk.LetHit([]int{sdk.HitHead, sdk.HitRightLeg}, &p, &p))
+	few, _ := p.CanHit(p)
+	told("hits", sdk.LetHit(nil, nil, nil))
+	all, _ := p.CanHit(p)
+	note("hits", fmt.Sprintf("[%d, %d] %d", few[0], few[1], len(all)))
+	_, err := p.CloseMenu()
+	told("hits", err)
+}
+
+// Closes the first radio menu of the first player; the second one stands for another test.
+func menuAtLoad() {
+	_, err := sdk.Scheduler{}.Every(0.1, 0, func() {
+		p := sdk.NewPlayer(0)
+		open, there, _ := p.OpenMenu()
+		if there && open.Title == "radio2" {
+			closeParts(p)
+		} else if there && open.Title == "radio1" {
+			closed, _ := p.CloseMenu()
+			_, still, _ := p.OpenMenu()
+			note("menu", fmt.Sprintf("%v %d %v %v", open.Plugin == "", open.Page, closed, still))
+		}
+	})
+	told("menu", err)
+}
+
+func serverAtLoad() {
+	told("server", sdk.SetGameName("Own game"))
+	told("server", sdk.OnPause(func() { note("server", "rest") }))
+	told("server", sdk.OnUnpause(func() { note("server", "back") }))
+	_, err := sdk.Scheduler{}.After(0.5, func() {
+		name, err := sdk.GameName()
+		told("server", err)
+		own, err := sdk.IsDedicatedServer()
+		told("server", err)
+		note("server", fmt.Sprintf("%s %v", name, own))
+	})
+	told("server", err)
 }
 
 func actsAtLoad() {
@@ -324,6 +380,8 @@ func init() {
 	sdk.OnInit(func() int32 {
 		actsAtLoad()
 		filesAtLoad()
+		serverAtLoad()
+		menuAtLoad()
 		clockAtLoad()
 		soundsAtLoad()
 		eventsAtLoad()

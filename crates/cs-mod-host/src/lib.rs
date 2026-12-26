@@ -13,6 +13,7 @@ mod compiled;
 pub mod crash_dump;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod data_dir;
+mod game_files;
 pub mod hookchain;
 pub mod lang;
 pub mod live;

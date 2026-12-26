@@ -68,7 +68,7 @@ pub(crate) struct KindSetting {
 impl<G: GameDll> Server<G> {
     /// Marks this server as a listen server (`lservercfgfile` instead of `servercfgfile`).
     pub fn set_listen_server(&mut self, listen: bool) {
-        self.listen_server = listen;
+        self.info.listen = listen;
     }
 
     /// The `exec` console command.
@@ -151,7 +151,7 @@ impl<G: GameDll> Server<G> {
     /// (`configs/maps/kz.cfg` for `kz_tower`) come between those for all maps and those for this
     /// one map; the original has nothing like it.
     pub fn exec_map_load_configs(&mut self) -> String {
-        let listen = self.listen_server;
+        let listen = self.info.listen;
         let mut printed = String::new();
         let map_cfg = self.cvars.get_str("mapchangecfgfile").trim().to_string();
         if map_cfg.len() > 2 {

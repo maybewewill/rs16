@@ -127,6 +127,28 @@ fn hash(kind: i32, data: &[u8]) -> Option<String> {
     })
 }
 
+/// The names of the hashes for plugins in other languages, in the order of `HashType`.
+pub const HASHES: [&str; 12] = [
+    "crc32",
+    "md5",
+    "sha1",
+    "sha256",
+    "sha3_224",
+    "sha3_256",
+    "sha3_384",
+    "sha3_512",
+    "keccak_224",
+    "keccak_256",
+    "keccak_384",
+    "keccak_512",
+];
+
+/// The hash of this name in hexadecimal digits; `None` if there is no such one.
+pub fn hash_by_name(name: &str, data: &[u8]) -> Option<String> {
+    let kind = HASHES.iter().position(|h| h.eq_ignore_ascii_case(name))?;
+    hash(kind as i32, data)
+}
+
 const MD5: i32 = 1;
 
 pub(crate) const NATIVES: &[(&str, StateFn)] = &[
@@ -163,6 +185,23 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hash_has_its_name() {
+        for (name, start) in [
+            ("crc32", "00000000"),
+            ("MD5", "d41d8cd98f00b204"),
+            ("sha3_224", "6b4e03423667dbb7"),
+            ("keccak_256", "c5d2460186f7233c"),
+        ] {
+            assert!(
+                hash_by_name(name, b"").unwrap().starts_with(start),
+                "{name}"
+            );
+        }
+        assert_eq!(hash_by_name("sha512", b""), None);
+        assert_eq!(hash(HASHES.len() as i32, b""), None);
+    }
 
     /// Published values for the empty message and for "abc".
     #[test]
