@@ -66,6 +66,46 @@ fn a_plugin_reads_and_writes_in_its_folder() {
     assert_eq!(old, "one\nzwei\n");
 }
 
+const NUMBERS: &str = r#"
+@mod.hook("server_activate", phase="post")
+def numbers(e):
+    mod.write_binary("a.dat", [1, 2, 3], "i32")
+    mod.write_binary("a.dat", [-2, 70000], "i32", append=True)
+    note(mod.read_binary("a.dat", "i32"), len(mod.read_binary("a.dat")))
+    note(mod.read_binary("a.dat", "i16", at=12, count=3))
+    note(mod.read_binary("a.dat", "u16", at=12, count=1), mod.read_binary("a.dat", "i8", 12, 1))
+    note(mod.read_binary("a.dat", "u32", at=12, count=1), mod.read_binary("a.dat", "u8", 100))
+    mod.write_binary("b.dat", (0.5, 3), "f32")
+    note(mod.read_binary("b.dat", "f32"), mod.read_binary("none.dat"))
+    mod.write_binary("b.dat", [])
+    note(mod.file_info("b.dat")[0])
+    refused(lambda: mod.write_binary("b.dat", [1, 256]), "256 does not fit into u8")
+    refused(lambda: mod.write_binary("b.dat", [0.5]), "0.5 does not fit into u8")
+    refused(lambda: mod.write_binary("b.dat", ["a"], "f32"), "a does not fit into f32")
+    refused(lambda: mod.read_binary("a.dat", "f64"), "the kinds are u8, i8, u16")
+    refused(lambda: mod.read_binary("a.dat", count=-1), "count is a number from 0 to 65536")
+    refused(lambda: mod.read_binary("../theirs/a.txt"), "does not lead out")
+    for _ in range(9):
+        mod.write_binary("c.dat", list(range(256)) * 32, append=True)
+    refused(lambda: mod.read_binary("c.dat"), "at most 65536 numbers at once")
+    note(mod.read_binary("c.dat", at=65536 + 8191), len(mod.read_binary("c.dat", at=8192)))
+"#;
+
+#[test]
+fn a_plugin_reads_and_writes_numbers() {
+    let dir = Folder::new("numbers");
+    let source = plugin("numbers", NUMBERS);
+    let mut host = host_with(&[("numbers", &source)]);
+    host.set_files_dir(&dir.0);
+    let mut b = Bench::with_host(host);
+    b.run(0.5);
+    let expected = "[1, 2, 3, -2, 70000] 20 [-2, -1, 4464] [65534] [-2] [4294967294] [] \
+                    [0.5, 3.0] None 0 [255] 65536 ";
+    assert_eq!(b.stored("numbers", "said").as_deref(), Some(expected));
+    let first = std::fs::read(dir.0.join("numbers/a.dat")).unwrap();
+    assert_eq!(first[8..16], [3, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff]);
+}
+
 const LOGS: &str = r#"
 @mod.timer(0.2)
 def later():
@@ -177,6 +217,8 @@ fn the_same_in_rust_and_go() {
         let expected = "false 10003 true 10004 logs/ day.txt true true refused de_own de_own.nav 3 true \
                         900150983cd24fb0d6963f7d28e17f72 69e42455 352441c2";
         assert_eq!(done.trim(), expected, "{id}");
+        let bytes = b.stored(id, "bytes").unwrap_or_default();
+        assert_eq!(bytes.trim(), "true true nav", "{id}");
         // A letter of two bytes lies where a piece ends.
         let text = std::fs::read_to_string(dir.0.join(id).join("old.txt")).unwrap();
         assert_eq!(text, format!("x{}ß!", "ö".repeat(5000)), "{id}");

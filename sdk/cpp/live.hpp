@@ -36,6 +36,9 @@ public:
         auto n = static_cast<uint32_t>(s.size());
         return tag(3).raw(&n, sizeof n).raw(s.data(), s.size());
     }
+    Args &bytes(const uint8_t *from, uint32_t n) {
+        return tag(7).raw(&n, sizeof n).raw(from, n);
+    }
     /// An empty text stands for nothing.
     Args &text_or_none(StrView s) { return s.empty() ? none() : text(s); }
     Args &vec3(Vec3 v) { return tag(4).raw(&v.x, 4).raw(&v.y, 4).raw(&v.z, 4); }
@@ -147,6 +150,17 @@ public:
         at_ += n;
         return s;
     }
+    /// `size` bytes, valid as long as this answer; `nullptr` when there are none.
+    const uint8_t *bytes(uint32_t &size) {
+        size = 0;
+        uint32_t n = 0;
+        if (!take(7) || !raw(&n, sizeof n) || n > len_ - at_) {
+            return nullptr;
+        }
+        size = n;
+        at_ += n;
+        return bytes_ + at_ - n;
+    }
     /// The number of values that follow.
     uint32_t list() {
         uint32_t n = 0;
@@ -214,11 +228,13 @@ private:
 #include "live/map.hpp"
 #include "live/hits.hpp"
 #include "live/huds.hpp"
+#include "live/items.hpp"
 #include "live/looking.hpp"
 #include "live/messages.hpp"
 #include "live/player_class.hpp"
 #include "live/modes.hpp"
 #include "live/open_menu.hpp"
+#include "live/plugins.hpp"
 #include "live/props.hpp"
 #include "live/places.hpp"
 #include "live/round.hpp"
@@ -228,6 +244,7 @@ private:
 #include "live/sounds.hpp"
 #include "live/stats.hpp"
 #include "live/tasks.hpp"
+#include "live/things.hpp"
 #include "live/vaults.hpp"
 #include "live/view.hpp"
 #include "live/voice.hpp"

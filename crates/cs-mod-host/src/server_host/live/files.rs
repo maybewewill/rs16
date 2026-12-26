@@ -7,6 +7,18 @@ use crate::plugin_files::PluginFiles;
 pub(super) const FUNCTIONS: &[Function] = &[
     ("file_read", Permission::Files, Live, |c| c.file_read()),
     ("file_write", Permission::Files, Live, |c| c.file_write()),
+    ("file_bytes", Permission::Files, Live, |c| {
+        c.files(|c, id, files| {
+            let (from, most) = (c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
+            bytes_or_none(files.read_raw(id, &c.text(0)?, from, most))
+        })
+    }),
+    ("file_put_bytes", Permission::Files, Live, |c| {
+        let LiveValue::Bytes(bytes) = c.arg(1) else {
+            return Err(c.wrong(1, "bytes"));
+        };
+        c.file_put(bytes)
+    }),
     ("file_delete", Permission::Files, Live, |c| {
         c.files(|c, id, files| done(files.delete(id, &c.text(0)?)))
     }),
@@ -20,6 +32,11 @@ pub(super) const FUNCTIONS: &[Function] = &[
         let dirs = c.game_dirs()?;
         // Room for any one letter.
         text_or_none(game_files::read(&dirs, &path, from, most.map(|n| n.max(4))))
+    }),
+    ("game_file_bytes", Permission::GameFiles, Live, |c| {
+        let (path, from, most) = (c.text(0)?, c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
+        let (dirs, limit) = (c.game_dirs()?, crate::plugin_files::MAX_READ);
+        bytes_or_none(game_files::read_raw(&dirs, &path, from, most, limit))
     }),
     ("game_file_list", Permission::GameFiles, Live, |c| {
         let path = c.folder(0)?;
@@ -43,6 +60,11 @@ fn done(result: Result<bool, String>) -> Answer {
 fn text_or_none(text: Result<Option<String>, String>) -> Answer {
     let text = text.map_err(LiveError::value)?;
     Ok(text.map_or(LiveValue::None, LiveValue::Text))
+}
+
+fn bytes_or_none(bytes: Result<Option<Vec<u8>>, String>) -> Answer {
+    let bytes = bytes.map_err(LiveError::value)?;
+    Ok(bytes.map_or(LiveValue::None, LiveValue::Bytes))
 }
 
 fn names_or_none(names: Result<Option<Vec<String>>, String>) -> Answer {
@@ -106,9 +128,13 @@ impl Call<'_, '_> {
         let LiveValue::Text(text) = self.arg(1) else {
             return Err(self.wrong(1, "a text"));
         };
+        self.file_put(text.as_bytes())
+    }
+
+    fn file_put(&self, bytes: &[u8]) -> Answer {
         let append = !matches!(self.arg(2), LiveValue::None | LiveValue::Int(0));
         self.files(|c, id, files| {
-            let written = files.write(id, &c.text(0)?, text, append);
+            let written = files.write(id, &c.text(0)?, bytes, append);
             written.map_err(LiveError::value)?;
             Ok(LiveValue::None)
         })

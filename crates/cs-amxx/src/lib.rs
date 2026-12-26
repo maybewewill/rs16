@@ -61,7 +61,7 @@ pub mod vm;
 pub use amxxfile::AmxError;
 pub use chat::client_print;
 pub use clients::aim;
-pub use cstrike::{set_plant, set_zoom, zoom_of};
+pub use cstrike::{armoury, set_armoury, set_plant, set_zoom, zoom_of};
 pub use csx::map_objectives;
 pub use cvars::{TOO_HIGH, TOO_LOW, change_cvar_flags};
 pub use fakemeta::fm_forward::{FM_EMIT_SOUND, FM_SET_MODEL};
@@ -69,6 +69,7 @@ pub use fakemeta::{FMRES_HANDLED, FMRES_IGNORED, FMRES_OVERRIDE, FMRES_SUPERCEDE
 pub use files::AmxxFs;
 pub use forwards::StructForwards;
 pub use hashes::{HASHES, hash_by_name};
+pub use items::{NamedItem, item, item_named};
 pub use logevents::log_parts;
 pub use messages::{
     ARG_ANGLE, ARG_BYTE, ARG_CHAR, ARG_COORD, ARG_ENTITY, ARG_LONG, ARG_SHORT, ARG_STRING,
@@ -81,7 +82,9 @@ pub use natives::{
     HAM_LAST_ENTRY, HAM_OVERRIDE, HAM_SUPERCEDE, HamFunction, HudMessageStyle, MENU_EXIT,
     NoCsHooks, PLUGIN_CONTINUE, PLUGIN_HANDLED, reapi_member,
 };
-pub use natives_modules::{WEAPON_ENT_BASE, decode_weapon_ent, encode_weapon_ent};
+pub use natives_modules::{
+    WEAPON_ENT_BASE, decode_weapon_ent, encode_packed_weapon, encode_weapon_ent,
+};
 pub use regex::{Pattern, Places};
 pub use runtime::{AmxxGame, AmxxPlugin, AmxxPluginResmon, AmxxRuntime, PluginStatus};
 pub use vm::PawnVm;

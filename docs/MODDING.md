@@ -157,6 +157,8 @@ All hooks are listed in the generated documentation and in `cs16.pyi`. The newer
 | `round_end_check` | pre | nothing; the game looks whether a team has won. The end of the round time and `round_end` are apart from it | stopped: the round goes on |
 | `spawn_point` | pre | `slot`, `team`; set `ev.spot` to an entity, or `Override` with its index | chosen |
 | `team_change` | post | `slot`, `old_team`, `team` | |
+| `entity_sound` | both | `entity`, `channel`, `pitch`, `flags`; `volume`, `attenuation`; `classname`, `sample`. Every sound that the server makes an entity give, for the game (pain, doors, pickups) or for a plugin. Steps and shots are not among them, as in `FM_EmitSound` of AMX Mod X: the movement and the clients make them | stopped: nobody hears it. For another sound in its place stop it and call `emit_sound`; the hook then hears that one, too |
+| `player_blind` | pre | `slot`, `attacker_slot` (-1 unknown), `alpha` (up to 255); `seconds`, `hold`: a flash grenade is about to blind the player | stopped: it keeps its sight |
 | `weapon_box_dropped` | post | `entity`, `slot` of the owner (-1 none), `weapon_id`; the box has its model and may get another | |
 | `entity_take_damage` | both | `entity`, `inflictor`, `attacker` (none if there is none), `damage_bits`, `takes_damage`; `damage`. For everything that is not a player, by bullets, knives, blasts and the game itself. With `takes_damage` false the game does not hurt the entity (your own `info_target`, a dropped weapon): then only the pre phase comes, and it is for you to do something | stopped, `damage` changed |
 | `bullet` | pre | `shooter`, `entity` that is hit (none for the world), `weapon_id`, `hitgroup`; `damage`, `start`, `end`, `normal`. Once for each thing a bullet or pellet hits | stopped: the bullet is gone; or sent on with `mod.redirect_bullet` |
@@ -176,9 +178,9 @@ The function of a command in the chat gets `(player, args)` with `args` as **one
 
 ### Sounds
 
-`player.emit_sound(sample, channel=0, volume=1.0, attenuation=0.8, pitch=100)` and `mod.emit_sound(entity, sample, ...)` (permission `sound`; `precache_sound` it while the plugin is loaded). `attenuation` 0 is heard everywhere, 4 only close by. `pitch` is 1 to 255: below 100 lower and slower, above it higher and faster. A new sound ends the one before on the same channel of the entity (0 to 7), except on 0. Rust: `Sound::new("own/a.wav").pitch(140).emit(host, player)`, C++: `cs16::Sound("own/a.wav").pitch(140).emit(player)`, Go: `Sound{Sample: "own/a.wav", Pitch: 140}.Emit(player)`; they also say whether the sound went out. Other plugins hear of it in `eng_emit_sound` and can stop it.
+`player.emit_sound(sample, channel=0, volume=1.0, attenuation=0.8, pitch=100)` and `mod.emit_sound(entity, sample, ...)` (permission `sound`; `precache_sound` it while the plugin is loaded). `attenuation` 0 is heard everywhere, 4 only close by. `pitch` is 1 to 255: below 100 lower and slower, above it higher and faster. A new sound ends the one before on the same channel of the entity (0 to 7), except on 0. Rust: `Sound::new("own/a.wav").pitch(140).emit(host, player)`, C++: `cs16::Sound("own/a.wav").pitch(140).emit(player)`, Go: `Sound{Sample: "own/a.wav", Pitch: 140}.Emit(player)`; they also say whether the sound went out. Other plugins hear of it in `eng_emit_sound` and can stop it; `entity_sound` hears the sounds of the game, too.
 
-`think`, `touch`, `entity_use`, `set_model`, `spawn_entity` and `map_key_values` come for every entity. Name the classes you want, then the server does not call the plugin for the others: `@mod.hook("touch", only="my_field")`, in Rust `only_class(host, HookId::Touch, "my_field")`, in Go `ClassOnly`, in C++ `class_only`, while the module is loaded; the permission is `entities`. For `log_event` the name is a part of the line: `@mod.hook("log_event", only="Round_Start")`.
+`think`, `touch`, `entity_use`, `entity_sound`, `set_model`, `spawn_entity` and `map_key_values` come for every entity. Name the classes you want, then the server does not call the plugin for the others: `@mod.hook("touch", only="my_field")`, in Rust `only_class(host, HookId::Touch, "my_field")`, in Go `ClassOnly`, in C++ `class_only`, while the module is loaded; the permission is `entities`. For `log_event` the name is a part of the line: `@mod.hook("log_event", only="Round_Start")`.
 
 ### Every field of a command and of what a client sees
 
@@ -214,6 +216,23 @@ A model (`modelindex`, `weaponmodel`, `viewmodel`) can be given by its name. Wha
 `mod.server_info(key)` and `mod.set_server_info(key, value)` are the console command `serverinfo`: what a server browser and everybody else can ask for. A cvar of the same name changes with it; passwords and keys that begin with `*` are refused. `mod.local_info` and `mod.set_local_info` are `localinfo`, which only the server and its plugins see (AMXX: `get_localinfo`, `set_localinfo`); it lasts over map changes. `mod.is_map_valid(name)` says whether the server has a map. The permission is `cvars`. Rust: module `server`, Go: `ServerInfo`, `LocalInfo`, `IsMapValid`, C++: `server_info`, `local_info`, `is_map_valid`.
 
 `mod.set_game_name("Zombie Escape")` changes what the list of servers shows as the game, until the plugin is unloaded (permission `cvars`); `mod.game_name()` reads it. `mod.is_dedicated_server()` is false in a game that a player hosts in its own client. `@mod.on_pause` and `@mod.on_unpause` (permission `timers`) are functions that hear that their own plugin is paused with `mod_pause` or in the web admin, and that it goes on: to take its entities away and bring them back. The plugin is paused with the next frame, after its function has run.
+
+### Hostages, weapons in the map and dropped boxes
+
+- `e.hostage()` of a `hostage_entity` has `number`, `leader` (whom it follows), `last_use` and `next_use`; `e.set_hostage_leader(player)` lets it follow somebody, `None` nobody, and `e.set_hostage_next_use(mod.time + 5)` keeps players from using it.
+- `e.armoury()` of an `armoury_entity` has `item` and `count`, `e.set_armoury(28, 5)` puts five AK-47 there.
+- `e.box_weapon()` of a `weaponbox` has the `id` and the `clip` of the weapon in it.
+- `mod.give_knives(False)` lets players spawn without a knife until the map changes, `mod.knives_given()` asks.
+
+Reading needs no permission, changing `entities`. The other languages have the same: `live::things` in Rust, methods of `Entity` in Go, `live/things.hpp` in C++.
+
+### What the game knows of a weapon
+
+`mod.item("ak47")`, `mod.item(28)` or `mod.item("item_kevlar")` gives the number, the entity class, the names of the buy command, the kind (`rifle`, `pistol`, `equipment`...), the price, the price and the rounds of a clip, the size of the clip, the reserve, the ammo, and the place in the HUD. It is `None` for a name the game does not know. No permission is needed. Rust: `live::items::item(host, "ak47")`, Go: `FindItem("ak47")`, C++: `item("ak47")` and `read_item`.
+
+### Which plugins there are
+
+`mod.plugins()` lists the plugins of the server in every language, those of AMX Mod X last. Each has `id` (the file name of an AMXX plugin), `title`, `version`, `language`, `status` (`running`, `paused`, `stopped`, `error`; one that did not load is not there) and `cvars`, the names of the cvars it made. No permission is needed. Rust: `live::plugins::plugins(host)`, Go: `Plugins()`, C++: `plugin_at(number)`.
 
 ### Which parts a shot can hit
 
@@ -750,10 +769,11 @@ def joined(ev):
 
 - `read_file`, `write_file`, `delete_file`, `rename_file`, `list_files`, `file_info` (its bytes and when it was written). In Rust they are in `live::files`, in Go `ReadFile` and so on, in C++ `read_file`, which gives 4000 bytes at once.
 - A path is below the folder of the plugin, with `/` between its parts, the same on every system. `..`, absolute paths, names that start with a dot, names Windows has for devices (`con`, `nul.txt`) and the characters `< > : " | ? * \` are refused, and links are not followed. Folders are made when they are needed.
-- A plugin has at most 64 MB in 1024 files and folders, a file at most 4 MB of text in UTF-8.
+- A plugin has at most 64 MB in 1024 files and folders, a file at most 4 MB. Text is UTF-8.
 - The disk is asked at once, in the middle of the game. Read a file once and keep what is in it, and do not write large files during a round. For values of players there is `mod.storage` and `PlayerData`.
 - With the permission `game_files` a plugin also reads the files of the game folder, and of `valve` for what is not there: `mod.read_game_file("maps/de_dust2.txt")`, `mod.list_game_files("maps")`, `mod.game_file_info("maps/de_dust2.nav")`. It cannot write them. Maps, `.nav`, lists, sprites, models, sounds, `.ini` and `.txt` can be read. Refused are configuration (every `.cfg` and `.rc`), the folders `data`, `logs`, `demos`, `mods` and `plugins`, and names that look like passwords, admins or accounts (`users.ini`, `admins.ini`, `sql.ini`). Rust: `files::read_game`, `list_game`, `game_info`, Go: `ReadGameFile` and so on, C++: `read_game_file` and so on.
 - `mod.hash("text")`, `mod.hash_file("words.txt")` and, with `game_files`, `mod.hash_game_file("maps/de_dust2.bsp")` give a hash in hexadecimal digits: `sha256`, or with a second argument `crc32`, `md5`, `sha1`, `sha3_224` to `sha3_512`, `keccak_224` to `keccak_512`. A hash without a secret in it does not keep a password safe.
+- Files of numbers: `mod.write_binary("grid.dat", [1, -2, 300], "i16")` and `mod.read_binary("grid.dat", "i16")`, with the kinds `u8` (when none is given), `i8`, `u16`, `i16`, `u32`, `i32` and `f32`, all with the small end first. `at=` is the byte to begin at, `count=` how many numbers; at most 65536 come at once. `append=True` writes behind what is there. `mod.read_game_binary` does it for a file of the game. The other languages have the bytes themselves: `files::read_bytes`, `write_bytes`, `read_game_bytes` in Rust, `ReadBytes` and so on in Go, `read_bytes` in C++, 4000 at once.
 - `mod.log_event(text)` writes a line into the log of the server (`log on`), with its date and time.
 - While the plugin is loaded there are no files yet: use the hook `server_activate`. A local game of `cs-client` and the browser have none.
 

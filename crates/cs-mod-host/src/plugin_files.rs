@@ -334,12 +334,20 @@ impl PluginFiles {
         read_bytes(&at, path, &meta, from, most, self.limits.file).map(Some)
     }
 
-    /// Puts `text` in the place of the file, or behind what is in it. Makes the folders of the path.
-    pub fn write(&mut self, id: &str, path: &str, text: &str, append: bool) -> Result<()> {
+    /// Puts `bytes` in the place of the file, or behind what is in it. Makes the folders of the
+    /// path.
+    pub fn write(
+        &mut self,
+        id: &str,
+        path: &str,
+        bytes: impl AsRef<[u8]>,
+        append: bool,
+    ) -> Result<()> {
+        let bytes = bytes.as_ref();
         let (at, found) = self.find_file(id, path)?;
         let old = found.as_ref().map_or(0, Metadata::len);
         let kept = if append { old } else { 0 };
-        let new = kept + text.len() as u64;
+        let new = kept + bytes.len() as u64;
         if new > self.limits.file {
             let most = self.limits.file >> 20;
             return Err(format!("`{path}`: a file has at most {most} MB"));
@@ -351,13 +359,13 @@ impl PluginFiles {
             fs::create_dir_all(at.parent().unwrap_or(&home))?;
             if append {
                 let mut file = OpenOptions::new().create(true).append(true).open(&at)?;
-                return file.write_all(text.as_bytes());
+                return file.write_all(bytes);
             }
             // The old file stays whole until the new one is.
             let new = home.join(NEW);
             let _ = fs::remove_file(&new);
             let mut file = OpenOptions::new().create_new(true).write(true).open(&new)?;
-            file.write_all(text.as_bytes())?;
+            file.write_all(bytes)?;
             drop(file);
             fs::rename(&new, &at).inspect_err(|_| {
                 let _ = fs::remove_file(&new);
@@ -666,7 +674,7 @@ mod tests {
         assert!(files.write("me", "a.txt", "x", true).is_err());
         assert!(
             files
-                .write("me", "b.txt", &format!("{large}x"), false)
+                .write("me", "b.txt", format!("{large}x"), false)
                 .is_err()
         );
         files.write("me", "b.txt", &large, false).unwrap();

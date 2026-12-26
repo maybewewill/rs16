@@ -48,6 +48,29 @@ def think(ev):
     return HookAction.CONTINUE
 "#;
 
+const EVERY_SOUND: &str = r#"
+from cs16 import mod
+
+@mod.info(id="sounds", version="1.0.0", permissions=["entities", "timers", "storage", "sound"])
+def _meta():
+    pass
+
+heard = [0]
+
+@HOOK
+def sound(e):
+    heard[0] += 1
+
+@mod.hook("start_frame", 0)
+def frame(e):
+    for p in mod.players():
+        p.emit_sound("player/die1.wav")
+
+@mod.timer(1.0)
+def tell():
+    mod.storage.set("heard", heard[0])
+"#;
+
 const SELDOM: &str = r#"
 from cs16 import mod
 
@@ -203,6 +226,11 @@ fn the_showpieces_with_31_bots() {
     }
 }
 
+fn heard(b: &Bench) -> u32 {
+    let told = b.stored("sounds", "heard").unwrap_or_default();
+    told.parse().unwrap_or(0)
+}
+
 fn milliseconds(mut bench: Bench) -> f64 {
     bench.add_bots(32);
     bench.run(2.0);
@@ -224,6 +252,23 @@ fn a_frame_with_32_bots() {
     println!("a timer (Python) {seldom:.3} ms");
     let busy = milliseconds(Bench::new(&[("busy", EVERY_COMMAND)]));
     println!("pre think (Python) {busy:.3} ms");
+    for own in [false, true] {
+        for hook in ["", "@mod.hook(\"entity_sound\", 0)"] {
+            let mut source = EVERY_SOUND.replace("@HOOK", hook);
+            if !own {
+                source = source.replace("\"start_frame\"", "\"round_end\"");
+            }
+            let mut b = Bench::new(&[("sounds", &source)]);
+            b.add_bots(32);
+            b.run(2.0);
+            let before = heard(&b);
+            let [usual, _, longest] = frames(|s| b.run(s), 20.0);
+            let heard = heard(&b) - before;
+            println!(
+                "own sounds {own}, {hook:?}: {usual:.3} ms, longest {longest:.3} ms, {heard} heard"
+            );
+        }
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut host = host_with(&[]);
     let zombie = load_package_dir(&root.join("mods/gamemodes/zombie_plague")).unwrap();

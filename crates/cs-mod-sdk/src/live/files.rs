@@ -52,6 +52,47 @@ fn put(host: &mut impl HostBridge, path: &str, text: &str, mut append: bool) -> 
     }
 }
 
+/// The bytes of a file, `None` if there is no such file.
+pub fn read_bytes(host: &mut impl HostBridge, path: &str) -> Answer<Option<Vec<u8>>> {
+    bytes_with(host, "file_bytes", path)
+}
+
+/// As [`read_bytes`], for a file of the game (permission `game_files`).
+pub fn read_game_bytes(host: &mut impl HostBridge, path: &str) -> Answer<Option<Vec<u8>>> {
+    bytes_with(host, "game_file_bytes", path)
+}
+
+fn bytes_with(host: &mut impl HostBridge, call: &str, path: &str) -> Answer<Option<Vec<u8>>> {
+    let mut all = Vec::new();
+    loop {
+        let (from, most) = (all.len() as i64, PIECE as i32);
+        match ask::<LiveValue>(host, call, &[path.into(), from.into(), most.into()])? {
+            LiveValue::Bytes(piece) if piece.is_empty() => return Ok(Some(all)),
+            LiveValue::Bytes(piece) => all.extend(piece),
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// Puts bytes in the place of what is in the file, or behind it.
+pub fn write_bytes(
+    host: &mut impl HostBridge,
+    path: &str,
+    bytes: &[u8],
+    mut append: bool,
+) -> Answer<()> {
+    let mut rest = bytes;
+    loop {
+        let (piece, more) = rest.split_at(rest.len().min(PIECE));
+        let args = [path.into(), LiveValue::Bytes(piece.to_vec()), append.into()];
+        ask::<()>(host, "file_put_bytes", &args)?;
+        if more.is_empty() {
+            return Ok(());
+        }
+        (rest, append) = (more, true);
+    }
+}
+
 /// Deletes a file or an empty folder. False if it was not there.
 pub fn delete(host: &mut impl HostBridge, path: &str) -> Answer<bool> {
     ask(host, "file_delete", &[path.into()])

@@ -28,6 +28,24 @@ inline live::Answer write_file(StrView path, StrView text, bool append = false) 
     return {"file_write", live::Args().text(path).text(text).integer(append)};
 }
 
+/// At most 4000 bytes of a file from the byte `from` on: `bytes(size)`. Behind the end there are
+/// none, and `nullptr` stands for a file that is not there.
+inline live::Answer read_bytes(StrView path, int64_t from = 0) {
+    return {"file_bytes", live::Args().text(path).integer(from).integer(4000)};
+}
+
+/// As `read_bytes`, for a file of the game (permission `game_files`).
+inline live::Answer read_game_bytes(StrView path, int64_t from = 0) {
+    return {"game_file_bytes", live::Args().text(path).integer(from).integer(4000)};
+}
+
+/// Puts bytes in the place of what is in the file, or behind it. Path and bytes are at most 1000
+/// together: append the rest.
+inline live::Answer write_bytes(StrView path, const uint8_t *bytes, uint32_t size,
+                                bool append = false) {
+    return {"file_put_bytes", live::Args().text(path).bytes(bytes, size).integer(append)};
+}
+
 /// Deletes a file or an empty folder: `integer()` is 1 if it was there.
 inline live::Answer delete_file(StrView path) {
     return {"file_delete", live::Args().text(path)};

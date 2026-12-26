@@ -105,6 +105,56 @@ fn by_name(name: &str) -> Option<(i32, i32)> {
     Some((item.id, item.class))
 }
 
+/// A weapon or a piece of equipment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedItem {
+    pub id: i32,
+    /// The class of its entity; empty for night vision and ammo.
+    pub name: &'static str,
+    /// The names of the buy command; empty for what is not sold.
+    pub alias: &'static str,
+    pub other_alias: &'static str,
+    /// `pistol`, `rifle`...; `equipment` for what is no weapon.
+    pub kind: &'static str,
+}
+
+pub fn item(id: i32) -> Option<NamedItem> {
+    const KINDS: [&str; 9] = [
+        "equipment",
+        "knife",
+        "pistol",
+        "grenade",
+        "smg",
+        "shotgun",
+        "machinegun",
+        "rifle",
+        "sniper",
+    ];
+    let listed = ITEMS.iter().find(|i| i.id == id);
+    let weapon = csw_to_weapon_name(id);
+    if listed.is_none() && weapon.is_none() {
+        return None;
+    }
+    let carried = listed.map_or("", |i| i.classname);
+    Some(NamedItem {
+        id,
+        name: weapon.unwrap_or(carried),
+        alias: listed.map_or("", |i| i.alias),
+        other_alias: listed.map_or("", |i| i.other),
+        kind: match id {
+            6 => "c4",
+            29 => "knife",
+            35 => "shield",
+            _ => KINDS[class_of(id) as usize],
+        },
+    })
+}
+
+/// The item of an alias or an entity class, with or without what stands before it.
+pub fn item_named(name: &str) -> Option<NamedItem> {
+    item(by_name(name)?.0)
+}
+
 /// Writes text into a buffer whose size is the parameter after it.
 fn put(vm: &mut PawnVm, p: i32, index: usize, text: &str) -> Result<(), AmxError> {
     if vm.param_or(p, index + 1, 0)? > 0 {
@@ -166,5 +216,18 @@ mod tests {
         assert_eq!(by_name(""), None);
         assert_eq!(by_alias("9x19mm").map(|i| i.id), Some(17));
         assert_eq!(by_alias("glock18").map(|i| i.id), None);
+    }
+
+    #[test]
+    fn an_item_says_what_it_is() {
+        let of = |id| item(id).map(|i| (i.name, i.alias, i.kind));
+        assert_eq!(of(28), Some(("weapon_ak47", "ak47", "rifle")));
+        assert_eq!(of(29), Some(("weapon_knife", "", "knife")));
+        assert_eq!(of(6), Some(("weapon_c4", "", "c4")));
+        assert_eq!(of(31), Some(("item_kevlar", "vest", "equipment")));
+        assert_eq!(of(35), Some(("weapon_shield", "shield", "shield")));
+        assert_eq!(of(36), Some(("", "primammo", "equipment")));
+        assert_eq!((of(0), of(2), of(38)), (None, None, None));
+        assert_eq!(item_named("clarion").map(|i| i.id), Some(15));
     }
 }

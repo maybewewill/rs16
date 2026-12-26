@@ -31,6 +31,7 @@ mod files;
 mod hashes;
 mod hits;
 mod huds;
+mod items;
 mod looking;
 mod looks;
 pub(super) mod map;
@@ -42,6 +43,7 @@ mod past;
 mod pauses;
 mod places;
 mod player_class;
+mod plugins;
 mod props;
 mod round;
 mod server;
@@ -50,6 +52,7 @@ mod skins;
 mod sounds;
 mod stats;
 mod tasks;
+mod things;
 mod vaults;
 mod view;
 mod voice;
@@ -80,6 +83,7 @@ const TOPICS: &[&[Function]] = &[
     map::FUNCTIONS,
     hits::FUNCTIONS,
     huds::FUNCTIONS,
+    items::FUNCTIONS,
     looking::FUNCTIONS,
     messages::FUNCTIONS,
     modes::FUNCTIONS,
@@ -88,6 +92,7 @@ const TOPICS: &[&[Function]] = &[
     pauses::FUNCTIONS,
     places::FUNCTIONS,
     player_class::FUNCTIONS,
+    plugins::FUNCTIONS,
     props::FUNCTIONS,
     round::FUNCTIONS,
     server::FUNCTIONS,
@@ -98,6 +103,8 @@ const TOPICS: &[&[Function]] = &[
     skins::FUNCTIONS,
     sounds::FUNCTIONS,
     tasks::FUNCTIONS,
+    things::READS,
+    things::FUNCTIONS,
     vaults::FUNCTIONS,
     weapons::READS,
     view::FUNCTIONS,
@@ -208,6 +215,9 @@ impl LiveHost for HostLive<'_, '_> {
                         || stats::is_read(name)
                         || server::is_read(name)
                         || hashes::is_read(name)
+                        || plugins::is_read(name)
+                        || items::is_read(name)
+                        || things::is_read(name)
                         || allowed(f.1),
                 )
             });

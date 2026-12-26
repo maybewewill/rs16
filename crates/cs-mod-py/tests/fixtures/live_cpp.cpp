@@ -112,6 +112,46 @@ bool hits() {
     return cs16::let_hit(cs16::kHitAll).ok;
 }
 
+bool plugins() {
+    cs16::PluginInfo plugin;
+    int32_t running = 0;
+    for (int32_t at = 0;; at++) {
+        auto answer = cs16::plugin_at(at);
+        if (!cs16::read_plugin(answer, plugin)) return running > 0 && at > 0;
+        if (plugin.status == "running") running++;
+        for (uint32_t i = 0; i < plugin.cvars; i++)
+            if (answer.text().empty()) return false;
+    }
+}
+
+bool items() {
+    cs16::ItemInfo ak, vest;
+    auto first = cs16::item("cv47");
+    auto second = cs16::item(31);
+    auto none = cs16::item(2);
+    return cs16::read_item(first, ak) && ak.id == 28 && ak.kind == "rifle" &&
+           cs16::read_item(second, vest) && vest.alias == "vest" && !cs16::read_item(none, vest);
+}
+
+bool things(cs16::Entity rack, cs16::Entity hostage) {
+    cs16::HostageInfo info;
+    if (cs16::hostage(rack, info) || !cs16::set_hostage_leader(hostage, rack).ok) return false;
+    if (!cs16::hostage(hostage, info) || !(info.leader == rack)) return false;
+    if (!cs16::set_hostage_next_use(hostage, info.last_use + 1).ok) return false;
+    if (!cs16::set_hostage_last_use(hostage, 1).ok) return false;
+    if (!cs16::set_armoury(rack, 28, 5).ok) return false;
+    auto of = cs16::armoury(rack);
+    if (of.list() != 2 || of.integer() != 28 || of.integer() != 5) return false;
+    return !cs16::box_weapon(rack).ok && cs16::give_knives(true).ok &&
+           cs16::knives_given().integer() == 1;
+}
+
+bool more() {
+    auto rack = cs16::Entity::create("armoury_entity");
+    auto hostage = cs16::Entity::create("hostage_entity");
+    return things(rack, hostage);
+}
+
 bool sounds() {
     cs16::Sound sound("own/a.wav");
     sound.channel(3).volume(0.5f).attenuation(2.0f).pitch(140);
@@ -160,6 +200,12 @@ bool files() {
     good = good && cs16::read_game_file("mapcycle.txt").ok && cs16::list_game_files("maps").ok;
     good = good && cs16::game_file_info("maps/de_dust2.nav").ok;
     good = good && cs16::hash("abc", "md5").text() == "900150983cd24fb0d6963f7d28e17f72";
+    const uint8_t two[] = {255, 0};
+    good = good && cs16::write_bytes("own.dat", two, 2).ok;
+    auto back = cs16::read_bytes("own.dat");
+    uint32_t size = 0;
+    const uint8_t *bytes = back.bytes(size);
+    good = good && size == 2 && bytes[0] == 255 && cs16::read_game_bytes("mapcycle.txt").ok;
     good = good && cs16::hash_file("old.txt").ok && cs16::hash_game_file("mapcycle.txt").ok;
     return good && cs16::delete_file("logs").integer() == 1 && cs16::log_event("a line").ok;
 }
@@ -212,7 +258,7 @@ CS16_ON_HOOK(cs16::HookId::UserMessage, cs16::HookPhase::Pre, on_message) {
 }
 
 CS16_ON_HOOK(cs16::HookId::RoundStart, cs16::HookPhase::Post, on_round) {
-    return scenario() && clocks() && files() && acts() && messages() && sounds() && fields() && views() && voices() && server() && menus() && hits() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
+    return scenario() && clocks() && files() && acts() && messages() && sounds() && fields() && views() && voices() && server() && menus() && hits() && plugins() && items() && more() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
 }
 
 CS16_EXPORT_PLUGIN()

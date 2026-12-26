@@ -49,6 +49,12 @@ impl PluginCvars {
         });
     }
 
+    /// The cvars this plugin made.
+    pub(super) fn of(&self, mod_id: &str) -> impl Iterator<Item = &str> {
+        let made = self.owners.iter().filter(move |(_, by)| *by == mod_id);
+        made.map(|(name, _)| name.as_str())
+    }
+
     /// Whether `mod_id` may read the cvar: a protected one is only for who made it.
     pub(super) fn shows(&self, eng: &EngineApi<'_>, mod_id: &str, name: &str) -> bool {
         let protected = eng.cvar_flags(name).is_some_and(|f| f & PROTECTED != 0);

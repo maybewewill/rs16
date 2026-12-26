@@ -2155,11 +2155,13 @@ pub(crate) fn radius_flash(
     eng: &mut EngineApi<'_>,
     src: Vec3,
     inflictor: EdictId,
-    _attacker: Option<EdictId>,
+    attacker: Option<EdictId>,
     damage: f32,
     _bits: u32,
 ) {
     let radius = FLASH_RADIUS;
+    let attacker = attacker.and_then(|a| player_slot(g, eng, a));
+    let attacker = attacker.and_then(|slot| u8::try_from(slot).ok());
     let falloff = if radius != 0.0 { damage / radius } else { 1.0 };
     let in_water = eng.point_contents_ents(src) == CONTENTS_WATER;
     let src = Vec3::new(src.x, src.y, src.z + 1.0);
@@ -2241,7 +2243,13 @@ pub(crate) fn radius_flash(
                 alpha = p.blind_alpha;
             }
         }
-        player_blind(g, eng, slot as u8, fade_time, fade_hold, alpha);
+        let slot = slot as u8;
+        let said = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+            sink.on_player_blind(g, eng, slot, attacker, alpha, [fade_time, fade_hold])
+        });
+        if said != cs_mod_api::HookAction::Supercede {
+            player_blind(g, eng, slot, fade_time, fade_hold, alpha);
+        }
     }
 }
 

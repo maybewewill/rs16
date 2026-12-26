@@ -5,9 +5,9 @@ package cs16mod
 import "unsafe"
 
 // ClassOnly says that the hook of this module is only for entities of this class, and of others named
-// the same way: "think", "touch" (either of the two), "entity_use", "set_model", "spawn_entity" and
-// "map_key_values", while the module is loaded. Without it the server calls the module for each
-// entity.
+// the same way: "think", "touch" (either of the two), "entity_use", "entity_sound", "set_model",
+// "spawn_entity" and "map_key_values", while the module is loaded. Without it the server calls the
+// module for each entity.
 func ClassOnly(hook, classname string) error {
 	_, err := Live("class_only", hook, classname)
 	return err

@@ -26,7 +26,7 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 |  | heapspace, funcidx | 2 | no use | Pawn machine internals |
 | `amxmodx` | plugin_init, plugin_cfg, plugin_end, plugin_precache, register_plugin, OnConfigsExecuted, OnAutoConfigsBuffered | 7 | have | top level code / `cs_mod_init`, `@mod.info`, hooks `server_activate` and `server_deactivate` |
 |  | plugin_log | 1 | have | hook `log_event` |
-|  | plugin_pause, plugin_unpause | 2 | tier 2 | a plugin is not told that it is paused or goes on; `mod_pause` keeps its state |
+|  | plugin_pause, plugin_unpause | 2 | have | `mod.on_pause`, `mod.on_unpause` |
 |  | server_changelevel, engine_changelevel | 2 | have | hook `eng_change_level`, `mod.change_level` |
 |  | client_infochanged, client_connect, client_disconnect, client_disconnected, client_remove, client_command, client_putinserver | 7 | have | hooks `client_connect`, `client_put_in_server`, `client_disconnect`, `client_userinfo_changed`, `client_command` |
 |  | client_connectex | 1 | have | `e.address` in the connect hook |
@@ -45,7 +45,7 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 |  | is_user_bot, is_user_hltv, is_user_authorized, is_user_connecting, get_user_attacker, get_user_aiming, get_user_time, get_user_userid | 8 | have | `player.is_bot`, `is_hltv`, `authorized`, `connecting`, `userid`, `time_connected`, `last_attacker`, `aiming_at` |
 |  | is_user_connected, is_user_alive, get_user_frags, get_user_armor, get_user_deaths, get_user_health, get_user_ip, user_has_weapon, get_user_weapon, get_user_ammo, get_user_team, get_user_ping, get_user_origin, get_user_weapons, get_user_name, get_user_authid | 16 | have | fields of `Player` |
 |  | get_weaponname, get_weaponid | 2 | have | `WeaponId`, `weapon_name` of events |
-|  | is_dedicated_server | 1 | tier 2 | whether the game of a player or a server runs the plugin |
+|  | is_dedicated_server | 1 | have | `mod.is_dedicated_server()` |
 |  | is_linux_server, is_jit_enabled, get_amxx_verstring, get_modname, is_amd64_server | 5 | no use | the same plugin runs on every system, and there is one game |
 |  | num_to_word, read_flags, get_flags, remove_quotes, random_float, random_num, arrayset | 7 | language | numbers, bits and words |
 |  | user_slap, user_kill | 2 | have | `slap`, `slay` |
@@ -66,17 +66,17 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 |  | register_clcmd, register_concmd, register_srvcmd | 3 | have | `@mod.chat_command`, `@mod.console_command` |
 |  | get_clcmd, get_clcmdsnum, get_srvcmd, get_srvcmdsnum, get_concmd, get_concmd_plid, get_concmdsnum | 7 | have | description and admin flag of a command; list of all commands |
 |  | register_menuid, register_menucmd | 2 | have | `Menu`, hook `menu_select` |
-|  | get_user_menu | 1 | tier 2 | which menu a player has open |
+|  | get_user_menu | 1 | have | `player.open_menu` |
 |  | emit_sound | 1 | have | `emit_sound` |
 |  | get_user_msgid, get_user_msgname | 2 | language | messages go by their name here, not by a number |
 |  | get_xvar_id, xvar_exists, get_xvar_num, get_xvar_float, set_xvar_num, set_xvar_float, callfunc_begin, callfunc_begin_i, get_func_id, callfunc_push_int, callfunc_push_float, callfunc_push_intrf, callfunc_push_floatrf, callfunc_push_str, callfunc_push_array, callfunc_end, register_native, register_library, CreateMultiForward, CreateOneForward, PrepareArray, ExecuteForward, DestroyForward | 23 | have | `mod.call_fn`, `@mod.export_fn`, `emit_event`, `on_event` |
 |  | plugin_natives, param_convert, get_string, set_string, get_param, get_param_f, get_param_byref, get_float_byref, set_param_byref, set_float_byref, get_array, get_array_f, set_array, set_array_f | 14 | other way | values go between plugins as they are: `mod.call_fn`, `@mod.export_fn` |
-|  | is_plugin_loaded, get_plugin, get_pluginsnum, find_plugin_byfile, LibraryExists | 5 | tier 2 | list of loaded plugins |
+|  | is_plugin_loaded, get_plugin, get_pluginsnum, find_plugin_byfile, LibraryExists | 5 | have | `mod.plugins()`: every plugin of every language |
 |  | is_module_loaded, get_module, get_modulesnum, plugin_flags, plugin_modules, require_module, set_native_filter, set_module_filter, module_exists | 9 | no use | there are no modules; what a plugin may do stands in its permissions |
 |  | pause, unpause | 2 | have | console commands `mod_pause`, `mod_unpause` through `server_exec` |
 |  | force_unmodified | 1 | tier 2 | a check of the files of a client |
 |  | inconsistent_file | 1 | tier 2 | hook for a client whose file differs |
-|  | md5, md5_file, hash_string, hash_file | 4 | tier 2 | hashes (the host has sha256) |
+|  | md5, md5_file, hash_string, hash_file | 4 | have | `mod.hash`, `mod.hash_file`, `mod.hash_game_file` |
 |  | set_error_filter, dbg_trace_begin, dbg_trace_next, dbg_trace_info, dbg_fmt_error, abort, set_fail_state | 7 | language | exceptions; the host logs plugin, line and message |
 |  | int3, get_var_addr, get_addr_val, set_addr_val | 4 | no use | raw memory |
 |  | has_map_ent_class | 1 | have | `mod.entities(class)` |
@@ -89,18 +89,18 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 | `fun` | get_client_listen, set_client_listen | 2 | have | `player.hears(other)`, `set_hears` |
 |  | set_user_godmode, set_user_armor, set_user_health, set_user_origin, set_user_rendering, give_item, set_user_maxspeed, set_user_gravity, spawn, set_user_noclip, set_user_footsteps, strip_user_weapons, set_user_frags | 13 | have | methods of `Player` |
 |  | get_user_godmode, get_user_rendering, get_user_maxspeed, get_user_gravity, get_user_noclip, get_user_footsteps | 6 | have | `godmode`, `noclip`, `gravity`, `maxspeed`, `footsteps`, `rendering`, `model` |
-|  | set_user_hitzones, get_user_hitzones | 2 | tier 2 | needs a mask in the bullet trace |
+|  | set_user_hitzones, get_user_hitzones | 2 | have | `mod.let_hit(parts, attacker, target)`, `player.can_hit(target)` |
 | `cstrike` | cs_get_user_deaths, cs_set_user_deaths, cs_get_user_bpammo, cs_set_user_bpammo, cs_get_user_defuse, cs_set_user_defuse, cs_set_user_model, cs_reset_user_model, cs_get_user_money, cs_set_user_money, cs_get_user_nvg, cs_set_user_nvg, cs_set_user_team, cs_get_user_team, cs_get_user_armor, cs_set_user_armor, cs_user_spawn, cs_get_user_weapon | 18 | have | fields and methods of `Player` |
 |  | cs_get_user_buyzone, cs_get_user_hasprim, cs_get_user_model, cs_get_user_plant, cs_set_user_plant, cs_get_user_vip, cs_set_user_vip, cs_get_user_tked, cs_set_user_tked, cs_get_user_shield, cs_get_user_mapzones, cs_get_user_zoom, cs_get_user_submodel, cs_set_user_submodel, cs_get_user_lastactivity, cs_set_user_lastactivity, cs_get_user_hostagekills, cs_set_user_hostagekills | 18 | have | `player.in_buyzone`, `zones`, `has_bomb`, `can_plant`, `has_shield`, `zoom`, `vip`, `has_primary`, `model`, `submodel`, `last_activity`, `team_killer`, `hostage_kills` |
 |  | cs_set_user_zoom | 1 | have | `player.zoom = n`, `player.set_zoom(n, keep)` |
 |  | cs_get_user_driving, cs_get_user_stationary | 2 | tier 2 | rarely used and not kept by the game here |
 |  | cs_get_weapon_burst, cs_set_weapon_burst, cs_get_weapon_silen, cs_set_weapon_silen, cs_get_weapon_ammo, cs_set_weapon_ammo, cs_get_weapon_id, cs_get_user_weapon_entity | 8 | have | `player.weapon(id)`: `clip`, `reserve`, `silenced`, `burst`, `id`, `entity_number` |
-|  | cs_get_hostage_foll, cs_set_hostage_foll, cs_get_hostage_id, cs_get_hostage_lastuse, cs_set_hostage_lastuse, cs_get_hostage_nextuse, cs_set_hostage_nextuse | 7 | tier 2 | hostages |
-|  | cs_get_no_knives, cs_set_no_knives, cs_get_armoury_type, cs_set_armoury_type, cs_get_weaponbox_item | 5 | tier 2 | armoury, weapon box, knives |
+|  | cs_get_hostage_foll, cs_set_hostage_foll, cs_get_hostage_id, cs_get_hostage_lastuse, cs_set_hostage_lastuse, cs_get_hostage_nextuse, cs_set_hostage_nextuse | 7 | have | `e.hostage()`, `e.set_hostage_leader`, `set_hostage_last_use`, `set_hostage_next_use` |
+|  | cs_get_no_knives, cs_set_no_knives, cs_get_armoury_type, cs_set_armoury_type, cs_get_weaponbox_item | 5 | have | `mod.give_knives`, `mod.knives_given`, `e.armoury()`, `e.set_armoury`, `e.box_weapon()` |
 |  | cs_get_c4_explode_time, cs_set_c4_explode_time | 2 | have | `mod.bomb()`: `explode_time()`, `set_explode_time(t)` |
 |  | cs_get_c4_defusing, cs_set_c4_defusing | 2 | have | `bomb.defuser()`, `bomb.set_defusing(on)` |
 |  | cs_create_entity, cs_find_ent_by_class, cs_find_ent_by_owner, cs_set_ent_class | 4 | have | `mod.create_entity`, `mod.entities(class)`, `classname` |
-|  | cs_get_item_id, cs_get_item_alias, cs_get_translated_item_alias, cs_get_weapon_info, cs_get_weapon_class, cs_is_valid_itemid | 6 | tier 2 | table of weapons and items (price, slot, clip) |
+|  | cs_get_item_id, cs_get_item_alias, cs_get_translated_item_alias, cs_get_weapon_info, cs_get_weapon_class, cs_is_valid_itemid | 6 | have | `mod.item(name or number)` |
 |  | CS_InternalCommand, CS_OnBuyAttempt, CS_OnBuy | 3 | have | hooks `buy_attempt`, `can_buy_item` and `client_command` |
 | `csx` | client_damage, client_death, grenade_throw, bomb_planting, bomb_planted, bomb_explode, bomb_defusing, bomb_defused | 8 | have | hooks `player_take_damage`, `player_killed`, `grenade_throw`, `bomb_*` |
 |  | custom_weapon_add, custom_weapon_dmg, custom_weapon_shot | 3 | have | `Weapon.custom` / `CustomWeapon`: own models, sounds, damage, rate, magazine, reload, recoil, spread, speed, price; `on_shot`, `on_hit`, `player.buy_custom_weapon` |
@@ -149,7 +149,8 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 |  | fm_find_ent_by_owner, fm_find_ent_by_model, fm_entity_set_origin, fm_trace_line, fm_trace_hull, fm_trace_normal, fm_get_grenade_id, fm_is_in_viewcone, fm_is_visible, fm_get_brush_entity_origin, fm_remove_entity_name, fm_set_rendering, fm_set_entity_visibility, fm_get_user_godmode, fm_get_user_maxspeed, fm_get_user_gravity, fm_spawn, fm_set_kvd, fm_find_ent_by_integer, fm_find_ent_by_flags, fm_distance_to_floor, fm_kill_entity, fm_is_ent_visible, fm_is_ent_classname | 24 | have | see `engine` and `cstrike` |
 |  | fm_ViewContents | 1 | have | see `engine` |
 |  | fm_get_user_weapon_entity | 1 | have | `player.weapon(id).entity_number` |
-|  | fm_strip_user_gun, fm_transfer_user_gun, fm_get_weaponbox_type | 3 | tier 2 | one weapon of a player, weapon box |
+|  | fm_strip_user_gun, fm_transfer_user_gun | 2 | tier 2 | one weapon of a player |
+|  | fm_get_weaponbox_type | 1 | have | `e.box_weapon().id` |
 | `fakemeta_stocks` | EF_PrecacheSound, EF_ChangeLevel, EF_RemoveEntity, EF_EmitSound, EF_DecalIndex, EF_Time, EF_SetClientMaxspeed, EF_NumberOfEntities, EF_StaticDecal, EF_InfoKeyValue, EF_ClientPrintf, EF_ServerPrint, DF_Blocked, DF_ClientConnect, DF_ClientDisconnect, DF_ClientKill, DF_ClientPutInServer, DF_ClientCommand, DF_ServerDeactivate, DF_PlayerPreThink, DF_PlayerPostThink, DF_StartFrame, DF_ClientUserInfoChanged, DF_UpdateClientData, DF_AddToFullPack, DF_CmdStart, DF_CmdEnd | 27 | have | already named above |
 |  | EF_VecToYaw, EF_VecToAngles, EF_MakeVectors, EF_AngleVectors | 4 | language | arithmetic |
 |  | EF_ChangeYaw, EF_ChangePitch, EF_GetEntityIllum, EF_MakeStatic, EF_TraceSphere, EF_ParticleEffect, EF_AnimationAutomove, EF_GetBonePosition, EF_GetAttachment, EF_CrosshairAngle, EF_FadeClientVolume, EF_CreateFakeClient, EF_RunPlayerMove, EF_GetPhysicsKeyValue, EF_SetPhysicsKeyValue, EF_GetPhysicsInfoString, EF_PlaybackEvent | 17 | tier 2 | fake clients, client events, bones, illumination, physics keys |
@@ -159,17 +160,19 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 |  | EF_RegUserMsg | 1 | language | messages go by their name |
 |  | EF_PointContents | 1 | have | see `engine` |
 |  | EF_ModelFrames, EF_FindClientInPVS, EF_EntitiesInPVS, EF_EmitAmbientSound, EF_TraceToss, EF_TraceMonsterHull, EF_TraceModel, EF_GetAimVector, EF_BuildSoundMSG, EF_PrecacheEvent, EF_CheckVisibility, DF_SetAbsBox | 12 | tier 2 | who can see a place, rare kinds of traces, ambient sound |
-|  | DF_GetGameDescription | 1 | tier 2 | the name of the game in the list of servers |
+|  | DF_GetGameDescription | 1 | have | `mod.set_game_name`, `mod.game_name` |
 |  | EF_FreeEntPrivateData, EF_SzFromIndex, EF_AllocString, EF_GetCurrentPlayer, EF_CanSkipPlayer, EF_SetGroupMask, EF_CreateInstBaseline, DF_GameInit, DF_ParmsNewLevel, DF_ParmsChangeLevel, DF_SpectatorConnect, DF_SpectatorDisconnect, DF_SpectatorThink, DF_Sys_Error, DF_PM_FindTextureType, DF_RegisterEncoders, DF_GetHullBounds, DF_CreateInstBaselines, DF_pfnAllowLagCompensation, DF_MetaFunc_CallGameEntity, DF_CreateBaseline | 21 | no use | duties of the engine itself; no plugin gains by calling them |
 | `hamsandwich` | RegisterHam, RegisterHamPlayer, DisableHamForward, EnableHamForward, IsHamValid | 5 | have | `@mod.hook` on spawn, damage, killed, weapon and touch events |
 |  | RegisterHamFromEntity | 1 | have | hooks for trace attack, duck, secondary attack, holster, idle, animation, reset max speed, respawn. And `entity_use` |
 |  | ExecuteHam, ExecuteHamB | 2 | have | named methods: `ent.use`, `touch`, `think`, `damage`, `spawn` |
 |  | GetHamReturnStatus, GetHamReturnInteger, GetHamReturnFloat, GetHamReturnVector, GetHamReturnEntity, GetHamReturnString, GetOrigHamReturnInteger, GetOrigHamReturnFloat, GetOrigHamReturnVector, GetOrigHamReturnEntity, GetOrigHamReturnString, SetHamReturnInteger, SetHamReturnFloat, SetHamReturnVector, SetHamReturnEntity, SetHamReturnString, SetHamParamInteger, SetHamParamFloat, SetHamParamVector, SetHamParamEntity, SetHamParamEntity2, SetHamParamString, SetHamParamTraceResult | 23 | have | fields of the event, `HookAction.OVERRIDE` |
-|  | SetHamParamItemInfo, GetHamItemInfo, SetHamItemInfo, CreateHamItemInfo, FreeHamItemInfo | 5 | tier 2 | item table, see `cstrike` |
+|  | GetHamItemInfo | 1 | have | `mod.item` |
+|  | SetHamParamItemInfo, SetHamItemInfo | 2 | other way | a client hears of its weapons in the message `WeaponList`, which a plugin can change |
+|  | CreateHamItemInfo, FreeHamItemInfo | 2 | no use | there are no handles to make or free |
 |  | get_pdata_cbase, set_pdata_cbase, get_pdata_cbase_safe | 3 | other way | as `get_pdata_int` in `fakemeta` |
 | `newmenus` | menu_create, menu_makecallback, menu_additem, menu_display, menu_find_id, menu_destroy, menu_addblank, menu_addtext, menu_addblank2, menu_addtext2, menu_setprop | 11 | have | `Menu`: items, blanks, texts, pages, labels, disabled items |
 |  | menu_pages, menu_items, menu_item_getinfo, menu_item_setname, menu_item_setcmd, menu_item_setcall, menu_item_setaccess | 7 | language | the plugin holds its own list of items |
-|  | player_menu_info, menu_cancel | 2 | tier 2 | which menu is open; close it |
+|  | player_menu_info, menu_cancel | 2 | have | `player.open_menu`, `player.close_menu()` |
 | `nvault` | nvault_open, nvault_get, nvault_set, nvault_close, nvault_remove | 5 | have | `mod.storage`; `nvault_*` in WASM |
 |  | nvault_lookup, nvault_pset, nvault_prune, nvault_touch | 4 | have | class `Vault`: `written`, `set(keep=True)`, `prune`, `touch` |
 | `vault` | get_vaultdata, set_vaultdata, remove_vaultdata, vaultdata_exists | 4 | have | `mod.storage` |
@@ -181,12 +184,12 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 | `cvars` | cvar_exists, get_cvar_pointer, get_cvar_string, set_cvar_string, get_cvar_float, set_cvar_float, get_cvar_num, set_cvar_num, get_pcvar_num, get_pcvar_bool, set_pcvar_num, set_pcvar_bool, get_pcvar_float, set_pcvar_float, get_pcvar_string, set_pcvar_string | 16 | have | `mod.cvar`, `cvar_int`, `cvar_float`, `set_cvar` |
 |  | create_cvar, register_cvar, get_cvar_flags, set_cvar_flags, remove_cvar_flags, get_pcvar_flags, set_pcvar_flags, get_pcvar_bounds, set_pcvar_bounds, bind_pcvar_num, bind_pcvar_float, bind_pcvar_string | 12 | have | `mod.register_cvar(name, default, description, min, max, flags)`, `mod.get_cvar`; a `Cvar` reads like a bound variable |
 |  | hook_cvar_change, disable_cvar_hook, enable_cvar_hook | 3 | have | `on_change` |
-|  | get_plugins_cvarsnum, get_plugins_cvar | 2 | tier 2 | list of the cvars of all plugins |
+|  | get_plugins_cvarsnum, get_plugins_cvar | 2 | have | `mod.plugins()`, with the cvars of each |
 |  | query_client_cvar | 1 | have | `player.query_cvar` |
 | `lang` | get_langsnum, get_lang, register_dictionary, lang_exists, CreateLangKey, GetLangTransKey, AddTranslation, LookupLangKey, SetGlobalTransTarget | 9 | have | `load_lang_toml`, `load_lang_amxx`, `tr`, `player.lang` |
 | `file` | read_dir, read_file, write_file, delete_file, file_exists, rename_file, dir_exists, file_size, fopen, fclose, feof, fgets, fputs, fprintf, fseek, ftell, fgetc, fputc, fungetc, fflush, filesize, rmdir, mkdir, unlink, open_dir, next_file, close_dir, GetFileTime | 28 | have | text files in the plugin's own folder, permission `files`: `mod.read_file`, `write_file`, `delete_file`, `rename_file`, `list_files`, `file_info` |
-|  | fread, fread_blocks, fread_raw, fwrite, fwrite_blocks, fwrite_raw, FileReadInt8, FileReadUint8, FileReadInt16, FileReadUint16, FileReadInt32, FileWriteInt8, FileWriteInt16, FileWriteInt32 | 14 | tier 2 | files that are no text |
-|  | LoadFileForMe | 1 | tier 2 | a file of the game, outside the plugin's folder |
+|  | fread, fread_blocks, fread_raw, fwrite, fwrite_blocks, fwrite_raw, FileReadInt8, FileReadUint8, FileReadInt16, FileReadUint16, FileReadInt32, FileWriteInt8, FileWriteInt16, FileWriteInt32 | 14 | have | `mod.read_binary`, `mod.write_binary`; the other languages get bytes |
+|  | LoadFileForMe | 1 | have | `mod.read_game_file`, `mod.read_game_binary`, permission `game_files` |
 |  | SetFilePermissions | 1 | no use | a plugin does not change rights on the disk |
 | `sqlx` | all | 30 | tier 2 | needs a new dependency |
 | `dbi` | all | 14 | tier 2 | needs a new dependency (older form of `sqlx`) |
@@ -214,9 +217,9 @@ Compared by meaning with the include files of AMX Mod X, not by name.
 
 | | have | language | tier 2 | other way | no use | other game | sum |
 |---|---|---|---|---|---|---|---|
-| natives and forwards | 529 | 299 | 129 | 58 | 27 | 306 | 1348 |
-| stocks | 145 | 145 | 47 | 1 | 25 | 18 | 381 |
-| together | 674 | 444 | 176 | 59 | 52 | 324 | 1729 |
+| natives and forwards | 580 | 299 | 74 | 60 | 29 | 306 | 1348 |
+| stocks | 149 | 145 | 43 | 1 | 25 | 18 | 381 |
+| together | 729 | 444 | 117 | 61 | 54 | 324 | 1729 |
 
 All 1348 lines with `native` or `forward` of the include files are in the table. Of 394 lines with
 `stock`, 13 are variables and constants and are not counted.
@@ -228,22 +231,103 @@ What of tier 2 is asked for most, and what it needs:
 | MySQL and SQLite (`sqlx`, `dbi`) | 44 | a new library; class `Vault`, storage and files are there |
 | countries of players (`geoip`) | 15 | a data file and a reader for it |
 | raw sockets | 8 | a guard for the network of the server; `http_post_json` is there |
-| binary files, a file of the game | 15 | calls with bytes, and a permission to read the game's folders |
-| table of weapons and items | 11 | one read-only class |
-| hostages, armoury, weapon box | 12 | fields on `Entity` |
-| hashes of texts and files | 4 | one function |
-| list of the plugins and their cvars | 7 | two functions |
-| being told of a pause | 2 | two hooks |
-| hit zones of a player | 2 | a mask where bullets hit |
-| the open menu of a player | 3 | two functions |
-| the name of the game in the list of servers | 1 | one setting |
 
 The other rows are rare: client events, long jump, bones, kinds of traces, and writing the rules.
 
-The table counts functions. Not in it: the constants `FM_` (131 names) and `Ham_`, of which each
-stands for a function of the original that a plugin can hook. The hooks here are in `docs/MODDING.md`;
-not every one of those names has been compared with them. Missing for certain: a hook on every trace,
-on the precaching of a file and on client events.
+The table counts functions. The names `FM_` and `Ham_` are not in it: each stands for a function of
+the original that a plugin can hook. A script has put them beside the hooks here, name by name:
+
+| | names | a hook here | a hook that hears a part | another way | missing | nothing to hook |
+|---|---|---|---|---|---|---|
+| `FM_` | 131 | 36 | 7 | 8 | 14 | 66 |
+| `Ham_`, not for other games | 162 | 31 | 0 | 0 | 14 | 117 |
+
+319 more names of `Ham_` are for other games, 11 are fields of a weapon (`mod.item`).
+
+| Hook | Names of `FM_` |
+|---|---|
+| `spawn_entity` | Spawn |
+| `think` | Think |
+| `entity_use` | Use |
+| `touch` | Touch |
+| `blocked` | Blocked |
+| `map_key_values` | KeyValue |
+| `set_model` | SetModel |
+| `entity_sound` | EmitSound |
+| `client_connect` | ClientConnect |
+| `client_disconnect` | ClientDisconnect |
+| `client_put_in_server` | ClientPutInServer |
+| `client_command` | ClientCommand, ClientKill |
+| `server_deactivate` | ServerDeactivate |
+| `player_pre_think` | PlayerPreThink |
+| `player_post_think` | PlayerPostThink |
+| `start_frame` | StartFrame |
+| `client_userinfo_changed` | ClientUserInfoChanged |
+| `update_client_data` | UpdateClientData |
+| `add_to_full_pack` | AddToFullPack |
+| `run_usercmd` | CmdStart |
+| `post_usercmd` | CmdEnd |
+| `user_message` | MessageBegin, MessageEnd, WriteByte, WriteChar, WriteShort, WriteLong, WriteAngle, WriteCoord, WriteString, WriteEntity |
+| `cvar_changed` | CVarSetFloat, CVarSetString |
+| `log_event` | AlertMessage |
+| `players_should_collide` | ShouldCollide |
+
+| Hook that hears a part | Names of `FM_` |
+|---|---|
+| `eng_create_entity` | CreateEntity, CreateNamedEntity |
+| `eng_remove_entity` | RemoveEntity, OnFreeEntPrivateData |
+| `eng_change_level` | ChangeLevel |
+| `eng_client_print` | ClientPrintf |
+| `bullet` | TraceLine |
+
+`bullet` hears the traces of bullets, the hooks with `eng_` what plugins do and not what the game does.
+
+| Another way | Names of `FM_` |
+|---|---|
+| `mod.set_game_name` | GetGameDescription |
+| `player.voice`, `player.let_hear` | Voice_GetClientListening, Voice_SetClientListening |
+| `mod.set_server_info`, `player.set_info` | SetKeyValue, SetClientKeyValue |
+| hook `player_reset_max_speed` | SetClientMaxspeed |
+| `add_to_full_pack` and `player.view_entity` | SetView, CheckVisibility |
+
+| Hook | Names of `Ham_` |
+|---|---|
+| `spawn_entity` | Spawn |
+| `entity_take_damage` | TakeDamage |
+| `player_trace_attack` | TraceAttack |
+| `player_killed` | Killed |
+| `think` | Think |
+| `touch` | Touch |
+| `entity_use` | Use |
+| `blocked` | Blocked |
+| `map_key_values` | Keyvalue |
+| `player_jump` | Player_Jump |
+| `player_duck` | Player_Duck |
+| `player_pre_think` | Player_PreThink |
+| `player_post_think` | Player_PostThink |
+| `update_client_data` | Player_UpdateClientData |
+| `weapon_deploy` | Item_Deploy |
+| `weapon_holster` | Item_Holster |
+| `can_have_player_item` | AddPlayerItem, Item_AddToPlayer, Item_AddDuplicate |
+| `weapon_primary_attack` | Weapon_PrimaryAttack |
+| `weapon_secondary_attack` | Weapon_SecondaryAttack |
+| `weapon_reload` | Weapon_Reload |
+| `weapon_idle` | Weapon_WeaponIdle |
+| `weapon_animation` | Weapon_SendWeaponAnim, CS_Weapon_SendWeaponAnim |
+| `player_respawn` | CS_RoundRespawn |
+| `player_reset_max_speed` | CS_Player_ResetMaxSpeed, CS_Item_GetMaxSpeed |
+| `run_usercmd` | Player_ImpulseCommands |
+| `weapon_box_dropped` | Item_Drop |
+| `player_blind` | CS_Player_Blind |
+
+Missing: `FM_` PrecacheModel, PrecacheSound, PrecacheGeneric, PrecacheEvent, PlaybackEvent, TraceHull, TraceToss, TraceMonsterHull, TraceModel, TraceTexture, TraceSphere, EmitAmbientSound, CreateFakeClient, RunPlayerMove; `Ham_` TakeHealth, GiveAmmo, RemovePlayerItem, AddPoints, AddPointsToTeam, Item_PreFrame, Item_PostFrame, Item_Kill, Weapon_AddWeapon, CS_Restart, CS_Item_CanDrop, CS_Player_OnTouchingWeapon, Classify, TraceBleed. A hook on every trace
+is left out on purpose: the game traces hundreds of times in a frame. Precaching, client events and
+the others need a place in the engine or several in the game.
+
+Nothing to hook: questions that change nothing (`FM_Time`, `Ham_IsPlayer`), small steps of the game
+(`FM_SetOrigin`, `FM_DropToFloor`), duties of the engine, and the monsters of Half-Life.
+
+For AMX Mod X plugins there are fewer: of `FM_` the server calls 19, and a plugin that registers another one is told in the log.
 
 ## 2. Calls that need an answer
 

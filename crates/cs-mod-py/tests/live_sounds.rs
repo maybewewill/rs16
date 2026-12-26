@@ -77,3 +77,47 @@ fn sounds_in_rust_and_go() {
         assert_eq!(said, "true true false refused ", "{id}");
     }
 }
+
+const OTHER_VOICE: &str = r#"
+def on_init():
+    mod.precache_sound("own/growl.wav")
+
+@mod.hook("entity_sound", 0, only="player")
+def before(e):
+    if e.sample.startswith("own/"):
+        note("own", e.channel, e.volume, e.pitch)
+    elif "/die" in e.sample or "/death" in e.sample:
+        note(e.entity.index, e.classname)
+        mod.emit_sound(e.entity, "own/growl.wav", e.channel, 0.5, pitch=90)
+        return HookAction.SUPERCEDE
+
+@mod.hook("entity_sound", 1)
+def after(e):
+    if "/die" in e.sample or "/death" in e.sample:
+        note("heard")
+
+@mod.hook("entity_sound", 0, only="func_door")
+def door(e):
+    note("door")
+
+@mod.timer(2.0, repeat=False)
+def end():
+    mod.players()[0].slay()
+"#;
+
+#[test]
+fn a_plugin_puts_a_sound_in_the_place_of_one_of_the_game() {
+    let mut host = host_with(&[("voice", &plugin("voice", OTHER_VOICE))]);
+    let amxx = include_bytes!("fixtures/sounds.amxx");
+    host.load_amxx_plugin("sounds.amxx", amxx).unwrap();
+    let mut b = Bench::with_host(host);
+    b.add_bots(1);
+    let ((), lines) = logged(|| b.run(3.0));
+    assert!(b.active("voice"), "{lines:#?}");
+    let said = b.stored("voice", "said").unwrap_or_default();
+    // The animation and the death each have one, as in the original.
+    let expected = "1 player 1 player own 2 0.5 90 own 2 0.5 90";
+    assert_eq!(said.trim(), expected, "{lines:#?}");
+    let out = "1 2 own/growl.wav 0.50 0.80 90";
+    assert_eq!(seen(&lines), [out, out], "{lines:#?}");
+}

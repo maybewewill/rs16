@@ -4,6 +4,7 @@ mod bench;
 #[path = "../../cs-mod-host/tests/place_truth/mod.rs"]
 mod place_truth;
 
+use bench::wasm::{go_plugin, host_with_wasm, rust_plugin};
 use bench::{Bench, host_with, plugin};
 use place_truth::{server_map, yard};
 
@@ -47,6 +48,51 @@ fn a_plugin_calls_the_functions_of_another_one_by_name() {
          shop.price()_takes_its_arguments_in_their_order,_without_names \
          no_plugin_has_the_function_bank.money() "
     );
+}
+
+const LISTS: &str = r#"
+mod.register_cvar("of_list", "1")
+mod.register_cvar("of_list_2", "1")
+
+@mod.timer(1.5, repeat=False)
+def ask():
+    for p in mod.plugins():
+        note(p.id, p.language, p.status, ",".join(p.cvars) + ";")
+    note(mod.plugins()[-1].title)
+"#;
+
+#[test]
+fn a_plugin_reads_which_plugins_there_are() {
+    let list = plugin("list", LISTS);
+    let mut host = host_with(&[("list", &list)]);
+    let amxx = include_bytes!("fixtures/open_menu.amxx");
+    host.load_amxx_plugin("open_menu.amxx", amxx).unwrap();
+    let mut b = Bench::with_host(host);
+    b.run(2.0);
+    let said = b.stored("list", "said").unwrap();
+    assert_eq!(
+        said,
+        "list python running of_list,of_list_2; \
+         open_menu.amxx amxx running menu_cvar; open_menu "
+    );
+}
+
+#[test]
+fn the_plugins_in_rust_and_go() {
+    for (id, wasm, language) in [
+        ("core_rs", rust_plugin("core_rs"), "rust"),
+        ("core_go", go_plugin("core_go"), "go"),
+    ] {
+        let needs = r#""timers", "storage", "messages", "raw_messages", "entities", "menus""#;
+        let mut host = host_with_wasm(id, needs, wasm);
+        let amxx = include_bytes!("fixtures/open_menu.amxx");
+        host.load_amxx_plugin("open_menu.amxx", amxx).unwrap();
+        let mut b = Bench::with_host(host);
+        b.run(3.0);
+        let said = b.stored(id, "plugins").unwrap_or_default();
+        let expected = format!("{id} {language} running ; open_menu.amxx amxx running menu_cvar;");
+        assert_eq!(said.trim(), expected);
+    }
 }
 
 #[test]

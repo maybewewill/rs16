@@ -847,7 +847,7 @@ pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
     }),
 ];
 
-impl AmxxRuntime {
+impl crate::AmxxRuntime {
     /// Plugin, title and page of the menu of a plugin that a client looks at.
     pub fn shown_menu(&self, slot: u8, now: f64) -> Option<(String, String, usize)> {
         let menus = &self.state.menus;

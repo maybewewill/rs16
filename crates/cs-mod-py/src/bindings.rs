@@ -4206,6 +4206,16 @@ pub fn build_hook_event(
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
             fields.insert("item_id".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
         }
+        HookId::PlayerBlind => {
+            for (at, name) in [(0, "slot"), (1, "attacker_slot"), (2, "alpha")] {
+                fields.insert(name.to_string(), PyVal::Int(ev.i32_args[at].into()));
+            }
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert("attacker".to_string(), make_player(vm, ev.i32_args[1])?);
+            for (at, name) in [(0, "seconds"), (1, "hold")] {
+                fields.insert(name.to_string(), PyVal::Float(ev.f32_args[at].into()));
+            }
+        }
         HookId::TeamChange => {
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
@@ -4237,6 +4247,17 @@ pub fn build_hook_event(
             fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
             fields.insert("classname".to_string(), PyVal::Str(ev.str_args[0].clone()));
             fields.insert("model".to_string(), PyVal::Str(ev.str_args[1].clone()));
+        }
+        HookId::EntitySound => {
+            fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
+            fields.insert("classname".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("sample".to_string(), PyVal::Str(ev.str_args[1].clone()));
+            for (at, name) in [(1, "channel"), (2, "pitch"), (3, "flags")] {
+                fields.insert(name.to_string(), PyVal::Int(ev.i32_args[at].into()));
+            }
+            for (at, name) in [(0, "volume"), (1, "attenuation")] {
+                fields.insert(name.to_string(), PyVal::Float(ev.f32_args[at].into()));
+            }
         }
         HookId::LogEvent => {
             let parts = LiveValue::decode_all(&ev.payload).and_then(|mut all| all.pop());
@@ -4555,6 +4576,7 @@ fn only_call(hook: HookId) -> Option<(&'static str, Vec<LiveValue>)> {
     match hook {
         HookId::UserMessage => Some(("message_only", Vec::new())),
         HookId::AddToFullPack
+        | HookId::EntitySound
         | HookId::EntityUse
         | HookId::MapKeyValues
         | HookId::SetModel

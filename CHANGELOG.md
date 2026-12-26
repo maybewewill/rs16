@@ -133,6 +133,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Files for plugins:** each has a folder of its own, `data/plugins/<id>/`, to read, write, list, rename and delete text files (permission `files`). No name and no link leads out of it, and there is a limit. `mod.log_event` writes a line into the log of the server.
 - Plugins can show a player from behind, over the shoulder or from above, or let it look through an entity: `player.camera(...)`, `player.view_entity`. `player.view_angles` and `player.look_dir` tell where a player looks.
 - Plugins decide who hears whose voice: `player.voice`, `player.let_hear(other, yes)`; in AMXX `set_speak` and `get_speak` work.
+- Hook `player_blind`: a plugin decides whom a flash grenade blinds.
+- Hook `entity_sound`: plugins hear the sounds of the game, stop them and put others in their place.
+- Plugins read and write files of numbers, not only text: `mod.read_binary(path, "i16")`, and bytes in Rust, Go and C++.
+- Plugins read and change hostages, the weapons that lie in a map, dropped weapon boxes and whether players spawn with a knife.
+- Plugins look up any weapon or piece of equipment by number or name, with its price, clip, ammo and kind: `mod.item("ak47")`.
+- Plugins read which plugins the server runs, in which state, and which cvars each of them made: `mod.plugins()`.
 - Plugins decide which parts of whom a player's shots hit: `mod.let_hit([1])` is headshots only.
 - Plugins see which menu a player looks at, whoever shows it, and close it: `player.open_menu`, `player.close_menu()`.
 - Plugins ask for the hash of a text or a file: `mod.hash`, `mod.hash_file`, `mod.hash_game_file`, with the twelve kinds of AMX Mod X.

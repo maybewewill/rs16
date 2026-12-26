@@ -104,22 +104,8 @@ impl AmxxNativeDispatch<'_, '_> {
 
     fn set_armoury_type(&mut self, vm: &PawnVm, p: i32) -> Res {
         let id = self.armoury(vm, p)?;
-        let weapon = vm.param(p, 2)?;
-        let Some(item) = ARMOURY_ITEMS.iter().position(|&w| w == weapon) else {
-            return fail(format!("Unsupported weapon type! ({weapon})"));
-        };
-        self.set_field(id.index, "m_iItem", item as i32)?;
-        let count = vm.param_or(p, 3, -1)?;
-        if count >= 0 {
-            if let Some(v) = self.eng.ent_mut(id) {
-                v.effects &= !EF_NODRAW;
-                if count == 0 {
-                    v.effects |= EF_NODRAW;
-                }
-            }
-            self.set_field(id.index, "m_iCount", count)?;
-            self.set_field(id.index, "m_iInitialCount", count)?;
-        }
+        let (weapon, count) = (vm.param(p, 2)?, vm.param_or(p, 3, -1)?);
+        set_armoury(self.eng, self.hooks, id, weapon, count).map_err(AmxError::Native)?;
         Ok(1)
     }
 
@@ -131,6 +117,55 @@ impl AmxxNativeDispatch<'_, '_> {
             Err(why) => fail(why),
         }
     }
+}
+
+/// What an `armoury_entity` gives (`CSW_*`) and how many there are of it.
+pub fn armoury(
+    eng: &EngineApi<'_>,
+    hooks: &dyn AmxxCsHooks,
+    ent: u16,
+) -> Result<(i32, i32), String> {
+    let member = |name| match hooks.ent_data(ent, eng, name, 0) {
+        Some(value) => Ok(value),
+        None => Err(format!("\"{name}\" of entity {ent} cannot be read now")),
+    };
+    let item = usize::try_from(member("m_iItem")?).ok();
+    match item.and_then(|i| ARMOURY_ITEMS.get(i)) {
+        Some(&weapon) => Ok((weapon, member("m_iCount")?)),
+        None => Err(format!("Unexpected weapon type of {ent}!")),
+    }
+}
+
+/// `cs_set_armoury_type`: a `count` below 0 leaves the number as it is.
+pub fn set_armoury(
+    eng: &mut EngineApi<'_>,
+    hooks: &mut dyn AmxxCsHooks,
+    id: EdictId,
+    weapon: i32,
+    count: i32,
+) -> Result<(), String> {
+    let Some(item) = ARMOURY_ITEMS.iter().position(|&w| w == weapon) else {
+        return Err(format!("Unsupported weapon type! ({weapon})"));
+    };
+    let counts = [("m_iCount", count), ("m_iInitialCount", count)];
+    let counts = counts.into_iter().filter(|_| count >= 0);
+    for (member, value) in [("m_iItem", item as i32)].into_iter().chain(counts) {
+        if !hooks.set_ent_data(id.index, eng, member, 0, value) {
+            let ent = id.index;
+            return Err(format!(
+                "\"{member}\" of entity {ent} cannot be changed now"
+            ));
+        }
+    }
+    if count >= 0
+        && let Some(v) = eng.ent_mut(id)
+    {
+        v.effects &= !EF_NODRAW;
+        if count == 0 {
+            v.effects |= EF_NODRAW;
+        }
+    }
+    Ok(())
 }
 
 const NO_ZOOM: i32 = 90;
@@ -318,12 +353,9 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("cs_get_armoury_type", |d, vm, p| {
         let ent = d.armoury(vm, p)?.index;
-        let item = usize::try_from(d.data(ent, "m_iItem")?).ok();
-        let Some(&weapon) = item.and_then(|i| ARMOURY_ITEMS.get(i)) else {
-            return fail(format!("Unexpected weapon type of {ent}!"));
-        };
+        let (weapon, count) = armoury(d.eng, d.hooks, ent).map_err(AmxError::Native)?;
         if vm.param_count(p)? >= 2 {
-            vm.write_cell(vm.param(p, 2)?, d.data(ent, "m_iCount")?)?;
+            vm.write_cell(vm.param(p, 2)?, count)?;
         }
         Ok(weapon)
     }),

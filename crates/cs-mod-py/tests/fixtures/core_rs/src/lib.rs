@@ -3,7 +3,9 @@
 
 use cs_mod_sdk::live::acts::{self, Harm, UseType};
 use cs_mod_sdk::live::vaults::Vault;
-use cs_mod_sdk::live::{Answer, clock, events, fields, files, hits, map, messages, server};
+use cs_mod_sdk::live::{
+    Answer, clock, events, fields, files, hits, items, map, messages, plugins, server, things,
+};
 use cs_mod_sdk::{
     Entity, HookAction, HookId, HookPhase, HostBridge, Message, Player, Scheduler, Sound,
 };
@@ -288,6 +290,15 @@ fn use_files(host: &mut impl HostBridge) -> Answer<()> {
         files::hash_file(host, "note.txt", "crc32")?.unwrap_or_default(),
     ];
     note(host, "files", &hashes.join(" "));
+    let many: Vec<u8> = (0..=255).cycle().take(7000).collect();
+    files::write_bytes(host, "own.dat", &many, false)?;
+    files::write_bytes(host, "own.dat", &[255, 0], true)?;
+    let back = files::read_bytes(host, "own.dat")?.unwrap_or_default();
+    let same = back[..7000] == many && back[7000..] == [255, 0];
+    let none = files::read_bytes(host, "none.dat")?.is_none();
+    let nav = files::read_game_bytes(host, "maps/de_own.nav")?.unwrap_or_default();
+    let nav = String::from_utf8_lossy(&nav);
+    note(host, "bytes", &format!("{same} {none} {nav}"));
     Ok(())
 }
 
@@ -296,8 +307,23 @@ fn server_at_load(host: &mut impl HostBridge) -> Answer<()> {
     server::on_pause(host, |host| note(host, "server", "rest"))?;
     server::on_unpause(host, |host| note(host, "server", "back"))?;
     Scheduler::after(0.5).run(host, |host| {
-        let done = use_server(host);
-        told(host, "server", done);
+        let line = format!(
+            "{} {}",
+            server::game_name(host).unwrap_or_default(),
+            server::is_dedicated(host).unwrap_or_default()
+        );
+        note(host, "server", &line);
+    })?;
+    Ok(())
+}
+
+/// These need no permission, or only `entities`.
+fn things_at_load(host: &mut impl HostBridge) -> Answer<()> {
+    Scheduler::after(0.6).run(host, |host| {
+        let done = use_things(host);
+        told(host, "things", done);
+        let done = look_up(host);
+        told(host, "items", done);
     })?;
     Ok(())
 }
@@ -332,13 +358,51 @@ fn menu_at_load(host: &mut impl HostBridge) -> Answer<()> {
     Ok(())
 }
 
-fn use_server(host: &mut impl HostBridge) -> Answer<()> {
+fn use_things(host: &mut impl HostBridge) -> Answer<()> {
+    let rack = Entity::create(host, "armoury_entity")?.ok_or("no entity")?;
+    rack.key_value(host, "item", "4")?;
+    rack.key_value(host, "count", "3")?;
+    rack.spawn(host)?;
+    let first = rack.armoury(host)?;
+    rack.set_armoury(host, 18, Some(7))?;
+    let then = rack.armoury(host)?;
+    let gift = rack.hostage(host).is_err();
+    let hostage = Entity::create(host, "hostage_entity")?.ok_or("no entity")?;
+    hostage.spawn(host)?;
+    hostage.set_hostage_leader(host, Some(rack))?;
+    hostage.set_hostage_next_use(host, 9.0)?;
+    let info = hostage.hostage(host)?;
     let line = format!(
-        "{} {}",
-        server::game_name(host)?,
-        server::is_dedicated(host)?
+        "{} {} {} {} {gift} {} {}",
+        first.0,
+        first.1,
+        then.0,
+        then.1,
+        info.leader == Some(rack),
+        info.next_use
     );
-    note(host, "server", &line);
+    note(host, "things", &line);
+    hostage.set_hostage_leader(host, None)?;
+    let alone = hostage.hostage(host)?.leader.is_none();
+    things::give_knives(host, false)?;
+    let line = format!("{alone} {}", things::knives_given(host)?);
+    note(host, "things", &line);
+    Ok(())
+}
+
+fn look_up(host: &mut impl HostBridge) -> Answer<()> {
+    for name in ["cv47", "vest"] {
+        let i = items::item(host, name)?.ok_or("no such item")?;
+        let line = format!("{} {} {} {} {}", i.id, i.name, i.kind, i.price, i.ammo);
+        note(host, "items", line.trim());
+    }
+    let none = items::item(host, 2)?.is_none();
+    note(host, "items", &none.to_string());
+    for p in plugins::plugins(host)? {
+        let cvars = p.cvars.join(",");
+        let line = format!("{} {} {} {cvars};", p.id, p.language, p.status);
+        note(host, "plugins", &line);
+    }
     Ok(())
 }
 
@@ -391,6 +455,8 @@ fn act(host: &mut impl HostBridge) -> Answer<()> {
 fn init(host: &mut impl HostBridge) -> i32 {
     let done = menu_at_load(host);
     told(host, "menu", done);
+    let done = things_at_load(host);
+    told(host, "things", done);
     let done = server_at_load(host);
     told(host, "server", done);
     let done = clock_at_load(host);

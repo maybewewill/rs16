@@ -98,6 +98,8 @@ const (
 	HookEntityTakeDamage      HookID = 69
 	HookBullet                HookID = 70
 	HookRewound               HookID = 71
+	HookPlayerBlind           HookID = 72
+	HookEntitySound           HookID = 73
 
 	HookEngEmitSound    HookID = 100
 	HookEngSendUserMsg  HookID = 101

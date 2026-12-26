@@ -209,6 +209,8 @@ func countStats() {
 func filesAtLoad() {
 	_, err := sdk.Scheduler{}.After(0.5, useFiles)
 	told("files", err)
+	_, err = sdk.Scheduler{}.After(0.7, useBytes)
+	told("files", err)
 }
 
 func useFiles() {
@@ -253,6 +255,23 @@ func useFiles() {
 	note("files", hash+" "+ofGame+" "+ofFile)
 }
 
+func useBytes() {
+	many := make([]byte, 7000)
+	for i := range many {
+		many[i] = byte(i)
+	}
+	told("bytes", sdk.WriteBytes("own.dat", many, false))
+	told("bytes", sdk.WriteBytes("own.dat", []byte{255, 0}, true))
+	back, _, err := sdk.ReadBytes("own.dat")
+	told("bytes", err)
+	same := string(back) == string(many)+"\xff\x00"
+	_, there, err := sdk.ReadBytes("none.dat")
+	told("bytes", err)
+	nav, _, err := sdk.ReadGameBytes("maps/de_own.nav")
+	told("bytes", err)
+	note("bytes", fmt.Sprintf("%v %v %s", same, !there, nav))
+}
+
 func closeParts(p sdk.Player) {
 	told("hits", sdk.LetHit([]int{sdk.HitHead, sdk.HitRightLeg}, &p, &p))
 	few, _ := p.CanHit(p)
@@ -279,6 +298,38 @@ func menuAtLoad() {
 	told("menu", err)
 }
 
+func useThings() {
+	rack, err := sdk.CreateEntity("armoury_entity")
+	told("things", err)
+	told("things", rack.KeyValue("item", "4"))
+	told("things", rack.KeyValue("count", "3"))
+	_, err = rack.Spawn()
+	told("things", err)
+	item, count, err := rack.Armoury()
+	told("things", err)
+	told("things", rack.SetArmoury(18, 7))
+	then, left, err := rack.Armoury()
+	told("things", err)
+	_, gift := rack.Hostage()
+	hostage, err := sdk.CreateEntity("hostage_entity")
+	told("things", err)
+	_, err = hostage.Spawn()
+	told("things", err)
+	told("things", hostage.SetHostageLeader(rack))
+	told("things", hostage.SetHostageNextUse(9))
+	info, err := hostage.Hostage()
+	told("things", err)
+	note("things", fmt.Sprintf("%d %d %d %d %v %v %v",
+		item, count, then, left, gift != nil, info.Leader == rack, info.NextUse))
+	told("things", hostage.SetHostageLeader(0))
+	info, err = hostage.Hostage()
+	told("things", err)
+	told("things", sdk.GiveKnives(false))
+	given, err := sdk.KnivesGiven()
+	told("things", err)
+	note("things", fmt.Sprintf("%v %v", info.Leader == 0, given))
+}
+
 func serverAtLoad() {
 	told("server", sdk.SetGameName("Own game"))
 	told("server", sdk.OnPause(func() { note("server", "rest") }))
@@ -291,6 +342,30 @@ func serverAtLoad() {
 		note("server", fmt.Sprintf("%s %v", name, own))
 	})
 	told("server", err)
+}
+
+// These need no permission, or only entities.
+func thingsAtLoad() {
+	_, err := sdk.Scheduler{}.After(0.6, useThings)
+	told("things", err)
+	_, err = sdk.Scheduler{}.After(0.65, func() {
+		for _, name := range []string{"cv47", "vest"} {
+			i, _, err := sdk.FindItem(name)
+			told("items", err)
+			line := fmt.Sprintf("%d %s %s %d %s", i.ID, i.Name, i.Kind, i.Price, i.Ammo)
+			note("items", strings.TrimSpace(line))
+		}
+		_, there, err := sdk.FindItem(2)
+		told("items", err)
+		note("items", fmt.Sprint(!there))
+		all, err := sdk.Plugins()
+		told("plugins", err)
+		for _, p := range all {
+			cvars := strings.Join(p.Cvars, ",")
+			note("plugins", fmt.Sprintf("%s %s %s %s;", p.ID, p.Language, p.Status, cvars))
+		}
+	})
+	told("things", err)
 }
 
 func actsAtLoad() {
@@ -381,6 +456,7 @@ func init() {
 		actsAtLoad()
 		filesAtLoad()
 		serverAtLoad()
+		thingsAtLoad()
 		menuAtLoad()
 		clockAtLoad()
 		soundsAtLoad()

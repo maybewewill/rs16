@@ -154,6 +154,12 @@ impl AmxxHostState {
         eng.cvar_str(name)
     }
 
+    /// The names of the cvars this plugin registered.
+    pub fn cvars_of(&self, plugin: usize) -> impl Iterator<Item = &str> {
+        let of = move |c: &&AmxxCvar| c.owner == Some(plugin);
+        self.plugin_cvars().filter(of).map(|c| c.name.as_str())
+    }
+
     /// Names of the cvars plugins registered.
     pub(crate) fn plugin_cvars(&self) -> impl Iterator<Item = &AmxxCvar> {
         self.cvars.list.iter().filter(|c| c.owner.is_some())

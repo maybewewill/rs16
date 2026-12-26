@@ -72,6 +72,41 @@ func putFile(path, text string, more bool) error {
 	}
 }
 
+// ReadBytes gives the bytes of a file in the plugin's own folder. It is false if there is no such
+// file.
+func ReadBytes(path string) ([]byte, bool, error) { return bytesWith("file_bytes", path) }
+
+// ReadGameBytes is ReadBytes for a file of the game (permission game_files).
+func ReadGameBytes(path string) ([]byte, bool, error) { return bytesWith("game_file_bytes", path) }
+
+func bytesWith(call, path string) ([]byte, bool, error) {
+	var all []byte
+	for {
+		value, err := Live(call, path, int64(len(all)), int32(filePiece))
+		piece, there := value.([]byte)
+		if err != nil || !there {
+			return nil, false, err
+		}
+		if len(piece) == 0 {
+			return all, true, nil
+		}
+		all = append(all, piece...)
+	}
+}
+
+// WriteBytes puts bytes in the place of what is in the file, or behind it.
+func WriteBytes(path string, bytes []byte, more bool) error {
+	for {
+		end := min(len(bytes), filePiece)
+		if _, err := Live("file_put_bytes", path, bytes[:end], more); err != nil {
+			return err
+		}
+		if bytes, more = bytes[end:], true; len(bytes) == 0 {
+			return nil
+		}
+	}
+}
+
 // DeleteFile deletes a file or an empty folder. It is false if it was not there.
 func DeleteFile(path string) (bool, error) { return liveBool("file_delete", path) }
 

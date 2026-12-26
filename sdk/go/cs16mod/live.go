@@ -82,6 +82,9 @@ func appendLive(out []byte, value any) ([]byte, error) {
 	case string:
 		out = binary.LittleEndian.AppendUint32(append(out, 3), uint32(len(x)))
 		return append(out, x...), nil
+	case []byte:
+		out = binary.LittleEndian.AppendUint32(append(out, 7), uint32(len(x)))
+		return append(out, x...), nil
 	case Vec3:
 		return float(float(float(append(out, 4), x.X), x.Y), x.Z), nil
 	case []any:
@@ -104,8 +107,8 @@ func appendLive(out []byte, value any) ([]byte, error) {
 	return nil, fmt.Errorf("%T cannot go into a live call", value)
 }
 
-// liveSizes has the bytes after each tag; those of a text and of a list are its length.
-var liveSizes = [...]int{0, 8, 4, 4, 12, 4, 8}
+// liveSizes has the bytes after each tag; those of a text, a list and of bytes are its length.
+var liveSizes = [...]int{0, 8, 4, 4, 12, 4, 8, 4}
 
 var errLiveAnswer = errors.New("the answer cannot be read")
 
@@ -128,10 +131,13 @@ func readLive(in []byte) (any, []byte, error) {
 		return int64(binary.LittleEndian.Uint64(head)), rest, nil
 	case 2:
 		return math.Float32frombits(word(0)), rest, nil
-	case 3:
+	case 3, 7:
 		n := int(word(0))
 		if n < 0 || n > len(rest) {
 			return nil, nil, errLiveAnswer
+		}
+		if tag == 7 {
+			return rest[:n:n], rest[n:], nil
 		}
 		return string(rest[:n]), rest[n:], nil
 	case 4:

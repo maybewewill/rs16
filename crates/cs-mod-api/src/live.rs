@@ -18,11 +18,14 @@ pub enum LiveValue {
     List(Vec<LiveValue>),
     /// The handle of an entity, its index and a number that no other entity had there.
     Entity(i64),
+    /// Of a file that is no text.
+    Bytes(Vec<u8>),
 }
 
 impl LiveValue {
     /// One tag byte, then the value, little endian: 0 nothing, 1 `i64`, 2 `f32`, 3 text (`u32`
-    /// length, UTF-8), 4 three `f32`, 5 list (`u32` count, values), 6 entity (`i64`).
+    /// length, UTF-8), 4 three `f32`, 5 list (`u32` count, values), 6 entity (`i64`),
+    /// 7 bytes (`u32` length, bytes).
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Self::None => out.push(0),
@@ -38,6 +41,10 @@ impl LiveValue {
                 list.iter().for_each(|x| x.encode(out));
             }
             Self::Entity(x) => Self::encode_number(6, *x, out),
+            Self::Bytes(bytes) => {
+                Self::encode_word(7, bytes.len() as u32, out);
+                out.extend_from_slice(bytes);
+            }
         }
     }
 
@@ -111,12 +118,16 @@ impl LiveValue {
             0 => Self::None,
             1 => Self::Int(i64::from_le_bytes(take(bytes)?)),
             2 => Self::Float(float(bytes)?),
-            3 => {
+            3 | 7 => {
                 let len = u32::from_le_bytes(take(bytes)?) as usize;
                 let len = Some(len).filter(|len| *len <= MAX_TEXT)?;
-                let (text, rest) = bytes.split_at_checked(len)?;
+                let (inside, rest) = bytes.split_at_checked(len)?;
                 *bytes = rest;
-                Self::Text(String::from_utf8(text.to_vec()).ok()?)
+                let inside = inside.to_vec();
+                match tag {
+                    3 => Self::Text(String::from_utf8(inside).ok()?),
+                    _ => Self::Bytes(inside),
+                }
             }
             4 => Self::Vec3([float(bytes)?, float(bytes)?, float(bytes)?]),
             6 => Self::Entity(i64::from_le_bytes(take(bytes)?)),
@@ -162,6 +173,7 @@ mod tests {
             LiveValue::Text("žluť".to_string()),
             LiveValue::Vec3([1.0, -2.5, 4096.0]),
             LiveValue::List(vec![LiveValue::Int(1), LiveValue::List(vec![])]),
+            LiveValue::Bytes(vec![0, 0xff, 7]),
         ];
         let mut bytes = Vec::new();
         all.iter().for_each(|x| x.encode(&mut bytes));

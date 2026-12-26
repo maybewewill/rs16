@@ -222,6 +222,10 @@ hook_ids! {
     Bullet = 70, "bullet";
     /// The game went back in time, by so many seconds.
     Rewound = 71, "rewound";
+    /// The flash of a grenade is about to blind a player.
+    PlayerBlind = 72, "player_blind";
+    /// The server lets clients hear a sound of an entity, for the game or for a plugin.
+    EntitySound = 73, "entity_sound";
     // EngineApi hooks (v1)
     EngEmitSound = 100, "eng_emit_sound";
     EngSendUserMsg = 101, "eng_send_usermsg";
@@ -264,6 +268,7 @@ impl HookId {
             | Self::WeaponBoxDropped => phase == HookPhase::Post,
             Self::BuyAttempt
             | Self::MapKeyValues
+            | Self::PlayerBlind
             | Self::RoundEndCheck
             | Self::SpawnPoint
             | Self::Bullet => phase == HookPhase::Pre,

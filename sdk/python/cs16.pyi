@@ -116,6 +116,8 @@ class HookId:
     ENTITY_TAKE_DAMAGE: int = 69
     BULLET: int = 70
     REWOUND: int = 71
+    PLAYER_BLIND: int = 72
+    ENTITY_SOUND: int = 73
     ENG_EMIT_SOUND: int = 100
     ENG_SEND_USERMSG: int = 101
     ENG_CLIENT_PRINT: int = 102
@@ -317,6 +319,77 @@ class Menu:
     def show(self, player: Union["Player", int], page: int = 0, time: int = -1) -> int: ...
     def display(self, player: Union["Player", int], page: int = 0, time: int = -1) -> int: ...
     def destroy(self) -> None: ...
+
+
+class HostageInfo:
+    """What the game knows of a hostage. Times are server times."""
+
+    # The number in the map, from 1.
+    number: int
+    # Whom it follows.
+    leader: Optional[Union["Player", "Entity"]]
+    last_use: float
+    # Before this time a player cannot use it.
+    next_use: float
+
+
+class ArmouryInfo:
+    """What an ``armoury_entity`` of the map gives, and how many there are of it."""
+
+    item: int
+    count: int
+
+
+class BoxWeapon:
+    """The first weapon in a ``weaponbox``."""
+
+    id: int
+    clip: int
+
+
+class ItemInfo:
+    """A weapon or a piece of equipment, as the game has it."""
+
+    # The number, ``WeaponId`` for a weapon.
+    id: int
+    # The class of its entity; empty for night vision and ammo.
+    name: str
+    # The names of the buy command; empty for what is not sold.
+    alias: str
+    other_alias: str
+    # "pistol", "grenade", "smg", "shotgun", "machinegun", "rifle", "sniper", "knife", "c4",
+    # "shield" or "equipment".
+    kind: str
+    # What follows is 0 for what is no gun.
+    price: int
+    clip_price: int
+    # Rounds that come with one bought clip.
+    clip_bought: int
+    clip: int
+    # The most rounds a player carries for it.
+    reserve: int
+    # The name of its ammo, "762Nato".
+    ammo: str
+    # Where it stands in the list of the HUD.
+    slot: int
+    position: int
+    weight: int
+    flags: int
+
+
+class PluginInfo:
+    """A plugin of the server, in any language."""
+
+    # The id, or the file name of an AMX Mod X plugin.
+    id: str
+    title: str
+    version: str
+    # "python", "rust", "c++", "go" or "amxx".
+    language: str
+    # "running", "paused", "stopped" or "error".
+    status: str
+    # The names of the cvars it made; ``mod.get_cvar`` says more about them.
+    cvars: List[str]
 
 
 class OpenMenu:
@@ -546,6 +619,29 @@ class _ModFiles:
         """Puts the text in the place of what is in the file, or behind it. Makes the folders of
         the path."""
         ...
+    # Files of numbers, all with the small end first. The kinds are "u8", "i8", "u16", "i16", "u32",
+    # "i32" and "f32".
+    def read_binary(
+        self, path: str, kind: str = "u8", at: int = 0, count: Optional[int] = None
+    ) -> Optional["builtins.list[Union[int, float]]"]:
+        """The numbers from the byte ``at`` on, fewer than ``count`` at the end of the file and at
+        most 65536 at once. ``None`` if there is no such file."""
+        ...
+    def write_binary(
+        self,
+        path: str,
+        numbers: Sequence[Union[int, float]],
+        kind: str = "u8",
+        append: bool = False,
+    ) -> None:
+        """Puts the numbers in the place of what is in the file, or behind it. ``ValueError`` for
+        one that does not fit."""
+        ...
+    def read_game_binary(
+        self, path: str, kind: str = "u8", at: int = 0, count: Optional[int] = None
+    ) -> Optional["builtins.list[Union[int, float]]"]:
+        """As ``read_binary``, for a file of the game (permission ``game_files``)."""
+        ...
     def delete_file(self, path: str) -> bool:
         """A file or an empty folder. False if it was not there."""
         ...
@@ -605,6 +701,24 @@ class _ModClients:
     def client_cmd(self, player: Optional["Player"], text: str) -> None:
         """The client runs ``text`` in its console; ``None`` is everybody. Permission
         ``client_cmd``."""
+        ...
+
+    def knives_given(self) -> "builtins.bool":
+        """Whether players get a knife when they spawn."""
+        ...
+
+    def give_knives(self, yes: "builtins.bool") -> None:
+        """It holds until the map changes."""
+        ...
+
+    def item(self, item: Union["builtins.int", str]) -> Optional[ItemInfo]:
+        """By its number or its name: ``ak47``, ``weapon_ak47``, ``cv47``, ``item_kevlar``,
+        ``vest``. None if the game has no such item."""
+        ...
+
+    def plugins(self) -> "builtins.list[PluginInfo]":
+        """In the order they were loaded, those of AMX Mod X last. The functions of one are in
+        ``Plugin(id)``."""
         ...
 
     def commands(self) -> "builtins.list[builtins.list[Any]]":
@@ -1579,6 +1693,22 @@ class Entity:
     def set_defusing(self, on: bool) -> None:
         """``False`` throws away the time the defuser has spent."""
         ...
+    # Of a "hostage_entity".
+    def hostage(self) -> HostageInfo: ...
+    def set_hostage_leader(self, leader: Optional[Union["Player", "Entity"]]) -> None:
+        """The hostage follows somebody, or nobody."""
+        ...
+    def set_hostage_last_use(self, time: "builtins.float") -> None: ...
+    def set_hostage_next_use(self, time: "builtins.float") -> None: ...
+    # Of an "armoury_entity".
+    def armoury(self) -> ArmouryInfo: ...
+    def set_armoury(self, item: "builtins.int", count: Optional["builtins.int"] = None) -> None:
+        """Without a ``count`` the number stays as it is."""
+        ...
+    # Of a "weaponbox".
+    def box_weapon(self) -> Optional[BoxWeapon]:
+        """None when only ammo is in the box."""
+        ...
 
 
 class Player(
@@ -1918,13 +2048,13 @@ class Event:
     frametime: float
     # `run_usercmd`, `update_client_data`, `add_to_full_pack`
     fields: "Fields"
-    # `eng_emit_sound`
+    # `entity_sound`, `eng_emit_sound`
     sample: str
     channel: int
     volume: float
     attenuation: float
     pitch: int
-    # `rewound`
+    # `rewound`, `player_blind`
     seconds: float
     map_name: str
     max_clients: int
@@ -1946,6 +2076,9 @@ class Event:
     direction: Vec3
     anim: int
     predicted: bool
+    # `player_blind`
+    alpha: int
+    hold: float
     old_team: int
     team: int
     spot: Union["Entity", int, None]
@@ -2159,8 +2292,8 @@ class Mod(
         only: Union[str, Sequence[str], None] = None,
     ) -> Callable[[_F], _F]:
         """``only``: the names the hook is for. For ``user_message`` those of messages, for
-        ``think``, ``touch``, ``entity_use``, ``set_model``, ``spawn_entity`` and
-        ``map_key_values`` classes of entities, for ``log_event`` a part of the line."""
+        ``think``, ``touch``, ``entity_use``, ``entity_sound``, ``set_model``, ``spawn_entity``
+        and ``map_key_values`` classes of entities, for ``log_event`` a part of the line."""
         ...
 
     def chat_command(

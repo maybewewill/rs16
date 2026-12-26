@@ -1,4 +1,5 @@
-//! The functions of other plugins, in any language: `Plugin("physics").box((0, 0, 100), 32)`.
+//! The other plugins, in any language: which there are, and their functions:
+//! `Plugin("physics").box((0, 0, 100), 32)`.
 
 use cs_mod_api::{Permission, RpcValue};
 
@@ -8,6 +9,7 @@ use crate::bindings::{py_of_rpc, require_perm};
 const PLUGIN: &str = "Plugin";
 
 pub(super) const TOPIC: Topic = Topic {
+    module: &[Method("plugins", "plugins", &[], infos)],
     classes: &[Class {
         name: PLUGIN,
         new: Some(named),
@@ -15,6 +17,17 @@ pub(super) const TOPIC: Topic = Topic {
     }],
     ..Topic::EMPTY
 };
+
+fn infos(vm: &mut PyVm, all: LiveValue) -> Result<PyVal, PyError> {
+    const NAMES: [&str; 6] = ["id", "title", "version", "language", "status", "cvars"];
+    let LiveValue::List(all) = all else {
+        return Ok(PyVal::None);
+    };
+    let all = all.into_iter();
+    let all = all.map(|one| record(vm, "PluginInfo", &NAMES, one));
+    let all = all.collect::<Result<Vec<_>, _>>()?;
+    Ok(PyVal::Handle(vm.alloc(HeapObj::List(all))?))
+}
 
 /// `Plugin("physics")`: what the names of its functions start with.
 fn named(

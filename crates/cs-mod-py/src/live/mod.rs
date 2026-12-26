@@ -26,11 +26,13 @@ mod fields;
 mod files;
 mod hits;
 mod huds;
+mod items;
 mod looking;
 mod made;
 pub(crate) mod map;
 mod messages;
 mod modes;
+mod numbers;
 mod open_menu;
 mod past;
 mod places;
@@ -44,6 +46,7 @@ mod skins;
 mod stats;
 mod tasks;
 mod testing;
+mod things;
 mod vaults;
 mod view;
 mod voice;
@@ -73,9 +76,11 @@ const TOPICS: &[&Topic] = &[
     &map::TOPIC,
     &hits::TOPIC,
     &huds::TOPIC,
+    &items::TOPIC,
     &looking::TOPIC,
     &messages::TOPIC,
     &modes::TOPIC,
+    &numbers::TOPIC,
     &open_menu::TOPIC,
     &past::TOPIC,
     &player_class::TOPIC,
@@ -89,6 +94,7 @@ const TOPICS: &[&Topic] = &[
     &server::TOPIC,
     &tasks::TOPIC,
     &testing::TOPIC,
+    &things::TOPIC,
     &vaults::TOPIC,
     &view::TOPIC,
     &voice::TOPIC,
@@ -390,6 +396,10 @@ pub(crate) fn from_live(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyErro
         LiveValue::Int(x) => PyVal::Int(x),
         LiveValue::Float(x) => PyVal::Float(x.into()),
         LiveValue::Text(text) => PyVal::Str(text),
+        LiveValue::Bytes(bytes) => {
+            let numbers = bytes.into_iter().map(|b| PyVal::Int(b.into())).collect();
+            PyVal::Handle(vm.alloc(HeapObj::List(numbers))?)
+        }
         LiveValue::Vec3(v) => py_vec3(v),
         // An index alone is a player: what the server names as an entity has its number with it.
         LiveValue::Entity(e @ 1..=32) => {

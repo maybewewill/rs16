@@ -5,7 +5,7 @@
 //! `cs-server --web-dir dist/web`.
 //!
 //! All reference content is introspected directly from live workspace sources:
-//! - Every [`cs_mod_api::HookId`] variant (76 hooks across GameDll, ReAPI Gameplay, EngineApi)
+//! - Every [`cs_mod_api::HookId`] variant (78 hooks across GameDll, ReAPI Gameplay, EngineApi)
 //! - Every [`cs_mod_api::Permission`] capability and [`cs_mod_api::AdminFlags`] RBAC flag
 //! - Python SDK classes, methods, and signatures from `sdk/python/cs16.pyi`
 //! - AMX Mod X native dispatches from `crates/cs-amxx/src/natives.rs` and
@@ -271,7 +271,7 @@ pub(crate) fn render_top_navbar(active: &str, subtitle: &str, has_search: bool) 
         let _ = write!(nav_links, r#"<a class="{cls}" href="{href}">{label}</a>"#);
     }
     let search_btn = if has_search {
-        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 76 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
+        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 78 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
     } else {
         r#"<a class="vgui-btn search-trigger" href="../docs/#search" title="Open full Docs &amp; API search">Search Docs</a>"#
     };
@@ -319,7 +319,7 @@ pub(crate) fn render_docs_shell(
         (
             "hooks",
             "./hooks.html",
-            "Hooks Encyclopedia (76)",
+            "Hooks Encyclopedia (78)",
             "Pre/Post chains & overrides",
         ),
         (
@@ -479,7 +479,7 @@ pub(crate) fn render_docs_shell(
   <div class="search-backdrop hidden" id="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
     <div class="search-dialog">
       <div class="search-header">
-        <input type="search" id="search-input" placeholder="Search guides, 76 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
+        <input type="search" id="search-input" placeholder="Search guides, 78 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
         <button type="button" class="vgui-btn" id="btn-close-search">Esc</button>
       </div>
       <div class="search-cats" id="search-cats">
@@ -2001,6 +2001,45 @@ fn describe_hook(hook: HookId) -> HookDoc {
             ],
             "Supercede: it keeps the model it had.",
         ),
+        HookId::EntitySound => plain_hook(
+            "EntitySound",
+            "Pre / Post",
+            "FM_EmitSound",
+            "The server lets clients hear a sound of an entity, for the game or for a plugin.",
+            &[
+                ("arg_i32(0) / ev.entity", "Entity", "What makes the sound"),
+                ("arg_i32(1) / ev.channel", "i32", "Channel, 0 to 7"),
+                ("arg_i32(2) / ev.pitch", "i32", "Pitch, 100 as recorded"),
+                ("arg_i32(3) / ev.flags", "i32", "SND_* flags"),
+                ("arg_f32(0) / ev.volume", "f32", "0 to 1"),
+                (
+                    "arg_f32(1) / ev.attenuation",
+                    "f32",
+                    "0 is heard everywhere",
+                ),
+                ("arg_str(0) / ev.classname", "str", "Class of the entity"),
+                ("arg_str(1) / ev.sample", "str", "The sound file"),
+            ],
+            "Return Supercede in Pre and nobody hears it.",
+        ),
+        HookId::PlayerBlind => plain_hook(
+            "PlayerBlind",
+            "Pre",
+            "Ham_CS_Player_Blind",
+            "The flash of a grenade is about to blind a player.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Who is blinded"),
+                (
+                    "arg_i32(1) / ev.attacker",
+                    "Player",
+                    "Who threw the grenade, -1 / None unknown",
+                ),
+                ("arg_i32(2) / ev.alpha", "i32", "How white, up to 255"),
+                ("arg_f32(0) / ev.seconds", "f32", "How long it fades"),
+                ("arg_f32(1) / ev.hold", "f32", "How long before that"),
+            ],
+            "Return Supercede and the player keeps its sight.",
+        ),
         HookId::EntityTakeDamage => plain_hook(
             "EntityTakeDamage",
             "Pre / Post",
@@ -2433,7 +2472,7 @@ fn build_api_groups(py: &PyStubInfo) -> Vec<ApiGroupDoc> {
                     "#[cs_mod_hook(HookId, pre|post, prio)]",
                     "CS16_ON_HOOK(HookId, Phase, fn)",
                     "cs16mod.OnHook(hook, phase, prio, fn)",
-                    "Subscribes to any of the 76 ABI v1/v2 Pre or Post hooks.",
+                    "Subscribes to any of the 78 ABI v1/v2 Pre or Post hooks.",
                 ),
                 m(
                     "mod",
@@ -5077,7 +5116,7 @@ public plugin_natives() {
   <div class="arch-diagram"><pre class="arch-ascii">+--------------------------------------------------------------------------------+
 |             100 Hz Protocol 48 Engine (cs-server / cs-local / cs-web)          |
 +--------------------------------------------------------------------------------+
-         |  76 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
+         |  78 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
          v
 +-----------------------+  +------------------------+  +-------------------------+
 | cs-mod-py (Python 3)  |  | wasmi WASM Sandbox     |  | cs-amxx (Pawn 3.2 VM)   |
@@ -5340,7 +5379,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     let toc = [
         ("hook-semantics", "HookPhase & HookAction"),
-        ("hook-filter", "Filter All 76 Hooks"),
+        ("hook-filter", "Filter All 78 Hooks"),
         ("hooks-list", "Complete Hook Reference"),
     ];
 
@@ -5483,7 +5522,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     render_docs_shell(
         "hooks",
-        "All 76 Hooks Encyclopedia",
+        "All 78 Hooks Encyclopedia",
         "Complete ABI v2 Pre & Post hooks encyclopedia for cs16-rs with Mintlify/Rustdoc cards and 5-language syntax-highlighted examples.",
         &toc,
         &body,

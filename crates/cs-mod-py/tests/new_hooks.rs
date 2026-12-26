@@ -1,8 +1,9 @@
 //! The hooks that came with the plugin core: each is called, with what the guide promises.
 
 mod bench;
+mod plain;
 
-use bench::{Bench, host_with, logged, map, plugin, said};
+use bench::{Bench, host_with, logged, map, plugin, said, walls};
 
 /// Notes the first call of each hook.
 const LISTENER: &str = r#"
@@ -311,4 +312,48 @@ fn a_bullet_is_told_and_sent_elsewhere() {
     assert_eq!(said.trim(), "player:player:True:True True:True:True");
     let late = b.stored("portal", "late").unwrap_or_default();
     assert!(late.contains("only in the hook"), "{late}");
+}
+
+const FLASH: &str = r#"
+# None until the first one is thrown: a spawn fades, too.
+stop = [None]
+
+@mod.hook("player_blind", 0)
+def blind(e):
+    note(e.attacker_slot == e.slot, 0 < e.alpha <= 255, e.seconds > 0.0, e.hold > 0.0)
+    if stop[0]:
+        return HookAction.SUPERCEDE
+
+@mod.hook("user_message", 0, only="ScreenFade")
+def fade(e):
+    if stop[0] is not None:
+        note("white")
+
+@mod.console_command("flash")
+def flash(p, args):
+    stop[0] = args[0] == "no"
+    note(args[0])
+    p.give_item("weapon_flashbang")
+    p.run_command("weapon_flashbang")
+"#;
+
+#[test]
+fn a_flash_is_told_and_stopped() {
+    let source = plugin("shades", FLASH).replace("\"entities\",", "\"entities\", \"client_cmd\",");
+    let host = host_with(&[("shades", &source)]);
+    let configs = std::env::temp_dir();
+    let files = cs_engine::ServerAssets::default();
+    let mut b = plain::Bench::on_map(host, &[], files, walls(), &configs);
+    let who = b.join("One", 1, false);
+    for command in ["flash yes", "flash no"] {
+        b.send(who, command);
+        b.run(1.5);
+        b.press(who, 1);
+        b.run(4.0);
+    }
+    b.finish();
+    let all = b.server.game().host.stored("shades").unwrap();
+    let told = "True True True True";
+    let said = all.get("said").map(|s| s.trim());
+    assert_eq!(said, Some(format!("yes {told} white no {told}").as_str()));
 }

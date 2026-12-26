@@ -439,6 +439,20 @@ pub trait CsHookSink: Send {
         HookAction::Continue
     }
 
+    /// Before a flash of `attacker` blinds the player: how long it fades and how long it holds
+    /// before that; `Supercede` keeps its sight.
+    fn on_player_blind(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _slot: u8,
+        _attacker: Option<u8>,
+        _alpha: i32,
+        _fade: [f32; 2],
+    ) -> HookAction {
+        HookAction::Continue
+    }
+
     /// The player is in the team `new` (0..=3, as `TeamName`) now.
     fn on_team_change(
         &mut self,

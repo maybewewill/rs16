@@ -3062,6 +3062,8 @@ struct ServerHostUserMsgInterceptor {
     hook_mask: Arc<HookMask>,
     has_amxx: Arc<AtomicBool>,
     bridge: Arc<Mutex<AmxxInterceptBridge>>,
+    /// The sound that plugins are asked about was stopped.
+    sound_stopped: bool,
 }
 
 impl ServerHostUserMsgInterceptor {
@@ -3282,9 +3284,38 @@ impl UserMsgInterceptor for ServerHostUserMsgInterceptor {
         sound: &SoundCall<'_>,
         post: bool,
     ) -> bool {
-        self.engine_call(cs_amxx::FM_EMIT_SOUND, |amxx, hooks| {
+        // Plugins of ours are told afterwards only of what was not stopped.
+        let was_stopped = std::mem::take(&mut self.sound_stopped);
+        if self.hook_mask.has(HookId::EntitySound) && !(post && was_stopped) {
+            let phase = if post {
+                HookPhase::Post
+            } else {
+                HookPhase::Pre
+            };
+            let class = eng.ent(sound.ent).map(|v| v.classname.clone());
+            let (ent, channel) = (sound.ent.index.into(), sound.channel);
+            let ev = ActiveEvent {
+                i32_args: [ent, channel, sound.pitch, sound.flags, 0, 0],
+                f32_args: [sound.volume, sound.attenuation, 0.0, 0.0],
+                str_args: [
+                    class.unwrap_or_default(),
+                    sound.sample.to_string(),
+                    String::new(),
+                ],
+                ..Default::default()
+            };
+            let hook = (HookId::EntitySound, phase);
+            let said = live::messages::ask_plugins(&self.core, eng, hook, &ev);
+            if said == HookAction::Supercede && !post {
+                self.sound_stopped = true;
+                return false;
+            }
+        }
+        let goes_out = self.engine_call(cs_amxx::FM_EMIT_SOUND, |amxx, hooks| {
             amxx.forward_emit_sound(eng, hooks, sound, post)
-        })
+        });
+        self.sound_stopped = !post && !goes_out;
+        goes_out
     }
 
     fn on_usermsg(
@@ -6571,6 +6602,24 @@ impl CsHookSink for ServerModHostSink {
         }
     }
 
+    fn on_player_blind(
+        &mut self,
+        g: &mut GameState,
+        eng: &mut EngineApi<'_>,
+        slot: u8,
+        attacker: Option<u8>,
+        alpha: i32,
+        [seconds, hold]: [f32; 2],
+    ) -> HookAction {
+        let event = || ActiveEvent {
+            i32_args: [slot.into(), attacker.map_or(-1, i32::from), alpha, 0, 0, 0],
+            f32_args: [seconds, hold, 0.0, 0.0],
+            ..Default::default()
+        };
+        let (hook, phase) = (HookId::PlayerBlind, HookPhase::Pre);
+        self.tell(g, eng, hook, phase, event).action
+    }
+
     fn on_team_change(
         &mut self,
         g: &mut GameState,
@@ -7139,7 +7188,8 @@ impl<G: GameDll + 'static> ModdedGame<G> {
     pub fn flush_amxx_post_call(&mut self, eng: &mut EngineApi<'_>) {
         let core_arc = self.host.core_arc();
         // What was asked for or sent while the game was not at hand.
-        if self.has_hook(HookId::UserMessage) || self.has_hook(HookId::SetModel) {
+        let asked = [HookId::UserMessage, HookId::SetModel, HookId::EntitySound];
+        if asked.into_iter().any(|hook| self.has_hook(hook)) {
             live::messages::catch_up(&core_arc, self.cs_state_mut(), eng);
         }
         flush_amxx_post_call_core(&core_arc, self.cs_state_mut(), eng);
@@ -7229,6 +7279,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
                 hook_mask: Arc::clone(&self.hook_mask),
                 has_amxx,
                 bridge,
+                sound_stopped: false,
             })));
         }
         let _ = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {

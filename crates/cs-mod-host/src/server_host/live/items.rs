@@ -1,0 +1,48 @@
+//! What the game knows of a weapon or a piece of equipment.
+
+use super::*;
+
+pub(super) const FUNCTIONS: &[Function] =
+    &[("item_info", Permission::Entities, Live, |c| c.item_info())];
+
+/// What anybody may ask.
+pub(super) fn is_read(name: &str) -> bool {
+    name == "item_info"
+}
+
+impl Call<'_, '_> {
+    /// `item_info(number or name)`: `[id, name, alias, other alias, kind, price, price of a clip,
+    /// rounds in a bought clip, clip, reserve, ammo, slot, position, weight, flags]`.
+    fn item_info(&mut self) -> Answer {
+        let item = match self.arg(0) {
+            LiveValue::Int(id) => i32::try_from(*id).ok().and_then(cs_amxx::item),
+            LiveValue::Text(name) => cs_amxx::item_named(name),
+            _ => return Err(self.wrong(0, "the number or the name of an item")),
+        };
+        let Some(item) = item else {
+            return Ok(LiveValue::None);
+        };
+        let weapon = u8::try_from(item.id).unwrap_or_default();
+        let (shop, held) =
+            self.with_hooks(|_, h| (h.weapon_info(weapon), h.weapon_item_info(weapon)));
+        let [price, clip_price, bought, clip, reserve, _] = shop.unwrap_or_default();
+        let held = held.unwrap_or_default();
+        Ok(LiveValue::List(vec![
+            item.id.into(),
+            item.name.into(),
+            item.alias.into(),
+            item.other_alias.into(),
+            item.kind.into(),
+            price.into(),
+            clip_price.into(),
+            bought.into(),
+            clip.into(),
+            reserve.into(),
+            held.ammo1.into(),
+            held.slot.into(),
+            held.position.into(),
+            held.weight.into(),
+            held.flags.into(),
+        ]))
+    }
+}

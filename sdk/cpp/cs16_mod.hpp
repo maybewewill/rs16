@@ -297,6 +297,8 @@ enum class HookId : int32_t {
     EntityTakeDamage = CS16_HOOK_ENTITY_TAKE_DAMAGE,
     Bullet = CS16_HOOK_BULLET,
     Rewound = CS16_HOOK_REWOUND,
+    PlayerBlind = CS16_HOOK_PLAYER_BLIND,
+    EntitySound = CS16_HOOK_ENTITY_SOUND,
     EngEmitSound = CS16_HOOK_ENG_EMIT_SOUND,
     EngSendUserMsg = CS16_HOOK_ENG_SEND_USERMSG,
     EngClientPrint = CS16_HOOK_ENG_CLIENT_PRINT,
