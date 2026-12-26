@@ -5,6 +5,8 @@ use cs_engine::consts::{FL_GODMODE, FL_PROXY, MOVETYPE_NOCLIP};
 use cs_mod_api::AdminFlags;
 use cs_mod_api::services::{AdminEntry, AdminRegistry};
 
+use cs_amxx::csx::MapStats;
+
 use super::*;
 
 /// What a client is asked about: it needs no permission, as the old fields of a player.
@@ -228,9 +230,12 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
 ];
 
-/// When each client came and who hurt it last, for what plugins ask.
+/// When each client came, who hurt it last and what it did, for what plugins ask.
 #[derive(Default)]
-pub(in super::super) struct PlayerTracks([Track; 32]);
+pub(in super::super) struct PlayerTracks {
+    tracks: [Track; 32],
+    pub(in super::super) stats: MapStats,
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Track {
@@ -246,7 +251,7 @@ pub(super) struct Track {
 
 impl PlayerTracks {
     fn of(&mut self, slot: u8) -> Option<&mut Track> {
-        self.0.get_mut(usize::from(slot))
+        self.tracks.get_mut(usize::from(slot))
     }
 
     /// Bots come and go without the hooks of a connection: a new userid is a new one.
@@ -264,6 +269,7 @@ impl PlayerTracks {
 
     /// The connection starts.
     pub(in super::super) fn connect(&mut self, slot: u8, userid: i32, now: f64) {
+        self.stats.joined(usize::from(slot) + 1);
         if let Some(track) = self.of(slot) {
             *track = Track {
                 userid,
@@ -275,6 +281,7 @@ impl PlayerTracks {
     }
 
     pub(in super::super) fn put_in(&mut self, slot: u8, now: f64) {
+        self.stats.joined(usize::from(slot) + 1);
         if let Some(track) = self.of(slot) {
             if !track.connecting {
                 // A bot is put in without connecting first.

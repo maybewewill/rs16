@@ -163,7 +163,7 @@ impl Call<'_, '_> {
         Ok((slot, id))
     }
 
-    fn weapon_id(&self, at: usize) -> Result<u8, LiveError> {
+    pub(super) fn weapon_id(&self, at: usize) -> Result<u8, LiveError> {
         let id = self.int(at)?;
         u8::try_from(id)
             .ok()

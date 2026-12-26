@@ -18,16 +18,17 @@ const PLAYERS: usize = 33;
 const CLEAR_DELAY: f64 = 0.25;
 
 /// The first seven fields of `stats[8]` and the body hits.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Counts {
-    kills: i32,
-    deaths: i32,
-    headshots: i32,
-    teamkills: i32,
-    shots: i32,
-    hits: i32,
-    damage: i32,
-    body: [i32; 8],
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub kills: i32,
+    pub deaths: i32,
+    pub headshots: i32,
+    pub teamkills: i32,
+    pub shots: i32,
+    pub hits: i32,
+    pub damage: i32,
+    /// Hits by place: anywhere, head, chest, stomach, left arm, right arm, left leg, right leg.
+    pub body: [i32; 8],
 }
 
 impl Counts {
@@ -116,8 +117,9 @@ impl Default for PlayerStats {
     }
 }
 
+/// What each player did on the map and in the round. Players have the numbers of clients, from 1.
 #[derive(Debug)]
-pub(crate) struct MapStats {
+pub struct MapStats {
     players: Vec<PlayerStats>,
     /// `custom_weapon_add`: name, name in the log, melee.
     custom: Vec<(String, String, bool)>,
@@ -139,14 +141,7 @@ impl MapStats {
     }
 
     /// `attacker`, `victim`: client numbers.
-    pub(crate) fn damage(
-        &mut self,
-        attacker: usize,
-        victim: usize,
-        weapon: i32,
-        damage: i32,
-        place: i32,
-    ) {
+    pub fn damage(&mut self, attacker: usize, victim: usize, weapon: i32, damage: i32, place: i32) {
         if attacker == 0 || attacker >= PLAYERS || victim == 0 || victim >= PLAYERS {
             return;
         }
@@ -163,14 +158,7 @@ impl MapStats {
         self.players[victim].attacker_weapon[attacker] = weapon;
     }
 
-    pub(crate) fn death(
-        &mut self,
-        killer: usize,
-        victim: usize,
-        weapon: i32,
-        place: i32,
-        team: bool,
-    ) {
+    pub fn death(&mut self, killer: usize, victim: usize, weapon: i32, place: i32, team: bool) {
         if victim == 0 || victim >= PLAYERS {
             return;
         }
@@ -190,7 +178,7 @@ impl MapStats {
     }
 
     /// `CurWeapon`: a smaller clip in the same weapon is a shot (`true`).
-    pub(crate) fn weapon(&mut self, id: usize, weapon: i32, clip: i32) -> bool {
+    pub fn weapon(&mut self, id: usize, weapon: i32, clip: i32) -> bool {
         let Some(p) = self.players.get_mut(id) else {
             return false;
         };
@@ -206,13 +194,13 @@ impl MapStats {
         self.both(id, weapon, |c| c.shots += 1);
     }
 
-    pub(crate) fn spawned(&mut self, id: usize, now: f64) {
+    pub fn spawned(&mut self, id: usize, now: f64) {
         if let Some(p) = self.players.get_mut(id) {
             p.clear_at = Some(now + CLEAR_DELAY);
         }
     }
 
-    pub(crate) fn frame(&mut self, now: f64) {
+    pub fn frame(&mut self, now: f64) {
         for p in &mut self.players {
             if p.clear_at.is_some_and(|t| t <= now) {
                 *p = PlayerStats {
@@ -224,10 +212,36 @@ impl MapStats {
         }
     }
 
-    pub(crate) fn joined(&mut self, id: usize) {
+    pub fn joined(&mut self, id: usize) {
         if let Some(p) = self.players.get_mut(id) {
             *p = PlayerStats::default();
         }
+    }
+
+    /// What a player did with a weapon on the map, or since the last spawn. Weapon 0 is all.
+    pub fn with_weapon(&self, id: usize, weapon: usize, round: bool) -> Counts {
+        let player = self.players.get(id);
+        let table = player.map(|p| if round { &p.round } else { &p.weapons });
+        let counts = table.and_then(|table| table.0.get(weapon));
+        counts.copied().unwrap_or_default()
+    }
+
+    /// What a player did to `victim` since its last spawn, and the weapon used last. Victim 0 is
+    /// all.
+    pub fn against(&self, id: usize, victim: usize) -> (Counts, usize) {
+        let player = self.players.get(id).filter(|_| victim < PLAYERS);
+        player.map_or_else(Default::default, |p| {
+            (p.victims.0[victim], p.victim_weapon[victim])
+        })
+    }
+
+    /// What `attacker` did to a player since the player's last spawn, and the weapon used last.
+    /// Attacker 0 is all.
+    pub fn by_attacker(&self, id: usize, attacker: usize) -> (Counts, usize) {
+        let player = self.players.get(id).filter(|_| attacker < PLAYERS);
+        player.map_or_else(Default::default, |p| {
+            (p.attackers.0[attacker], p.attacker_weapon[attacker])
+        })
     }
 
     fn name(&self, weapon: usize, log: bool) -> Option<&str> {
@@ -440,7 +454,15 @@ mod tests {
             (round[28].kills, round[28].headshots, round[28].damage),
             (1, 1, 110)
         );
-        assert_eq!(s.players[2].attackers.0[1].body[1], 1);
+        assert_eq!(s.by_attacker(2, 1).0.body[1], 1);
+        assert_eq!(
+            (s.against(1, 2), s.with_weapon(1, 28, true)),
+            ((s.by_attacker(2, 1).0, 28), round[28])
+        );
+        assert_eq!(
+            (s.with_weapon(99, 28, true), s.by_attacker(1, 99).1),
+            (Counts::default(), 0)
+        );
         assert_eq!(s.name(s.players[2].attacker_weapon[1], false), Some("ak47"));
         s.spawned(1, 5.0);
         s.frame(5.2);

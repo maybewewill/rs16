@@ -350,6 +350,11 @@ impl Crew {
         (0..64).filter(move |n| self.has_mate(*n))
     }
 
+    /// How many the team has, the player and the dead with them.
+    pub fn size(self) -> usize {
+        self.all.count_ones() as usize
+    }
+
     /// How many of the team come before a player: the same in every client.
     pub fn place_of(self, number: u8) -> usize {
         let before = (1u64 << number.min(63)) - 1;

@@ -1,8 +1,12 @@
 //! What plugins can do with the server itself, in Rust: each function does what the test of its
 //! topic expects. The plugin in Go does the same.
 
-use cs_mod_sdk::live::{Answer, events, fields, map, messages};
-use cs_mod_sdk::{Entity, HookAction, HookId, HookPhase, HostBridge, Message, Player, Scheduler, Sound};
+use cs_mod_sdk::live::acts::{self, Harm, UseType};
+use cs_mod_sdk::live::vaults::Vault;
+use cs_mod_sdk::live::{Answer, clock, events, fields, files, map, messages};
+use cs_mod_sdk::{
+    Entity, HookAction, HookId, HookPhase, HostBridge, Message, Player, Scheduler, Sound,
+};
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
 
@@ -188,7 +192,144 @@ fn on_client_data(host: &mut impl HostBridge) -> HookAction {
     HookAction::Continue
 }
 
+fn clock_at_load(host: &mut impl HostBridge) -> Answer<()> {
+    Scheduler::after(1.2).run(host, |host| {
+        let done = use_clock(host);
+        told(host, "clock", done);
+    })?;
+    Ok(())
+}
+
+fn use_clock(host: &mut impl HostBridge) -> Answer<()> {
+    let format = "%Y-%m-%d %H:%M:%S";
+    let then = clock::moment(host, 1_000_600_000)?;
+    let text = clock::format(host, format, Some(then.unix))?;
+    let read = clock::parse(host, &text, format)? == Some(then.unix);
+    let now = clock::now(host)?;
+    note(
+        host,
+        "clock",
+        &format!("{} {} {read} {}", then.year, then.month, now.year > 2001),
+    );
+
+    let bank = Vault("bank");
+    bank.set(host, "a", "1600")?;
+    bank.keep(host, "vip", "yes")?;
+    let a = bank.get(host, "a")?.unwrap_or_default();
+    let fresh = bank
+        .written(host, "a")?
+        .is_some_and(|at| (at - now.unix).abs() < 5);
+    let kept = bank.written(host, "vip")?.unwrap_or(-1);
+    let touched = bank.touch(host, "a")?;
+    let gone = bank.prune(host, now.unix + 100)?;
+    let keys = bank.keys(host)?.join(",");
+    let removed = bank.remove(host, "vip")?;
+    let line = format!("{a} {fresh} {kept} {touched} {gone} {keys} {removed}");
+    note(host, "clock", &line);
+
+    let (a, b) = (Player(0), Player(1));
+    Entity::from(b).set(host, "health", 100.0)?;
+    b.set_armor(host, 0, cs_mod_sdk::ArmorKind::None);
+    a.reset_stats(host)?;
+    b.reset_stats(host)?;
+    Entity::from(b).damage(host, 10.0, Harm::by(a))?;
+    let all = a.stats(host, None, true)?;
+    let from = b.stats_from(host, Some(a))?;
+    let against = a.stats_against(host, Some(b))?;
+    let line = format!(
+        "{} {} {} {} {}",
+        all.hits, all.damage, from.damage, against.kills, all.deaths
+    );
+    note(host, "clock", &line);
+    Ok(())
+}
+
+fn files_at_load(host: &mut impl HostBridge) -> Answer<()> {
+    Scheduler::after(0.5).run(host, |host| {
+        let done = use_files(host);
+        told(host, "files", done);
+    })?;
+    Ok(())
+}
+
+fn use_files(host: &mut impl HostBridge) -> Answer<()> {
+    let there = files::read(host, "logs/day.txt")?.is_some();
+    files::write(host, "logs/day.txt", &format!("x{}ß", "ö".repeat(5000)))?;
+    let size = files::info(host, "logs/day.txt")?.map_or(0, |i| i.0);
+    files::append(host, "logs/day.txt", "!")?;
+    let text = files::read(host, "logs/day.txt")?.unwrap_or_default();
+    let home = files::list(host, "")?.unwrap_or_default().join(",");
+    let logs = files::list(host, "logs")?.unwrap_or_default().join(",");
+    let moved = files::rename(host, "logs/day.txt", "old.txt")?;
+    let gone = files::delete(host, "logs")?;
+    files::log_event(host, "a line")?;
+    let refused = files::write(host, "../a.txt", "x").is_err();
+    note(
+        host,
+        "files",
+        &format!(
+            "{there} {size} {} {} {home} {logs} {moved} {gone} {}",
+            text.ends_with("ß!"),
+            text.len(),
+            if refused { "refused" } else { "written" }
+        ),
+    );
+    Ok(())
+}
+
+fn acts_at_load(host: &mut impl HostBridge) -> Answer<()> {
+    host.precache_model("models/w_ak47.mdl");
+    Scheduler::after(0.9).run(host, |host| {
+        let done = act(host);
+        told(host, "acts", done);
+    })?;
+    Ok(())
+}
+
+/// In the hall of the test `live_acts`.
+fn act(host: &mut impl HostBridge) -> Answer<()> {
+    let e = Entity::create(host, "info_target")?.ok_or("no entity")?;
+    e.set_size(host, [-8.0; 3], [8.0; 3])?;
+    e.set(host, "origin", [0.0, 300.0, 50.0])?;
+    let fell = e.drop_to_floor(host)?;
+    let [_, _, z]: [f32; 3] = e.get(host, "origin")?;
+    let walked = e.walk(host, 0.0, 10.0)?;
+    let [x, ..]: [f32; 3] = e.get(host, "origin")?;
+    e.set(host, "model", "models/w_ak47.mdl")?;
+    let walk = e.find_sequence(host, "walk")?.ok_or("no sequence")?;
+    e.play(host, "walk", 1.0)?;
+    let turned = e.set_controller(host, 0, 45.0)?;
+    let (_, high) = e.model_box(host, Some(1))?.ok_or("no box")?;
+    e.use_it(host, None, UseType::Toggle, 0.0)?;
+    e.touch(host, Player(0))?;
+    e.think(host)?;
+    let hurt = e.damage(host, 10.0, Harm::by(Player(0)))?;
+    acts::radius_damage(host, [0.0, 0.0, 3000.0], 10.0, 10.0, Harm::default())?;
+    Entity::from(Player(0)).set(host, "origin", [0.0, 0.0, 100.0])?;
+    let sees = acts::can_see(host, Player(0), e)?;
+    e.set(host, "origin", [900.0, 0.0, 100.0])?;
+    let hidden = acts::can_see(host, Player(0), e)?;
+    let (rate, speed, loops) = (walk.frame_rate, walk.ground_speed, walk.loops);
+    let _ = acts::in_view_cone(host, Player(0), [1.0, 2.0, 3.0], true)?;
+    note(
+        host,
+        "acts",
+        &format!(
+            "{fell} {z:.0} {walked} {x:.0} {} {rate:.0} {speed:.0} {loops} {turned:.0} {:.0} {sees} \
+             {hidden} {hurt}",
+            walk.number, high[2]
+        ),
+    );
+    Ok(())
+}
+
 fn init(host: &mut impl HostBridge) -> i32 {
+    let done = clock_at_load(host);
+    told(host, "clock", done);
+    let done = files_at_load(host);
+    told(host, "files", done);
+    let done = acts_at_load(host);
+    told(host, "acts", done);
     let done = fields_at_load(host);
     told(host, "fields", done);
     let done = events_at_load(host);

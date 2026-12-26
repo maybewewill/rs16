@@ -188,7 +188,13 @@ fn sound_entities_ambient_speaker_and_soundent() {
         entity(&[("classname", "soundent")]),
     ];
 
-    let mut b = setup_bench(extra, 1, true);
+    let mut b = setup_bench(extra, 1, false);
+    let ambient = |m: &SvcMessage| matches!(m, SvcMessage::SpawnStaticSound(_));
+    assert!(
+        b.probe.messages().iter().any(ambient),
+        "the start of the round turns a looping sound on"
+    );
+    b.probe.clear_messages();
     b.run(|game, eng| {
         assert!(eng.find_by_classname(None, "soundent").is_some());
         let p0 = eng.client_edict(0);
@@ -216,15 +222,9 @@ fn sound_entities_ambient_speaker_and_soundent() {
     // the client to look at every 0.1 s.
     b.step(80);
 
-    let got_ambient_or_pa = b
-        .probe
-        .messages()
-        .iter()
-        .any(|m| matches!(m, SvcMessage::Sound { .. }));
-    assert!(
-        got_ambient_or_pa,
-        "ambient_generic/speaker should emit sound"
-    );
+    // A speaker says sentences, it does not play files.
+    let sound = |m: &SvcMessage| matches!(m, SvcMessage::Sound(_));
+    assert!(!b.probe.messages().iter().any(sound));
 
     // `CEnvSound::Think` sets the player's own room (`m_flSndRoomtype`), not the server's
     // `room_type` cvar.

@@ -1518,7 +1518,7 @@ impl<G: GameDll> Server<G> {
     /// `SV_Serverinfo_f` (hw.dll `0x1020e220`): the game directory and what was set here.
     fn console_serverinfo(&mut self, args: &[String]) -> ConsoleOutcome {
         if args.is_empty() {
-            let set = self.serverinfo.iter();
+            let set = self.info.server.iter();
             let set = set.map(|(k, v)| (k.as_str(), v.as_str()));
             let pairs = std::iter::once(("*gamedir", self.cfg.game_dir.as_str())).chain(set);
             return output(format!("Server info settings:\n{}", info_print(pairs)));
@@ -1526,70 +1526,32 @@ impl<G: GameDll> Server<G> {
         if args.len() != 2 {
             return output("usage: serverinfo [ <key> <value> ]\n");
         }
-        let raw_key = &args[0];
-        let val = &args[1];
-        if raw_key.starts_with('*') {
-            return output("Star variables cannot be changed.\n");
+        let (key, value) = (&args[0], &args[1]);
+        match self.info.set_server(&self.cvars, key, value) {
+            Err(why) => output(why),
+            Ok(cvar) => {
+                if cvar {
+                    self.set_cvar(key, value);
+                }
+                output("")
+            }
         }
-        if raw_key.is_empty()
-            || raw_key.contains('\\')
-            || raw_key.contains('"')
-            || val.contains('\\')
-            || val.contains('"')
-        {
-            return output("Can't set serverinfo key with invalid characters.\n");
-        }
-        let key = raw_key.to_ascii_lowercase();
-        if let Some(c) = self.cvars.get(&key)
-            && c.flags.contains(cs_cvar::CVarFlags::PROTECTED)
-        {
-            return output("Protected variables cannot be changed via serverinfo.\n");
-        }
-        if val.is_empty() {
-            self.serverinfo.remove(&key);
-        } else {
-            self.serverinfo.insert(key.clone(), val.clone());
-        }
-        if self.cvars.get(&key).is_some() {
-            self.set_cvar(&key, val);
-        }
-        self.publish_infos();
-        output("")
-    }
-
-    /// Shows the game the info strings as they are now.
-    pub(crate) fn publish_infos(&mut self) {
-        let line = |pairs: &std::collections::BTreeMap<String, String>| -> String {
-            let pairs = pairs.iter().map(|(k, v)| format!("\\{k}\\{v}"));
-            pairs.collect()
-        };
-        self.outbox.infos = [
-            format!(
-                "\\*gamedir\\{}{}",
-                self.cfg.game_dir,
-                line(&self.serverinfo)
-            ),
-            line(&self.localinfo),
-        ];
     }
 
     /// `SV_Localinfo_f` (hw.dll `0x1020bfa0`).
     fn console_localinfo(&mut self, args: &[String]) -> ConsoleOutcome {
         match args {
             [] => {
-                let pairs = self.localinfo.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+                let pairs = self
+                    .info
+                    .local
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()));
                 output(format!("Local info settings:\n{}", info_print(pairs)))
             }
-            [key, _] if key.starts_with('*') => output("Star variables cannot be changed.\n"),
             [key, val] => {
-                let key = key.to_ascii_lowercase();
-                if val.is_empty() {
-                    self.localinfo.remove(&key);
-                } else {
-                    self.localinfo.insert(key, val.clone());
-                }
-                self.publish_infos();
-                output("")
+                let set = self.info.set_local(key, val);
+                output(set.err().unwrap_or(""))
             }
             _ => output("usage: localinfo [ <key> <value> ]\n"),
         }

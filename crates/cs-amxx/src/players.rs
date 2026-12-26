@@ -202,6 +202,19 @@ pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
         d.eng.set_client_key(slot, &key, &value);
         Ok(1)
     }),
+    // What the console and other plugins set counts before the folders of the start.
+    ("get_localinfo", |d, vm, p| {
+        let key = vm.param_string(p, 1)?;
+        let set = d.eng.local_info(&key).map(str::to_string);
+        let value = set.or_else(|| d.state.localinfo.get(&key).cloned());
+        put(vm, p, 2, value.unwrap_or_default().as_bytes())
+    }),
+    ("set_localinfo", |d, vm, p| {
+        let (key, value) = (vm.param_string(p, 1)?, vm.param_string(p, 2)?);
+        d.state.set_localinfo(&key, &value);
+        let _ = d.eng.set_local_info(&key, &value);
+        Ok(1)
+    }),
     ("is_user_connecting", |d, vm, p| {
         let slot = d.valid_slot(vm.param(p, 1)?);
         Ok(slot.map_or(0, |s| {
@@ -239,6 +252,10 @@ pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
         let text = d.state.format_str(vm, p, 1, 2, None)?;
         d.eng.log_print_unwatched(&text);
         Ok(text.len() as i32)
+    }),
+    ("is_map_valid", |d, vm, p| {
+        let name = vm.param_string(p, 1)?;
+        Ok(i32::from(d.eng.map_exists(&name)))
     }),
     ("engine_changelevel", |d, vm, p| {
         let map = vm.param_string(p, 1)?;
@@ -300,12 +317,6 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
         }
     }),
     ("get_modname", |_, vm, p| put(vm, p, 1, b"cstrike")),
-    ("is_map_valid", |s, vm, p| {
-        let name = vm.param_string(p, 1)?;
-        let plain = !name.is_empty() && !name.contains(['/', '\\', ':']);
-        let file = format!("maps/{name}.bsp");
-        Ok(i32::from(plain && s.fs().read_path(&file).is_some()))
-    }),
     ("num_to_word", |_, vm, p| {
         let text = words(vm.param(p, 1)?);
         put(vm, p, 2, text.as_bytes())

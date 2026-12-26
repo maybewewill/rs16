@@ -408,6 +408,18 @@ class _ModEntities:
         skip: Optional[Union["Entity", "Player", int]] = None,
     ) -> list[Trace]:
         """Many lines of start and end at once, much cheaper than one after another."""
+    def radius_damage(
+        self,
+        origin: Vec3,
+        damage: float,
+        radius: float,
+        attacker: Optional[Union["Entity", "Player", int]] = None,
+        inflictor: Optional[Union["Entity", "Player", int]] = None,
+        bits: int = 64,
+    ) -> None:
+        """Hurts all within ``radius`` as a grenade does: less far away, through walls, not in or
+        out of water. ``inflictor`` is the thing that hits, without it the attacker; ``bits`` the
+        kind of damage, a sum of the ``DMG_`` numbers."""
         ...
     def contents_at(self, places: Sequence[Vec3]) -> list[int]:
         """What is in each of these places, as the numbers ``CONTENTS_*``: -1 is air, -2 solid, -3
@@ -420,6 +432,81 @@ class _ModEntities:
         ...
 
 
+class Moment:
+    """What the clock and the calendar of the server show."""
+
+    unix: int
+    """Seconds since 1970."""
+    year: int
+    month: int
+    day: int
+    hour: int
+    minute: int
+    second: int
+    weekday: int
+    """From 0 for Sunday."""
+    yearday: int
+    """From 1."""
+
+
+class _ModClock:
+    def now(self, at: Optional[int] = None) -> Moment:
+        """The date and the time of the server, or another time in seconds since 1970."""
+        ...
+    def format_time(self, format: str, at: Optional[int] = None) -> str:
+        """By the letters of C's ``strftime``: ``"%Y-%m-%d %H:%M"``."""
+        ...
+    def parse_time(self, text: str, format: str) -> Optional[int]:
+        """The seconds since 1970 that the text says; what it does not say is as now. ``None`` if
+        it is no such time."""
+        ...
+
+
+class Vault:
+    """Values with a name that know how old they are (`from cs16 import Vault`, permission
+    ``storage``). A vault is there from the first use on, for all plugins, those of AMX Mod X too
+    (``nvault``), and outlives the server."""
+
+    def __init__(self, name: str) -> None: ...
+    def get(self, key: str, default: Any = None) -> Any: ...
+    def set(self, key: str, value: str, keep: bool = False) -> None:
+        """Writes a value with the time of now. With ``keep`` it has no time, and ``prune`` leaves
+        it."""
+        ...
+    def remove(self, key: str) -> bool:
+        """False if it was not there."""
+        ...
+    def keys(self) -> list[str]:
+        """The names of the values in their order, at most 4096."""
+        ...
+    def written(self, key: str) -> Optional[int]:
+        """When the value was written, in seconds since 1970, and 0 if it has no time."""
+        ...
+    def touch(self, key: str, at: Optional[int] = None) -> bool:
+        """Gives a value the time of now, or another. False if it is not there."""
+        ...
+    def prune(self, before: int) -> int:
+        """Removes the values written before a time, in seconds since 1970. How many there were."""
+        ...
+
+
+class Stats:
+    """What a player did."""
+
+    kills: int
+    deaths: int
+    headshots: int
+    teamkills: int
+    """Kills of the own team."""
+    shots: int
+    hits: int
+    damage: int
+    body: list[int]
+    """Hits by place: anywhere, head, chest, stomach, left arm, right arm, left leg, right leg."""
+    weapon: int
+    """The weapon asked for, or the one used last; 0 for none."""
+
+
 class _ModFiles:
     def precache_model(self, file: str) -> None:
         """A model (``models/x.mdl``) or sprite for the players to download. Only while the plugin
@@ -427,6 +514,32 @@ class _ModFiles:
         ...
     def precache_generic(self, file: str) -> None:
         """Any other file for the players to download."""
+        ...
+
+    # Text files in the folder data/plugins/<id>/ of the plugin (permission ``files``). A path is
+    # below that folder, with / between its parts.
+    def read_file(self, path: str) -> Optional[str]:
+        """``None`` if there is no such file."""
+        ...
+    def write_file(self, path: str, text: str, append: bool = False) -> None:
+        """Puts the text in the place of what is in the file, or behind it. Makes the folders of
+        the path."""
+        ...
+    def delete_file(self, path: str) -> bool:
+        """A file or an empty folder. False if it was not there."""
+        ...
+    def rename_file(self, path: str, to: str) -> bool:
+        """A file that has the new name is replaced. False if there was no such file."""
+        ...
+    def list_files(self, folder: Optional[str] = None) -> Optional[list[str]]:
+        """The names in a folder in their order, those of folders with a ``/`` behind. Without a
+        name it is the folder of the plugin. ``None`` if there is no such folder."""
+        ...
+    def file_info(self, path: str) -> Optional[tuple[int, int]]:
+        """The bytes of a file and when it was written, in seconds since 1970."""
+        ...
+    def log_event(self, text: str) -> None:
+        """A line in the log of the server, with its date and time."""
         ...
 
 
@@ -1353,6 +1466,64 @@ class Entity:
         """The plugin that made it; `None` for what is of the map or of the game."""
         ...
 
+    def damage(
+        self,
+        amount: "builtins.float",
+        attacker: Optional[Union["Entity", "Player", int]] = None,
+        inflictor: Optional[Union["Entity", "Player", int]] = None,
+        bits: int = 0,
+    ) -> bool:
+        """Hurts a hostage, a breakable, a player; whether it was hurt. The arguments are those of
+        ``mod.radius_damage``."""
+        ...
+    def use(
+        self,
+        by: Optional[Union["Entity", "Player", int]] = None,
+        how: int = 3,
+        value: "builtins.float" = 0.0,
+    ) -> None:
+        """What a player at a button does; ``by`` is that player. ``how``: 0 off, 1 on, 2 set,
+        3 toggle."""
+        ...
+    def touch(self, other: Union["Entity", "Player", int]) -> None:
+        """The game does what it does when ``other`` runs into the entity."""
+        ...
+    def think(self) -> None:
+        """The game does what the entity does at its ``nextthink``."""
+        ...
+    def drop_to_floor(self) -> bool:
+        """Whether there was a floor within 256 units below."""
+        ...
+    def walk(self, yaw: "builtins.float", distance: "builtins.float") -> bool:
+        """A step on the ground, stairs too; whether there was room."""
+        ...
+    def play(self, sequence: Union[str, int], speed: "builtins.float" = 1.0) -> None:
+        """Plays a sequence of the model, by name or number, from its first frame."""
+        ...
+    def find_sequence(
+        self, name: str
+    ) -> Optional[tuple[int, "builtins.float", int, "builtins.float"]]:
+        """Its number, how much of the 256 steps of ``frame`` pass in a second, 1 if it loops, and
+        how fast it is made to walk. ``None`` if the model has none of that name."""
+        ...
+    def set_controller(
+        self, controller: int, value: "builtins.float"
+    ) -> Optional["builtins.float"]:
+        """Turns a part of the model, controller 0 to 3, and says where it is now."""
+        ...
+    def model_box(self, sequence: Optional[int] = None) -> Optional[tuple[Vec3, Vec3]]:
+        """The box ``(mins, maxs)`` around one sequence, or the one of the whole model."""
+        ...
+
+    def can_see(self, other: Union["Entity", "Player", int]) -> bool:
+        """No wall is between its eyes and the eyes or the middle of the other. Where it looks
+        does not matter."""
+        ...
+    def in_view_cone(self, point: Vec3, height: bool = False) -> bool:
+        """The point is within what it sees at once, walls or not. Without ``height`` the point
+        may be far above or below."""
+        ...
+
     def explode_time(self) -> "builtins.float":
         """When a planted bomb goes off, in server time. Only of the bomb."""
         ...
@@ -1548,6 +1719,28 @@ class Player(
         """Jumps where the player looks. False in the air."""
         ...
     def set_angles(self, angles: Vec3) -> None: ...
+
+    def stats(self, weapon: Optional[int] = None, round: bool = False) -> Stats:
+        """With one weapon or all, on the map or, with ``round``, since the last spawn."""
+        ...
+    def stats_against(self, other: Optional["Player"] = None) -> Stats:
+        """What this player did to the other, or to all, since its last spawn."""
+        ...
+    def stats_from(self, other: Optional["Player"] = None) -> Stats:
+        """What the other, or all, did to this player since its last spawn."""
+        ...
+    def reset_stats(self) -> None:
+        """All numbers start at 0 again, for every plugin but those of AMXX (permission ``entities``)."""
+        ...
+
+    def can_see(self, other: Union["Entity", "Player", int]) -> bool:
+        """No wall is between its eyes and the eyes or the middle of the other. Where it looks
+        does not matter."""
+        ...
+    def in_view_cone(self, point: Vec3, height: bool = False) -> bool:
+        """The point is within what it sees at once, walls or not. Without ``height`` the point
+        may be far above or below."""
+        ...
 
     def chat(self, text: str) -> None: ...
     def print(self, text: str) -> None: ...
@@ -1869,6 +2062,7 @@ class Mod(
     _ModClients,
     _ModCvars,
     _ModEntities,
+    _ModClock,
     _ModFiles,
     _ModMap,
     _ModMessages,
@@ -2035,6 +2229,15 @@ class Mod(
     def load_lang_amxx(self, src: str) -> int: ...
 
     def cvar(self, name: str, default: str = "") -> str: ...
+    def server_info(self, key: str) -> Optional[str]:
+        """A key of ``serverinfo``, which everybody can ask the server for."""
+    def set_server_info(self, key: str, value: str) -> None:
+        """Changes the cvar of this name, too, if there is one. "" takes the key out."""
+    def local_info(self, key: str) -> Optional[str]:
+        """A key of ``localinfo``, which only the server and its plugins see."""
+    def set_local_info(self, key: str, value: str) -> None: ...
+    def is_map_valid(self, name: str) -> bool:
+        """Whether the server has this map."""
     def cvar_float(self, name: str, default: float = 0.0) -> float: ...
     def cvar_int(self, name: str, default: int = 0) -> int: ...
     def set_cvar(self, name: str, value: Any) -> None: ...

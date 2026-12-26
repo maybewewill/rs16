@@ -13,7 +13,7 @@ mod clients;
 mod commands;
 mod containers;
 mod cstrike;
-mod csx;
+pub mod csx;
 mod cvars;
 mod debug;
 mod engine;
@@ -21,6 +21,10 @@ pub mod entities;
 mod entvars;
 mod events;
 pub mod fakemeta;
+/// The clock of the server and its time zone, as AMXX plugins read it.
+pub mod clock {
+    pub use crate::files::{format_time, local_time, parse_time, unix_now};
+}
 mod files;
 mod format;
 mod forwards;
@@ -36,7 +40,7 @@ mod lifecycle;
 mod logevents;
 mod menus;
 pub mod messages;
-mod models;
+pub mod models;
 pub mod natives;
 pub mod natives_modules;
 mod pdata;

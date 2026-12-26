@@ -141,9 +141,6 @@ pub(crate) struct Outbox {
     /// Console lines the game asked for (`EngineApi::server_command`), run at the start of the
     /// next frame.
     pub(crate) server_commands: Vec<String>,
-    /// The server's info string and its local one (`serverinfo`, `localinfo`), for the game to
-    /// read (`EngineApi::server_info`).
-    pub(crate) infos: [String; 2],
     /// Slot of the client whose `SV_RunCmd` (`run_player_cmd`) is currently executing, matching
     /// retail `host_client` (`swds.dll:0x10b7a150`) for `FEV_NOTHOST` in `EV_Playback`.
     pub(crate) active_cmd_slot: Option<u8>,
@@ -199,7 +196,6 @@ impl Outbox {
             log_wanted: false,
             log_copies: [None, None],
             server_commands: Vec::new(),
-            infos: Default::default(),
             active_cmd_slot: None,
             usermsg_interceptor: None,
             past: crate::past::Past::default(),
@@ -356,6 +352,8 @@ pub struct EngineApi<'a> {
     pub(crate) realtime: f64,
     pub(crate) outbox: &'a mut Outbox,
     pub(crate) clients: &'a mut [ClientView],
+    /// `None` where no server is (unit-test fixtures).
+    pub(crate) info: Option<&'a mut crate::info::InfoSettings>,
 }
 
 impl<'a> EngineApi<'a> {
@@ -387,6 +385,7 @@ impl<'a> EngineApi<'a> {
             realtime: 0.0,
             outbox,
             clients,
+            info: None,
         }
     }
 }
@@ -468,16 +467,6 @@ impl EngineApi<'_> {
     pub fn client_info(&self, slot: u8) -> String {
         let client = self.clients.get(usize::from(slot)).filter(|c| c.in_use);
         client.map_or_else(String::new, |c| c.userinfo.to_wire_string())
-    }
-
-    /// `GET_INFOKEYBUFFER` of the world: the server's info string.
-    pub fn server_info(&self) -> &str {
-        &self.outbox.infos[0]
-    }
-
-    /// `GET_INFOKEYBUFFER` of nobody: what `localinfo` set.
-    pub fn local_info(&self) -> &str {
-        &self.outbox.infos[1]
     }
 
     /// The uniqueid the server derived for `slot` at connect (`""` for a free slot). Unlike

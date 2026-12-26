@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	sdk "github.com/cs16-rs/cs16-rs/sdk/go/cs16mod"
 )
@@ -141,6 +142,154 @@ func onThink() sdk.HookAction {
 	return sdk.Continue
 }
 
+func clockAtLoad() {
+	for _, part := range []func(){useClock, useVault, countStats} {
+		_, err := sdk.Scheduler{}.After(1.2, part)
+		told("clock", err)
+	}
+}
+
+func useClock() {
+	const format = "%Y-%m-%d %H:%M:%S"
+	then, err := sdk.LocalTime(1000600000)
+	told("clock", err)
+	text, err := sdk.FormatTime(format, then.Unix())
+	told("clock", err)
+	read, _, err := sdk.ParseTime(text, format)
+	told("clock", err)
+	now, err := sdk.Now()
+	told("clock", err)
+	same := read == then.Unix() && then.Format("2006-01-02 15:04:05") == text
+	note("clock", fmt.Sprintf("%d %d %v %v", then.Year(), then.Month(), same, now.Year() > 2001))
+}
+
+func useVault() {
+	bank := sdk.Vault("bank")
+	now, err := sdk.Now()
+	told("clock", err)
+	told("clock", bank.Set("a", "1600"))
+	told("clock", bank.Keep("vip", "yes"))
+	a, _, err := bank.Get("a")
+	told("clock", err)
+	at, _, err := bank.Written("a")
+	told("clock", err)
+	kept, _, err := bank.Written("vip")
+	told("clock", err)
+	touched, err := bank.Touch("a")
+	told("clock", err)
+	gone, err := bank.Prune(now.Unix() + 100)
+	told("clock", err)
+	keys, err := bank.Keys()
+	told("clock", err)
+	removed, err := bank.Remove("vip")
+	told("clock", err)
+	fresh := at-now.Unix() < 5 && now.Unix()-at < 5
+	note("clock", fmt.Sprintf("%s %v %d %v %d %s %v", a, fresh, kept, touched, gone, strings.Join(keys, ","), removed))
+}
+
+func countStats() {
+	p, q := sdk.NewPlayer(0), sdk.NewPlayer(1)
+	other, err := sdk.EntityAt(2)
+	told("clock", err)
+	told("clock", other.Set("health", float32(100)))
+	q.SetArmor(0, sdk.ArmorNone)
+	told("clock", p.ResetStats())
+	told("clock", q.ResetStats())
+	_, err = other.Damage(10, sdk.Harm{Attacker: p})
+	told("clock", err)
+	all, err := p.Stats(0, true)
+	told("clock", err)
+	from, err := q.StatsFrom(p)
+	told("clock", err)
+	against, err := p.StatsAgainst(q)
+	told("clock", err)
+	note("clock", fmt.Sprintf("%d %d %d %d %d", all.Hits, all.Damage, from.Damage, against.Kills, all.Deaths))
+}
+
+func filesAtLoad() {
+	_, err := sdk.Scheduler{}.After(0.5, useFiles)
+	told("files", err)
+}
+
+func useFiles() {
+	const day = "logs/day.txt"
+	_, there, err := sdk.ReadFile(day)
+	told("files", err)
+	told("files", sdk.WriteFile(day, "x"+strings.Repeat("ö", 5000)+"ß"))
+	size, _, _, err := sdk.FileInfo(day)
+	told("files", err)
+	told("files", sdk.AppendFile(day, "!"))
+	text, _, err := sdk.ReadFile(day)
+	told("files", err)
+	home, _, err := sdk.ListFiles("")
+	told("files", err)
+	logs, _, err := sdk.ListFiles("logs")
+	told("files", err)
+	moved, err := sdk.RenameFile(day, "old.txt")
+	told("files", err)
+	gone, err := sdk.DeleteFile("logs")
+	told("files", err)
+	told("files", sdk.LogEvent("a line"))
+	note("files", fmt.Sprintf("%v %d %v %d", there, size, strings.HasSuffix(text, "ß!"), len(text)))
+	note("files", fmt.Sprintf("%s %s %v %v", strings.Join(home, ","), strings.Join(logs, ","), moved, gone))
+	if sdk.WriteFile("../a.txt", "x") != nil {
+		note("files", "refused")
+	}
+}
+
+func actsAtLoad() {
+	sdk.PrecacheModel("models/w_ak47.mdl")
+	_, err := sdk.Scheduler{}.After(0.9, act)
+	told("acts", err)
+}
+
+// In the hall of the test live_acts.
+func act() {
+	p := sdk.NewPlayer(0)
+	at := func(e sdk.Entity) sdk.Vec3 {
+		origin, _ := e.Get("origin")
+		v, _ := origin.(sdk.Vec3)
+		return v
+	}
+	e, err := sdk.CreateEntity("info_target")
+	told("acts", err)
+	told("acts", e.SetSize(sdk.Vec3{X: -8, Y: -8, Z: -8}, sdk.Vec3{X: 8, Y: 8, Z: 8}))
+	told("acts", e.Set("origin", sdk.Vec3{Y: 300, Z: 50}))
+	fell, err := e.DropToFloor()
+	told("acts", err)
+	note("acts", fmt.Sprintf("%v %.0f", fell, at(e).Z))
+	walked, err := e.Walk(0, 10)
+	told("acts", err)
+	note("acts", fmt.Sprintf("%v %.0f", walked, at(e).X))
+	told("acts", e.Set("model", "models/w_ak47.mdl"))
+	walk, _, err := e.FindSequence("walk")
+	told("acts", err)
+	note("acts", fmt.Sprintf("%d %.0f %.0f %v", walk.Number, walk.FrameRate, walk.GroundSpeed, walk.Loops))
+	told("acts", e.Play("walk", 1))
+	turned, err := e.SetController(0, 45)
+	told("acts", err)
+	_, high, _, err := e.ModelBox(1)
+	told("acts", err)
+	note("acts", fmt.Sprintf("%.0f %.0f", turned, high.Z))
+	told("acts", e.Use(nil, sdk.UseToggle, 0))
+	told("acts", e.Touch(p))
+	told("acts", e.Think())
+	hurt, err := e.Damage(10, sdk.Harm{Attacker: p})
+	told("acts", err)
+	told("acts", sdk.RadiusDamage(sdk.Vec3{Z: 3000}, 10, 10, sdk.Harm{}))
+	own, err := sdk.EntityAt(1)
+	told("acts", err)
+	told("acts", own.Set("origin", sdk.Vec3{Z: 100}))
+	sees, err := p.CanSee(e)
+	told("acts", err)
+	told("acts", e.Set("origin", sdk.Vec3{X: 900, Z: 100}))
+	hidden, err := p.CanSee(e)
+	told("acts", err)
+	_, err = p.InViewCone(sdk.Vec3{X: 1, Y: 2, Z: 3}, true)
+	told("acts", err)
+	note("acts", fmt.Sprintf("%v %v %v", sees, hidden, hurt))
+}
+
 func onLog() sdk.HookAction {
 	if parts := sdk.LogParts(); len(parts) > 1 {
 		note("events", parts[1])
@@ -173,6 +322,9 @@ func init() {
 	sdk.OnHook(sdk.HookUserMessage, sdk.PhasePre, 0, beforeMessage)
 	sdk.OnHook(sdk.HookUserMessage, sdk.PhasePost, 0, afterMessage)
 	sdk.OnInit(func() int32 {
+		actsAtLoad()
+		filesAtLoad()
+		clockAtLoad()
 		soundsAtLoad()
 		eventsAtLoad()
 		told("fields", sdk.ClassOnly("add_to_full_pack", "player"))

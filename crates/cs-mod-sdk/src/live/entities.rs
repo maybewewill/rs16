@@ -23,7 +23,13 @@ impl From<Player> for LiveValue {
     }
 }
 
-fn or_none(entity: Option<Entity>) -> LiveValue {
+impl From<Player> for Entity {
+    fn from(x: Player) -> Self {
+        Self(x.edict_index().into())
+    }
+}
+
+pub(super) fn or_none(entity: Option<Entity>) -> LiveValue {
     entity.map_or(LiveValue::None, LiveValue::from)
 }
 

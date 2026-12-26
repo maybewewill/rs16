@@ -275,6 +275,8 @@ struct ServerModHostCore {
     map_plugins: Vec<MapPlugin>,
     /// Who may type Python on this server.
     python_lines: PythonLines,
+    /// The folder each plugin has for files of its own.
+    files: crate::plugin_files::PluginFiles,
     timers: Vec<ServerTimer>,
     next_timer_id: u32,
     storage: Box<dyn ConfigStorage + Send>,
@@ -867,6 +869,7 @@ impl ServerModHost {
             game_dirs: Vec::new(),
             map_plugins: Vec::new(),
             python_lines: PythonLines::Off,
+            files: Default::default(),
             timers: Vec::new(),
             next_timer_id: 1,
             storage,
@@ -1171,6 +1174,13 @@ impl ServerModHost {
         let amxx_arc = self.ensure_amxx();
         let mut amxx = amxx_arc.lock().unwrap_or_else(|e| e.into_inner());
         amxx.load_plugins(plugins);
+    }
+
+    /// Where plugins with the permission `files` keep files of their own, each in a folder with its
+    /// id. Without it they have none.
+    pub fn set_files_dir(&mut self, dir: impl Into<PathBuf>) {
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.files.set_root(dir.into());
     }
 
     /// The game's own folders (`cstrike`, `valve`) for [`load_amxx_dir`](Self::load_amxx_dir).
@@ -5635,6 +5645,8 @@ impl CsHookSink for ServerModHostSink {
         let outer = lock().screens.spawning.replace(ctx.slot);
         if phase == HookPhase::Post {
             live::player_spawned(&self.core, g, eng, ctx.slot);
+            let stats = &mut lock().tracks.stats;
+            stats.spawned(usize::from(ctx.slot) + 1, eng.time());
         }
         let wasm_act =
             dispatch_hook_core(&self.core, Some(g), eng, HookId::PlayerSpawn, phase, &ev).action;
@@ -5738,6 +5750,13 @@ impl CsHookSink for ServerModHostSink {
             let (weapon, hitplace) = (i32::from(ctx.weapon_id), i32::from(ctx.hitgroup));
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
             core.tracks.hurt(ctx.victim, ctx.attacker, weapon, hitplace);
+            core.tracks.stats.damage(
+                ctx.attacker.map_or(0, |a| usize::from(a) + 1),
+                usize::from(ctx.victim) + 1,
+                weapon,
+                ctx.damage.round() as i32,
+                hitplace,
+            );
         }
         g.call = call;
         if !post && let Some((ham_ret, changed)) = amxx_res {
@@ -5793,6 +5812,16 @@ impl CsHookSink for ServerModHostSink {
             return HookAction::Supercede;
         }
         if phase == HookPhase::Post {
+            {
+                let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.tracks.stats.death(
+                    ctx.killer.map_or(0, |k| usize::from(k) + 1),
+                    usize::from(ctx.victim) + 1,
+                    i32::from(ctx.weapon_id),
+                    i32::from(ctx.hitgroup),
+                    ctx.team_kill,
+                );
+            }
             let _ = dispatch_hook_core(&self.core, Some(g), eng, HookId::PlayerDeath, phase, &ev);
         }
         let post = phase == HookPhase::Post;
@@ -7030,6 +7059,7 @@ impl<G: GameDll + 'static> ModdedGame<G> {
             let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
             core.tracks.sync(eng);
         }
+        live::count_shots(&core_arc, self.cs_state_mut(), eng);
         run_load_ops(&core_arc, self.cs_state_mut(), eng);
         poll_webhooks_core(&core_arc, self.cs_state_mut(), eng);
         tick_timers_core(&core_arc, self.cs_state_mut(), eng);
@@ -7269,6 +7299,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         }
 
         self.host.core().classes.map_start(eng.clock());
+        self.host.core().tracks.stats = Default::default();
         run_load_ops(&core_arc, self.cs_state_mut(), eng);
         let _ = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
             amxx.on_server_activate_init(eng, hooks);

@@ -256,7 +256,7 @@ impl<G: GameDll> Server<G> {
                     .filter(|c| c.flags.contains(cs_cvar::CVarFlags::SERVER))
                     .map(|c| (c.name.to_ascii_lowercase(), c.public_rules_value()))
                     .collect();
-                for (k, v) in &self.serverinfo {
+                for (k, v) in &self.info.server {
                     let lower = k.to_ascii_lowercase();
                     if let Some(c) = self.cvars.get(&lower) {
                         if c.flags.contains(cs_cvar::CVarFlags::PROTECTED) {

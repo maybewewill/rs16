@@ -89,6 +89,12 @@ bool voices() {
            cs16::let_hear(p, p, true).ok && cs16::hear_by_rules(p, p).ok;
 }
 
+bool server() {
+    return cs16::set_server_info("a", "b").ok && cs16::server_info("a").text() == "b" &&
+           cs16::set_local_info("a", "b").ok && cs16::local_info("a").text() == "b" &&
+           cs16::is_map_valid("de_dust2").integer() == 1;
+}
+
 bool sounds() {
     cs16::Sound sound("own/a.wav");
     sound.channel(3).volume(0.5f).attenuation(2.0f).pitch(140);
@@ -105,6 +111,56 @@ bool messages() {
     cs16::set_lights("b");
     cs16::reset_lights();
     return sent && icon.ok && cs16::message_only("StatusIcon").ok;
+}
+
+bool clocks() {
+    cs16::Moment now = cs16::now();
+    bool good = now.ok && now.year > 2001 && cs16::local_time(now.time).day == now.day;
+    good = good && cs16::format_time("%Y", now.time).text().size() == 4;
+    good = good && cs16::parse_time("2001-09-09", "%Y-%m-%d").integer() > 0;
+    cs16::Vault bank{"bank"};
+    good = good && bank.set("a", "1600").ok && bank.keep("vip", "yes").ok;
+    good = good && bank.get("a").text() == "1600" && bank.written("vip").integer() == 0;
+    good = good && bank.touch("a").integer() == 1 && bank.prune(now.time).integer() >= 0;
+    good = good && bank.keys().list() > 0 && bank.remove("vip").integer() == 1;
+    cs16::Player a(0), b(1);
+    cs16::Stats all = cs16::stats(a), rifle = cs16::stats(a, 28, true);
+    good = good && all.ok && rifle.weapon == 28 && all.body[1] >= 0;
+    good = good && cs16::stats_against(a, b).kills == cs16::stats_from(b, a).kills;
+    return good && cs16::reset_stats(a).ok;
+}
+
+bool files() {
+    cs16::write_file("logs/day.txt", "one\n");
+    cs16::write_file("logs/day.txt", "two\n", true);
+    auto text = cs16::read_file("logs/day.txt");
+    bool good = text.ok && text.text() == "one\ntwo\n" && cs16::read_file("a.txt", 4000).ok;
+    auto names = cs16::list_files("logs");
+    good = good && names.list() == 1 && names.text() == "day.txt" && cs16::list_files().ok;
+    auto info = cs16::file_info("logs/day.txt");
+    good = good && info.list() == 2 && info.integer() == 8 && info.integer() > 0;
+    good = good && cs16::rename_file("logs/day.txt", "old.txt").integer() == 1;
+    return good && cs16::delete_file("logs").integer() == 1 && cs16::log_event("a line").ok;
+}
+
+bool acts() {
+    cs16::Entity e{1}, other{2};
+    cs16::damage(e, 10.0f, other);
+    cs16::radius_damage(Vec3{0, 0, 0}, 100.0f, 200.0f, other);
+    cs16::use(e);
+    cs16::use(e, other, cs16::UseType::On, 1.0f);
+    cs16::touch(e, other);
+    cs16::think(e);
+    cs16::play(e, "walk");
+    cs16::play(e, 1, 0.5f);
+    auto sequence = cs16::find_sequence(e, "walk");
+    bool walks = sequence.list() == 4 && sequence.integer() == 1 && sequence.number() > 0.0f;
+    auto box = cs16::model_box(e, 1);
+    walks = walks && box.list() == 2 && box.vec3().x < 0.0f;
+    walks = walks && cs16::set_controller(e, 0, 45.0f).number() > 0.0f;
+    walks = walks && cs16::walk(e, 90.0f, 8.0f).integer() == 1;
+    return walks && cs16::drop_to_floor(e).ok && cs16::can_see(e, other).ok &&
+           cs16::in_view_cone(e, Vec3{1, 2, 3}, true).ok;
 }
 
 } // namespace
@@ -135,7 +191,7 @@ CS16_ON_HOOK(cs16::HookId::UserMessage, cs16::HookPhase::Pre, on_message) {
 }
 
 CS16_ON_HOOK(cs16::HookId::RoundStart, cs16::HookPhase::Post, on_round) {
-    return scenario() && messages() && sounds() && fields() && views() && voices() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
+    return scenario() && clocks() && files() && acts() && messages() && sounds() && fields() && views() && voices() && server() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
 }
 
 CS16_EXPORT_PLUGIN()

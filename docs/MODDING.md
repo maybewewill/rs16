@@ -209,6 +209,10 @@ A model (`modelindex`, `weaponmodel`, `viewmodel`) can be given by its name. Wha
 
 `player.voice` changes the rules of the game (`sv_alltalk`, teams, the dead) for one player: 0 by the rules, or a sum of 1 (nobody hears it), 2 (everybody hears it) and 4 (it hears everybody). `player.let_hear(other, True)` or `False` decides for these two first, `None` leaves it to the rest. It counts within 0.3 seconds and until the player leaves. What a player muted with its own client stays muted for `let_hear`, but not for 2 and 4 of `voice` (as with `set_speak` of AMX Mod X). The permission is `entities`. Rust: module `voice`, Go: `SetVoice`, `LetHear`, C++: `set_voice`, `let_hear`.
 
+### What the server says about itself
+
+`mod.server_info(key)` and `mod.set_server_info(key, value)` are the console command `serverinfo`: what a server browser and everybody else can ask for. A cvar of the same name changes with it; passwords and keys that begin with `*` are refused. `mod.local_info` and `mod.set_local_info` are `localinfo`, which only the server and its plugins see (AMXX: `get_localinfo`, `set_localinfo`); it lasts over map changes. `mod.is_map_valid(name)` says whether the server has a map. The permission is `cvars`. Rust: module `server`, Go: `ServerInfo`, `LocalInfo`, `IsMapValid`, C++: `server_info`, `local_info`, `is_map_valid`.
+
 ### Entities, traces and the order of things
 
 `player.entity`, `mod.entity(index)`, `mod.entities("func_door")`, `mod.entities_in_sphere(origin, radius)` and `mod.create_entity("info_target")` give entities, whose attributes are all fields of the original's `entvars_t`, to read and to write. `mod.trace_line` and `mod.trace_hull` say where a line or a box stops and at what. In Rust it is `Entity` with `get` and `set`, `trace_line` and `trace_hull`, in Go `Entity`, `TraceLineFull` and `TraceHullFull`, in C++ `live.hpp`.
@@ -251,6 +255,29 @@ def on_think(ev):
 - An entity that is gone stays gone: `valid` is false and a write is a `ValueError`, also when a new entity has its place. Of a gone entity `origin`, `velocity`, `health`, `flags` and `classname` are empty; to read another field is an error. What would end the game of a player is refused with the reason: a model that was not precached, `solid 4` without a brush model, a `movetype` that does not exist.
 - What a plugin causes calls the hooks of all plugins, wherever it was caused. The plugin itself hears of it (`post` phase) when its callback is over, never in the middle of it. So its own `pre` hook cannot forbid what one of its callbacks causes before a later call of this kind: do such a thing (`player.damage()` in a mode with its own `round_end_check`) last in the callback, and the `pre` hook is asked as well. Hooks go four deep at most and 256 calls for one event; what comes after that happens without hooks, and the log names the plugin.
 - Plugins get an event in the order of `priority`, then as they were loaded, AMX Mod X plugins last. Each sees what the one before it changed.
+
+### What the game does with an entity, and what it sees
+
+```python
+@mod.chat_command("/blast")
+def blast(player, args):
+    mod.radius_damage(player.aim_origin, 100, 300, attacker=player)
+
+@mod.chat_command("/open")
+def open_doors(player, args):
+    for door in mod.entities("func_door"):
+        door.use(player)
+    for other in mod.players():
+        if other != player and player.can_see(other):
+            player.chat(f"You see {other.name}")
+```
+
+- `ent.damage(amount, attacker, inflictor, bits)` hurts a player, a hostage or a breakable as the game does, with the armour, the teams and the hooks of all plugins. `mod.radius_damage` is the blast of a grenade: less far away, through walls, not in or out of water.
+- `ent.use(by, how, value)`, `ent.touch(other)` and `ent.think()` let the game do what the entity does when it is used, touched or when its time has come. They are not for players.
+- `ent.drop_to_floor()` puts it on the floor at most 256 units below, `ent.walk(yaw, distance)` moves it a step over the ground, stairs too. Both say whether it worked.
+- `ent.play("walk", speed=1.0)` plays a sequence of the model, `ent.find_sequence(name)` tells about it, `ent.set_controller(0, 45)` turns a part of the model, `ent.model_box(sequence)` is the box around it. They read the model file on the server; a model without sequences is an error.
+- `player.can_see(other)` says whether a wall is between them, `player.in_view_cone(point)` whether the point is in front of the player. Together they are "does it see it now". Both work for entities, too.
+- All of this needs the permission `entities`. In Rust it is in `live::acts` and in `Entity`, in Go methods of `Entity` and `Player` and `RadiusDamage`, in C++ functions in `live/acts.hpp`.
 
 ### The map and its light
 
@@ -694,6 +721,52 @@ Go needs memory for its collector: a plugin with a hook that runs many times a f
 
 A WASM plugin that calls a function without the permission gets -1, and the server's console names the permission, once.
 
+**Files.** With the permission `files` a plugin has a folder of its own, `data/plugins/<id>/` in the folder `cs-server` runs in, for text files that people read and write, too: settings, lists, logs.
+
+```python
+@mod.hook("server_activate", phase="post")
+def read_words(ev):
+    text = mod.read_file("words.txt")
+    if text is None:
+        mod.write_file("words.txt", "# one word in a line\n")
+        text = ""
+    for line in text.splitlines():
+        ...
+
+@mod.hook("client_put_in_server", phase="post")
+def joined(ev):
+    mod.write_file("logs/joined.txt", f"{ev.player.name}\n", append=True)
+```
+
+- `read_file`, `write_file`, `delete_file`, `rename_file`, `list_files`, `file_info` (its bytes and when it was written). In Rust they are in `live::files`, in Go `ReadFile` and so on, in C++ `read_file`, which gives 4000 bytes at once.
+- A path is below the folder of the plugin, with `/` between its parts, the same on every system. `..`, absolute paths, names that start with a dot, names Windows has for devices (`con`, `nul.txt`) and the characters `< > : " | ? * \` are refused, and links are not followed. Folders are made when they are needed.
+- A plugin has at most 64 MB in 1024 files and folders, a file at most 4 MB of text in UTF-8.
+- The disk is asked at once, in the middle of the game. Read a file once and keep what is in it, and do not write large files during a round. For values of players there is `mod.storage` and `PlayerData`.
+- `mod.log_event(text)` writes a line into the log of the server (`log on`), with its date and time.
+- While the plugin is loaded there are no files yet: use the hook `server_activate`. A local game of `cs-client` and the browser have none.
+
+**Values with an age.** A `Vault` (permission `storage`) keeps texts by name and knows when each was written, so that old ones can go. All plugins share the vaults, those of AMX Mod X too (`nvault`).
+
+```python
+from cs16 import Vault
+bank = Vault("bank")
+
+@mod.hook("server_activate", phase="post")
+def tidy(ev):
+    bank.prune(mod.now().unix - 30 * 86400)      # what nobody touched for 30 days
+
+@mod.hook("client_put_in_server", phase="post")
+def back(ev):
+    money = int(bank.get(ev.player.authid, "800"))
+    bank.touch(ev.player.authid)
+```
+
+`set(key, value, keep=True)` writes a value that `prune` leaves. `written(key)` is when it was written, `remove` and `keys` are there, too. A key has at most 128 bytes, a value 4000. While the plugin is loaded there are no vaults yet.
+
+### Date and time
+
+`mod.now()` is the date and the time of the server in its time zone: `unix` (seconds since 1970), `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` from 0 for Sunday, `yearday`. `mod.now(at)` shows another time. `mod.format_time("%Y-%m-%d %H:%M", at)` writes a time and `mod.parse_time(text, format)` reads one, by the letters of C's `strftime`. They need no permission, and answer from `server_activate` on, not while the plugin is loaded. `mod.time` is the clock of the map: use it to measure how long something takes.
+
 ### Cvars
 
 A plugin with the permission `cvars` makes its own settings. `server.cfg` runs after the plugins are loaded, so a line there sets them.
@@ -767,6 +840,16 @@ def who(player, args):
 The hook `client_connect` has `address` (`ip:port`) beside `name`. When the map changes, `client_disconnect` comes for every player before the map ends, and `client_connect` again when the player asks for the new map; the `userid` stays. In Rust the same are methods of `Player` (`player.godmode(host)?`), in Go too (`player.Godmode()`), in C++ `cs16::PlayerState(player).godmode()`.
 
 ---
+
+**What a player did.** `player.stats()` has `kills`, `deaths`, `headshots`, `teamkills`, `shots`, `hits`, `damage` and `body`, the hits by place, on this map. `player.stats(weapon=28)` is with one weapon, `player.stats(round=True)` since the player's last spawn. `player.stats_against(other)` is what the player did to another since that spawn, `player.stats_from(other)` what the other did to them; without `other` it is all of them. They are counted as `get_user_wstats`, `get_user_vstats` and so on count for AMX Mod X plugins. They start at 0 with each map and when a player joins; `player.reset_stats()` (permission `entities`) does it at once for all plugins but those of AMX Mod X, which have a count of their own. For numbers that stay there is the leaderboard.
+
+```python
+@mod.hook("player_killed", phase="post")
+def report(ev):
+    s = ev.victim.stats_against(ev.attacker) if ev.attacker else None
+    if s and s.hits:
+        ev.victim.chat(f"You hit {ev.attacker.name} {s.hits} times for {s.damage}")
+```
 
 ### Weapons and the bomb
 

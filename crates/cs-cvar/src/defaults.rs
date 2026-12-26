@@ -3239,7 +3239,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         (
             "cl_teammate_colors_show",
             "1",
-            "Custom radar: 0 = one color for the team, 1 = one for each player, 2 = also letters",
+            "Custom radar: 0 = one color for the team, 1 = one for each player, 2 = also letters for the first five",
         ),
         (
             "cl_buymenu_style",

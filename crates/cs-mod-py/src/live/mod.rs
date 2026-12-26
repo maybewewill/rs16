@@ -11,9 +11,11 @@ use crate::error::PyError;
 use crate::value::{HeapObj, NativeObjKind, PyVal};
 use crate::vm::{HostBridge, PyVm};
 
+mod acts;
 mod bots;
 mod camera;
 mod clients;
+mod clock;
 mod commands;
 mod control;
 pub(crate) mod custom;
@@ -34,10 +36,13 @@ mod player_class;
 mod plugins;
 mod props;
 pub(crate) mod round;
+mod server;
 mod shop;
 mod skins;
+mod stats;
 mod tasks;
 mod testing;
+mod vaults;
 mod view;
 mod voice;
 pub(crate) mod weapons;
@@ -50,9 +55,11 @@ pub(crate) use made::{
 pub(crate) use plugins::call_fn;
 
 const TOPICS: &[&Topic] = &[
+    &acts::TOPIC,
     &bots::TOPIC,
     &camera::TOPIC,
     &clients::TOPIC,
+    &clock::TOPIC,
     &commands::TOPIC,
     &custom::TOPIC,
     &control::TOPIC,
@@ -74,8 +81,11 @@ const TOPICS: &[&Topic] = &[
     &round::TOPIC,
     &shop::TOPIC,
     &skins::TOPIC,
+    &stats::TOPIC,
+    &server::TOPIC,
     &tasks::TOPIC,
     &testing::TOPIC,
+    &vaults::TOPIC,
     &view::TOPIC,
     &voice::TOPIC,
     &weapons::TOPIC,
@@ -266,6 +276,29 @@ pub(crate) fn run(
             answer(vm, value)
         }
     }
+}
+
+/// An object with the values of a list under these names, to read only.
+pub(crate) fn record(
+    vm: &mut PyVm,
+    class: &str,
+    names: &[&str],
+    value: LiveValue,
+) -> Result<PyVal, PyError> {
+    let LiveValue::List(all) = value else {
+        return Ok(PyVal::None);
+    };
+    let mut attrs = BTreeMap::new();
+    for (name, value) in names.iter().zip(all) {
+        let value = match value {
+            LiveValue::Int(x) if name.ends_with("solid") => PyVal::Bool(x != 0),
+            value => from_live(vm, value)?,
+        };
+        attrs.insert(name.to_string(), value);
+    }
+    let name = class.to_string();
+    let id = vm.alloc(HeapObj::Native(NativeObjKind::Module { name, attrs }))?;
+    Ok(PyVal::Handle(id))
 }
 
 /// The answer of a call that gives a player or nothing.

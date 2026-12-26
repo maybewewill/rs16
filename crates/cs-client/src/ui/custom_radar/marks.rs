@@ -15,16 +15,32 @@ use crate::ui::hud::{
 /// Another height than the player's from here on, as on the original radar.
 const OTHER_FLOOR: f32 = 128.0;
 
-/// The colours of the players of a team in the order of CS2, with their first letters.
-const MATES: [(Color32, Letter); 5] = [
-    (Color32::from_rgb(236, 228, 66), Letter::Y),
-    (Color32::from_rgb(198, 48, 166), Letter::P),
-    (Color32::from_rgb(38, 164, 124), Letter::G),
-    (Color32::from_rgb(130, 196, 236), Letter::B),
-    (Color32::from_rgb(236, 132, 48), Letter::O),
+/// The colours of the players of a team: the five of CS2 in its order with their first letters,
+/// then ones for bigger teams, as far from each other, from the ground and from the red of the
+/// enemies as they get.
+const MATES: [(Color32, Option<Letter>); 16] = [
+    (Color32::from_rgb(248, 246, 45), Some(Letter::Y)),
+    (Color32::from_rgb(192, 54, 153), Some(Letter::P)),
+    (Color32::from_rgb(29, 162, 132), Some(Letter::G)),
+    (Color32::from_rgb(136, 206, 245), Some(Letter::B)),
+    (Color32::from_rgb(255, 155, 37), Some(Letter::O)),
+    (Color32::from_rgb(205, 160, 255), None),
+    (Color32::from_rgb(20, 45, 255), None),
+    (Color32::from_rgb(35, 250, 130), None),
+    (Color32::from_rgb(255, 185, 190), None),
+    (Color32::from_rgb(120, 70, 10), None),
+    (Color32::from_rgb(10, 240, 230), None),
+    (Color32::from_rgb(35, 175, 0), None),
+    (Color32::from_rgb(190, 200, 150), None),
+    (Color32::from_rgb(25, 115, 175), None),
+    (Color32::from_rgb(145, 135, 35), None),
+    (Color32::from_rgb(160, 20, 55), None),
 ];
-const TERRORIST: Color32 = Color32::from_rgb(234, 190, 84);
-const COUNTER_TERRORIST: Color32 = Color32::from_rgb(120, 172, 232);
+/// The player in the middle of a team that has more players than there are colours.
+const MYSELF: Color32 = Color32::from_rgb(250, 250, 250);
+/// The colours of the teams in CS2.
+const TERRORIST: Color32 = Color32::from_rgb(255, 221, 35);
+const COUNTER_TERRORIST: Color32 = Color32::from_rgb(30, 210, 255);
 const CARRIER: Color32 = Color32::from_rgb(242, 138, 52);
 const VIP: Color32 = Color32::from_rgb(255, 214, 90);
 const RED: Color32 = Color32::from_rgb(226, 50, 78);
@@ -109,12 +125,20 @@ impl<'a> Team<'a> {
     }
 
     fn color(&self, number: u8) -> (Color32, Option<Letter>) {
-        let (color, letter) = MATES[self.crew.place_of(number) % MATES.len()];
-        match self.colors {
-            Colors::Letters => (color, Some(letter)),
-            Colors::Each => (color, None),
-            Colors::Team if self.name.eq_ignore_ascii_case("CT") => (COUNTER_TERRORIST, None),
-            Colors::Team => (TERRORIST, None),
+        let of_team = if self.name.eq_ignore_ascii_case("CT") {
+            COUNTER_TERRORIST
+        } else {
+            TERRORIST
+        };
+        // Nobody shares the colour of the player: a team too big for that has one for the others.
+        let own = MATES.get(self.crew.place_of(number));
+        let own = own.filter(|_| self.crew.size() <= MATES.len());
+        match (self.colors, own) {
+            (Colors::Team, _) => (of_team, None),
+            (_, None) if number == self.me => (MYSELF, None),
+            (_, None) => (of_team, None),
+            (Colors::Letters, Some((color, letter))) => (*color, *letter),
+            (Colors::Each, Some((color, _))) => (*color, None),
         }
     }
 

@@ -683,9 +683,7 @@ impl AmxxNativeDispatch<'_, '_> {
             }
             eng_func::POINT_CONTENTS => {
                 let p = read_amx_vec3(vm, vm.param(params_addr, 2)?)?;
-                Ok(self
-                    .eng
-                    .point_contents(p, cs_engine::collision::Hull::Point))
+                Ok(self.eng.point_contents_ents(p))
             }
             eng_func::ALLOC_STRING => {
                 let s = vm.param_string(params_addr, 2)?;

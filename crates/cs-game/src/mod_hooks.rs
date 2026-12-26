@@ -1958,6 +1958,54 @@ pub fn apply_damage(
     player::take_damage(g, eng, slot, att_edict, att_edict, damage, bits)
 }
 
+/// `TakeDamage` of whatever `id` is: a player, a hostage, a breakable, a button. An entity without
+/// a class in the game is never hurt.
+#[allow(clippy::too_many_arguments)]
+pub fn damage_entity(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    id: EdictId,
+    inflictor: Option<EdictId>,
+    attacker: Option<EdictId>,
+    damage: f32,
+    bits: u32,
+) -> bool {
+    if !damage.is_finite() || damage < 0.0 {
+        return false;
+    }
+    crate::entity::take_damage_of(g, eng, id, inflictor, attacker, damage, bits)
+}
+
+/// The blast of a grenade: the damage falls to 0 at `radius`, walls do not help, and it does not
+/// cross the surface of water.
+#[allow(clippy::too_many_arguments)]
+pub fn radius_damage(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    origin: Vec3,
+    inflictor: Option<EdictId>,
+    attacker: Option<EdictId>,
+    damage: f32,
+    radius: f32,
+    bits: u32,
+) {
+    crate::grenade::radius_damage(
+        g, eng, origin, inflictor, None, attacker, damage, radius, bits,
+    );
+}
+
+/// `Use` of an entity, as a player at a button does it.
+pub fn use_entity(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    id: EdictId,
+    by: Option<EdictId>,
+    how: crate::entity::UseType,
+    value: f32,
+) {
+    crate::entity::use_entity(g, eng, id, by, by, how, value);
+}
+
 /// Returns whether `slot` is alive (`deadflag == DEAD_NO` and `player.alive`).
 pub fn is_player_alive(g: &GameState, eng: &EngineApi<'_>, slot: u8) -> bool {
     g.players

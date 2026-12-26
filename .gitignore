@@ -2,6 +2,7 @@
 /dist
 /config.cfg
 /data/storage/
+/data/plugins/
 /tempdecal.wad
 /voice_ban.dt
 /launcher.cfg

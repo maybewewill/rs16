@@ -801,13 +801,14 @@ fn a_ring_grows_fades_and_goes() {
 }
 
 #[test]
-fn every_player_has_a_color_of_their_own_and_they_repeat() {
+fn no_two_players_of_a_team_have_the_same_color() {
     let mut hud = HudState::default();
-    for number in [1, 2, 4, 5, 7, 8] {
-        hud.players.insert(number, player("CT", 0));
+    let numbers: Vec<u8> = (1..=17).filter(|n| *n != 3).collect();
+    for number in &numbers {
+        hud.players.insert(*number, player("CT", 0));
     }
     hud.players.insert(3, player("TERRORIST", 0));
-    let colors = |hud: &HudState, colors: Colors| {
+    let colors = |hud: &HudState, colors: Colors, numbers: &[u8]| {
         let extras = HudExtrasContext {
             local_team: Some("CT"),
             local_number: 4,
@@ -818,24 +819,44 @@ fn every_player_has_a_color_of_their_own_and_they_repeat() {
             let settings = RadarSettings { colors, ..SETTINGS };
             let team = Team::of(view, &extras, &settings);
             let mate = |n: u8| team.mate(n, None, 1.0);
-            out.extend([1, 2, 4, 5, 7, 8].map(|n| (mate(n).color, mate(n).letter)));
+            out.extend(numbers.iter().map(|n| (mate(*n).color, mate(*n).letter)));
         });
         out
     };
-    let own = colors(&hud, Colors::Each);
+    let far = |a: Color32, b: Color32| {
+        let parts = a.to_array().into_iter().zip(b.to_array());
+        parts.map(|(a, b)| u32::from(a.abs_diff(b))).sum::<u32>() > 90
+    };
+    let own = colors(&hud, Colors::Each, &numbers);
     for (i, a) in own.iter().enumerate() {
         assert!(a.1.is_none());
-        for (j, b) in own.iter().enumerate() {
-            assert_eq!(a == b, i % 5 == j % 5, "{i} {j}");
+        for (j, b) in own.iter().enumerate().skip(i + 1) {
+            assert!(far(a.0, b.0), "{i} {j}");
         }
     }
     // The dead keep theirs.
     let mut later = hud.clone();
     later.players.insert(1, player("CT", 1));
-    assert_eq!(colors(&later, Colors::Each), own);
-    assert!(colors(&hud, Colors::Letters).iter().all(|c| c.1.is_some()));
-    let team = colors(&hud, Colors::Team);
+    assert_eq!(colors(&later, Colors::Each, &numbers), own);
+    // The five of CS2 have letters.
+    let letters = colors(&hud, Colors::Letters, &numbers);
+    assert!(letters.iter().zip(&own).all(|(a, b)| a.0 == b.0));
+    let count = letters.iter().take_while(|c| c.1.is_some()).count();
+    assert_eq!((count, letters.iter().flat_map(|c| c.1).count()), (5, 5));
+    let team = colors(&hud, Colors::Team, &numbers);
     assert!(team.iter().all(|c| *c == team[0]));
+
+    // With a seventeenth they are not enough: one for the others, and none has the player's.
+    hud.players.insert(18, player("CT", 0));
+    let others: Vec<u8> = numbers.iter().copied().filter(|n| *n != 4).collect();
+    for each in [Colors::Each, Colors::Letters] {
+        assert!(
+            colors(&hud, each, &others).iter().all(|c| *c == team[0]),
+            "{each:?}"
+        );
+        let me = colors(&hud, each, &[4])[0];
+        assert!(me.1.is_none() && far(me.0, team[0].0));
+    }
 }
 
 #[test]

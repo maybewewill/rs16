@@ -58,9 +58,6 @@ fn trace_results(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
 
 /// The object a trace gives back.
 fn trace_result(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
-    let LiveValue::List(all) = value else {
-        return Ok(PyVal::None);
-    };
     let names = [
         "fraction",
         "end",
@@ -70,15 +67,5 @@ fn trace_result(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
         "all_solid",
         "start_solid",
     ];
-    let mut attrs = BTreeMap::new();
-    for (name, value) in names.into_iter().zip(all) {
-        let value = match value {
-            LiveValue::Int(x) if name.ends_with("solid") => PyVal::Bool(x != 0),
-            value => from_live(vm, value)?,
-        };
-        attrs.insert(name.to_string(), value);
-    }
-    let name = "Trace".to_string();
-    let id = vm.alloc(HeapObj::Native(NativeObjKind::Module { name, attrs }))?;
-    Ok(PyVal::Handle(id))
+    record(vm, "Trace", &names, value)
 }

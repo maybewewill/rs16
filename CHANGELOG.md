@@ -66,6 +66,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- The CS2 radar repeated its five colours in teams of more than five, so two players could both be yellow. There are 16 colours now, none twice in a team.
+- `sv_showhitboxes` drew the box of a shield around players who carry none.
 - Reloading a Python plugin checked its text three times; it now takes about a third of the time.
 - The guide's example of a weapon of your own lacked the permission `messages` and ended with an error.
 - A plugin that only runs on the server no longer asks players of our client to allow a download: its models and sounds come with the downloads of the game, as for the original client. Only plugins with a part that runs in the client ask.
@@ -125,8 +127,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Regular expressions for Python plugins:** `import re`, on the engine of the AMX Mod X `regex` natives.
 - **Weapons of plugins:** `Weapon.custom` makes a weapon on the base of one of the game, with its own models, sounds, damage, rate of fire, magazine, reload, recoil, spread, speed and price, and functions for every shot and hit, in Python, Rust, C++ and Go.
 - **Every field for plugins:** the whole command of a player in `run_usercmd`, what a client is told of its player in `update_client_data` and of each entity in `add_to_full_pack`, to read and to change (`e.fields`).
+- **Plugins know the date and what players did:** `mod.now()`, times as text and back, `player.stats()` by weapon, round and opponent, and `Vault`, whose values know how old they are.
+- **Plugins let the game act:** hurt one or all around a place (`ent.damage`, `mod.radius_damage`), use, touch and think of an entity, a step over the ground and down to the floor, sequences and controllers of a model, and whether a player sees something (`player.can_see`, `player.in_view_cone`).
+- **Files for plugins:** each has a folder of its own, `data/plugins/<id>/`, to read, write, list, rename and delete text files (permission `files`). No name and no link leads out of it, and there is a limit. `mod.log_event` writes a line into the log of the server.
 - Plugins can show a player from behind, over the shoulder or from above, or let it look through an entity: `player.camera(...)`, `player.view_entity`. `player.view_angles` and `player.look_dir` tell where a player looks.
 - Plugins decide who hears whose voice: `player.voice`, `player.let_hear(other, yes)`; in AMXX `set_speak` and `get_speak` work.
+- Plugins read and set the server info and the local info, together with the console, and ask whether a map is there: `mod.server_info`, `mod.local_info`, `mod.is_map_valid`.
 - **Messages of the game for plugins:** send any message the original client knows by its name, temporary entities too; hear, change and stop those the game sends (hook `user_message`). What an original client could not read is refused with the reason.
 - **Sixteen more hooks for plugins:** hits before armour counts (`player_trace_attack`), ducking, idle, holstered and secondary fire of weapons, their animations, the speed of a player, respawn, buying, the choice of the spawn point, whether the round is won, a change of the team, a dropped weapon, a known Steam id, the answer of a client about a cvar, a changed cvar. A plugin that asks for a hook that never comes is told so in the log.
 - **83 cvars of the original that were unknown here**, with its defaults and flags, so that an old `autoexec.cfg` no longer sends them to the server. These have an effect: `r_dynamic`, `r_novis`, `r_norefresh`, `r_drawentities` (0, 2 bones, 3 and 4 hit boxes), `gl_wireframe` (1, 2), `r_wadtextures`, `chase_active`, `chase_back/right/up`, `dev_overview`, `scr_connectmsg/1/2` (with `r_norefresh 1` only, as there), `scr_printspeed`, `showpause`, `con_shifttoggleconsole`, `sdl_double_click_time/size`, the nine `room_*` of the reverb, `snd_show`, `ip`, `clientport`, `ip_clientport`, `ui_cmd_on_connect`, `disconcfgfile` and `sv_uploadmaxcount`. The descriptions of the others say that they do nothing. As in the original, a game with more than one place puts `r_dynamic`, `r_novis`, `gl_wireframe`, `chase_active` and `snd_show` back, and `r_drawentities` too unless the server allows cheats.

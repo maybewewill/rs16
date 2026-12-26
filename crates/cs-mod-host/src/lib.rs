@@ -21,6 +21,7 @@ pub mod menu;
 pub mod natives;
 pub mod package;
 pub mod places;
+mod plugin_files;
 pub mod rpc;
 pub mod runtime;
 mod screen;

@@ -201,8 +201,7 @@ pub struct Server<G: GameDll> {
     pub(crate) replay_capture: bool,
     pub(crate) replay_svc_packets: Vec<Vec<u8>>,
     pub(crate) next_replay_snapshot_at: f64,
-    pub(crate) localinfo: BTreeMap<String, String>,
-    pub(crate) serverinfo: BTreeMap<String, String>,
+    pub(crate) info: crate::info::InfoSettings,
     /// Names and texts of `alias`, the newest first.
     pub(crate) aliases: Vec<(String, String)>,
     pub(crate) perf_stats: ServerPerfStats,
@@ -467,6 +466,10 @@ impl<G: GameDll> Server<G> {
             outbox: Outbox::new(cfg.max_clients).with_event_schema(deltas.get("event_t").cloned()),
             views: (0..slots).map(|_| ClientView::default()).collect(),
             clients: (0..slots).map(|_| Client::free()).collect(),
+            info: crate::info::InfoSettings {
+                game_dir: cfg.game_dir.clone(),
+                ..Default::default()
+            },
             cfg,
             base_min_rate,
             base_max_rate,
@@ -524,14 +527,11 @@ impl<G: GameDll> Server<G> {
             replay_capture: false,
             replay_svc_packets: Vec::new(),
             next_replay_snapshot_at: 0.0,
-            localinfo: BTreeMap::new(),
-            serverinfo: BTreeMap::new(),
             aliases: Vec::new(),
             perf_stats: ServerPerfStats::default(),
             available_maps: Vec::new(),
             voice_bridge: None,
         });
-        server.publish_infos();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(hpk_dir) = assets.hpk_dir {
             server.set_hpk_dir(hpk_dir);
@@ -1453,6 +1453,7 @@ impl<G: GameDll> Server<G> {
         );
         eng.time = time;
         eng.realtime = self.real_time;
+        eng.info = Some(&mut self.info);
         f(&mut self.game, &mut eng)
     }
 

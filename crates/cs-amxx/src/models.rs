@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use cs_assets::mdl::StudioPoseData;
-use cs_engine::EdictId;
+pub use cs_assets::mdl::StudioPoseData;
+use cs_engine::{EdictId, EngineApi};
 use glam::Vec3;
 
 use crate::natives::{AmxxNativeDispatch, write_amx_vec3};
@@ -24,9 +24,43 @@ fn float(value: f32) -> i32 {
     value.to_bits() as i32
 }
 
+/// A sequence of a model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sequence {
+    pub number: i32,
+    /// How much of the 256 steps of `frame` pass in a second.
+    pub frame_rate: f32,
+    pub loops: bool,
+    /// How fast it is made to walk, in units a second.
+    pub ground_speed: f32,
+}
+
+/// The model of an entity, if it is one with sequences.
+pub fn model_of(eng: &EngineApi<'_>, id: EdictId) -> Option<Arc<StudioPoseData>> {
+    eng.studio_model(eng.ent(id)?.modelindex)
+}
+
+/// The sequence of this name; big and small letters are the same.
+pub fn sequence(model: &StudioPoseData, name: &str) -> Option<Sequence> {
+    let mut all = model.sequences.iter();
+    let at = all.position(|s| s.label.eq_ignore_ascii_case(name))?;
+    let s = &model.sequences[at];
+    // A sequence of one frame has no length to divide by: it does not move.
+    let per_second = match s.numframes {
+        ..=1 => 0.0,
+        frames => s.fps / (frames - 1) as f32,
+    };
+    Some(Sequence {
+        number: at as i32,
+        frame_rate: 256.0 * per_second,
+        loops: s.flags & LOOPING != 0,
+        ground_speed: Vec3::from_array(s.linearmovement).length() * per_second,
+    })
+}
+
 impl AmxxNativeDispatch<'_, '_> {
     fn model_of(&self, id: EdictId) -> Option<Arc<StudioPoseData>> {
-        self.eng.studio_model(self.eng.ent(id)?.modelindex)
+        model_of(self.eng, id)
     }
 
     /// The info string a number from `EngFunc_GetInfoKeyBuffer` or `get_info_keybuffer` stands
@@ -34,8 +68,8 @@ impl AmxxNativeDispatch<'_, '_> {
     pub(crate) fn info_string(&self, buffer: i32) -> String {
         match (buffer, self.valid_slot(buffer)) {
             (_, Some(slot)) => self.eng.client_info(slot),
-            (0, _) => self.eng.server_info().to_string(),
-            (-1, _) => self.eng.local_info().to_string(),
+            (0, _) => self.eng.server_info_text(),
+            (-1, _) => self.eng.local_info_text(),
             _ => String::new(),
         }
     }
@@ -55,26 +89,14 @@ impl AmxxNativeDispatch<'_, '_> {
             return fail("Could not retrieve the model pointer from the entity provided.");
         };
         let name = vm.param_string(p, 2)?;
-        let mut all = model.sequences.iter();
-        let Some(at) = all.position(|s| s.label.eq_ignore_ascii_case(&name)) else {
+        let Some(s) = sequence(&model, &name) else {
             return Ok(-1);
         };
-        let s = &model.sequences[at];
-        // A sequence of one frame has no length to divide by: it does not move.
-        let per_second = match s.numframes {
-            ..=1 => 0.0,
-            frames => s.fps / (frames - 1) as f32,
-        };
-        let speed = Vec3::from_array(s.linearmovement).length() * per_second;
-        let about = [
-            float(256.0 * per_second),
-            i32::from(s.flags & LOOPING != 0),
-            float(speed),
-        ];
+        let about = [float(s.frame_rate), s.loops.into(), float(s.ground_speed)];
         for (i, value) in (3..=vm.param_count(p)?).zip(about) {
             vm.write_cell(vm.param(p, i)?, value)?;
         }
-        Ok(at as i32)
+        Ok(s.number)
     }
 
     fn set_controller(&mut self, vm: &PawnVm, p: i32) -> Res {

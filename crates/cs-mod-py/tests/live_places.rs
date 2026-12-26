@@ -57,7 +57,7 @@ impl Drop for Folder {
 }
 
 fn editor(body: &str) -> String {
-    plugin("editor", body).replace("\"sound\"]", "\"sound\", \"files\"]")
+    plugin("editor", body)
 }
 
 const READ: &str = r#"
@@ -234,7 +234,8 @@ fn only_a_plugin_with_the_permission_for_files_changes_them() {
                 mod.add_place('point', 'a', (0, 0, 0)), lambda: mod.save_places()):\n        \
                 try:\n            call()\n        except PermissionError as why:\n            \
                 note(str(why).split(\"'\")[1])\n    note(str(len(mod.places())))\n";
-    let mut b = folder.bench(host_with(&[("poor", &plugin("poor", body))]));
+    let source = plugin("poor", body).replace(", \"files\"", "");
+    let mut b = folder.bench(host_with(&[("poor", &source)]));
     b.run(1.0);
     assert_eq!(b.stored("poor", "said").as_deref(), Some("files files 4 "));
 }

@@ -21,6 +21,7 @@ pub mod events;
 pub mod frame;
 pub mod game;
 mod hands;
+mod info;
 mod lifecycle;
 pub mod map;
 pub mod mapents;

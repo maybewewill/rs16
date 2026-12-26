@@ -838,11 +838,22 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         let (Some(va), Some(vb)) = (d.eng.ent(ea), d.eng.ent(eb)) else {
             return Ok(0);
         };
-        Ok(i32::from(d.eng.can_see(
-            va.origin + va.view_ofs,
-            vb.absmin,
-            vb.absmax,
-        )))
+        // `is_visible` of the engine module: a line between the eyes, which anything stops and
+        // which may not go from air into water. During it the other one has no flags.
+        let (from, to, flags) = (va.origin + va.view_ofs, vb.origin + vb.view_ofs, vb.flags);
+        if flags & cs_engine::consts::FL_NOTARGET != 0 {
+            return Ok(0);
+        }
+        let set_flags = |eng: &mut cs_engine::EngineApi<'_>, flags: u32| {
+            if let Some(v) = eng.ent_mut(eb) {
+                v.flags = flags;
+            }
+        };
+        set_flags(d.eng, 0);
+        let hit = d.eng.trace_line_fmove(from, to, 0, Some(ea));
+        set_flags(d.eng, flags);
+        let clear = hit.trace.fraction == 1.0 && !d.eng.line_crosses_open_and_water(from, to);
+        Ok(clear.into())
     }),
     ("trace_line", |d, vm, params_addr| {
         let ignore = vm.param(params_addr, 1)?;
@@ -879,7 +890,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("point_contents", |d, vm, params_addr| {
         let p = read_amx_vec3(vm, vm.param(params_addr, 1)?)?;
-        Ok(d.eng.point_contents(p, cs_engine::collision::Hull::Point))
+        Ok(d.eng.point_contents_ents(p))
     }),
     ("drop_to_floor", |d, vm, params_addr| {
         let ent = vm.param(params_addr, 1)?;

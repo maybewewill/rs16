@@ -408,6 +408,8 @@ fn without_python(
 
 /// Where plugins' storage, vaults and leaderboards are kept, beside `configs/` and `logs/`.
 const PLUGIN_STORAGE_DIR: &str = "data/storage";
+/// Where each plugin has a folder for files of its own.
+const PLUGIN_FILES_DIR: &str = "data/plugins";
 
 /// Without `storage_dir` what plugins store is only in memory.
 fn build_unified_mod_host(
@@ -431,6 +433,9 @@ fn build_unified_mod_host(
             cs_mod_host::ServerModHost::with_data_dir,
         )
         .with_python_lines(python_lines);
+    if storage_dir.is_some() {
+        host.set_files_dir(PLUGIN_FILES_DIR);
+    }
     host.set_game_dirs(vec![
         vfs.root().join(vfs.game_dir()),
         vfs.root().join("valve"),

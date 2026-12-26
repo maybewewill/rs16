@@ -1803,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn gap_128_load_sentences_merges_layered_vfs_without_disk_root() {
+    fn load_sentences_reads_the_file_of_the_mod_alone() {
         let vfs = Vfs::from_layered_memory(
             [
                 (
@@ -1820,12 +1820,13 @@ mod tests {
 
         let (mut engine, _offline) = AudioEngine::new_offline();
         engine.load_sentences(&vfs);
-        assert_eq!(engine.sentences.get_body("C0A0_BASE"), Some("vox/hello"));
         assert_eq!(engine.sentences.get_body("CS_ONLY"), Some("radio/go"));
         assert_eq!(
             engine.sentences.get_body("SHARED_SENT"),
             Some("radio/from_cstrike")
         );
+        // Those of the other file would shift the numbers a server sends.
+        assert_eq!(engine.sentences.get_body("C0A0_BASE"), None);
     }
 }
 

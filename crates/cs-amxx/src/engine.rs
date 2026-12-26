@@ -6,6 +6,7 @@ use cs_engine::collision::Hull;
 use cs_engine::consts::FL_GODMODE;
 use glam::Vec3;
 
+use crate::entities;
 use crate::fakemeta::{find_entity_in_sphere, store_ent_trace, vec_to_angles};
 use crate::natives::{AmxxHostState, AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
 use crate::players::put;
@@ -337,13 +338,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         let Some(v) = d.eng.ent(id) else {
             return Ok(0);
         };
-        let (mut forward, ..) = cs_pm::pm::math::angle_vectors(v.v_angle);
-        let mut to = point - (v.origin + v.view_ofs);
-        if !solid {
-            (forward.z, to.z) = (0.0, 0.0);
-        }
-        let inside = to.normalize_or_zero().dot(forward) >= (v.fov.to_radians() / 2.0).cos();
-        Ok(i32::from(inside))
+        Ok(entities::in_view_cone(v, point, solid).into())
     }),
     ("trace_hull", |d, vm, p| {
         let start = vector(vm, p, 1)?;

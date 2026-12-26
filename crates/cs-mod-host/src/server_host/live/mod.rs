@@ -13,11 +13,13 @@ use super::*;
 use crate::live::{LiveError, LiveHost, LiveValue};
 use crate::natives::entity_handle;
 
+mod acts;
 mod asks;
 mod bots;
 mod camera;
 mod classes;
 mod clients;
+mod clock;
 mod commands;
 mod control;
 mod custom;
@@ -38,10 +40,13 @@ mod places;
 mod player_class;
 mod props;
 mod round;
+mod server;
 mod shop;
 mod skins;
 mod sounds;
+mod stats;
 mod tasks;
+mod vaults;
 mod view;
 mod voice;
 mod weapons;
@@ -51,11 +56,13 @@ pub(super) use clients::PlayerTracks;
 pub(super) use cvars::PluginCvars;
 
 const TOPICS: &[&[Function]] = &[
+    acts::FUNCTIONS,
     asks::FUNCTIONS,
     bots::FUNCTIONS,
     clients::READS,
     camera::FUNCTIONS,
     clients::FUNCTIONS,
+    clock::FUNCTIONS,
     commands::FUNCTIONS,
     custom::FUNCTIONS,
     control::FUNCTIONS,
@@ -74,10 +81,14 @@ const TOPICS: &[&[Function]] = &[
     player_class::FUNCTIONS,
     props::FUNCTIONS,
     round::FUNCTIONS,
+    server::FUNCTIONS,
     shop::FUNCTIONS,
+    stats::FUNCTIONS,
+    stats::READS,
     skins::FUNCTIONS,
     sounds::FUNCTIONS,
     tasks::FUNCTIONS,
+    vaults::FUNCTIONS,
     weapons::READS,
     view::FUNCTIONS,
     voice::FUNCTIONS,
@@ -110,6 +121,7 @@ pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as play
 pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
 pub(super) use modes::{holds_round, infected, is_peace, stops_end};
 pub(super) use player_class::{knife_damage, may_have};
+pub(super) use stats::count_shots;
 pub(super) use zones::{after_move, before_move};
 
 type Answer = Result<LiveValue, LiveError>;
@@ -181,6 +193,8 @@ impl LiveHost for HostLive<'_, '_> {
                         || commands::is_read(name)
                         || weapons::is_read(name)
                         || round::is_read(name)
+                        || clock::is_read(name)
+                        || stats::is_read(name)
                         || allowed(f.1),
                 )
             });

@@ -312,7 +312,8 @@ impl Default for FileStore {
 
 const VAULT: &str = "addons/amxmodx/data/vault.ini";
 
-pub(crate) fn unix_now() -> i64 {
+/// Seconds since 1970.
+pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -430,6 +431,32 @@ fn format_clock(fmt: &str, t: i64, zone: i64) -> String {
         };
     }
     out
+}
+
+/// The last second of the year 9999. Later there is no date.
+const LAST: i64 = 253_402_300_799;
+
+/// Year, month, day, hour, minute, second of the server's clock at a time, the day of the week with
+/// 0 for Sunday, and the day of the year from 1.
+pub fn local_time(t: i64) -> Option<[i64; 8]> {
+    let shown = clock((0..=LAST).contains(&t).then_some(t)?);
+    let (y, mo, d, h, mi, s) = unix_to_datetime(shown);
+    let days = shown.div_euclid(86_400);
+    let [mo, d, h, mi, s] = [mo, d, h, mi, s].map(i64::from);
+    let yday = days - days_from_civil(y, 1, 1) + 1;
+    Some([y, mo, d, h, mi, s, (days + 4).rem_euclid(7), yday])
+}
+
+/// `format_time`: C `strftime` of the server's clock at a time.
+pub fn format_time(fmt: &str, t: i64) -> Option<String> {
+    (0..=LAST).contains(&t).then(|| strftime(fmt, t))
+}
+
+/// `parse_time`: the time that `text` says, read by `fmt`; what it does not say is as at `base`.
+pub fn parse_time(text: &str, fmt: &str, base: i64) -> Option<i64> {
+    let base = clock((0..=LAST).contains(&base).then_some(base)?);
+    let shown = strptime(text, fmt, base).filter(|t| (0..=LAST).contains(t))?;
+    Some(from_clock(shown))
 }
 
 /// C `strptime`; what the text does not say comes from `base`.
@@ -1052,18 +1079,6 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
     }),
     ("get_systime", |_, vm, p| {
         Ok((unix_now() + i64::from(vm.param_or(p, 1, 0)?)) as i32)
-    }),
-    ("get_localinfo", |s, vm, p| {
-        let v = s
-            .localinfo
-            .get(&vm.param_string(p, 1)?)
-            .cloned()
-            .unwrap_or_default();
-        put(vm, p, 2, v.as_bytes())
-    }),
-    ("set_localinfo", |s, vm, p| {
-        s.set_localinfo(&vm.param_string(p, 1)?, &vm.param_string(p, 2)?);
-        Ok(1)
     }),
 ];
 

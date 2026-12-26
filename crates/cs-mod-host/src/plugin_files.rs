@@ -1,0 +1,655 @@
+//! The folder of files that each plugin has for itself, `data/plugins/<id>/`.
+//!
+//! A plugin names files by a path below its folder. No name leads out of it: names are checked in
+//! the same way on every system, and nothing is followed that is a link. A plugin cannot make
+//! links, so only who has the disk anyway could put one there.
+
+use std::collections::HashMap;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+const MAX_PATH_BYTES: usize = 200;
+const MAX_DEPTH: usize = 8;
+
+/// What a plugin may have.
+#[derive(Debug)]
+struct Limits {
+    /// Bytes of one file.
+    file: u64,
+    /// Bytes of all its files.
+    all: u64,
+    /// Files and folders.
+    entries: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            file: 4 << 20,
+            all: 64 << 20,
+            entries: 1024,
+        }
+    }
+}
+
+/// A new file is written under this name, which no plugin can use, and then takes its place.
+const NEW: &str = ".new";
+
+/// What a plugin has in its folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Used {
+    bytes: u64,
+    /// Files and folders.
+    entries: usize,
+}
+
+/// The folders of all plugins.
+#[derive(Debug, Default)]
+pub struct PluginFiles {
+    root: Option<PathBuf>,
+    /// Counted at the first change of each plugin, and again when it seems too much: who runs the
+    /// server may have taken files away.
+    used: HashMap<String, Used>,
+    limits: Limits,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+/// Whether Windows takes the name for a device, whatever comes after the first dot.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let number = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    let mut number = number.unwrap_or("").chars();
+    let digit = |c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³');
+    number.next().is_some_and(digit) && number.next().is_none()
+}
+
+/// Why a name of a file or folder cannot be used.
+fn wrong_name(name: &str) -> Option<&'static str> {
+    let refused = |c: char| c.is_control() || "<>:\"|?*\\".contains(c);
+    if name.is_empty() {
+        Some("a part of it is empty")
+    } else if name.starts_with('.') {
+        Some("no name starts with a dot, and `..` does not lead out of the folder")
+    } else if name.contains(refused) {
+        Some("names have none of < > : \" | ? * \\, and folders are parted by /")
+    } else if name.ends_with(['.', ' ']) || name.starts_with(' ') {
+        Some("no name ends with a dot or has a space at its ends")
+    } else if is_device(name) {
+        Some("Windows keeps this name for a device")
+    } else {
+        None
+    }
+}
+
+/// The parts of a path below the folder of a plugin.
+fn parts(path: &str) -> Result<Vec<&str>> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let why = if path.len() > MAX_PATH_BYTES {
+        Some("it is too long")
+    } else if parts.len() > MAX_DEPTH {
+        Some("it has too many folders")
+    } else {
+        parts.iter().find_map(|part| wrong_name(part))
+    };
+    match why {
+        Some(why) => Err(format!("`{path}` is no path of a file: {why}")),
+        None => Ok(parts),
+    }
+}
+
+/// What is at a place, never what a link there leads to.
+fn look(at: &Path, path: &str) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(at) {
+        Ok(meta) if meta.is_file() || meta.is_dir() => Ok(Some(meta)),
+        Ok(_) => Err(format!("`{path}` goes over a link, which is not followed")),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(failed(path, "read", &e)),
+    }
+}
+
+fn failed(path: &str, what: &str, error: &io::Error) -> String {
+    format!("`{path}` cannot be {what}: {error}")
+}
+
+/// Everything below `dir`, links left out.
+fn count(dir: &Path) -> Used {
+    let mut used = Used::default();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            used.entries += 1;
+            if meta.is_dir() {
+                folders.push(entry.path());
+            } else if meta.is_file() {
+                used.bytes += meta.len();
+            }
+        }
+    }
+    used
+}
+
+impl PluginFiles {
+    /// From now on the folders are in `root`; before, plugins have no files.
+    pub fn set_root(&mut self, root: PathBuf) {
+        self.root = Some(root);
+        self.used.clear();
+    }
+
+    /// The folder of a plugin.
+    fn home(&self, id: &str) -> Result<PathBuf> {
+        let root = self.root.as_ref();
+        let root = root.ok_or("plugins have no files here: this game keeps nothing on the disk")?;
+        if id.contains('/') || wrong_name(id).is_some() {
+            return Err(format!("the id `{id}` cannot be the name of a folder"));
+        }
+        let home = root.join(id);
+        look(&home, id)?;
+        Ok(home)
+    }
+
+    /// The place of `path`, and what is there.
+    fn find(&self, id: &str, path: &str) -> Result<(PathBuf, Option<Metadata>)> {
+        let mut at = self.home(id)?;
+        let mut found = None;
+        for part in parts(path)? {
+            at.push(part);
+            found = look(&at, path)?;
+        }
+        Ok((at, found))
+    }
+
+    fn find_file(&self, id: &str, path: &str) -> Result<(PathBuf, Option<Metadata>)> {
+        let (at, found) = self.find(id, path)?;
+        if found.as_ref().is_some_and(Metadata::is_dir) {
+            return Err(format!("`{path}` is a folder"));
+        }
+        Ok((at, found))
+    }
+
+    /// What the plugin has after a change, if it may make it: `gone` bytes less and `new` bytes and
+    /// `entries` more.
+    fn after(&mut self, id: &str, path: &str, gone: u64, new: u64, entries: usize) -> Result<Used> {
+        let sum = |used: Used| Used {
+            bytes: used.bytes.saturating_sub(gone) + new,
+            entries: used.entries + entries,
+        };
+        let too_much = |after: Used| {
+            if new > 0 && after.bytes > self.limits.all {
+                let most = self.limits.all >> 20;
+                Some(format!("`{path}`: a plugin has at most {most} MB of files"))
+            } else if entries > 0 && after.entries > self.limits.entries {
+                let most = self.limits.entries;
+                Some(format!(
+                    "`{path}`: a plugin has at most {most} files and folders"
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(used) = self.used.get(id).copied().map(sum)
+            && too_much(used).is_none()
+        {
+            return Ok(used);
+        }
+        let used = count(&self.home(id)?);
+        let after = sum(used);
+        match too_much(after) {
+            Some(why) => Err(why),
+            None => Ok(after),
+        }
+    }
+
+    /// Keeps the numbers after a change. When it went wrong nobody knows them, and the next change
+    /// counts.
+    fn keep<T>(&mut self, id: &str, after: Used, done: io::Result<T>) -> io::Result<T> {
+        match done {
+            Ok(_) => self.used.insert(id.to_string(), after),
+            Err(_) => self.used.remove(id),
+        };
+        done
+    }
+
+    /// The folders of `path` that are not there yet.
+    fn missing(&self, id: &str, path: &str) -> Result<usize> {
+        let mut at = self.home(id)?;
+        let mut missing = 0;
+        let parts = parts(path)?;
+        for part in &parts[..parts.len() - 1] {
+            at.push(part);
+            missing += usize::from(look(&at, path)?.is_none());
+        }
+        Ok(missing)
+    }
+
+    /// The text of a file from the byte `from` on, `None` if there is no such file. At most `most`
+    /// bytes, ending with a whole letter.
+    pub fn read(
+        &self,
+        id: &str,
+        path: &str,
+        from: u64,
+        most: Option<u64>,
+    ) -> Result<Option<String>> {
+        let (at, Some(meta)) = self.find_file(id, path)? else {
+            return Ok(None);
+        };
+        if most.is_none() && meta.len() > self.limits.file {
+            let most = self.limits.file >> 20;
+            return Err(format!("`{path}` is larger than {most} MB"));
+        }
+        let most = most.unwrap_or(self.limits.file).min(self.limits.file);
+        let mut bytes = Vec::new();
+        File::open(&at)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(from))?;
+                file.take(most).read_to_end(&mut bytes)
+            })
+            .map_err(|e| failed(path, "read", &e))?;
+        let text = String::from_utf8(bytes).or_else(|e| {
+            let good = e.utf8_error();
+            let cut = good.error_len().is_none() && from + e.as_bytes().len() as u64 != meta.len();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(good.valid_up_to());
+            match cut {
+                true => Ok(String::from_utf8(bytes).unwrap_or_default()),
+                false => Err(format!(
+                    "`{path}` is no text in UTF-8 (byte {})",
+                    from + good.valid_up_to() as u64
+                )),
+            }
+        });
+        text.map(Some)
+    }
+
+    /// Puts `text` in the place of the file, or behind what is in it. Makes the folders of the path.
+    pub fn write(&mut self, id: &str, path: &str, text: &str, append: bool) -> Result<()> {
+        let (at, found) = self.find_file(id, path)?;
+        let old = found.as_ref().map_or(0, Metadata::len);
+        let kept = if append { old } else { 0 };
+        let new = kept + text.len() as u64;
+        if new > self.limits.file {
+            let most = self.limits.file >> 20;
+            return Err(format!("`{path}`: a file has at most {most} MB"));
+        }
+        let entries = self.missing(id, path)? + usize::from(found.is_none());
+        let after = self.after(id, path, old, new, entries)?;
+        let home = self.home(id)?;
+        let write = || {
+            fs::create_dir_all(at.parent().unwrap_or(&home))?;
+            if append {
+                let mut file = OpenOptions::new().create(true).append(true).open(&at)?;
+                return file.write_all(text.as_bytes());
+            }
+            // The old file stays whole until the new one is.
+            let new = home.join(NEW);
+            let _ = fs::remove_file(&new);
+            let mut file = OpenOptions::new().create_new(true).write(true).open(&new)?;
+            file.write_all(text.as_bytes())?;
+            drop(file);
+            fs::rename(&new, &at).inspect_err(|_| {
+                let _ = fs::remove_file(&new);
+            })
+        };
+        let done = write();
+        self.keep(id, after, done)
+            .map_err(|e| failed(path, "written", &e))
+    }
+
+    /// Deletes a file or an empty folder. False if it was not there.
+    pub fn delete(&mut self, id: &str, path: &str) -> Result<bool> {
+        let (at, Some(meta)) = self.find(id, path)? else {
+            return Ok(false);
+        };
+        let bytes = if meta.is_dir() { 0 } else { meta.len() };
+        let mut after = self.after(id, path, bytes, 0, 0)?;
+        after.entries = after.entries.saturating_sub(1);
+        let done = match meta.is_dir() {
+            true => fs::remove_dir(&at),
+            false => fs::remove_file(&at),
+        };
+        self.keep(id, after, done)
+            .map(|()| true)
+            .map_err(|e| failed(path, "deleted", &e))
+    }
+
+    /// Gives a file another name, in the place of a file that has it. False if it was not there.
+    pub fn rename(&mut self, id: &str, path: &str, to: &str) -> Result<bool> {
+        let (at, Some(_)) = self.find_file(id, path)? else {
+            return Ok(false);
+        };
+        let (new, old) = self.find_file(id, to)?;
+        let entries = self.missing(id, to)?;
+        let gone = old.as_ref().map_or(0, Metadata::len);
+        let mut after = self.after(id, to, gone, 0, entries)?;
+        after.entries = after.entries.saturating_sub(old.iter().len());
+        let folder = new.parent().map_or(Ok(()), fs::create_dir_all);
+        let done = folder.and_then(|()| fs::rename(&at, &new));
+        self.keep(id, after, done)
+            .map(|()| true)
+            .map_err(|e| failed(path, "renamed", &e))
+    }
+
+    /// The names in a folder in their order, those of folders with a `/` behind; `None` without
+    /// such a folder. An empty path is the folder of the plugin itself.
+    pub fn list(&self, id: &str, path: &str) -> Result<Option<Vec<String>>> {
+        let at = match path {
+            "" => self.home(id)?,
+            path => self.find(id, path)?.0,
+        };
+        match look(&at, path)? {
+            None if path.is_empty() => return Ok(Some(Vec::new())),
+            Some(meta) if meta.is_dir() => {}
+            _ => return Ok(None),
+        }
+        let entries = fs::read_dir(&at).map_err(|e| failed(path, "read", &e))?;
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else {
+                continue;
+            };
+            if wrong_name(&name).is_some() || !(kind.is_file() || kind.is_dir()) {
+                continue;
+            }
+            names.push(name + if kind.is_dir() { "/" } else { "" });
+            // Somebody else put more there than a plugin may.
+            if names.len() == self.limits.entries {
+                break;
+            }
+        }
+        names.sort();
+        Ok(Some(names))
+    }
+
+    /// How large a file is and when it was written, in seconds since 1970.
+    pub fn info(&self, id: &str, path: &str) -> Result<Option<(u64, i64)>> {
+        let (_, found) = self.find(id, path)?;
+        Ok(found.filter(Metadata::is_file).map(|meta| {
+            let written = meta.modified().ok();
+            let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+            (meta.len(), written.map_or(0, |at| at.as_secs() as i64))
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> (Self, PluginFiles) {
+            let name = format!("plugin-files-{name}-{}", std::process::id());
+            let folder = Self(std::env::temp_dir().join(name));
+            let _ = fs::remove_dir_all(&folder.0);
+            let mut files = PluginFiles::default();
+            files.set_root(folder.0.join("plugins"));
+            (folder, files)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_id_that_is_no_folder_name_has_no_files() {
+        let (folder, mut files) = Folder::new("ids");
+        for id in [
+            "", ".", "..", "../other", "a/b", "a\\b", "C:", "con", "nul.txt", "end.",
+        ] {
+            assert!(files.write(id, "a.txt", "x", false).is_err(), "{id}");
+        }
+        assert!(!folder.0.exists());
+    }
+
+    #[test]
+    fn no_name_leads_out_of_the_folder() {
+        let (folder, mut files) = Folder::new("out");
+        fs::create_dir_all(folder.0.join("plugins/other")).unwrap();
+        fs::write(folder.0.join("secret.txt"), "secret").unwrap();
+        fs::write(folder.0.join("plugins/other/a.txt"), "theirs").unwrap();
+        let outside = folder.0.join("secret.txt");
+        let absolute = outside.to_str().unwrap();
+        let slashes = absolute.replace('\\', "/");
+        let long = "a".repeat(MAX_PATH_BYTES + 1);
+        for path in [
+            "../other/a.txt",
+            "../../secret.txt",
+            "logs/../../other/a.txt",
+            "..\\other\\a.txt",
+            "logs\\..\\..\\other\\a.txt",
+            "..",
+            "...",
+            ". ./other/a.txt",
+            ".. /other/a.txt",
+            ".",
+            "",
+            "/etc/passwd",
+            "//server/share/a.txt",
+            "\\\\server\\share",
+            "\\\\?\\C:\\a.txt",
+            "\\\\.\\C:",
+            "C:a.txt",
+            "C:/a.txt",
+            "a.txt:stream",
+            "a.txt::$DATA",
+            "a//b.txt",
+            "a/",
+            "a.txt.",
+            "a.txt ",
+            " a.txt",
+            "logs./a.txt",
+            ".hidden",
+            ".new",
+            "a\0.txt",
+            "a\n.txt",
+            "a*.txt",
+            "NUL",
+            "nul.txt",
+            "logs/con",
+            "Aux .txt",
+            "com1.log",
+            "LPT9",
+            "COM¹",
+            "conin$",
+            "1/2/3/4/5/6/7/8/9",
+            absolute,
+            &slashes,
+            &long,
+        ] {
+            assert!(files.read("me", path, 0, None).is_err(), "{path:?}");
+            assert!(files.write("me", path, "x", false).is_err(), "{path:?}");
+            assert!(files.write("me", path, "x", true).is_err(), "{path:?}");
+            assert!(files.delete("me", path).is_err(), "{path:?}");
+            assert!(files.info("me", path).is_err(), "{path:?}");
+            assert!(
+                path.is_empty() || files.list("me", path).is_err(),
+                "{path:?}"
+            );
+            files.write("me", "mine.txt", "mine", false).unwrap();
+            assert!(files.rename("me", "mine.txt", path).is_err(), "{path:?}");
+            assert!(files.rename("me", path, "taken.txt").is_err(), "{path:?}");
+        }
+        assert_eq!(files.list("me", "").unwrap().unwrap(), ["mine.txt"]);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+        for id in ["..", "a/b", "a\\b", "nul", "", ".", "C:"] {
+            assert!(files.write(id, "a.txt", "x", false).is_err(), "{id:?}");
+            assert!(files.list(id, "").is_err(), "{id:?}");
+        }
+        for path in [
+            "console.txt",
+            "common/com10.txt",
+            "nullify",
+            "a..b.txt",
+            "Größe 1.txt",
+        ] {
+            files.write("me", path, "fine", false).expect(path);
+        }
+    }
+
+    /// A link to a folder, made as an administrator could: on Windows a junction, which needs no
+    /// rights.
+    fn link(to: &Path, at: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            // It takes what follows a / for a switch.
+            let path = |path: &Path| path.to_string_lossy().replace('/', "\\");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", &path(at), &path(to)])
+                .output();
+            made.is_ok_and(|made| made.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(to, at).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (to, at);
+            false
+        }
+    }
+
+    #[test]
+    fn links_are_not_followed() {
+        let (folder, mut files) = Folder::new("links");
+        let outside = folder.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        files.write("me", "a.txt", "mine", false).unwrap();
+        let home = folder.0.join("plugins/me");
+        let made = link(&outside, &home.join("way"));
+        assert!(made || cfg!(not(any(windows, unix))), "no link was made");
+        if !made {
+            return;
+        }
+        for path in ["way", "way/secret.txt", "way/new.txt"] {
+            assert!(files.read("me", path, 0, None).is_err(), "{path}");
+            assert!(files.write("me", path, "x", false).is_err(), "{path}");
+            assert!(files.write("me", path, "x", true).is_err(), "{path}");
+            assert!(files.delete("me", path).is_err(), "{path}");
+            assert!(files.info("me", path).is_err(), "{path}");
+            assert!(files.list("me", path).is_err(), "{path}");
+            assert!(files.rename("me", "a.txt", path).is_err(), "{path}");
+            assert!(files.rename("me", path, "b.txt").is_err(), "{path}");
+        }
+        assert_eq!(files.list("me", "").unwrap().unwrap(), ["a.txt"]);
+        assert!(link(&outside, &folder.0.join("plugins/theirs")));
+        assert!(files.read("theirs", "secret.txt", 0, None).is_err());
+        assert!(files.list("theirs", "").is_err());
+        assert!(files.write("theirs", "new.txt", "x", false).is_err());
+        assert!(files.delete("theirs", "secret.txt").is_err());
+        assert!(files.rename("theirs", "secret.txt", "a.txt").is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        // The links go, what they lead to stays.
+        let _ = fs::remove_dir(home.join("way"));
+        let _ = fs::remove_dir(folder.0.join("plugins/theirs"));
+        let _ = fs::remove_file(home.join("way"));
+        let _ = fs::remove_file(folder.0.join("plugins/theirs"));
+    }
+
+    #[test]
+    fn files_are_written_read_and_moved() {
+        let (_folder, mut files) = Folder::new("use");
+        assert_eq!(files.list("me", "").unwrap().unwrap(), [""; 0]);
+        assert_eq!(files.read("me", "a.txt", 0, None).unwrap(), None);
+        files.write("me", "logs/day.txt", "one\n", true).unwrap();
+        files.write("me", "logs/day.txt", "zwölf\n", true).unwrap();
+        let all = files.read("me", "logs/day.txt", 0, None).unwrap();
+        assert_eq!(all.as_deref(), Some("one\nzwölf\n"));
+        // Never half a letter.
+        let piece = files.read("me", "logs/day.txt", 4, Some(3)).unwrap();
+        assert_eq!(piece.as_deref(), Some("zw"));
+        assert_eq!(
+            files
+                .read("me", "logs/day.txt", 99, Some(9))
+                .unwrap()
+                .unwrap(),
+            ""
+        );
+        let (size, at) = files.info("me", "logs/day.txt").unwrap().unwrap();
+        assert!(size == 11 && at > 1_700_000_000, "{size} {at}");
+        assert_eq!(files.info("me", "logs").unwrap(), None);
+        assert!(files.read("me", "logs", 0, None).is_err());
+        assert!(files.delete("me", "logs").is_err(), "not empty");
+        assert!(files.rename("me", "logs/day.txt", "old/day.txt").unwrap());
+        assert!(!files.rename("me", "logs/day.txt", "b.txt").unwrap());
+        assert!(files.delete("me", "logs").unwrap());
+        assert!(!files.delete("me", "logs").unwrap());
+        assert_eq!(files.list("me", "").unwrap().unwrap(), ["old/"]);
+        assert_eq!(files.list("me", "old").unwrap().unwrap(), ["day.txt"]);
+        assert_eq!(files.list("me", "logs").unwrap(), None);
+        files.write("me", "old/day.txt", "new", false).unwrap();
+        assert_eq!(
+            files.read("me", "old/day.txt", 0, None).unwrap().unwrap(),
+            "new"
+        );
+        assert_eq!(files.read("you", "old/day.txt", 0, None).unwrap(), None);
+        let home = files.home("me").unwrap();
+        fs::write(home.join("raw.bin"), b"ab\xff").unwrap();
+        let why = files.read("me", "raw.bin", 0, None).unwrap_err();
+        assert!(why.contains("byte 2"), "{why}");
+        assert!(PluginFiles::default().write("me", "a", "x", false).is_err());
+    }
+
+    #[test]
+    fn a_plugin_cannot_fill_the_disk() {
+        let (folder, mut files) = Folder::new("full");
+        files.limits = Limits {
+            file: 100,
+            all: 250,
+            entries: 5,
+        };
+        let large = "x".repeat(100);
+        files.write("me", "a.txt", &large, false).unwrap();
+        assert!(files.write("me", "a.txt", "x", true).is_err());
+        assert!(
+            files
+                .write("me", "b.txt", &format!("{large}x"), false)
+                .is_err()
+        );
+        files.write("me", "b.txt", &large, false).unwrap();
+        assert!(files.write("me", "c.txt", &large, false).is_err());
+        files.write("me", "a.txt", "small", false).unwrap();
+        files.write("me", "c.txt", &large, false).unwrap();
+        files.write("you", "c.txt", &large, false).unwrap();
+        // Renaming onto a file and deleting give the room back.
+        assert!(files.write("me", "d.txt", &large, false).is_err());
+        files.rename("me", "a.txt", "b.txt").unwrap();
+        files.write("me", "d.txt", &large, false).unwrap();
+        files.delete("me", "d.txt").unwrap();
+        files.write("me", "d.txt", &large, false).unwrap();
+        // So does who runs the server.
+        assert!(files.write("me", "e.txt", &large, false).is_err());
+        fs::remove_file(folder.0.join("plugins/me/d.txt")).unwrap();
+        files.write("me", "e.txt", &large, false).unwrap();
+
+        for n in 0..5 {
+            files.write("many", &format!("{n}"), "", false).unwrap();
+        }
+        assert!(files.write("many", "one more", "", false).is_err());
+        assert!(files.rename("many", "0", "new/0").is_err());
+        files.write("many", "0", "changed", false).unwrap();
+        files.delete("many", "0").unwrap();
+        // The folder is one, too.
+        assert!(files.write("many", "folder/0", "", false).is_err());
+        files.delete("many", "1").unwrap();
+        files.write("many", "folder/0", "", false).unwrap();
+    }
+}

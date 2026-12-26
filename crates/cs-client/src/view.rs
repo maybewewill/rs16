@@ -4324,7 +4324,13 @@ impl ViewBuilder {
                 (2, 6),
                 (3, 7),
             ];
-            for hb in &mdl.hitboxes {
+            // The server traces the box of the shield only for a player who has one.
+            let shield = (ent.attached.and_then(|held| self.models.get(held)))
+                .is_some_and(|held| held.name.to_ascii_lowercase().contains("shield"));
+            for (i, hb) in mdl.hitboxes.iter().enumerate() {
+                if i == SHIELD_HITBOX && !shield {
+                    continue;
+                }
                 let Some(bm) = bones.get(hb.bone) else {
                     continue;
                 };
@@ -5797,6 +5803,9 @@ fn bullet_texture_type(table: &TextureTable, name: &str) -> u8 {
     let name = &name[..name.len().min(12)];
     table.find(&String::from_utf8_lossy(name))
 }
+
+/// The last box of the player models, which is the shield.
+const SHIELD_HITBOX: usize = 20;
 
 /// A box that lasts a tenth of a second, which the server sends ten times a second for each
 /// hitbox with `sv_showhitboxes 1`.
@@ -12173,6 +12182,34 @@ mod gap_152_view_tests {
         vb.last_drawn_players.insert(r.index, (drawn, 0.0));
         assert_eq!(vb.entity_attachments(&r, 0.0), armed);
         assert_eq!(vb.entity_attachments(&r, 0.0), armed);
+    }
+
+    #[test]
+    fn the_box_of_the_shield_is_drawn_for_players_with_a_shield() {
+        const PLAYER: &str = "models/player/urban/urban.mdl";
+        const RIFLE: &str = "models/p_ak47.mdl";
+        const SHIELD: &str = "models/shield/p_shield_knife.mdl";
+        let mut vb = ViewBuilder::new();
+        let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
+        vb.set_world_context(None, Some(vfs));
+        vb.models = ModelRegistry::from_precache(&["maps/a.bsp", PLAYER, RIFLE, SHIELD]);
+        let mut model = (*vb.load_studio_model_cached(PLAYER).expect("player")).clone();
+        let some_box = model.hitboxes[0];
+        model.hitboxes.resize(SHIELD_HITBOX + 1, some_box);
+        vb.hitbox_models
+            .insert(PLAYER.into(), Some(Arc::new(model)));
+
+        let mut r = RenderEntity::new(3, vb.models.resolve(1).unwrap(), Vec3::ZERO);
+        r.player = true;
+        let mut lines = |held: Option<i32>| {
+            r.attached = held.map(|i| vb.models.resolve(i).unwrap());
+            let mut beams = Vec::new();
+            vb.emit_client_hitboxes(std::slice::from_ref(&r), &mut beams, 0.0);
+            beams.len()
+        };
+        assert_eq!(lines(None), SHIELD_HITBOX * 12);
+        assert_eq!(lines(Some(2)), SHIELD_HITBOX * 12);
+        assert_eq!(lines(Some(3)), (SHIELD_HITBOX + 1) * 12);
     }
 
     #[test]

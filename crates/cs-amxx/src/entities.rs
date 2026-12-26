@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cs_engine::consts::{EF_NODRAW, FL_KILLME, SOLID_BBOX, SOLID_NOT};
-use cs_engine::{EdictId, EngineApi};
+use cs_engine::{EdictId, EngineApi, EntVars};
+use glam::Vec3;
 
 use crate::natives::AmxxCsHooks;
 
@@ -126,6 +127,19 @@ pub fn touch(
         v.flags |= FL_KILLME;
     }
     given
+}
+
+/// Whether `point` lies within what this entity sees at once. Without `height` it may be far above
+/// or below.
+pub fn in_view_cone(v: &EntVars, point: Vec3, height: bool) -> bool {
+    // Without the height it is the way the body stands, as in the engine module.
+    let angles = if height { v.v_angle } else { v.angles };
+    let (mut forward, ..) = cs_pm::pm::math::angle_vectors(angles);
+    let mut to = point - (v.origin + v.view_ofs);
+    if !height {
+        (forward.z, to.z) = (0.0, 0.0);
+    }
+    to.normalize_or_zero().dot(forward) >= (v.fov.to_radians() / 2.0).cos()
 }
 
 /// The game gives a weapon only once it lies on the ground. `fm_give_item` lets the player touch
