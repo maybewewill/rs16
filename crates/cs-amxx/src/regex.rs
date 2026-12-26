@@ -233,17 +233,12 @@ impl Parser<'_> {
     }
 
     fn alternatives(&mut self) -> Parse<Node> {
-        self.depth += 1;
-        if self.depth > MAX_NESTING {
-            return self.error("parentheses are too deeply nested");
-        }
         let flags = self.flags;
         let mut all = vec![self.sequence()?];
         while self.eat(b"|") {
             all.push(self.sequence()?);
         }
         self.flags = flags;
-        self.depth -= 1;
         Ok(match all.len() {
             1 => all.swap_remove(0),
             _ => Node::Alt(all),
@@ -390,7 +385,19 @@ impl Parser<'_> {
         })
     }
 
+    /// Every way from the parser back into itself goes through here, so the depth is counted
+    /// here: a pattern from a plugin must not take the stack of the server.
     fn group(&mut self) -> Parse<Option<Node>> {
+        self.depth += 1;
+        if self.depth >= MAX_NESTING {
+            return self.error("parentheses are too deeply nested");
+        }
+        let node = self.inside_group()?;
+        self.depth -= 1;
+        Ok(node)
+    }
+
+    fn inside_group(&mut self) -> Parse<Option<Node>> {
         if self.eat(b"*") {
             return self.error("(*VERB) not recognized or malformed");
         }
@@ -1788,6 +1795,16 @@ impl Pattern {
         Regex::new(pattern.as_bytes(), flags)
             .map(Self)
             .map_err(|e| format!("{} at position {}", e.text, e.offset))
+    }
+
+    /// How many steps the compiled pattern has: what compiling it cost.
+    pub fn steps(&self) -> usize {
+        self.0.ops.len()
+    }
+
+    /// About how many bytes the compiled pattern takes.
+    pub fn bytes(&self) -> usize {
+        self.0.ops.len() * size_of::<Op>() + self.0.starts.len() * size_of::<usize>()
     }
 
     /// How many groups a match has beside itself.

@@ -632,7 +632,7 @@ def change(player, args):
     player.chat(f"{len(zombie.players())} zombies, you too: {zombie.has(player)}")
 ```
 
-- What is left out is as in the game. `weapons=["scout", "deagle"]` are all the weapons they can have besides the knife; others cannot be picked up or bought, and are gone when the class begins. Who has nothing but the knife when the class ends gets what a new life begins with, the pistol of the team for instance.
+- What is left out is as in the game. `weapons=["scout", "deagle"]` are all the weapons they can have besides the knife; others cannot be picked up or bought, and are gone when the class begins. Who has nothing but the knife when the class ends gets what a new life begins with, the pistol of the team for instance. With `weapons=[]` they can buy nothing at all, no armour or other equipment either.
 - More to choose: `armor=`, `knife="models/v_claws.mdl"` (the knife as the player sees it), `keep=False` (only for this life), `team=`, `access=`, and `menu="/class"`: a menu of all classes with this command, where players choose for their next life; the chat tells them what they chose.
 - `key` is `use`, `reload`, `attack2` or `duck`. `@zombie.on_begin`, `@zombie.on_spawn` and `@zombie.on_end` get the player.
 - **Zombie models.** `model` is a folder in `models/player`. It must be made for players of Counter-Strike, with their 111 sequences in the same order; the zombies of Half-Life have others and would stand and slide. A normal model with a green `glow` always works. If the server does not have the file, the log says so when the map starts, and the players wear their usual model: no client is asked for a file that is not there.
@@ -741,7 +741,7 @@ def guard(player, args):
 
 ### What plugins keep
 
-`mod.storage` (up to 16 MB per plugin; a key has 1 to 128 bytes, so a Steam id is one), the vaults and the leaderboards are files in `data/storage/` of the folder `cs-server` runs in: `plugin-<id>.json`, `vaults.json`, `leaderboards.json`. They are read at the start and written at most every two seconds, at a map change and at the end; a server that is killed loses what came after the last write. A file that cannot be read is renamed to `.json.broken0` with a line in the log, and that part starts empty. Two servers need two working folders: while one runs, a second one in the same folder saves nothing and says so in its log. In a local game of `cs-client` and in the browser plugins keep things only until the game ends.
+`mod.storage` (up to 16 MB per plugin; a key has 1 to 128 bytes, so a Steam id is one), the vaults and the leaderboards are files in `data/storage/` of the folder `cs-server` runs in: `plugin-<id>.json`, `vaults.json`, `leaderboards.json`. The vaults of all plugins together take at most 15 MB, and so do the leaderboards: what is larger could not be read again. They are read at the start and written at most every two seconds, at a map change and at the end; a server that is killed loses what came after the last write. A file that cannot be read is renamed to `.json.broken0` with a line in the log, and that part starts empty. Two servers need two working folders: while one runs, a second one in the same folder saves nothing and says so in its log. In a local game of `cs-client` and in the browser plugins keep things only until the game ends.
 
 What a plugin asks for while it is loaded (`on_init`, `cs_mod_init`: a cvar, a command of the server) is done when the map starts, or with the next frame if one runs.
 
@@ -795,7 +795,7 @@ def back(ev):
     bank.touch(ev.player.steamid)
 ```
 
-`set(key, value, keep=True)` writes a value that `prune` leaves. `written(key)` is when it was written, `remove` and `keys` are there, too. A key has at most 128 bytes, a value 4000. While the plugin is loaded there are no vaults yet.
+`set(key, value, keep=True)` writes a value that `prune` leaves. `written(key)` is when it was written, `remove` and `keys` are there, too. A name and a key have at most 128 bytes, a value 4000. The values of one plugin may take 4 MB of the file and all vaults together 15 MB: a write that needs more is refused with a `ValueError` (the natives of AMXX and Wasm answer 0 or -1, and the log says once that they are full). `keys` is an error for a vault with more than 4096 of them. While the plugin is loaded there are no vaults yet.
 
 ### Date and time
 
@@ -958,6 +958,8 @@ def slay(admin, args):
 
 `client_cmd` and `run_command` need the permission `client_cmd`; flags, `find_target` and `has_access` need `commands`; `show_activity` needs `messages`. Rust: `add_command`, `find_target`, `player.client_cmd`; Go and C++ have the same names.
 
+`mod.server_exec(line)` runs console commands of the host: `changelevel`, `kick`, bans, `exec` of a `.cfg`, `say`, cvars and the commands of plugins. A protected cvar (`rcon_password`, `sv_password`) is out of its reach: a command that names one is left out with a line in the log, and `set_cvar` changes one only for the plugin that made it. AMXX plugins are trusted as in AMX Mod X: their `server_cmd` is the server console, passwords and all, so install only ones you trust with the server.
+
 ### Weapons of your own
 
 ```python
@@ -1016,7 +1018,7 @@ def pm(player, args):
         player.chat(f"to {m[1]}: {m[2]}")
 ```
 
-Python plugins have `re`: `compile`, `search`, `match`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`, `escape`, the flags `I`, `M`, `S`, `X`, and `re.error`; a match has `group`, `groups`, `groupdict`, `start`, `end`, `span` and `m[1]`. The patterns are PCRE, as in the `regex` natives of AMX Mod X: the same syntax for nearly everything. Texts up to 64 KiB.
+Python plugins have `re`: `compile`, `search`, `match`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`, `escape`, the flags `I`, `M`, `S`, `X`, and `re.error`; a match has `group`, `groups`, `groupdict`, `start`, `end`, `span` and `m[1]`. The patterns are PCRE, as in the `regex` natives of AMX Mod X: the same syntax for nearly everything. Texts up to 64 KiB, patterns up to 8 KiB, and up to 4096 matches in one call: more is an `re.error`, never a shorter answer. Fuel pays for searching and for what a pattern compiles to; compiled patterns and kept matches count against the plugin's memory.
 
 ## 5. Players With the Original Client
 

@@ -2730,10 +2730,14 @@ fn call_leaderboard_method(
                 other => json_dumps(&vm.heap, other, None, false)
                     .unwrap_or_else(|_| vm.val_to_str(other)),
             };
-            h.services
+            let kept = h
+                .services
                 .lock()
                 .leaderboards
                 .upsert(&table, key, score, payload_json);
+            if !kept {
+                return Err(vm.runtime_err("ValueError", "leaderboard.upsert(): they are full"));
+            }
             Ok(PyVal::None)
         }
         "rank" => {

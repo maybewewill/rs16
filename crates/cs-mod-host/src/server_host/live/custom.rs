@@ -159,13 +159,14 @@ impl Call<'_, '_> {
         const OF: &str = "player.buy_custom_weapon";
         let slot = self.player(0)?;
         let id = self.text(1)?;
+        let nothing = self.classes(|c| c.player_classes.buys_nothing(slot));
         let Some((g, eng)) = self.the_game_mut() else {
             return Err(LiveError::value(format!("{OF}: there is no game")));
         };
         if g.custom_weapons.get(&id).is_none() {
             return Err(LiveError::value(format!("{OF}: there is no weapon `{id}`")));
         }
-        let sold = cs_game::buy::buy_custom_weapon(g, eng, slot, &id);
+        let sold = !nothing && cs_game::buy::buy_custom_weapon(g, eng, slot, &id);
         self.touched.client(slot);
         Ok(LiveValue::Int(sold.into()))
     }

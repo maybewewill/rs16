@@ -184,6 +184,12 @@ impl PlayerClasses {
         self.class_of(slot).is_none_or(|c| c.allows(weapon))
     }
 
+    /// A class with no weapons at all buys nothing, also no armour and no other equipment.
+    pub fn buys_nothing(&self, slot: u8) -> bool {
+        let weapons = self.class_of(slot).and_then(|c| c.weapons.as_ref());
+        weapons.is_some_and(|all| all.iter().all(|w| *w == KNIFE))
+    }
+
     fn tell(&mut self, slot: u8, on: On) {
         let Some(class) = self.class_of(slot) else {
             return;
@@ -231,8 +237,13 @@ pub(in crate::server_host) fn may_have(
     slot: u8,
     item: u8,
 ) -> bool {
+    let classes = &lock(core).classes.player_classes;
     // From 100 on it is armour, night vision and the like.
-    item >= 100 || lock(core).classes.player_classes.allows(slot, item)
+    if item >= 100 {
+        !classes.buys_nothing(slot)
+    } else {
+        classes.allows(slot, item)
+    }
 }
 
 /// Makes the player what their class says; without one as in the game.

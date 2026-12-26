@@ -2,11 +2,12 @@
 //! vaults (`nvault`).
 
 use cs_amxx::clock::unix_now;
-use cs_mod_api::services::NVaultStore;
+use cs_mod_api::services::{MAX_PLUGIN_VAULT_BYTES, MAX_VAULTS_BYTES, NVaultStore};
 
 use super::*;
 
-/// The longest key and value.
+/// The longest name of a vault, key and value.
+const MAX_NAME: usize = 128;
 const MAX_KEY: usize = 128;
 const MAX_VALUE: usize = 4000;
 
@@ -33,13 +34,15 @@ pub(super) const FUNCTIONS: &[Function] = &[
                 }
                 _ => return Err(c.wrong(2, &format!("a text of at most {MAX_VALUE} bytes"))),
             };
-            match c.arg(3) {
-                LiveValue::None | LiveValue::Int(0) => {
-                    vaults.set(vault, key, value, unix_now());
-                }
-                _ => {
-                    vaults.pset(vault, key, value);
-                }
+            let at = match c.arg(3) {
+                LiveValue::None | LiveValue::Int(0) => unix_now().max(1),
+                _ => 0,
+            };
+            if !vaults.put(c.mod_id, vault, key, value, at) {
+                return Err(LiveError::value(format!(
+                    "vault_set: the vaults are full: a plugin keeps {MAX_PLUGIN_VAULT_BYTES} bytes \
+                     in them, all together {MAX_VAULTS_BYTES} bytes"
+                )));
             }
             Ok(LiveValue::None)
         })
@@ -51,7 +54,8 @@ pub(super) const FUNCTIONS: &[Function] = &[
         c.vault(|c, vaults, vault| {
             let (key, at) = (c.vault_key()?, c.moment(2)?);
             let value = vaults.get(vault, &key).map(str::to_string);
-            let there = value.is_some_and(|value| vaults.set(vault, key, value, at));
+            let there =
+                value.is_some_and(|value| vaults.put(c.mod_id, vault, key, value, at.max(1)));
             Ok(there.into())
         })
     }),
@@ -71,7 +75,13 @@ pub(super) const FUNCTIONS: &[Function] = &[
         c.vault(|_, vaults, vault| {
             let keys = vaults.vault_entries(vault).into_iter().flatten();
             let keys = keys.map(|(key, _)| LiveValue::Text(key.clone()));
-            Ok(LiveValue::List(keys.take(MAX_KEYS).collect()))
+            let keys: Vec<_> = keys.take(MAX_KEYS + 1).collect();
+            if keys.len() > MAX_KEYS {
+                return Err(LiveError::value(format!(
+                    "vault_keys: the vault has more than {MAX_KEYS} keys"
+                )));
+            }
+            Ok(LiveValue::List(keys))
         })
     }),
 ];
@@ -84,7 +94,10 @@ impl Call<'_, '_> {
     fn vault(&self, act: impl FnOnce(&Self, &mut NVaultStore, i32) -> Answer) -> Answer {
         let name = self.text(0)?;
         // The name is that of a file in the original.
-        if name.trim().is_empty() || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        if name.trim().is_empty()
+            || name.len() > MAX_NAME
+            || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        {
             return Err(self.wrong(0, "the name of a vault"));
         }
         let services = {

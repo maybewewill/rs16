@@ -1427,8 +1427,33 @@ fn ip_matches_pattern(ip_str: &str, pattern: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NVaultEntry {
     pub value: String,
+    /// The plugin that wrote the value, empty for those that have no share of their own.
+    pub owner: String,
     /// Unix-like epoch seconds (`0` = permanent via `nvault_pset`, never pruned).
     pub timestamp: i64,
+}
+
+/// Most that the vaults take as they are saved. It stays below what the loader reads, else the
+/// next start would find no vaults at all.
+pub const MAX_VAULTS_BYTES: usize = 15 * 1024 * 1024;
+/// Most of it that the values of one plugin take.
+pub const MAX_PLUGIN_VAULT_BYTES: usize = 4 * 1024 * 1024;
+/// Most that the leaderboards take as they are saved, for the same reason.
+pub const MAX_LEADERBOARD_BYTES: usize = 15 * 1024 * 1024;
+
+/// What an entry takes as it is saved, or a little more.
+fn entry_bytes(key: &str, entry: &NVaultEntry) -> usize {
+    let owner = if entry.owner.is_empty() {
+        0
+    } else {
+        svc_json::quoted_len(&entry.owner)
+    };
+    svc_json::quoted_len(key) + svc_json::quoted_len(&entry.value) + owner + 40
+}
+
+/// What the name of a vault with entries takes.
+fn vault_bytes(name: &str) -> usize {
+    svc_json::quoted_len(name) + 4
 }
 
 /// Pure-Rust AMX Mod X `nvault` key-value vault store.
@@ -1444,6 +1469,12 @@ pub struct NVaultStore {
     /// never discards stored entries.
     closed_vaults: BTreeMap<String, BTreeMap<String, NVaultEntry>>,
     revision: u64,
+    /// What [`to_json`](Self::to_json) would take, or a little more.
+    bytes: usize,
+    /// The part of it that each plugin wrote.
+    owners: BTreeMap<String, usize>,
+    /// A write was refused since the host last asked.
+    refused: bool,
 }
 
 impl NVaultStore {
@@ -1454,7 +1485,15 @@ impl NVaultStore {
             vaults: BTreeMap::new(),
             closed_vaults: BTreeMap::new(),
             revision: 0,
+            bytes: 0,
+            owners: BTreeMap::new(),
+            refused: false,
         }
+    }
+
+    /// Whether a write was refused for want of room since the last call.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
     }
 
     /// Monotonic mutation counter incremented on every write/remove/prune so hosts can flush
@@ -1500,44 +1539,103 @@ impl NVaultStore {
         value: impl Into<String>,
         now_ts: i64,
     ) -> bool {
-        let Some((_, map)) = self.vaults.get_mut(&handle) else {
-            return false;
-        };
-        map.insert(
-            key.into(),
-            NVaultEntry {
-                value: value.into(),
-                timestamp: now_ts.max(1),
-            },
-        );
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.put("", handle, key.into(), value.into(), now_ts.max(1))
     }
 
     pub fn pset(&mut self, handle: i32, key: impl Into<String>, value: impl Into<String>) -> bool {
-        let Some((_, map)) = self.vaults.get_mut(&handle) else {
+        self.put("", handle, key.into(), value.into(), 0)
+    }
+
+    /// Writes for the plugin `owner`. False when there is no such vault or no room: what is not
+    /// larger than what it replaces is always taken.
+    pub fn put(
+        &mut self,
+        owner: &str,
+        handle: i32,
+        key: String,
+        value: String,
+        timestamp: i64,
+    ) -> bool {
+        let Some((name, map)) = self.vaults.get_mut(&handle) else {
             return false;
         };
-        map.insert(
-            key.into(),
-            NVaultEntry {
-                value: value.into(),
-                timestamp: 0,
-            },
-        );
+        let old = map.get(&key);
+        let old_bytes = old.map_or(0, |e| entry_bytes(&key, e));
+        // The same value with a new time stays with who wrote it.
+        let owner = old
+            .filter(|e| e.value == value)
+            .map_or(owner, |e| e.owner.as_str())
+            .to_string();
+        let entry = NVaultEntry {
+            value,
+            owner,
+            timestamp,
+        };
+        let new_bytes = entry_bytes(&key, &entry);
+        let name_bytes = if map.is_empty() { vault_bytes(name) } else { 0 };
+        let total = self.bytes - old_bytes + new_bytes + name_bytes;
+        // Who has no share of its own has nothing counted, so nothing is taken off.
+        let mine = self.owners.get(&entry.owner).copied().unwrap_or(0);
+        let replaced = old
+            .filter(|e| !e.owner.is_empty() && e.owner == entry.owner)
+            .map_or(0, |_| old_bytes);
+        let after = mine - replaced + new_bytes;
+        let full = total > self.bytes && total > MAX_VAULTS_BYTES;
+        let share = !entry.owner.is_empty() && after > mine && after > MAX_PLUGIN_VAULT_BYTES;
+        if full || share {
+            self.refused = true;
+            return false;
+        }
+        if let Some(old) = old
+            && let Some(used) = self.owners.get_mut(&old.owner)
+        {
+            *used -= old_bytes;
+        }
+        if !entry.owner.is_empty() {
+            *self.owners.entry(entry.owner.clone()).or_default() += new_bytes;
+        }
+        self.bytes = total;
+        map.insert(key, entry);
         self.revision = self.revision.wrapping_add(1);
         true
     }
 
-    pub fn remove(&mut self, handle: i32, key: &str) -> bool {
-        let removed = self
-            .vaults
-            .get_mut(&handle)
-            .is_some_and(|(_, map)| map.remove(key).is_some());
-        if removed {
-            self.revision = self.revision.wrapping_add(1);
+    /// Counts again what all entries take, after many of them have come or gone.
+    fn recount(&mut self) {
+        self.bytes = 0;
+        self.owners.clear();
+        let open = self.vaults.values().map(|(name, map)| (name, map));
+        for (name, map) in open.chain(&self.closed_vaults) {
+            if !map.is_empty() {
+                self.bytes += vault_bytes(name);
+            }
+            for (key, entry) in map {
+                let bytes = entry_bytes(key, entry);
+                self.bytes += bytes;
+                if !entry.owner.is_empty() {
+                    *self.owners.entry(entry.owner.clone()).or_default() += bytes;
+                }
+            }
         }
-        removed
+    }
+
+    pub fn remove(&mut self, handle: i32, key: &str) -> bool {
+        let Some((name, map)) = self.vaults.get_mut(&handle) else {
+            return false;
+        };
+        let Some(old) = map.remove(key) else {
+            return false;
+        };
+        let bytes = entry_bytes(key, &old);
+        self.bytes -= bytes;
+        if map.is_empty() {
+            self.bytes -= vault_bytes(name);
+        }
+        if let Some(used) = self.owners.get_mut(&old.owner) {
+            *used -= bytes;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     /// Removes non-permanent entries (`timestamp > 0`) with `start <= timestamp <= end` (if `end == 0`,
@@ -1558,6 +1656,7 @@ impl NVaultStore {
         let removed = before - map.len();
         if removed > 0 {
             self.revision = self.revision.wrapping_add(1);
+            self.recount();
         }
         removed
     }
@@ -1607,6 +1706,10 @@ impl NVaultStore {
                 svc_json::push_quoted(&mut out, &entry.value);
                 out.push_str(",\"t\":");
                 out.push_str(&entry.timestamp.to_string());
+                if !entry.owner.is_empty() {
+                    out.push_str(",\"o\":");
+                    svc_json::push_quoted(&mut out, &entry.owner);
+                }
                 out.push('}');
             }
             out.push('}');
@@ -1655,7 +1758,13 @@ impl NVaultStore {
                     .or_else(|| eobj.get("timestamp"))
                     .and_then(svc_json::JVal::as_i64)
                     .unwrap_or(0);
-                parsed_entries.insert(entry_key.clone(), NVaultEntry { value, timestamp });
+                let owner = eobj.get("o").and_then(svc_json::JVal::as_str);
+                let entry = NVaultEntry {
+                    value,
+                    owner: owner.unwrap_or("").to_string(),
+                    timestamp,
+                };
+                parsed_entries.insert(entry_key.clone(), entry);
                 loaded += 1;
             }
             if let Some(&handle) = self.by_name.get(&key_name) {
@@ -1669,6 +1778,7 @@ impl NVaultStore {
                     .extend(parsed_entries);
             }
         }
+        self.recount();
         Ok(loaded)
     }
 
@@ -1981,6 +2091,16 @@ impl LeaderboardTable {
 pub struct LeaderboardStore {
     tables: BTreeMap<String, LeaderboardTable>,
     revision: u64,
+    /// What [`to_json`](Self::to_json) would take, or a little more.
+    bytes: usize,
+    /// A write was refused since the host last asked.
+    refused: bool,
+}
+
+/// What a row takes as it is saved, or a little more.
+fn row_bytes(key: &str, score: f64, payload: &str) -> usize {
+    let score = if score.is_finite() { score } else { 0.0 };
+    svc_json::quoted_len(key) + score.to_string().len() + svc_json::quoted_len(payload) + 20
 }
 
 impl LeaderboardStore {
@@ -2000,21 +2120,48 @@ impl LeaderboardStore {
         key: impl Into<String>,
         score: f64,
         payload_json: impl Into<String>,
-    ) {
-        self.tables.entry(table.to_string()).or_default().upsert(
-            key.into(),
-            score,
-            payload_json.into(),
-        );
+    ) -> bool {
+        let (key, payload) = (key.into(), payload_json.into());
+        let rows = self.tables.get(table).filter(|t| t.len() > 0);
+        let old = rows.and_then(|t| t.by_key.get(&key));
+        let old_bytes = old.map_or(0, |(score, payload)| row_bytes(&key, *score, payload));
+        let name_bytes = if rows.is_none() {
+            svc_json::quoted_len(table) + 4
+        } else {
+            0
+        };
+        let total = self.bytes - old_bytes + row_bytes(&key, score, &payload) + name_bytes;
+        if total > self.bytes && total > MAX_LEADERBOARD_BYTES {
+            self.refused = true;
+            return false;
+        }
+        self.bytes = total;
+        let rows = self.tables.entry(table.to_string()).or_default();
+        rows.upsert(key, score, payload);
         self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Whether a write was refused for want of room since the last call.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
     }
 
     pub fn remove(&mut self, table: &str, key: &str) -> bool {
-        let removed = self.tables.get_mut(table).is_some_and(|t| t.remove(key));
-        if removed {
-            self.revision = self.revision.wrapping_add(1);
+        let Some(rows) = self.tables.get_mut(table) else {
+            return false;
+        };
+        let Some((score, payload)) = rows.by_key.get(key) else {
+            return false;
+        };
+        let mut bytes = row_bytes(key, *score, payload);
+        if rows.len() == 1 {
+            bytes += svc_json::quoted_len(table) + 4;
         }
-        removed
+        rows.remove(key);
+        self.bytes -= bytes;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub fn count(&self, table: &str) -> usize {
@@ -2122,6 +2269,16 @@ impl LeaderboardStore {
                 loaded += 1;
             }
         }
+        self.bytes = self
+            .tables
+            .iter()
+            .filter(|(_, t)| t.len() > 0)
+            .map(|(name, t)| {
+                let rows = t.by_key.iter();
+                let rows = rows.map(|(key, (score, payload))| row_bytes(key, *score, payload));
+                svc_json::quoted_len(name) + 4 + rows.sum::<usize>()
+            })
+            .sum();
         Ok(loaded)
     }
 
@@ -2191,6 +2348,16 @@ mod svc_json {
                 _ => None,
             }
         }
+    }
+
+    /// How long [`push_quoted`] makes a text.
+    pub(super) fn quoted_len(s: &str) -> usize {
+        let len = |c| match c {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        2 + s.chars().map(len).sum::<usize>()
     }
 
     pub(super) fn push_quoted(out: &mut String, s: &str) {

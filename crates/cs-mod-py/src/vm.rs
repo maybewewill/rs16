@@ -28,6 +28,17 @@ pub const MAX_SEQ_LEN: usize = 65_536;
 /// So much fuel is used between two looks at the clock when a call has a limit of time.
 const FUEL_PART: u64 = 100;
 
+/// The most tuples inside each other.
+const DEEPEST_TUPLE: usize = 100;
+
+fn deeper_than(items: &[PyVal], most: usize) -> bool {
+    let deeper = |item: &PyVal| match item {
+        PyVal::Tuple(inner) => most <= 1 || deeper_than(inner, most - 1),
+        _ => false,
+    };
+    items.iter().any(deeper)
+}
+
 /// Iteratively computes `(node_count, approx_bytes)` for a slice of [`PyVal`]s (including nested
 /// tuples and string payload bytes), returning `None` immediately if either `max_nodes` or
 /// `max_bytes` would be exceeded.
@@ -331,6 +342,8 @@ pub struct PyVm {
     pub fuel_budget: u64,
     /// See [`Self::reset_fuel_and_time`].
     fuel_later: u64,
+    /// A comparison gave up; the expression that asked for it says so.
+    too_far: std::cell::Cell<bool>,
     deadline: Option<Instant>,
     pub rng_state: u64,
     /// What stands for players and entities (by their number in a live call) where a value is
@@ -376,6 +389,7 @@ impl PyVm {
             fuel_remaining: 500_000,
             fuel_budget: 500_000,
             fuel_later: 0,
+            too_far: Default::default(),
             deadline: None,
             rng_state: 0x2545_F491_4F6C_DD1D,
             labels: BTreeMap::new(),
@@ -557,6 +571,11 @@ impl PyVm {
     pub fn fuel_used(&self) -> u64 {
         self.fuel_budget
             .saturating_sub(self.fuel_remaining + self.fuel_later)
+    }
+
+    /// All that the call may still use, the parts not yet given out too.
+    pub(crate) fn fuel_left(&self) -> u64 {
+        self.fuel_remaining + self.fuel_later
     }
 
     #[inline]
@@ -1173,6 +1192,34 @@ impl PyVm {
     }
 
     pub fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        host: Option<&mut HostBridge<'_>>,
+    ) -> Result<PyVal, PyError> {
+        let value = self.eval_kind(expr, host);
+        // Before an error is passed on: a method that did not find what it compared has one.
+        if self.too_far.take() {
+            let why = "the values are too large or too deeply nested to compare";
+            return Err(self.runtime_err("ValueError", why));
+        }
+        let value = value?;
+        if let PyVal::Tuple(items) = &value {
+            self.check_depth(items)?;
+        }
+        Ok(value)
+    }
+
+    /// Copying, comparing and dropping a tuple go through all its levels on the server's stack.
+    /// Every way to one more level is an expression, or a builtin that makes tuples.
+    pub(crate) fn check_depth(&self, items: &[PyVal]) -> Result<(), PyError> {
+        if deeper_than(items, DEEPEST_TUPLE) {
+            let why = format!("a tuple is nested more than {DEEPEST_TUPLE} deep");
+            return Err(self.runtime_err("ValueError", why));
+        }
+        Ok(())
+    }
+
+    fn eval_kind(
         &mut self,
         expr: &Expr,
         mut host: Option<&mut HostBridge<'_>>,
@@ -3477,6 +3524,19 @@ impl PyVm {
     }
 
     pub fn vals_equal(&self, a: &PyVal, b: &PyVal) -> bool {
+        self.equal_at(a, b, 0, &mut 1_000_000)
+    }
+
+    fn equal_at(&self, a: &PyVal, b: &PyVal, deep: usize, left: &mut u32) -> bool {
+        // Two lists that contain themselves would be compared until the stack is gone, and
+        // lists that hold the same list twice on each level for years. What gives up counts
+        // as unequal, which also ends all that led to it.
+        if deep > 100 || *left == 0 {
+            self.too_far.set(true);
+            return false;
+        }
+        *left -= 1;
+        let mut same = |u: &PyVal, v: &PyVal| self.equal_at(u, v, deep + 1, left);
         match (a, b) {
             (PyVal::None, PyVal::None) => true,
             (PyVal::Str(x), PyVal::Str(y)) => x == y,
@@ -3485,7 +3545,7 @@ impl PyVm {
                 x.as_float() == y.as_float()
             }
             (PyVal::Tuple(x), PyVal::Tuple(y)) => {
-                x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| self.vals_equal(u, v))
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| same(u, v))
             }
             (PyVal::Handle(x), PyVal::Handle(y)) => {
                 if x == y {
@@ -3493,15 +3553,14 @@ impl PyVm {
                 }
                 match (self.heap.get(*x), self.heap.get(*y)) {
                     (Some(HeapObj::List(a)), Some(HeapObj::List(b))) => {
-                        a.len() == b.len()
-                            && a.iter().zip(b.iter()).all(|(u, v)| self.vals_equal(u, v))
+                        a.len() == b.len() && a.iter().zip(b.iter()).all(|(u, v)| same(u, v))
                     }
                     (Some(HeapObj::Dict(a)), Some(HeapObj::Dict(b))) => {
                         a.len() == b.len()
                             && a.iter().all(|(k, v)| {
                                 b.iter()
                                     .find(|(bk, _)| bk == k)
-                                    .is_some_and(|(_, bv)| self.vals_equal(v, bv))
+                                    .is_some_and(|(_, bv)| same(v, bv))
                             })
                     }
                     (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {

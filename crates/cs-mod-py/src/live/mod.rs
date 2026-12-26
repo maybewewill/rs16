@@ -366,8 +366,28 @@ pub(crate) fn call(
     result.map_err(|e| live_error(vm, e))
 }
 
+/// The most lists in lists and values that one argument has.
+const DEEPEST: usize = 16;
+const MOST_VALUES: usize = 65_536;
+
 /// Three numbers are a vector, everything else in a row is a list.
 pub(crate) fn to_live(vm: &PyVm, val: &PyVal) -> Result<LiveValue, PyError> {
+    let mut left = MOST_VALUES;
+    value_to_live(vm, val, 0, &mut left)
+}
+
+/// `deep` and `left` stop a list that contains itself, once or many times.
+fn value_to_live(
+    vm: &PyVm,
+    val: &PyVal,
+    deep: usize,
+    left: &mut usize,
+) -> Result<LiveValue, PyError> {
+    if deep > DEEPEST || *left == 0 {
+        let why = "a list given to the server is nested too deeply or has too many values";
+        return Err(vm.runtime_err("ValueError", why));
+    }
+    *left -= 1;
     Ok(match val {
         PyVal::None => LiveValue::None,
         PyVal::Bool(x) => LiveValue::Int((*x).into()),
@@ -378,19 +398,24 @@ pub(crate) fn to_live(vm: &PyVm, val: &PyVal) -> Result<LiveValue, PyError> {
             Some(HeapObj::Native(NativeObjKind::Entity(e))) => LiveValue::Entity(*e),
             Some(HeapObj::Native(NativeObjKind::Player(s))) => LiveValue::Entity(i64::from(*s) + 1),
             Some(HeapObj::Native(NativeObjKind::Made { key, .. })) => key.clone(),
-            _ => row_to_live(vm, &vm.to_vec(val)?)?,
+            _ => row_to_live(vm, &vm.to_vec(val)?, deep, left)?,
         },
-        PyVal::Tuple(items) => row_to_live(vm, items)?,
+        PyVal::Tuple(items) => row_to_live(vm, items, deep, left)?,
     })
 }
 
-fn row_to_live(vm: &PyVm, items: &[PyVal]) -> Result<LiveValue, PyError> {
+fn row_to_live(
+    vm: &PyVm,
+    items: &[PyVal],
+    deep: usize,
+    left: &mut usize,
+) -> Result<LiveValue, PyError> {
     if let [x, y, z] = items
         && let (Some(x), Some(y), Some(z)) = (x.as_float(), y.as_float(), z.as_float())
     {
         return Ok(LiveValue::Vec3([x as f32, y as f32, z as f32]));
     }
-    let values = items.iter().map(|x| to_live(vm, x));
+    let values = items.iter().map(|x| value_to_live(vm, x, deep + 1, left));
     Ok(LiveValue::List(values.collect::<Result<_, _>>()?))
 }
 

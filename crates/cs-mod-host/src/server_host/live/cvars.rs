@@ -55,10 +55,19 @@ impl PluginCvars {
         made.map(|(name, _)| name.as_str())
     }
 
+    /// Whether the cvar is one of the passwords.
+    pub(in crate::server_host) fn protected(eng: &EngineApi<'_>, name: &str) -> bool {
+        eng.cvar_flags(name).is_some_and(|f| f & PROTECTED != 0)
+    }
+
     /// Whether `mod_id` may read the cvar: a protected one is only for who made it.
-    pub(super) fn shows(&self, eng: &EngineApi<'_>, mod_id: &str, name: &str) -> bool {
-        let protected = eng.cvar_flags(name).is_some_and(|f| f & PROTECTED != 0);
-        !protected || self.owners.get(name).map(String::as_str) == Some(mod_id)
+    pub(in crate::server_host) fn shows(
+        &self,
+        eng: &EngineApi<'_>,
+        mod_id: &str,
+        name: &str,
+    ) -> bool {
+        !Self::protected(eng, name) || self.owners.get(name).map(String::as_str) == Some(mod_id)
     }
 
     pub(in crate::server_host) fn take_dropped(&mut self) -> Vec<String> {

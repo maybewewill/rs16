@@ -392,6 +392,8 @@ impl HeapObj {
             Self::Native(NativeObjKind::ExceptionObj { kind, message }) => 64usize
                 .saturating_add(kind.len())
                 .saturating_add(message.len()),
+            Self::Native(NativeObjKind::Pattern(pattern)) => pattern.bytes(),
+            Self::Native(NativeObjKind::Match(found)) => found.bytes(),
             Self::Native(_) => 128,
             Self::EnvScope { vars, .. } => {
                 64usize.saturating_add(vars.iter().fold(0usize, |acc, (k, v)| {

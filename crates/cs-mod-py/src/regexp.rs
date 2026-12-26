@@ -13,10 +13,14 @@ const IGNORECASE: i64 = 2;
 const MULTILINE: i64 = 8;
 const DOTALL: i64 = 16;
 const VERBOSE: i64 = 64;
-/// Most matches one call gives.
+/// Most matches one call gives. A text with more is an error, never a short answer.
 const MOST: usize = 4096;
 /// Longest text searched, in bytes.
 const LONGEST: usize = 64 * 1024;
+/// Longest pattern, in bytes.
+const LONGEST_PATTERN: usize = 8 * 1024;
+/// The steps of the largest pattern the engine takes.
+const MOST_STEPS: u64 = 100_000;
 /// Steps of a search that one unit of fuel pays for.
 const STEPS_PER_FUEL: u64 = 4;
 
@@ -48,6 +52,27 @@ const FUNCTIONS: [&str; 10] = [
     "subn",
     "escape",
 ];
+impl PyPattern {
+    /// What it takes of a plugin's memory.
+    pub(crate) fn bytes(&self) -> usize {
+        // The sets and names grow with the source.
+        128 + self.source.len() * 32 + self.regex.bytes()
+    }
+}
+
+impl PyMatch {
+    /// What it takes of a plugin's memory.
+    pub(crate) fn bytes(&self) -> usize {
+        // The text and the names are shared by the matches of one call, and by the call itself
+        // while it runs: each match counts its part.
+        let part = |len: usize, holders: usize| len.div_ceil(holders.saturating_sub(1).max(1));
+        let names: usize = self.names.iter().map(|n| n.0.len() + 32).sum();
+        64 + self.places.len() * size_of::<Option<(usize, usize)>>()
+            + part(self.text.len(), Arc::strong_count(&self.text))
+            + part(names, Arc::strong_count(&self.names))
+    }
+}
+
 const PATTERN_METHODS: [&str; 8] = [
     "search",
     "match",
@@ -92,16 +117,32 @@ fn refuse(vm: &PyVm, why: impl Into<String>) -> PyError {
     vm.runtime_err("ValueError", why.into())
 }
 
-/// Runs a search within half of what the fuel left in this frame pays for, and charges it.
+/// Runs a search within half of what the fuel left of this call pays for, and charges it.
 fn charged<T>(
     vm: &mut PyVm,
     search: impl FnOnce(&mut u64) -> Result<T, String>,
 ) -> Result<T, PyError> {
-    let most = vm.fuel_remaining.saturating_mul(STEPS_PER_FUEL) / 2;
+    let most = vm.fuel_left().saturating_mul(STEPS_PER_FUEL) / 2;
     let mut left = most;
     let found = search(&mut left);
     vm.consume_fuel((most - left) / STEPS_PER_FUEL)?;
     found.map_err(|why| refuse(vm, why))
+}
+
+/// The matches of a text, at most `asked` of them.
+fn find(
+    vm: &mut PyVm,
+    pattern: &PyPattern,
+    text: &str,
+    asked: Option<usize>,
+) -> Result<Vec<Places>, PyError> {
+    // One more than is given, to see that there is more.
+    let most = asked.unwrap_or(MOST + 1).min(MOST + 1);
+    let all = charged(vm, |n| pattern.regex.matches(text, most, n))?;
+    if all.len() > MOST {
+        return Err(refuse(vm, format!("re: more than {MOST} matches")));
+    }
+    Ok(all)
 }
 
 fn text_of(vm: &PyVm, value: &PyVal, of: &str) -> Result<Arc<str>, PyError> {
@@ -119,7 +160,6 @@ fn text_of(vm: &PyVm, value: &PyVal, of: &str) -> Result<Arc<str>, PyError> {
 }
 
 fn compile(vm: &mut PyVm, source: &str, flags: i64) -> Result<PyPattern, PyError> {
-    // Compiling costs by the length of the pattern.
     vm.consume_fuel(source.len() as u64)?;
     let on = |flag: i64| flags & flag != 0;
     let regex = Pattern::new(
@@ -128,8 +168,16 @@ fn compile(vm: &mut PyVm, source: &str, flags: i64) -> Result<PyPattern, PyError
         on(MULTILINE),
         on(DOTALL),
         on(VERBOSE),
-    )
-    .map_err(|why| refuse(vm, format!("re: {why}")))?;
+    );
+    // A short pattern may compile to a very large one, and that is what costs time: it is paid
+    // for, also when it turns out too large.
+    let steps = match &regex {
+        Ok(regex) => regex.steps() as u64,
+        Err(why) if why.contains("too large") => MOST_STEPS,
+        Err(_) => 0,
+    };
+    vm.consume_fuel(steps)?;
+    let regex = regex.map_err(|why| refuse(vm, format!("re: {why}")))?;
     Ok(PyPattern {
         regex: Arc::new(regex),
         source: source.into(),
@@ -140,6 +188,10 @@ fn compile(vm: &mut PyVm, source: &str, flags: i64) -> Result<PyPattern, PyError
 /// The pattern an argument stands for: a text, or a compiled one.
 fn pattern_of(vm: &mut PyVm, value: &PyVal, flags: i64) -> Result<PyPattern, PyError> {
     if let PyVal::Str(source) = value {
+        if source.len() > LONGEST_PATTERN {
+            let why = format!("re: the pattern is longer than {LONGEST_PATTERN} bytes");
+            return Err(refuse(vm, why));
+        }
         return compile(vm, source, flags);
     }
     if let PyVal::Handle(id) = value
@@ -169,6 +221,7 @@ pub(crate) fn call_function(
     let first = arg(&args, &kwargs, 0, "pattern");
     if name == "escape" {
         let text = text_of(vm, &first, "escape")?;
+        vm.consume_fuel(1 + text.len() as u64 / 16)?;
         return Ok(PyVal::Str(escape(&text)));
     }
     // Where the flags stand among the arguments.
@@ -245,14 +298,22 @@ fn run(
             match_value(vm, first.map(found))
         }
         "findall" | "finditer" => {
-            let all = charged(vm, |n| pattern.regex.matches(&text, MOST, n))?;
+            let all = find(vm, pattern, &text, None)?;
             let mut out = Vec::with_capacity(all.len());
+            // Groups may give the same text over and over: the list is checked while it grows.
+            let mut bytes = 0;
             for places in all {
                 vm.consume_fuel(1)?;
                 if name == "finditer" {
                     out.push(match_value(vm, Some(found(places)))?);
                     continue;
                 }
+                bytes += 32
+                    + (1..=pattern.regex.groups().max(1)).fold(0, |all, at| {
+                        let at = at.min(pattern.regex.groups());
+                        all + 32 + part(&text, &places, at).len()
+                    });
+                vm.check_memory_budget(bytes)?;
                 let group = |at: usize| PyVal::Str(part(&text, &places, at).to_string());
                 out.push(match pattern.regex.groups() {
                     0 => group(0),
@@ -265,12 +326,15 @@ fn run(
         "split" => {
             let most = arg(&args, &kwargs, 1, "maxsplit").as_int().unwrap_or(0);
             let most = usize::try_from(most).ok().filter(|n| *n > 0);
-            let most = most.unwrap_or(MOST);
-            let all = charged(vm, |n| pattern.regex.matches(&text, most, n))?;
+            let all = find(vm, pattern, &text, most)?;
             let mut out = Vec::new();
             let mut last = 0;
+            let mut bytes = 0;
             for places in all {
                 vm.consume_fuel(1)?;
+                let groups = places.iter().skip(1).flatten();
+                bytes += 32 * places.len() + groups.map(|(a, b)| b - a).sum::<usize>();
+                vm.check_memory_budget(bytes)?;
                 let (from, to) = places[0].unwrap_or((last, last));
                 out.push(PyVal::Str(slice(&text, last, from).to_string()));
                 for group in places.iter().skip(1) {
@@ -286,8 +350,7 @@ fn run(
             let with = arg(&args, &kwargs, 0, "repl");
             let most = arg(&args, &kwargs, 2, "count").as_int().unwrap_or(0);
             let most = usize::try_from(most).ok().filter(|n| *n > 0);
-            let most = most.unwrap_or(MOST);
-            let all = charged(vm, |n| pattern.regex.matches(&text, most, n))?;
+            let all = find(vm, pattern, &text, most)?;
             let count = all.len();
             let mut out = String::new();
             let mut last = 0;
@@ -297,6 +360,7 @@ fn run(
                 let (from, to) = places[0].unwrap_or((last, last));
                 out.push_str(slice(&text, last, from));
                 if let PyVal::Str(template) = &with {
+                    vm.consume_fuel(template.len() as u64 / 16)?;
                     expand(vm, template, &found(places), &mut out)?;
                 } else {
                     let m = match_value(vm, Some(found(places)))?;
@@ -345,6 +409,10 @@ fn part<'a>(text: &'a str, places: &Places, at: usize) -> &'a str {
 fn expand(vm: &PyVm, template: &str, m: &PyMatch, out: &mut String) -> Result<(), PyError> {
     let mut rest = template.chars().peekable();
     while let Some(c) = rest.next() {
+        // A group named over and over would build a text of gigabytes before the check above.
+        if out.len() > LONGEST {
+            return Ok(());
+        }
         if c != '\\' {
             out.push(c);
             continue;

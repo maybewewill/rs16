@@ -3905,8 +3905,9 @@ fn register_v2_platform_natives(linker: &mut Linker<HostCallState>) -> Result<()
                 return -1;
             };
             let now_ts = (caller.data().snapshot.time_secs.round() as i64).max(1);
+            let owner = &caller.data().mod_id;
             let mut svc = caller.data().services.lock();
-            if svc.nvault.set(handle, key, val, now_ts) {
+            if svc.nvault.put(owner, handle, key, val, now_ts) {
                 0
             } else {
                 -1
@@ -3963,8 +3964,11 @@ fn register_v2_platform_natives(linker: &mut Linker<HostCallState>) -> Result<()
                 }
             };
             let mut svc = caller.data().services.lock();
-            svc.leaderboards.upsert(&table, key, score, payload);
-            0
+            if svc.leaderboards.upsert(&table, key, score, payload) {
+                0
+            } else {
+                -1
+            }
         },
     )?;
 

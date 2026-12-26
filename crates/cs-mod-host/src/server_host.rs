@@ -457,7 +457,13 @@ impl ServerModHostCore {
             return;
         }
         let (nv_payload, lb_payload) = {
-            let svc = self.services.lock();
+            let mut svc = self.services.lock();
+            // Only the writes of plugins in Python and Wasm answer with an error of their own.
+            if svc.nvault.take_refused() | svc.leaderboards.take_refused()
+                && self.told.insert((String::new(), "full"))
+            {
+                warn!("the vaults or the leaderboards are full: writes that need more are refused");
+            }
             let nv_rev = svc.nvault.revision();
             let lb_rev = svc.leaderboards.revision();
             let nv =
@@ -1547,7 +1553,7 @@ impl ServerModHost {
             for py_path in py_paths {
                 match self.load_python_file(&py_path) {
                     Ok(_) => count += 1,
-                    Err(err) => warn!(path = %py_path.display(), %err, "failed to load Python mod"),
+                    Err(err) => warn!("failed to load Python mod {}: {err}", py_path.display()),
                 }
             }
         }
@@ -1663,7 +1669,38 @@ impl ServerModHost {
         started
     }
 
+    /// Refuses a plugin whose id another file has. The two would have one folder and one store,
+    /// and only one of them would run.
+    fn id_is_free(&self, pkg: &LoadedPackage) -> Result<(), String> {
+        let id = &pkg.manifest.id;
+        let Some(new) = &pkg.source_path else {
+            return Ok(());
+        };
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        // Without case, as the folders of Windows are.
+        let mut there = core.mods.iter().filter(|(k, _)| k.eq_ignore_ascii_case(id));
+        let taken = there.find_map(|(_, m)| {
+            let old = m.package.source_path.as_ref()?;
+            let same = match (old.canonicalize(), new.canonicalize()) {
+                (Ok(old), Ok(new)) => old == new,
+                _ => old == new,
+            };
+            // A file that was renamed or removed gives its id up.
+            (!same && old.exists()).then_some(old)
+        });
+        match taken {
+            Some(old) => Err(format!(
+                "the plugin id `{id}` is taken by `{}`, so `{}` is not loaded: give one of them \
+                 another id",
+                old.display(),
+                new.display()
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn start_instance(&mut self, pkg: LoadedPackage, binary_sha256: String) -> Result<(), String> {
+        self.id_is_free(&pkg)?;
         let id = pkg.manifest.id.clone();
         let is_py = is_python_manifest(&pkg.manifest);
         let rpc_dispatcher = self.make_rpc_dispatcher();
@@ -4604,7 +4641,16 @@ fn run_ops(
                 let _ = eng.send_mod_usermsg(dest, &name, &data);
             }
             EngineOp::SetCvar { name, value } => {
-                eng.set_cvar(&name, &value);
+                // A password is for the plugin that made it, and for the server's operator.
+                let allowed = mod_id == CONSOLE_ID || {
+                    let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    core.cvars_made.shows(eng, mod_id, &name)
+                };
+                if allowed {
+                    eng.set_cvar(&name, &value);
+                } else {
+                    warn!("[{mod_id}] may not set the protected cvar `{name}`");
+                }
             }
             EngineOp::EmitSound {
                 ent_index,
@@ -4673,7 +4719,7 @@ fn run_ops(
                 let _ = eng.change_level(&map);
             }
             EngineOp::ServerExec { line } => {
-                execute_server_exec_line(core_arc, game.as_deref_mut(), eng, &line, 0);
+                execute_server_exec_line(core_arc, game.as_deref_mut(), eng, mod_id, &line, 0);
             }
             EngineOp::ClientExec { .. } => {}
 
@@ -5310,6 +5356,7 @@ fn execute_server_exec_line(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
+    who: &str,
     line: &str,
     depth: u8,
 ) {
@@ -5317,7 +5364,7 @@ fn execute_server_exec_line(
         return;
     }
     for cmd_str in split_server_exec_commands(line) {
-        execute_server_exec_single(core_arc, game.as_deref_mut(), eng, &cmd_str, depth);
+        execute_server_exec_single(core_arc, game.as_deref_mut(), eng, who, &cmd_str, depth);
     }
 }
 
@@ -5325,14 +5372,16 @@ fn execute_server_exec_cfg(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
+    who: &str,
     cfg_text: &str,
     depth: u8,
 ) {
     if depth >= MAX_SERVER_EXEC_DEPTH {
+        warn!("[{who}] `exec` goes more than {MAX_SERVER_EXEC_DEPTH} files deep: left out");
         return;
     }
     for cmd_str in split_server_exec_cfg(cfg_text) {
-        execute_server_exec_single(core_arc, game.as_deref_mut(), eng, &cmd_str, depth);
+        execute_server_exec_single(core_arc, game.as_deref_mut(), eng, who, &cmd_str, depth);
     }
 }
 
@@ -5340,6 +5389,7 @@ fn execute_server_exec_single(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
+    who: &str,
     cmd_str: &str,
     depth: u8,
 ) {
@@ -5461,11 +5511,17 @@ fn execute_server_exec_single(
             }
         }
         "exec" => {
-            if let Some(raw_name) = argv.get(1)
-                && let Some(rel) = resolve_exec_cfg_name(raw_name)
-                && let Some(cfg_text) = load_server_exec_cfg(core_arc, &rel)
-            {
-                execute_server_exec_cfg(core_arc, game, eng, &cfg_text, depth + 1);
+            if let Some(raw_name) = argv.get(1) {
+                let text = resolve_exec_cfg_name(raw_name)
+                    .and_then(|rel| load_server_exec_cfg(core_arc, &rel));
+                if let Some(cfg_text) = text {
+                    execute_server_exec_cfg(core_arc, game, eng, who, &cfg_text, depth + 1);
+                } else {
+                    warn!(
+                        "[{who}] cannot exec `{raw_name}`: a .cfg or .rc of at most \
+                         {MAX_SERVER_EXEC_CFG_BYTES} bytes in the server's folders is needed"
+                    );
+                }
             }
         }
         "say" => {
@@ -5517,6 +5573,15 @@ fn execute_server_exec_single(
             }
         }
         _ => {
+            // No password as a cvar line, and none as an argument of an admin's command
+            // (`amx_cvar rcon_password x`). The server's operator may type what they like.
+            let mut words = argv.iter();
+            if who != CONSOLE_ID
+                && let Some(name) = words.find(|w| live::PluginCvars::protected(eng, w))
+            {
+                warn!("[{who}] server_exec may not touch the protected cvar `{name}`");
+                return;
+            }
             if argv.len() >= 2 && eng.cvar_str(first).is_some() {
                 eng.set_cvar(first, &argv[1]);
                 return;

@@ -257,3 +257,27 @@ fn rust_and_go_plugins_have_classes() {
         b.finish();
     }
 }
+
+#[test]
+fn a_class_without_weapons_buys_nothing() {
+    let body = r#"
+from cs16 import PlayerClass
+bare = PlayerClass("Bare", weapons=[])
+armed = PlayerClass("Armed", weapons=["ak47"])
+bought = []
+
+@mod.timer(0.1)
+def shop():
+    alive = [p for p in mod.players() if p.alive]
+    if bought or len(alive) < 2:
+        return
+    bought.append(1)
+    for p, kind in zip(alive, (bare, armed)):
+        kind.give(p)
+        p.money, p.armor, p.has_nvg = 16000, 0, False
+        paid = [p.bot_buy(what) for what in ("vesthelm", "nvgs")]
+        note(f"{paid[0]} {paid[1]} {p.armor} {p.has_nvg}")
+"#;
+    let told = said(&[("class", body)], 2, 2.0).remove(0);
+    assert_eq!(told, "False False 0 False True True 100 True");
+}

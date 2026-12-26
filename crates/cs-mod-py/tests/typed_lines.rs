@@ -394,3 +394,12 @@ fn no_cvar_and_no_command_turns_it_on() {
         assert!(!marked(&b), "{line}");
     }
 }
+
+/// A typed line gets its fuel in parts: a search may use all that is left, not only the first.
+#[test]
+fn a_typed_search_may_use_all_the_fuel_of_its_line() {
+    let mut b = bench(PythonLines::Here);
+    typed(&mut b, "py import re");
+    let line = r#"py re.search(r"(\w+)\d", "a" * 100) is None"#;
+    assert_eq!(typed(&mut b, line), "True");
+}

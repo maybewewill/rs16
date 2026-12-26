@@ -571,6 +571,7 @@ pub fn call_native_fn(
                     .saturating_add(bytes),
             )?;
             let items = vm.to_vec(&args[0])?;
+            vm.check_depth(&items)?;
             let out: Vec<PyVal> = items
                 .into_iter()
                 .enumerate()
@@ -624,6 +625,7 @@ pub fn call_native_fn(
                 }
                 out_bytes = out_bytes.saturating_add(row_bytes);
                 let tup: Vec<PyVal> = vecs.iter().map(|v| v[i].clone()).collect();
+                vm.check_depth(&tup)?;
                 out.push(PyVal::Tuple(tup));
             }
             let id = vm.alloc(HeapObj::List(out))?;
@@ -1544,6 +1546,11 @@ fn call_dict_method(
                     .collect(),
                 _ => Vec::new(),
             };
+            for pair in &pairs {
+                if let PyVal::Tuple(pair) = pair {
+                    vm.check_depth(pair)?;
+                }
+            }
             let nid = vm.alloc(HeapObj::List(pairs))?;
             Ok(PyVal::Handle(nid))
         }
