@@ -12,13 +12,13 @@ use bytemuck::{Pod, Zeroable};
 use cs_assets::bsp::{BspMap, RenderMode};
 use glam::{Mat4, Vec3};
 
+use super::lamps::{Baked, FEWER_LAMPS, MAX_LAMPS, gather, shot};
 use super::scene::{Input, Params, Scene, bind, blank, layout};
 use super::watch;
 use crate::render::lighting::GpuLightsUniform;
-use crate::render::scene::BrushDraw;
+use crate::render::scene::{BrushDraw, Glow, GlowShape, GunFlash};
 use crate::render::sprite_renderer::Fire;
 
-const MAX_LAMPS: usize = 16;
 const MAX_MOVERS: usize = 64;
 const MAX_BOXES: usize = 1024;
 /// `MOVER_BOXES` of `near.wgsl`.
@@ -48,6 +48,8 @@ struct Uniform {
     tune: [f32; 4],
     lamp_at: [[f32; 4]; MAX_LAMPS],
     lamp_color: [[f32; 4]; MAX_LAMPS],
+    lamp_to: [[f32; 4]; MAX_LAMPS],
+    lamp_more: [[f32; 4]; MAX_LAMPS],
     gone: [[u32; 4]; 32],
 }
 
@@ -58,7 +60,7 @@ const IDS: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// `PROBE_COUNT`, `PROBES` and `PROBE` of `near.wgsl`.
 const PROBES: u32 = MAX_MOVERS as u32 + 1;
-const STATE: u64 = 1024 + 2 * PROBES as u64 * 8 + 3 * 64;
+const STATE: u64 = 1024 + 2 * PROBES as u64 * 14 + 3 * 64;
 
 /// `r_rtx_quality`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +248,7 @@ struct Pipes {
     probe: wgpu::ComputePipeline,
     light: wgpu::ComputePipeline,
     most: Option<Most>,
+    short: Vec<wgpu::ComputePipeline>,
     remember: wgpu::ComputePipeline,
     smooth: Vec<wgpu::ComputePipeline>,
     meter: wgpu::ComputePipeline,
@@ -261,7 +264,6 @@ struct Most {
     splash: wgpu::ComputePipeline,
     /// The sun for every pixel, and without grain.
     sun: [wgpu::ComputePipeline; 2],
-    short: Vec<wgpu::ComputePipeline>,
 }
 
 /// One uniform buffer, `buffers` with whether they are written, and the first so many pictures.
@@ -375,8 +377,8 @@ impl Pipes {
             light: make("light_most", &[]),
             splash: make("splash", &[]),
             sun: ["sun_edges", "smooth_sun"].map(|entry| make(entry, &[])),
-            short: smooth_steps("smooth_short", 3),
         });
+        let short = smooth_steps("smooth_short", 3);
 
         let module = shader(super::COMPOSE_SHADER);
         let draw = |own: &wgpu::BindGroupLayout,
@@ -437,6 +439,7 @@ impl Pipes {
             probe: make("probe", &[]),
             light: make("light", &[]),
             most,
+            short,
             remember: make("remember", &[]),
             smooth,
             meter: make("meter", &[]),
@@ -457,39 +460,11 @@ impl Pipes {
     }
 }
 
-/// How much brighter a fire is than its picture on a screen can be.
-const FIRE: f32 = 3.5;
-/// Fires that throw shadows of their own.
-const FIRES: usize = 3;
-
-/// Pictures of fire that overlap are one fire.
-fn strongest(fires: &[Fire]) -> Vec<Fire> {
-    let mut all: Vec<Fire> = Vec::new();
-    for f in fires {
-        let (new, near) = (f.power.element_sum(), |o: &&mut Fire| {
-            o.at.distance(f.at) < (o.radius + f.radius) * 2.0
-        });
-        if new <= 0.0 {
-            continue;
-        }
-        if let Some(o) = all.iter_mut().find(near) {
-            let old = o.power.element_sum();
-            o.at = o.at.lerp(f.at, new / (old + new));
-            o.radius = o.radius.max(f.radius);
-            o.power += f.power;
-        } else {
-            all.push(*f);
-        }
-    }
-    all.sort_by(|a, b| b.power.element_sum().total_cmp(&a.power.element_sum()));
-    all.truncate(FIRES);
-    all
-}
-
 /// What a map needs on the graphics card, with its pipelines and the buffers of its own.
 struct Ready {
     scene: Scene,
     pipes: Pipes,
+    baked: Baked,
     params: wgpu::Buffer,
     uniform: wgpu::Buffer,
     movers: wgpu::Buffer,
@@ -514,6 +489,8 @@ struct Targets {
     view_group: wgpu::BindGroup,
     own_group: wgpu::BindGroup,
     compose_group: wgpu::BindGroup,
+    #[cfg(test)]
+    work: wgpu::Buffer,
 }
 
 enum State {
@@ -562,6 +539,8 @@ pub struct View<'a> {
     pub time: f32,
     pub lights: &'a GpuLightsUniform,
     pub fires: &'a [Fire],
+    pub flashes: &'a [GunFlash],
+    pub glows: [&'a [Glow]; 2],
     pub styles: &'a [f32; 64],
     /// The hit boxes of the models that are drawn.
     pub boxes: &'a [Vec<Mat4>],
@@ -580,6 +559,8 @@ pub struct Live {
     targets: Option<Targets>,
     movers: Movers,
     brushes: Vec<Brush>,
+    /// Where the lamps of the last picture stood.
+    pub lamps: Vec<Vec3>,
     frame: u32,
     /// Only the light, without the colours of the textures.
     pub plain: bool,
@@ -605,6 +586,7 @@ impl Live {
             targets: None,
             movers: Movers::default(),
             brushes: Vec::new(),
+            lamps: Vec::new(),
             frame: 0,
             plain: false,
             flat: false,
@@ -644,6 +626,29 @@ impl Live {
         self.targets = None;
         self.brushes.clear();
         self.last = None;
+    }
+
+    /// Where a light at `to` stands that belongs to somebody at `from`: a barrel can stick through
+    /// a wall or a door.
+    fn this_side(&self, map: &BspMap, from: Vec3, to: Vec3) -> Vec3 {
+        let mut open = super::sun::free_part(map, 0, from, to);
+        for (i, b) in self.brushes.iter().enumerate().skip(1) {
+            let at = match b.now {
+                Place::Home => Mat4::from_translation(b.home),
+                Place::At(at) => at,
+                Place::Gone => continue,
+            };
+            let m = &map.models[i];
+            let [a, c] = [from, to].map(|p| at.inverse().transform_point3(p));
+            if b.solid && a.min(c).cmple(m.maxs).all() && a.max(c).cmpge(m.mins).all() {
+                open = open.min(super::sun::free_part(map, i, a, c));
+            }
+        }
+        if open >= 1.0 {
+            return to;
+        }
+        let way = to - from;
+        from + way * (open - 6.0 / way.length().max(6.0)).max(0.0)
     }
 
     /// Notes what stands in the way of light but is not where the map has it.
@@ -832,6 +837,22 @@ impl Live {
         view: &View<'_>,
     ) {
         self.place(view);
+        let shots = view.flashes.iter().map(|f| {
+            let at = view
+                .map
+                .map_or(f.at, |map| self.this_side(map, f.from, f.at));
+            shot(f, at)
+        });
+        let shots = shots.collect();
+        let State::Ready(ready) = &mut self.state else {
+            return;
+        };
+        let most = if Quality::of(self.level).most {
+            MAX_LAMPS
+        } else {
+            FEWER_LAMPS
+        };
+        let lamps = gather(view, &mut ready.baked, shots, most);
         let (State::Ready(ready), Some(targets)) = (&self.state, &self.targets) else {
             return;
         };
@@ -876,25 +897,22 @@ impl Live {
         u.most[0] = step;
         u.most[2] = if self.paint { 2 } else { u32::from(self.plain) };
         u.most[3] = u32::from(self.flat);
-        let mut count = (view.lights.counts[0] as usize).min(MAX_LAMPS);
-        for i in 0..count {
-            let at = view.lights.dlight_pos_rad[i];
-            let c = view.lights.dlight_col[i];
-            // As bright half way to its end as the light of the engine.
-            let power = (at[3] / 512.0).powi(2) * (at[3] * 0.5).powi(2) * 2.0;
-            u.lamp_at[i] = [at[0], at[1], at[2], 3.0];
-            u.lamp_color[i] = [c[0] * power, c[1] * power, c[2] * power, 0.0];
+        let (lamps, steady) = lamps;
+        for (i, lamp) in lamps.iter().enumerate() {
+            let g = &lamp.glow;
+            u.lamp_at[i] = g.at.extend(g.radius).to_array();
+            u.lamp_color[i] = g.power.extend(lamp.flash).to_array();
+            u.lamp_to[i] = match g.shape {
+                GlowShape::Point => [g.reach, 0.0, 0.0, 0.0],
+                GlowShape::Line(end) => end.extend(-1.0).to_array(),
+                GlowShape::Ring(radius) => [radius, 0.0, 0.0, -2.0],
+                GlowShape::Cone(way, edge) => way.extend(edge.max(0.01)).to_array(),
+            };
+            let flag = |on| f32::from(u8::from(on));
+            u.lamp_more[i] = [g.margin, g.limit, flag(g.own), flag(lamp.burns)];
         }
-        if quality.most {
-            for f in strongest(view.fires).into_iter().take(MAX_LAMPS - count) {
-                u.lamp_at[count] = f.at.extend(f.radius).to_array();
-                // The picture of a fire is too white to show the colour of its light.
-                let tint = (f.power / f.power.max_element().max(1e-9)).powf(0.6);
-                u.lamp_color[count] = (f.power * tint * FIRE).extend(0.0).to_array();
-                count += 1;
-            }
-        }
-        u.frame[2] = count as u32;
+        u.rayy[3] = steady as f32;
+        u.frame[2] = lamps.len() as u32;
         for (i, b) in self.brushes.iter().enumerate().take(4096) {
             if !matches!(b.now, Place::Home) {
                 u.gone[i >> 7][(i >> 5) & 3] |= 1 << (i & 31);
@@ -914,6 +932,14 @@ impl Live {
         queue.write_buffer(&ready.params, 0, bytemuck::bytes_of(&params));
         self.movers.write(queue, &ready.movers);
         self.last = Some((view.view_proj, view.time));
+        self.lamps.clear();
+        for l in &lamps {
+            self.lamps.push(l.glow.at);
+            if let GlowShape::Line(end) = l.glow.shape {
+                let part = |i: u8| l.glow.at.lerp(end, f32::from(i) / 8.0);
+                self.lamps.extend((1..=8).map(part));
+            }
+        }
 
         let pipes = &ready.pipes;
         let half = [hw.div_ceil(8), hh.div_ceil(8)];
@@ -960,11 +986,11 @@ impl Live {
             steps.push(("light", &most.light, half));
             let whole = [w.div_ceil(8), h.div_ceil(8)];
             steps.extend(most.sun.iter().map(|p| ("sun", p, whole)));
-            if count > 0 {
-                steps.extend(most.short.iter().map(|p| ("short", p, half)));
-            }
         } else {
             steps.push(("light", &pipes.light, half));
+        }
+        if !lamps.is_empty() {
+            steps.extend(pipes.short.iter().map(|p| ("short", p, half)));
         }
         steps.push(("remember", &pipes.remember, half));
         let smooth = &pipes.smooth[..quality.passes];
@@ -1013,6 +1039,38 @@ impl Live {
     }
 }
 
+/// How much of the sun every pixel sees, for tests.
+#[cfg(test)]
+pub(in crate::render) struct SunSpot {
+    pub frame: u32,
+    pub now: Vec<f32>,
+    pub before: Vec<f32>,
+}
+
+#[cfg(test)]
+impl Live {
+    pub(in crate::render) fn sun_spots(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<SunSpot> {
+        let targets = self.targets.as_ref()?;
+        let all = super::scene::read(device, queue, &targets.work)?;
+        let (w, h) = targets.size;
+        let count = (w * h) as usize;
+        let first = 12 * (w.div_ceil(targets.step) * h.div_ceil(targets.step)) as usize;
+        let part = |turn: u32| {
+            let from = first + (turn & 1) as usize * count;
+            all[from..from + count].iter().map(|v| v[0]).collect()
+        };
+        Some(SunSpot {
+            frame: self.frame,
+            now: part(self.frame),
+            before: part(self.frame + 1),
+        })
+    }
+}
+
 /// Places of the kept light that get new light with every picture.
 const KEEP: u32 = 4096;
 
@@ -1024,7 +1082,7 @@ impl Ready {
         format: wgpu::TextureFormat,
         most: bool,
     ) -> Result<Self, Trouble> {
-        let scene = Scene::new(device, queue, input, most)?;
+        let mut scene = Scene::new(device, queue, input, most)?;
         let pipes = Pipes::new(device, format, most);
         let uniform = |size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1046,6 +1104,7 @@ impl Ready {
             movers: blank(device, "movers", ((FIRST_BOX + MAX_BOXES * 4) * 16) as u64),
             params,
             scene_group,
+            baked: Baked::new(std::mem::take(&mut scene.probes)),
             scene,
             pipes,
         };
@@ -1074,9 +1133,9 @@ impl Ready {
         let most = self.pipes.most.is_some();
         u.most = [2, u32::from(most), 0, 0];
         u.tune = if most {
-            [0.6, 1.4, 0.0, 0.002]
+            [0.6, 1.4, self.scene.night, 0.002]
         } else {
-            [0.55, 1.0, 0.0, 0.1]
+            [0.55, 1.0, self.scene.night, 0.1]
         };
         u
     }
@@ -1148,7 +1207,7 @@ impl Targets {
         let (before, bare) = (texture(format, 1), texture(format, 1));
         let most = ready.pipes.most.is_some();
         // The sun of the highest level has places for every pixel.
-        let slices = if most { 24 } else { 10 };
+        let slices = if most { 24 } else { 12 };
         let step = 2;
         let half = u64::from(size.0.div_ceil(step) * size.1.div_ceil(step));
         let work = blank(device, "light", half * slices * 16);
@@ -1203,6 +1262,8 @@ impl Targets {
             view_group,
             own_group,
             compose_group,
+            #[cfg(test)]
+            work,
             before,
             bare,
             color,

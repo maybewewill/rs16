@@ -54,9 +54,10 @@ use crate::render::lighting::{
 use crate::render::mdl_renderer::{STUDIO_LOOPING, studio_frame, viewmodel_transform_with_angles};
 use crate::render::particles::{BeamSystem, ParticleSystem};
 use crate::render::scene::{
-    EF_NODRAW, EntRenderMode, ModelHandle, ModelKind, ModelRegistry, POINT_HULL,
-    RENDERFX_DEAD_PLAYER, RENDERFX_NO_DISSIPATION, RenderEntity, SOLID_BSP, SOLID_TRIGGER,
-    SceneFrame, SpriteQuad, ViewBasis, glow_blockers, glow_is_hidden, trace_retail_shadow,
+    EF_NODRAW, EntRenderMode, Glow, GlowShape, GunFlash, ModelHandle, ModelKind, ModelRegistry,
+    POINT_HULL, RENDERFX_DEAD_PLAYER, RENDERFX_GLOW_SHELL, RENDERFX_NO_DISSIPATION, RenderEntity,
+    SOLID_BSP, SOLID_TRIGGER, SceneFrame, SpriteQuad, ViewBasis, glow_blockers, glow_is_hidden,
+    trace_retail_shadow,
 };
 use crate::view_effects::{
     BobParams, RefdefCvars, RefdefInput, RefdefState, RefdefView, ViewModelLagState,
@@ -109,7 +110,21 @@ const GUN_SMOKE_SPRITES: [&str; 5] = [
 /// and below.
 const MUZZLEFLASH_LIFE_SECS: f64 = 0.01;
 /// Flash sprites kept at once.
-const MAX_MUZZLE_FLASHES: usize = 64;
+pub(crate) const MAX_MUZZLE_FLASHES: usize = 64;
+/// The numbers of their sprites.
+pub(crate) const FIRST_MUZZLE_FLASH: u16 = 6000;
+/// How long the light of a shot takes to go out (`r_rtx 3`). With the life of the sprite it would
+/// be in every second picture or none.
+const FLASH_LIGHT_SECS: f64 = 0.045;
+/// A flashbang burns longer than a shot.
+const BURST_LIGHT_SECS: f64 = 0.15;
+const BURST_LIGHT: f32 = 4e5;
+/// A wall in the middle of the beam is as bright as in the original about 300 units away.
+const FLASHLIGHT: f32 = 280_000.0;
+/// The cosine at the edge of the beam.
+const FLASHLIGHT_EDGE: f32 = 0.93;
+/// The light of a model with a shell of light, if that is as bright as can be.
+const SHELL_LIGHT: f32 = 1500.0;
 const WALL_PUFF_SPRITES: [&str; 4] = [
     "sprites/wall_puff1.spr",
     "sprites/wall_puff2.spr",
@@ -433,6 +448,12 @@ pub struct FrameView {
     pub points: Vec<FxPoint>,
     pub lights: GpuLightsUniform,
     pub elights: Vec<DynamicLight>,
+    /// The light of the last shots.
+    pub flashes: Vec<GunFlash>,
+    /// What else gives light and is no sprite or beam.
+    pub glows: Vec<Glow>,
+    /// Glowing sprites the eye does not see. Their light can still fall on what it does.
+    pub hidden_glows: Vec<RenderEntity>,
     pub decals: Vec<DecalSpawn>,
     /// A new round began: the marks of the last one go before `decals` come.
     pub decals_reset: bool,
@@ -509,6 +530,9 @@ impl Default for FrameView {
             points: Vec::new(),
             lights: GpuLightsUniform::default(),
             elights: Vec::new(),
+            flashes: Vec::new(),
+            glows: Vec::new(),
+            hidden_glows: Vec::new(),
             decals: Vec::new(),
             decals_reset: false,
             lightstyles: [1.0; 64],
@@ -570,6 +594,9 @@ impl FrameView {
         self.beams.clear();
         self.points.clear();
         self.elights.clear();
+        self.flashes.clear();
+        self.glows.clear();
+        self.hidden_glows.clear();
         self.decals.clear();
         self.decals_reset = false;
         self.anim_sounds.clear();
@@ -727,6 +754,62 @@ struct ActiveMuzzleFlash {
     frame: f32,
     /// Client time, single precision like the original's `die`.
     die: f32,
+}
+
+/// The burst of a flashbang for `r_rtx 3`; `left` goes from 1 to 0.
+pub fn burst_light(at: Vec3, left: f32) -> Glow {
+    let power = Vec3::splat(BURST_LIGHT * left * left);
+    Glow {
+        limit: 3.0,
+        ..Glow::point(at + Vec3::Z * 2.0, 3.0, power)
+    }
+}
+
+/// A `TE_ELIGHT` for `r_rtx 3`: as bright half way to its end as the original makes a model there.
+pub fn told_light(l: &DynamicLight) -> Glow {
+    let color = Vec3::from(l.color.map(|c| f32::from(c) / 255.0));
+    let power = (l.radius / 512.0).powi(2) * (l.radius * 0.5).powi(2) * 2.0;
+    Glow::point(l.origin, 3.0, color * power)
+}
+
+/// What a model with a shell of light gives for `r_rtx 3`: a line as high as it is.
+pub fn shell_light(e: &RenderEntity) -> Glow {
+    let color = Vec3::from(e.rendercolor.map(|c| f32::from(c) / 255.0)).powf(2.2);
+    // The shell is this thick.
+    let much = SHELL_LIGHT * (0.3 + f32::from(e.renderamt) / 255.0);
+    let (low, high) = if e.player {
+        (-24.0, 24.0)
+    } else {
+        (e.mins.z, e.maxs.z)
+    };
+    Glow {
+        shape: GlowShape::Line(e.origin + Vec3::Z * high.max(low + 1.0)),
+        margin: 40.0,
+        ..Glow::point(e.origin + Vec3::Z * low, 8.0, color * much)
+    }
+}
+
+/// The beam of a flashlight for `r_rtx 3`; `instead` is where the original has a light for it.
+pub fn flashlight(at: Vec3, way: Vec3, instead: Vec3, own: bool) -> Glow {
+    Glow {
+        shape: GlowShape::Cone(way, FLASHLIGHT_EDGE),
+        margin: 20.0,
+        limit: 1.5,
+        own,
+        instead: Some(instead),
+        ..Glow::point(at, 1.5, Vec3::splat(FLASHLIGHT))
+    }
+}
+
+/// A shot whose light is not gone yet.
+#[derive(Debug, Clone, Copy)]
+struct ShotLight {
+    /// The number of who fired, 0 for the view model, and the attachment of the gun.
+    gun: (u16, u8),
+    at: Vec3,
+    from: Vec3,
+    scale: f32,
+    fired: f64,
 }
 
 struct CachedSeqMeta {
@@ -1278,6 +1361,17 @@ pub struct ViewBuilder {
     anim: Option<ViewAnimState>,
     last_viewmodel: i32,
     muzzle_flashes: Vec<ActiveMuzzleFlash>,
+    shot_lights: Vec<ShotLight>,
+    /// Flashbangs that burst a moment ago.
+    bursts: Vec<(Vec3, f64)>,
+    /// `TE_ELIGHT`: the original lights only models with them.
+    told_elights: Vec<DynamicLight>,
+    /// The beams of this picture.
+    flashlights: Vec<Glow>,
+    /// One bit for every player whose last shot was silenced.
+    silenced: u32,
+    /// The ends of the barrels of the view model in this picture, and the eye.
+    gun_ends: Option<([Vec3; 4], Vec3)>,
     /// `EF_MUZZLEFLASH` on the gun: the next frame that runs its events lights it and clears this.
     gun_flash: bool,
     /// The own player had its flashlight on in the last picture.
@@ -1988,6 +2082,12 @@ impl ViewBuilder {
             anim: None,
             last_viewmodel: -1,
             muzzle_flashes: Vec::new(),
+            shot_lights: Vec::new(),
+            bursts: Vec::new(),
+            told_elights: Vec::new(),
+            flashlights: Vec::new(),
+            silenced: 0,
+            gun_ends: None,
             gun_flash: false,
             own_light: false,
             solids: PmPhysEnts::default(),
@@ -2114,6 +2214,10 @@ impl ViewBuilder {
         self.vm_anim_gen = 0;
         self.last_vm_anim_path.clear();
         self.muzzle_flashes.clear();
+        self.shot_lights.clear();
+        self.bursts.clear();
+        self.told_elights.clear();
+        self.flashlights.clear();
         self.gun_flash = false;
         self.own_light = false;
         self.drawn_angles = Vec3::ZERO;
@@ -3317,12 +3421,22 @@ impl ViewBuilder {
                 .add_light(local_brightlight_dlight(refdef_input.simorg, now));
         } else if emitted.own_effects & ef::DIMLIGHT != 0 {
             let (fwd, _, _) = crate::render::scene::angle_vectors(self.drawn_angles);
-            self.dlights.add_light(local_flashlight_dlight(
+            let spot = local_flashlight_dlight(
                 refdef_input.simorg + refdef_input.viewheight,
                 fwd,
                 self.collision.as_deref().map(|world| (world, &self.solids)),
                 now,
-            ));
+            );
+            // Beside the gun, as the picture shows it.
+            let (way, right, up) = crate::render::scene::angle_vectors(refdef.angles);
+            let at = refdef.eye + right * 5.0 - up * 5.0;
+            let mut torch = flashlight(at, way, spot.origin, true);
+            if inputs.third_person {
+                // The player that is drawn holds it.
+                torch.power = Vec3::ZERO;
+            }
+            self.flashlights.push(torch);
+            self.dlights.add_light(spot);
         } else if self.own_light
             && let Some(l) = self.dlights.dlights.iter_mut().find(|l| l.key == 1)
         {
@@ -3352,6 +3466,8 @@ impl ViewBuilder {
         if out.entity_positions.len() < target_edicts {
             out.entity_positions.resize(target_edicts, None);
         }
+
+        self.note_silencers(fired);
 
         // Entity loop: build RenderEntities + collect entity EF_* lights & flat world positions.
         let mut seen_weapon_players: u32 = 0;
@@ -3423,6 +3539,13 @@ impl ViewBuilder {
                     .add_light(entity_brightlight_dlight(e.number, e.origin, jitter, now));
             }
             if (eff & ef::DIMLIGHT) != 0 {
+                if e.kind == EntityKind::Player {
+                    let height = if e.state.usehull == 1 { 12.0 } else { 17.0 };
+                    let look = Vec3::new(e.angles.x * -3.0, e.angles.y, 0.0);
+                    let (way, ..) = crate::render::scene::angle_vectors(look);
+                    let at = e.origin + Vec3::Z * height + way * 14.0;
+                    self.flashlights.push(flashlight(at, way, e.origin, false));
+                }
                 self.dlights
                     .add_light(entity_dimlight_dlight(e.number, e.origin, jitter, now));
             }
@@ -3459,7 +3582,7 @@ impl ViewBuilder {
                 &mut out.prev_seq_blendings,
             ) {
                 let seen = r.seen.contains(&true);
-                if e.model == CoreModelKind::Studio && client_time_moved && seen {
+                if e.model == CoreModelKind::Studio && client_time_moved {
                     let frametime = inputs.frametime.clamp(0.0, 0.25);
                     self.play_entity_muzzle_events(&r, e, client_time, frametime, now);
                 }
@@ -3545,7 +3668,7 @@ impl ViewBuilder {
                 }
             }
         }
-        self.apply_glow_occlusion(&mut out.scene, inputs.trace_glow);
+        self.apply_glow_occlusion(&mut out.scene, inputs.trace_glow, &mut out.hidden_glows);
 
         let own = match (prediction, cd) {
             (Some(p), _) if p.predicted => p.simorg,
@@ -3693,6 +3816,8 @@ impl ViewBuilder {
         );
         let prev_mf_models = self.client_models.len();
         self.emit_muzzle_flashes(out, client_time);
+        self.emit_shot_lights(out, client_time);
+        self.emit_glows(out, now, dt);
         let own_number = local_number.filter(|_| !inputs.third_person);
         self.emit_voice_icons(out, own_number);
         if self.client_models.len() != prev_mf_models {
@@ -4555,6 +4680,14 @@ impl ViewBuilder {
         at
     }
 
+    /// The attachments of an entity as it stands now, drawn or not: light comes round corners.
+    fn ends_of(&mut self, r: &RenderEntity, entity_time: f32) -> Option<[Vec3; 4]> {
+        let mut r = r.clone();
+        r.seen = [true; 2];
+        self.posed_attachments(&r, entity_time)
+            .filter(|at| at.iter().all(|p| p.is_finite()))
+    }
+
     fn posed_attachments(&mut self, r: &RenderEntity, entity_time: f32) -> Option<[Vec3; 4]> {
         if self.vfs.is_none() || !r.seen.contains(&true) {
             return None;
@@ -4621,7 +4754,9 @@ impl ViewBuilder {
         if (r.effects & EF_NODRAW) != 0 {
             return;
         }
-        if e.state.effects & ef::MUZZLEFLASH != 0 {
+        // The original shows no flash of a gun that is out of sight, but its light is seen.
+        let seen = r.seen.contains(&true);
+        if seen && e.state.effects & ef::MUZZLEFLASH != 0 {
             let at = self.entity_attachments(r, entity_time)[0];
             self.add_muzzle_elight(at, now);
         }
@@ -4663,10 +4798,19 @@ impl ViewBuilder {
         if due.is_empty() {
             return;
         }
+        let quiet = (1..=32).contains(&r.index) && self.silenced & (1 << (r.index - 1)) != 0;
+        if !quiet && let Some(ends) = self.ends_of(r, entity_time) {
+            for &(attachment, _, scale) in &due {
+                let gun = (r.index, attachment as u8);
+                self.add_shot_light(gun, ends[attachment], r.origin, scale, client_time);
+            }
+        }
+        if !seen {
+            return;
+        }
         let attachments = self.entity_attachments(r, entity_time);
         for (attachment, sprite, scale) in due {
-            let at = attachments[attachment];
-            self.add_muzzle_flash(sprite, scale, at, client_time);
+            self.add_muzzle_flash(sprite, scale, attachments[attachment], client_time);
         }
     }
 
@@ -4769,6 +4913,100 @@ impl ViewBuilder {
         });
     }
 
+    /// The original shows a small flash at a silencer too, but there is none to give light.
+    fn note_silencers(&mut self, fired: &[FiredEvent]) {
+        for ev in fired {
+            let EventFx::Weapon(w) = &ev.fx else {
+                continue;
+            };
+            let Some(bit) = u32::try_from(w.entity - 1).ok().filter(|b| *b < 32) else {
+                continue;
+            };
+            let quiet = match w.weapon {
+                "m4a1" => ev.args.bparam1 != 0,
+                "usp" => ev.args.bparam2 != 0,
+                "tmp" => true,
+                _ => false,
+            };
+            self.silenced = self.silenced & !(1 << bit) | u32::from(quiet) << bit;
+        }
+    }
+
+    fn add_shot_light(&mut self, gun: (u16, u8), at: Vec3, from: Vec3, scale: f32, fired: f64) {
+        // One for each barrel: an event of frame 0 can play twice for one shot.
+        self.shot_lights.retain(|s| s.gun != gun);
+        if self.shot_lights.len() < MAX_MUZZLE_FLASHES {
+            self.shot_lights.push(ShotLight {
+                gun,
+                at,
+                from,
+                scale,
+                fired,
+            });
+        }
+    }
+
+    /// A sound the game starts. That of a flashbang is all that tells of its burst.
+    pub fn hear(&mut self, sound: &SoundStart, now: f64) {
+        const NAME: &str = "weapons/flashbang-";
+        if sound.name.as_ref().is_some_and(|n| n.starts_with(NAME)) && self.bursts.len() < 32 {
+            self.bursts.push((sound.origin, now));
+        }
+    }
+
+    /// The light of `r_rtx 3` for what glows and is no sprite, beam or shot.
+    fn emit_glows(&mut self, out: &mut FrameView, now: f64, dt: f32) {
+        out.glows.append(&mut self.flashlights);
+        let age = |from: f64| (now - from) / BURST_LIGHT_SECS;
+        self.bursts.retain(|b| (-1.0..1.0).contains(&age(b.1)));
+        let left = |from| (1.0 - age(from).max(0.0)) as f32;
+        out.glows
+            .extend(self.bursts.iter().map(|b| burst_light(b.0, left(b.1))));
+        self.told_elights.retain(|l| l.die > now && l.radius > 0.0);
+        for l in &mut self.told_elights {
+            out.glows.push(told_light(l));
+            l.radius -= l.decay * dt;
+        }
+        let shells = out.scene.entities.iter().filter(|e| {
+            e.renderfx == RENDERFX_GLOW_SHELL
+                && e.effects & EF_NODRAW == 0
+                && self
+                    .models
+                    .get(e.model)
+                    .is_some_and(|m| m.kind == ModelKind::Studio)
+        });
+        out.glows.extend(shells.map(shell_light));
+    }
+
+    fn emit_shot_lights(&mut self, out: &mut FrameView, now: f64) {
+        // The clock can be set back.
+        let age = |s: &ShotLight| ((now - s.fired) / FLASH_LIGHT_SECS) as f32;
+        self.shot_lights.retain(|s| (-1.0..1.0).contains(&age(s)));
+        // The light stays at the end of the barrel while the gun moves on.
+        let mut lights = std::mem::take(&mut self.shot_lights);
+        for s in &mut lights {
+            let end = usize::from(s.gun.1).min(3);
+            if s.gun.0 == 0 {
+                if let Some((ends, eye)) = self.gun_ends {
+                    (s.at, s.from) = (ends[end], eye);
+                }
+            } else if let Some(r) = out.scene.entities.iter().find(|r| r.index == s.gun.0)
+                && let Some(ends) = self.ends_of(r, out.scene.time)
+            {
+                (s.at, s.from) = (ends[end], r.origin);
+            }
+        }
+        self.shot_lights = lights;
+        out.flashes
+            .extend(self.shot_lights.iter().map(|s| GunFlash {
+                at: s.at,
+                gun: s.gun,
+                from: s.from,
+                scale: s.scale,
+                strength: (1.0 - age(s).max(0.0)).powi(2),
+            }));
+    }
+
     fn liquid_brushes(&self, entities: &[VisibleEntity]) -> Vec<LiquidBrush> {
         const CONTENTS_LADDER: i32 = -16;
         entities
@@ -4801,7 +5039,7 @@ impl ViewBuilder {
             let Some(handle) = self.client_handle(mf.sprite_path) else {
                 continue;
             };
-            let mut r = RenderEntity::new(6000u16.wrapping_add(i as u16), handle, mf.origin);
+            let mut r = RenderEntity::new(FIRST_MUZZLE_FLASH + i as u16, handle, mf.origin);
             r.angles = Vec3::new(0.0, 0.0, mf.roll_deg);
             r.frame = mf.frame;
             r.scale = mf.scale;
@@ -5081,6 +5319,7 @@ impl ViewBuilder {
         if self.last_vm_path != self.vm_key_scratch {
             self.last_vm_path.clear();
             self.last_vm_path.push_str(&self.vm_key_scratch);
+            self.shot_lights.retain(|s| s.gun.0 != 0);
         }
         self.last_vm_seq = vm.sequence;
         self.last_vm_animtime = vm.animtime;
@@ -5090,6 +5329,13 @@ impl ViewBuilder {
         // too. Only the USP's (`0x100112b0`) leaves it dark, with the silencer or the shield.
         let unlit = (self.vm_key_scratch.ends_with("v_usp.mdl") && (1..=4).contains(&vm.sequence))
             || self.vm_key_scratch.ends_with("v_shield_usp.mdl");
+
+        // A model with a barrel for shots without the silencer has it on in the others.
+        let without = |m: &CachedSeqMeta| m.events.iter().any(|e| e.event == 5021);
+        let sequences = self.vm_seq_cache.get(&self.vm_key_scratch);
+        let has_silencer = sequences.is_some_and(|all| all.iter().any(without));
+        let always = self.vm_key_scratch.ends_with("v_tmp.mdl");
+        let quiet = |attachment: usize| always || has_silencer && attachment == 0;
 
         let mut muzzle_events: Vec<(usize, &'static str, f32)> = Vec::new();
         if let Some(seq_meta) = self
@@ -5123,6 +5369,7 @@ impl ViewBuilder {
             self.gun_flash = true;
         }
         let attachments = self.viewmodel_attachments(vm, cur_frame, looping, view);
+        self.gun_ends = attachments.map(|(at, _)| (at, view.eye));
         if let Some((at, count)) = attachments {
             // Those the model does not have keep what the last model left there.
             let kept = self.gun_attachments.get_or_insert(at);
@@ -5135,6 +5382,10 @@ impl ViewBuilder {
         for (attachment, sprite_path, scale) in muzzle_events {
             let muzzle_pos = Self::resolve_viewmodel_muzzle_pos(vm, attachments, view, attachment);
             self.add_muzzle_flash(sprite_path, scale, muzzle_pos, clock.client);
+            if !quiet(attachment) {
+                let gun = (0, attachment as u8);
+                self.add_shot_light(gun, muzzle_pos, view.eye, scale, clock.client);
+            }
         }
     }
 
@@ -5408,7 +5659,12 @@ impl ViewBuilder {
     /// Hides the glows (`EntRenderMode::Glow`, `TE_GLOWSPRITE` too) that something is in front of
     /// (`hw.dll` `0x101fa870`). Only sprites glow: anything else in that mode is drawn like
     /// `kRenderTransTexture`.
-    fn apply_glow_occlusion(&self, scene: &mut SceneFrame, trace_glow: bool) {
+    fn apply_glow_occlusion(
+        &self,
+        scene: &mut SceneFrame,
+        trace_glow: bool,
+        hidden: &mut Vec<RenderEntity>,
+    ) {
         let Some(world) = self.collision.as_deref() else {
             return;
         };
@@ -5429,6 +5685,7 @@ impl ViewBuilder {
         let blockers = glow_blockers(&self.solids, trace_glow);
         for e in glows {
             if glow_is_hidden(world, &blockers, eye, e.origin) {
+                hidden.push(e.clone());
                 e.renderamt = 0;
                 e.effects |= EF_NODRAW;
             }
@@ -5585,6 +5842,10 @@ impl ViewBuilder {
             // Handled by `spawn_beam_effect` (it needs the entity table).
             RenderEffect::Beam { .. } => {}
             RenderEffect::Light(l) => {
+                if l.entity_light {
+                    self.told_elights.retain(|o| l.key == 0 || o.key != l.key);
+                    self.told_elights.push(l.clone());
+                }
                 self.dlights.add_light(l);
             }
             RenderEffect::Decal {

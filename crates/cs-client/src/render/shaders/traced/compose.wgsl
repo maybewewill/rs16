@@ -54,7 +54,7 @@ fn found_near(o: Spot, at: vec2<f32>) -> Found {
                     w *= max(max(1.0 - off / (3.0 + o.z * 0.01), 0.0), steep);
                 }
                 f.light += work[src + j].rgb * w;
-                if L.most.y == 1u && L.frame.z > 0u {
+                if L.frame.z > 0u {
                     f.short += work[(SHORT + 1u) * n_all + j].rgb * w;
                 }
                 f.gloss += work[src + n_all + j].rgb * w;
@@ -143,7 +143,11 @@ fn in_relief(o: Spot, f: Found, sun: vec3<f32>) -> vec3<f32> {
         var flat = 1e-9;
         var rough = 0.0;
         for (var i = 0u; i < L.frame.z; i++) {
-            let to = L.lamp_at[i].xyz - o.p;
+            var to = L.lamp_at[i].xyz - o.p;
+            if L.lamp_to[i].w == -1.0 {
+                let way = L.lamp_to[i].xyz - L.lamp_at[i].xyz;
+                to += way * clamp(-dot(to, way) / max(dot(way, way), 1.0), 0.0, 1.0);
+            }
             let d2 = max(dot(to, to), 64.0);
             let d = to / sqrt(d2);
             let c = lum(L.lamp_color[i].rgb) / d2;

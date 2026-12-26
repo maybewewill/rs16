@@ -312,3 +312,34 @@ fn a_crate_that_somebody_puts_into_a_wall_is_told_of_and_does_not_come_out() {
     assert!((sim.body(half_in).unwrap().at.x - 484.0).abs() < 1.0);
     assert!((sim.body(inside).unwrap().at.x - 510.0).abs() < 1.0);
 }
+
+/// Dominoes that wait asleep in a row, 24 apart, as `/dominoes` puts them.
+fn row(n: usize) -> (Yard, Sim, Vec<u32>) {
+    let mut sim = Sim::new();
+    let ids: Vec<u32> = (0..n)
+        .map(|i| {
+            let at = Vec3::new(i as f32 * 24.0 - 400.0, 0.0, 32.1);
+            sim.add(Form::Box, at, Quat::IDENTITY, Vec3::new(4.0, 16.0, 32.0), 15.0)
+        })
+        .collect();
+    for id in &ids {
+        sim.body_mut(*id).unwrap().awake = false;
+    }
+    (Yard::default(), sim, ids)
+}
+
+#[test]
+fn a_row_of_waiting_dominoes_falls_to_the_last_one() {
+    for (what, speed) in [("a shot", 60.0), ("a push", 25.0), ("a kick", 250.0)] {
+        let (mut yard, mut sim, ids) = row(24);
+        run(&mut sim, &mut yard, 0.3);
+        sim.wake(ids[0]);
+        sim.body_mut(ids[0]).unwrap().vel = Vec3::new(speed, 0.0, 0.0);
+        sim.body_mut(ids[0]).unwrap().spin = Vec3::new(0.0, speed / 32.0, 0.0);
+        run(&mut sim, &mut yard, 8.0);
+        let stand: Vec<usize> = (0..ids.len())
+            .filter(|i| sim.body(ids[*i]).unwrap().at.z > 26.0)
+            .collect();
+        assert!(stand.is_empty(), "after {what} these still stand: {stand:?}");
+    }
+}

@@ -8,7 +8,7 @@ use cs_assets::bsp::{
 };
 use cs_assets::gamma::GammaTables;
 use cs_assets::materials::{MaterialTable, SurfaceMaterial};
-use cs_assets::scheme::SkyboxTextures;
+use cs_assets::scheme::{RgbaImageData, SkyboxTextures};
 use glam::{IVec3, Vec3};
 
 pub const F_SKY: u32 = 1;
@@ -99,9 +99,14 @@ pub struct World {
     pub lamps: Vec<Lamp>,
     pub to_sun: Vec3,
     pub sun_color: Vec3,
+    /// The way to every sun the map names and its colour, the last one counts. Empty when it has
+    /// none.
+    pub suns: Vec<(Vec3, Vec3)>,
     pub sky_mat: u32,
     /// Mean light of the upper half of the sky, weighted by height.
     pub sky_mean: Vec3,
+    /// 0 under the sky of a day, 1 under that of a night.
+    pub night: f32,
     /// Textures of the map that seem to be lamps.
     pub bright: HashSet<usize>,
     pics: HashMap<String, Picture>,
@@ -373,6 +378,20 @@ impl World {
             sum += Vec3::from([0, 1, 2].map(|c| self.decode[usize::from(p[c])]));
         }
         self.sky_mean = sum / (up.rgba.len() / 4).max(1) as f32;
+        // What stands above the horizon. The skies of the original maps in the night are at 0.006
+        // to 0.1, those of the day at 0.25 to 0.7, and dusk and rain lie between.
+        let half = |of: &RgbaImageData| {
+            let texels = &of.rgba.as_chunks::<4>().0[..(of.width * of.height / 2) as usize];
+            let light = texels.iter().map(|p| {
+                Vec3::from([0, 1, 2].map(|c| self.decode[usize::from(p[c])]))
+                    .dot(Vec3::new(0.2126, 0.7152, 0.0722))
+            });
+            light.sum::<f32>() / texels.len().max(1) as f32
+        };
+        let sides = sky.faces[..4].iter().map(half).sum::<f32>() / 4.0;
+        let above = self.sky_mean.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let day = (((sides + above) * 0.5 - 0.08) / 0.1).clamp(0.0, 1.0);
+        self.night = 1.0 - day * day * (3.0 - 2.0 * day);
         for (_, points) in map.sky_face_polygons() {
             for i in 1..points.len().saturating_sub(1) {
                 self.tris.push(Tri {
@@ -593,6 +612,9 @@ impl World {
             if class == "light_environment" || (spot && e.get_i32("_sky").unwrap_or(0) != 0) {
                 self.to_sun = -light_direction(map, e);
                 self.sun_color = light_value(e);
+                if self.to_sun.z > 0.0 {
+                    self.suns.push((self.to_sun, self.sun_color));
+                }
                 continue;
             }
             if class != "light" && !spot {
@@ -635,6 +657,7 @@ impl World {
             // From the horizon or below it reaches nothing: the map was made without a sun.
             self.to_sun = Vec3::Z;
             self.sun_color = Vec3::ZERO;
+            self.suns.clear();
         }
     }
 }

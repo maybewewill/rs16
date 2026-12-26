@@ -660,7 +660,8 @@ fn res_rel_path(entry: &ResourceEntry) -> String {
 /// Parses a GoldSrc custom spray name `!MD5<32 hex chars>` into its 16-byte digest.
 pub fn parse_md5_filename(name: &str) -> Option<[u8; 16]> {
     let hex_str = name.strip_prefix("!MD5")?.trim();
-    if hex_str.len() != 32 {
+    // A server sends this name: with other letters in it, two bytes need not be two letters.
+    if hex_str.len() != 32 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 16];
@@ -1122,6 +1123,9 @@ mod tests {
     fn file_streams_with_bad_names_sizes_or_compressors_are_refused() {
         // Customizations and unsafe names.
         assert_eq!(parse_file_stream(&stream("!MD5abc", "", 3, b"abc")), None);
+        let odd = format!("!MD5a\u{e9}{}", "a".repeat(29));
+        assert_eq!(parse_md5_filename(&odd), None);
+        assert_eq!(parse_file_stream(&stream(&odd, "", 3, b"abc")), None);
         assert_eq!(parse_file_stream(&stream("../a.mdl", "", 3, b"abc")), None);
         assert_eq!(
             parse_file_stream(&stream("models/x.dll.", "", 3, b"abc")),

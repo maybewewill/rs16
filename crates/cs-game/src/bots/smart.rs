@@ -9,8 +9,8 @@ use cs_bot::smart::map::{Cell, Maker, MapSense};
 use cs_bot::smart::money::{self, Purse};
 use cs_bot::smart::team::Desk;
 use cs_bot::smart::{
-    Act, Around, Block, Dice, Hostage, Id, Lying, Mate, Me, Mind, Noise, Order, Other, Planted,
-    Round, Skill, Smart, Team as Crew,
+    Act, Around, BLIND, Block, Dice, Hostage, Id, Lying, Mate, Me, Mind, Noise, Order, Other,
+    Planted, Round, Skill, Smart, Team as Crew,
 };
 use cs_bot::tactics::OutgoingRadio;
 use glam::Vec2;
@@ -46,6 +46,8 @@ struct Seen {
     side: usize,
     /// Plugins can make somebody invisible for bots.
     hidden: bool,
+    /// Blinded by a flashbang.
+    blind: bool,
     mate: Mate,
     other: Other,
 }
@@ -263,6 +265,7 @@ impl Smarts {
             self.players.push(Seen {
                 side,
                 hidden: v.flags & cs_engine::consts::FL_NOTARGET != 0,
+                blind: compute_flash_alpha(p, now) > BLIND,
                 mate: Mate {
                     id,
                     pos: v.origin,
@@ -294,7 +297,8 @@ impl Smarts {
 
     /// Whether a living player of a team looks at a place and sees it.
     fn sees(&self, eng: &EngineApi<'_>, side: usize, at: Vec3) -> bool {
-        self.players.iter().filter(|p| p.side == side).any(|p| {
+        let mut looking = self.players.iter().filter(|p| p.side == side && !p.blind);
+        looking.any(|p| {
             let (yaw, _) = Smart::angles(p.other.eye, at);
             let ahead = angle_diff(yaw, p.mate.yaw).abs() < 45.0;
             ahead && cs_bot::smart::sight::free(&EngineNavWorld(eng), p.other.eye, at, &self.smokes)

@@ -349,6 +349,9 @@ fn render_fv_into_renderer(
         lightstyles: &fv.lightstyles,
         lights: fv.lights,
         elights: &fv.elights,
+        flashes: &fv.flashes,
+        glows: &fv.glows,
+        hidden_glows: &fv.hidden_glows,
         inset: None,
     };
     let stats = renderer.render_frame(

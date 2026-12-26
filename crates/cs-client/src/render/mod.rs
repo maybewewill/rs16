@@ -510,6 +510,10 @@ pub struct SceneDynamicData<'a> {
     pub lightstyles: &'a [f32; 64],
     pub lights: GpuLightsUniform,
     pub elights: &'a [DynamicLight],
+    pub flashes: &'a [scene::GunFlash],
+    pub glows: &'a [scene::Glow],
+    /// Sprites that glow behind something: they are not drawn, but light what they reach.
+    pub hidden_glows: &'a [scene::RenderEntity],
     /// Spectator inset: rendered into the inset target (see [`Renderer::ensure_inset_target`])
     /// before the main frame.
     pub inset: Option<InsetRequest>,
@@ -530,6 +534,9 @@ impl<'a> Default for SceneDynamicData<'a> {
             lightstyles: &DEFAULT_LIGHTSTYLES_EVAL,
             lights: GpuLightsUniform::default(),
             elights: &[],
+            flashes: &[],
+            glows: &[],
+            hidden_glows: &[],
             inset: None,
         }
     }
@@ -629,6 +636,12 @@ pub struct Renderer {
     rtx_config: RtxConfig,
     #[cfg(feature = "rtx")]
     live: traced::live::Live,
+    /// The shots of this picture, at the barrels as they are drawn.
+    #[cfg(feature = "rtx")]
+    flashes: Vec<scene::GunFlash>,
+    /// Beams and sparks of this picture.
+    #[cfg(feature = "rtx")]
+    beam_glows: Vec<scene::Glow>,
     #[cfg(feature = "rtx")]
     material_table: Option<MaterialTable>,
     last_render_dimensions: (u32, u32),
@@ -1209,6 +1222,10 @@ impl Renderer {
             #[cfg(feature = "rtx")]
             live: traced::live::Live::new(config_format),
             #[cfg(feature = "rtx")]
+            flashes: Vec::new(),
+            #[cfg(feature = "rtx")]
+            beam_glows: Vec::new(),
+            #[cfg(feature = "rtx")]
             material_table: None,
             last_render_dimensions: init_dims,
             egui_renderer,
@@ -1651,6 +1668,12 @@ impl Renderer {
     #[cfg(feature = "rtx")]
     pub fn show_only_paint(&mut self, on: bool) {
         self.live.paint = on;
+    }
+
+    /// Where the lights of shots, fire and the engine stood in the last picture.
+    #[cfg(feature = "rtx")]
+    pub fn traced_lamps(&self) -> &[Vec3] {
+        &self.live.lamps
     }
 
     /// Leaves the walls as flat as they are.
@@ -2141,6 +2164,9 @@ impl Renderer {
                 lightstyles: scene.lightstyles,
                 lights: scene.lights,
                 elights: scene.elights,
+                flashes: scene.flashes,
+                glows: scene.glows,
+                hidden_glows: scene.hidden_glows,
                 inset: None,
             };
             if self
@@ -2652,6 +2678,11 @@ impl Renderer {
                 );
             }
             let mut vm_muzzle_atts: Option<[Vec3; 4]> = None;
+            #[cfg(feature = "rtx")]
+            {
+                self.flashes.clear();
+                self.flashes.extend_from_slice(scene.flashes);
+            }
             let gun = (scene.viewmodel.as_ref()).filter(|_| settings.scene.r_drawentities != 0.0);
             if let (Some(vfs), Some(vm)) = (scene.vfs, gun) {
                 let vm_proj = camera.viewmodel_proj_matrix_yfov(
@@ -2722,6 +2753,12 @@ impl Renderer {
                 ));
                 self.mdl_view.take_boxes(&mut shapes.gun_boxes);
                 vm_muzzle_atts = self.query_viewmodel_attachments(&vm_inst);
+                #[cfg(feature = "rtx")]
+                for f in self.flashes.iter_mut().filter(|f| f.gun.0 == 0) {
+                    if let Some(ends) = vm_muzzle_atts {
+                        f.at = ends[usize::from(f.gun.1).min(3)];
+                    }
+                }
             }
 
             self.bsp.note_world_water(camera.position, world_view_proj);
@@ -2854,6 +2891,16 @@ impl Renderer {
                     &scene_params,
                 );
 
+                #[cfg(feature = "rtx")]
+                for f in self.flashes.iter_mut().filter(|f| f.gun.0 != 0) {
+                    let drawn = studio_entity_ids.iter().position(|id| *id == f.gun.0);
+                    if let Some(ends) =
+                        drawn.and_then(|i| self.mdl_scene.query_instance_attachments(&studio[i]))
+                    {
+                        f.at = ends[usize::from(f.gun.1).min(3)];
+                    }
+                }
+
                 // Snap muzzleflash sprites (`5001..5031` viewmodel & 3P `EF_MUZZLEFLASH`) to
                 // exact posed studio attachment barrel tips via `query_*_attachments`.
                 for spr in &mut lists.sprites {
@@ -2878,8 +2925,6 @@ impl Renderer {
                     }
                 }
 
-                #[cfg(feature = "rtx")]
-                self.sprites.fires.clear();
                 if !lists.sprites.is_empty() {
                     let spr_params = SpritePassParams {
                         view_proj,
@@ -2902,6 +2947,17 @@ impl Renderer {
                 }
             }
 
+            #[cfg(feature = "rtx")]
+            {
+                self.sprites.fires.clear();
+                self.beam_glows.clear();
+                if use_live && let (Some(vfs), Some(frame)) = (scene.vfs, &self.entity_scene) {
+                    let all = frame.entities.iter().chain(scene.hidden_glows);
+                    let (device, queue, models) = (&self.device, &self.queue, &self.models);
+                    self.sprites
+                        .find_fires(device, queue, vfs, all, models, frame);
+                }
+            }
             let fx_params = FxDrawParams {
                 view_proj,
                 cam_pos: camera.position,
@@ -2923,6 +2979,16 @@ impl Renderer {
                 scene.points,
                 pass,
             );
+            #[cfg(feature = "rtx")]
+            if use_live && let Some(vfs) = scene.vfs {
+                let (device, queue) = (&self.device, &self.queue);
+                self.fx.find_glows(
+                    (device, queue, vfs, &self.models),
+                    &fx_params,
+                    scene.beams,
+                    &mut self.beam_glows,
+                );
+            }
 
             if settings.scene.gl_wireframe != 0.0 {
                 self.push_wireframe(&mut shapes.lines, camera.position, settings, &draw_lists);
@@ -3067,6 +3133,8 @@ impl Renderer {
                             time: settings.time_sec,
                             lights: &scene.lights,
                             fires: &self.sprites.fires,
+                            flashes: &self.flashes,
+                            glows: [scene.glows, &self.beam_glows],
                             styles: scene.lightstyles,
                             boxes: self.mdl_scene.traced_boxes(),
                             brushes: draw_lists

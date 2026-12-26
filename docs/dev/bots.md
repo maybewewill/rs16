@@ -47,7 +47,7 @@ Doors that only a button opens count as walls until they are open. When there is
 
 A way costs what one really walks: it is measured from where a bot enters each piece of floor, not from middle to middle. Whoever leads hostages takes a way without jumps, falls, ladders and low places, because hostages cannot follow there. When one does not get on, the others are brought home first and somebody comes back for it.
 
-Glass and other things that break are hit when they are in the way. What is still there after a few seconds, and a door that does not open, closes that piece of the way for a while, and the bot looks for another one. In a vent only one body wide one of two who meet goes back, and pushes back those behind. Whoever still gets nowhere for eight seconds or more goes back the way they came for a while.
+Glass and other things that break are hit when they are in the way. What is still there after a few seconds, and a door that does not open, closes that piece of the way for a while, and the bot looks for another one. In a vent only one body wide one of two who meet goes back, and pushes back those behind. Whoever still gets nowhere for eight seconds or more goes back the way they came for a while. In a fight, whoever has a mate in the line of fire steps to the side, and whoever keeps mates from passing for three seconds goes on.
 
 When the time that is left is hardly enough to walk to the goal and do the work there, the side that would lose by time goes in, all together and by the shortest way.
 

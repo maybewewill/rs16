@@ -86,6 +86,22 @@ fn movers_hit(ro: vec3<f32>, rd: vec3<f32>, tmax: f32, stop: bool) -> Bump {
     return best;
 }
 
+// Is a thing that moves near the way to the sun, or was it a moment ago?
+fn may_shade(p: vec3<f32>) -> bool {
+    let count = u32(movers[0].x);
+    for (var e = 0u; e < count; e++) {
+        let ball = movers[1u + e * 2u];
+        let to = ball.xyz - p;
+        let along = dot(to, P.sun_dir.xyz);
+        // Room for a step, and for the soft edge that gets wider with the way.
+        let r = ball.w + 24.0 + 0.04 * max(along, 0.0);
+        if along > -r && dot(to, to) - along * along < r * r {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn sky_open(p: vec3<f32>, d: vec3<f32>) -> bool {
     return movers_hit(p, d, 1e5, true).t >= 1e5 && sees_sky(p, d);
 }
@@ -307,6 +323,34 @@ const PROBE_RAYS: u32 = 64u;
 var<workgroup> found: array<vec3<f32>, 128>;
 var<workgroup> went: array<vec3<f32>, 128>;
 var<workgroup> open: array<f32, 64>;
+// The same for what burns only now.
+var<workgroup> burning: array<vec3<f32>, 64>;
+var<workgroup> burning_at: array<vec3<f32>, 64>;
+
+// The light of fire on a wall that is seen from `p`. The ways stay the same, so that nothing
+// flickers but the fire. Shots reach things only by `splash`: they come ten times a second.
+fn fire_from(p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let h = trace(p, d, 4000.0, false, false);
+    if h.tri == NONE || (bitcast<u32>(geo[h.tri * 3u + 1u].w) & F_SKY) != 0u {
+        return vec3<f32>(0.0);
+    }
+    var n = normalize(cross(geo[h.tri * 3u + 1u].xyz, geo[h.tri * 3u + 2u].xyz));
+    n = select(n, -n, dot(n, d) > 0.0);
+    let at = p + d * h.t + n;
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < L.frame.z; k++) {
+        if L.lamp_color[k].w > 0.0 {
+            continue;
+        }
+        let f = falling(k, at, n, 0.0);
+        let to = f.at - at;
+        let far = max(length(to), 8.0);
+        if f.much > 0.01 / eye() && free_to(at, to / far, far - 1.0) {
+            sum += f.c * trans;
+        }
+    }
+    return sum * sample_color(mats[bitcast<u32>(geo[h.tri * 3u].w)].tex, tri_uv(h.tri, h.uv)).rgb;
+}
 
 @compute @workgroup_size(64)
 fn probe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) ray: u32) {
@@ -319,6 +363,7 @@ fn probe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
         }
         return;
     }
+    let burns = L.frame.z > 0u;
     var p = P.eye.xyz;
     if !at_eye {
         p = movers[1u + me * 2u].xyz;
@@ -343,6 +388,17 @@ fn probe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     if L.most.y == 0u && lum(c) > 0.0 && free_to(p, l.dir, l.dist) {
         found[64u + ray] = c * trans;
     }
+    burning[ray] = vec3<f32>(0.0);
+    if burns {
+        let z = 1.0 - (2.0 * f32(ray) + 1.0) / f32(PROBE_RAYS);
+        let r = sqrt(1.0 - z * z);
+        let a = f32(ray) * 2.399963;
+        let d = vec3<f32>(cos(a) * r, sin(a) * r, z);
+        seed(ray, 5u);
+        burning[ray] = fire_from(p, d) * 4.0 / f32(PROBE_RAYS);
+        burning_at[ray] = d;
+        seed(me * 64u + ray + 9000u, L.frame.x);
+    }
     open[ray] = 0.0;
     if P.group[0].w > 0.0 && ray < 16u {
         let q = p + (vec3<f32>(rnd(), rnd(), rnd()) - 0.5) * 16.0;
@@ -351,6 +407,16 @@ fn probe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     workgroupBarrier();
     if ray != 0u {
         return;
+    }
+    var fire: array<vec3<f32>, 6>;
+    for (var k = 0u; k < 64u && burns; k++) {
+        let d = burning_at[k];
+        fire[select(0u, 1u, d.x < 0.0)] += burning[k] * abs(d.x);
+        fire[select(2u, 3u, d.y < 0.0)] += burning[k] * abs(d.y);
+        fire[select(4u, 5u, d.z < 0.0)] += burning[k] * abs(d.z);
+    }
+    for (var i = 0u; i < 6u; i++) {
+        state[to + 8u + i] = vec4<f32>(fire[i], 0.0);
     }
     // What stood nearest in the picture before was the same thing.
     var near = 48.0;
@@ -406,6 +472,11 @@ fn probe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     }
 }
 
+// Which of four neighbours this one is.
+var<private> my_quarter = 0u;
+// The probe of the thing a pixel shows.
+var<private> my_probe = PROBES;
+
 fn light_on_thing(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var best = 1.2;
     var mine = 0xffffffffu;
@@ -417,6 +488,7 @@ fn light_on_thing(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
             mine = e;
         }
     }
+    my_probe = probe_at(min(mine, PROBE_COUNT - 1u));
     if mine != 0xffffffffu {
         return probe_light(probe_at(mine), n);
     }
@@ -446,6 +518,28 @@ fn facing(px: vec2<i32>, o: Spot) -> vec3<f32> {
 // Skin and steel are painted much brighter than walls: in a light place they would glow.
 fn held_back(c: vec3<f32>) -> vec3<f32> {
     return c / (1.0 + 0.7 * lum(c) * state[0].x);
+}
+
+// The gun fills much of the picture, and a lamp close by would light it far more than all around.
+// The original gives it the light of the floor below: it gets little more from lamps than that
+// floor, and hardly another colour. `other` is how bright the rest of its light is.
+fn as_on_floor(c: vec3<f32>, other: f32) -> vec3<f32> {
+    let h = trace(P.eye.xyz, vec3<f32>(0.0, 0.0, -1.0), 512.0, false, false);
+    if h.tri == NONE || lum(c) <= 0.0 {
+        return c;
+    }
+    let k = kept_soft(h.tri, h.uv);
+    let below = k.lamps + k.bounce;
+    if !k.any || lum(below) <= 0.0 {
+        return c;
+    }
+    let most = max(lum(below) * 1.1 - other, lum(k.lamps) * 0.6);
+    let much = min(lum(c), mix(most, lum(c), 0.1));
+    let own = c / lum(c);
+    let its = below / lum(below);
+    let off = abs(own - its);
+    let far = smoothstep(0.3, 1.0, max(off.r, max(off.g, off.b)));
+    return much * mix(own, its, far * 0.8);
 }
 
 fn mirror_of_pane(px: vec2<u32>, o: u32) {
@@ -519,6 +613,7 @@ fn light(@builtin(global_invocation_id) id: vec3<u32>) {
     mirror_of_pane(px, i);
     let o = spot_at(vec2<i32>(px), 0);
     work[GLOSS * n_all + i] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+    work[SHORT * n_all + i] = vec4<f32>(0.0);
     if o.kind == SKY {
         work[LIGHT * n_all + i] = vec4<f32>(0.0);
         work[SHAPE * n_all + i] = vec4<f32>(0.0);
@@ -560,6 +655,7 @@ fn light(@builtin(global_invocation_id) id: vec3<u32>) {
         sum = held_back(light_on_thing(p, n));
     } else {
         let at = probe_at(PROBE_COUNT - 1u);
+        my_probe = at;
         sum = held_back(probe_light(at, n) + P.group[0].rgb * max(dot(n, P.sun_dir.xyz), 0.0) / PI * state[at + 1u].x);
     }
     var gloss = vec3<f32>(0.0);
@@ -572,18 +668,7 @@ fn light(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if L.frame.z > 0u {
-        let k = min(u32(rnd() * f32(L.frame.z)), L.frame.z - 1u);
-        let at = L.lamp_at[k];
-        let ball = normalize(vec3<f32>(rnd(), rnd(), rnd()) - 0.5) * at.w;
-        let to = at.xyz + ball - p;
-        let d2 = max(dot(to, to), 64.0);
-        let far = sqrt(d2);
-        let d = to / far;
-        let c = dot(d, n);
-        // Its own thing must not hide it.
-        if c > 0.0 && (o.kind == GUN || free_to(p, d, far) && movers_hit(p, d, far - 24.0, true).t >= far - 24.0) {
-            sum += L.lamp_color[k].rgb * f32(L.frame.z) / d2 * c / PI;
-        }
+        work[SHORT * n_all + i] = vec4<f32>(no_spikes(short_light(p, n, o.kind, lum(sum + lamps)), brightest() * 8.0), 0.0);
     }
     let known = sum + lamps;
     let top = brightest();
@@ -711,8 +796,13 @@ fn mirrored(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
     c = no_spikes(c, 5.0 / eye());
     // Fire and shots.
     for (var k = 0u; k < L.frame.z; k++) {
-        if L.lamp_at[k].w > 8.0 {
-            c = fire_in_mirror(ro, rd, t, L.lamp_at[k], c);
+        let drawn = max(L.lamp_color[k].w, L.lamp_at[k].w);
+        let cone = L.lamp_to[k];
+        if cone.w < 0.0 || L.lamp_more[k].z > 0.0 || (cone.w > 0.0 && dot(cone.xyz, rd) > -cone.w) {
+            continue;
+        }
+        if drawn > 8.0 && L.lamp_more[k].w > 0.0 {
+            c = fire_in_mirror(ro, rd, t, vec4<f32>(L.lamp_at[k].xyz, drawn), c);
             continue;
         }
         let to = L.lamp_at[k].xyz - ro;
@@ -765,60 +855,303 @@ fn sun_seen(p: vec3<f32>, n: vec3<f32>, least: u32, most: u32) -> vec3<f32> {
     return sum / count;
 }
 
-// Light of fire, shots and the flashlight, straight and from where it falls first.
-fn short_light(p: vec3<f32>, n: vec3<f32>, kind: u32) -> vec3<f32> {
-    var sum = vec3<f32>(0.0);
-    let least = 0.002 / eye();
-    for (var k = 0u; k < L.frame.z; k++) {
-        let at = L.lamp_at[k];
-        let ball = normalize(vec3<f32>(rnd(), rnd(), rnd()) - 0.5) * at.w * 0.25;
-        let to = at.xyz + ball - p;
-        let d2 = max(dot(to, to), 64.0);
-        let far = sqrt(d2);
-        let d = to / far;
-        let c = L.lamp_color[k].rgb / d2 * max(dot(d, n), 0.0) / PI;
-        // Its own thing must not hide it.
-        if lum(c) > least && free_to(p, d, far - 1.0)
-            && (kind == GUN || movers_hit(p, d, far - 24.0, true).t >= far - 24.0) {
-            sum += c * trans;
+// As bright as a wall gets by shots, for a picture where 1 is as painted.
+const SHOT_TOP: f32 = 0.75;
+
+// An eye that is used to the dark would see nothing but white ten times in a second: there a shot
+// is not as strong.
+fn lamp_power(k: u32) -> vec3<f32> {
+    let c = L.lamp_color[k];
+    return c.rgb * select(1.0, pow(max(eye(), 1.0), -0.6), c.w > 0.0);
+}
+
+// The gun in the hands is no thing the rays know. What the picture shows of it hides the end of its
+// barrel from what is behind it.
+fn gun_hides(p: vec3<f32>, at: vec3<f32>) -> bool {
+    let off = rnd();
+    for (var i = 0u; i < 16u; i++) {
+        let q = mix(p, at, (f32(i) + off) / 16.0 * 0.92 + 0.04);
+        let c = L.view_proj * vec4<f32>(q, 1.0);
+        if c.w < 1.0 {
+            continue;
+        }
+        let px = vec2<i32>((vec2<f32>(c.x, -c.y) / c.w * 0.5 + 0.5) * vec2<f32>(L.size.xy));
+        if any(px < vec2<i32>(0)) || any(px >= vec2<i32>(L.size.xy)) {
+            continue;
+        }
+        let o = place_at(px, 0);
+        let deep = dot(q - P.eye.xyz, L.forward.xyz) - o.z;
+        if o.kind == GUN && deep > 0.4 && deep < 5.0 {
+            return true;
         }
     }
-    for (var k = 0u; k < SPLASHES; k++) {
+    return false;
+}
+
+// Lamps whose shadows each place looks for.
+const RAYS: u32 = 1u;
+
+struct Falling {
+    at: vec3<f32>,
+    k: u32,
+    c: vec3<f32>,
+    much: f32,
+};
+
+// A place on lamp k for `p`, and how much of its light comes from there.
+fn lamp_spot(k: u32, p: vec3<f32>) -> vec4<f32> {
+    let at = L.lamp_at[k];
+    let to = L.lamp_to[k];
+    if to.w == -1.0 {
+        // As dense on a line as it looks from `p`.
+        let way = to.xyz - at.xyz;
+        let long = max(length(way), 1.0);
+        let d = way / long;
+        let near = dot(p - at.xyz, d);
+        let off = max(distance(p, at.xyz + d * near), 1.0);
+        let first = atan(-near / off);
+        let angle = atan((long - near) / off) - first;
+        let t = off * tan(first + angle * rnd());
+        return vec4<f32>(at.xyz + d * (near + t), angle * (off * off + t * t) / (off * long));
+    }
+    if to.w == -2.0 {
+        let a = 2.0 * PI * rnd();
+        return vec4<f32>(at.xyz + vec3<f32>(cos(a), sin(a), 0.0) * to.x, 1.0);
+    }
+    var part = 1.0;
+    if to.w > 0.0 {
+        part = smoothstep(to.w, mix(to.w, 1.0, 0.6), dot(normalize(p - at.xyz), to.xyz));
+    }
+    return vec4<f32>(at.xyz, part);
+}
+
+// The light of lamp k that would fall on `p`, if nothing is in the way. `round` is 1 for what shows
+// the light of a wide fire around its edge.
+fn falling(k: u32, p: vec3<f32>, n: vec3<f32>, round: f32) -> Falling {
+    let more = L.lamp_more[k];
+    let reach = L.lamp_to[k];
+    let at = lamp_spot(k, p);
+    let to = at.xyz - p;
+    let far = max(length(to), 8.0);
+    let size = L.lamp_at[k].w;
+    let soft = round * more.w * min(size * 2.0 / far, 0.8);
+    // The blast of a bomb is as wide as a street, and what is beside it gets no more than its glow.
+    let wide = select(min(size * size, 100.0), size * size, size > BLAST);
+    var c = lamp_power(k) * at.w / (far * far + wide) * max((dot(to / far, n) + soft) / (1.0 + soft), 0.0) / PI;
+    if reach.w == 0.0 && reach.x > 0.0 {
+        let part = max(1.0 - far * far / (reach.x * reach.x), 0.0);
+        c *= part * part;
+    }
+    if more.y > 0.0 {
+        c /= 1.0 + lum(c) * eye() / more.y;
+    }
+    return Falling(at.xyz, k, c, lum(c));
+}
+
+// Light may not burn the picture of a wall away: beside a fire (`fire` = 1) it can get much
+// brighter than painted, but not in the blast of a bomb, which is all around.
+fn not_white(c: vec3<f32>, bright: f32, fire: f32) -> vec3<f32> {
+    let most = max(mix(1.35, 2.6, fire) - bright, 0.35);
+    let much = mix(lum(c), max(c.r, max(c.g, c.b)), 0.5) * eye();
+    let start = most * 0.5;
+    if much <= start {
+        return c;
+    }
+    return c * (most - start * exp(-(much - start) / start)) / much;
+}
+
+// A fire with a larger radius is the blast of a bomb.
+const BLAST: f32 = 150.0;
+
+// Light of fire, shots and the flashlight, straight and from where it falls first. `there` is how
+// bright the place is without it.
+fn short_light(p: vec3<f32>, n: vec3<f32>, kind: u32, there: f32) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    var fires = vec3<f32>(0.0);
+    var small_fires = 0.0;
+    var all_here = 1e-9;
+    var shots = vec3<f32>(0.0);
+    let least = 0.002 / eye();
+    // Rays go to the one that matters most here, and one more to any of the others, if these are seen at
+    // all beside the light that is there.
+    let faint = there * 0.04;
+    var chosen = array<Falling, RAYS>();
+    var count = 0u;
+    var rest = Falling();
+    var others = 0.0;
+    for (var k = 0u; k < L.frame.z; k++) {
+        let more = L.lamp_more[k];
+        if kind == GUN && more.z > 0.0 {
+            continue;
+        }
+        let lamp = L.lamp_at[k];
+        let much = lum(lamp_power(k)) / (dot(lamp.xyz - p, lamp.xyz - p) + lamp.w * lamp.w + 1.0);
+        all_here += much;
+        small_fires += select(0.0, much, more.w > 0.0 && lamp.w <= BLAST);
+        var one = falling(k, p, n, select(0.0, 1.0, kind != WORLD));
+        if one.much <= least {
+            continue;
+        }
+        for (var i = 0u; i < count; i++) {
+            if one.much > chosen[i].much {
+                let old = chosen[i];
+                chosen[i] = one;
+                one = old;
+            }
+        }
+        if count < RAYS && one.much > faint {
+            chosen[count] = one;
+            count++;
+            continue;
+        }
+        others += one.much;
+        if rnd() * others < one.much {
+            rest = one;
+        }
+    }
+    // What the strongest outshine needs no ray of its own.
+    while count > 1u && chosen[count - 1u].much < chosen[0].much * 0.12 {
+        count--;
+        let one = chosen[count];
+        others += one.much;
+        if rnd() * others < one.much {
+            rest = one;
+        }
+    }
+    let seen_beside = there + select(0.0, chosen[0].much, count > 0u);
+    if others < seen_beside * select(0.05, 0.015, L.most.y == 1u) {
+        others = 0.0;
+    }
+    for (var i = 0u; i <= count; i++) {
+        var f = rest;
+        if i < count {
+            f = chosen[i];
+        } else if others <= 0.0 {
+            break;
+        } else {
+            f.c *= others / f.much;
+        }
+        if L.lamp_to[f.k].w >= 0.0 {
+            // Its shadows are as soft as it is large.
+            f.at += normalize(vec3<f32>(rnd(), rnd(), rnd()) - 0.5) * L.lamp_at[f.k].w * 0.25;
+        }
+        let to = f.at - p;
+        let far = max(length(to), 8.0);
+        let d = to / far;
+        let shot = L.lamp_color[f.k].w > 0.0;
+        // Its own thing must not hide it: the box of a gun ends at its barrel.
+        let clear = far - L.lamp_more[f.k].x;
+        if free_to(p, d, far - 1.0) {
+            if kind == GUN {
+                if L.most.y == 1u && shot && gun_hides(p, f.at) {
+                    continue;
+                }
+            } else if movers_hit(p, d, clear, true).t < clear {
+                continue;
+            }
+            if shot {
+                shots += f.c * trans;
+            } else if L.lamp_more[f.k].w > 0.0 {
+                fires += f.c * trans;
+            } else {
+                sum += f.c * trans;
+            }
+        }
+    }
+    // Ten shots a second must not hurt the eye: what is very near gets brighter only slowly, most
+    // of all in a dark room. By night it shows on a roof in the moonlight too.
+    let bright = there * eye();
+    shots *= 1.0 + 3.0 * L.tune.z * smoothstep(0.03, 0.2, bright);
+    let most = SHOT_TOP * mix(0.28, 1.0, smoothstep(0.0, 0.35, bright)) + L.tune.z * 2.5 * min(bright, 1.5);
+    sum += shots / (1.0 + lum(shots) * eye() / most);
+    // Of the places the light falls on first each pixel looks at every fourth: four neighbours see
+    // them all, and `smooth_short` makes the mean of these. One tells whether a wall is between.
+    var around = vec3<f32>(0.0);
+    var much = 0.0;
+    var asked = 0u;
+    for (var k = my_quarter; k < SPLASHES && L.most.y == 1u; k += 4u) {
         let light = state[SPLASH + k * 3u + 2u].rgb;
+        if light.g + light.r + light.b <= 0.0 || (kind != WORLD && state[SPLASH + k * 3u].w == 0.0) {
+            continue;
+        }
         let to = state[SPLASH + k * 3u].xyz - p;
         let d2 = max(dot(to, to), 1.0);
         let d = to / sqrt(d2);
         let away = max(-dot(d, state[SPLASH + k * 3u + 1u].xyz), 0.0);
-        sum += light * max(dot(d, n), 0.0) * away / max(d2, 6400.0);
+        let c = light * 4.0 * max(dot(d, n), 0.0) * away / max(d2, 6400.0);
+        around += c;
+        much += lum(c);
+        if rnd() * much < lum(c) {
+            asked = k;
+        }
     }
-    return sum;
+    if much > max(least, there * 0.02) {
+        let to = state[SPLASH + asked * 3u].xyz - p;
+        let far = max(length(to), 1.0);
+        if free_to(p, to / far, far - 1.0) {
+            fires += around * trans;
+        }
+    }
+    if kind != WORLD {
+        fires += held_back(probe_fire(my_probe, n));
+    }
+    return sum + not_white(fires, bright, small_fires / all_here);
 }
+
+const STEADY: u32 = 16u;
 
 @compute @workgroup_size(64)
 fn splash(@builtin(local_invocation_index) ray: u32) {
     let to = SPLASH + ray * 3u;
     state[to + 2u] = vec4<f32>(0.0);
-    let lamps = max(L.frame.z, 1u);
-    let k = ray % lamps;
-    // The same ways in every picture: nothing flickers but the fire.
-    let mine = SPLASHES / lamps;
-    let i = f32(ray / lamps);
-    if L.frame.z == 0u || ray / lamps >= mine {
+    // The first ones burn for long: they keep their ways whatever flashes beside them.
+    let steady = u32(L.rayy.w);
+    let own = steady * STEADY;
+    var k = ray / STEADY;
+    var mine = STEADY;
+    var nth = ray % STEADY;
+    if ray >= own {
+        let lamps = clamp(L.frame.z - steady, 1u, 8u);
+        k = steady + (ray - own) % lamps;
+        // The same ways in every picture: nothing flickers but the fire.
+        mine = (SPLASHES - own) / lamps;
+        nth = (ray - own) / lamps;
+    }
+    if k >= L.frame.z || nth >= mine || (L.lamp_to[k].w == 0.0 && L.lamp_to[k].x > 0.0) {
         return;
     }
-    let z = 1.0 - (2.0 * i + 1.0) / f32(mine);
+    let i = f32(nth);
+    let to_there = L.lamp_to[k];
+    var start = L.lamp_at[k].xyz;
+    var whole = 1.0;
+    var z = 1.0 - (2.0 * i + 1.0) / f32(mine);
+    if to_there.w > 0.0 {
+        // The edge of the cone is soft.
+        whole = (1.0 - mix(to_there.w, 1.0, 0.3)) * 0.5;
+        z = 1.0 - whole * (2.0 * i + 1.0) / f32(mine);
+    }
     let r = sqrt(max(1.0 - z * z, 0.0));
-    let d = vec3<f32>(cos(i * 2.399963) * r, sin(i * 2.399963) * r, z);
-    let h = trace(L.lamp_at[k].xyz, d, 4000.0, false, false);
+    var d = vec3<f32>(cos(i * 2.399963) * r, sin(i * 2.399963) * r, z);
+    if to_there.w > 0.0 {
+        d = frame(to_there.xyz) * d;
+    } else if to_there.w == -1.0 {
+        start = mix(start, to_there.xyz, fract((i + 0.5) * 0.618034));
+    } else if to_there.w == -2.0 {
+        start += vec3<f32>(cos(i * 1.7), sin(i * 1.7), 0.0) * to_there.x;
+    }
+    let h = trace(start, d, 4000.0, false, false);
     if h.tri == NONE || (bitcast<u32>(geo[h.tri * 3u + 1u].w) & F_SKY) != 0u {
         return;
     }
     var n = normalize(cross(geo[h.tri * 3u + 1u].xyz, geo[h.tri * 3u + 2u].xyz));
     n = select(n, -n, dot(n, d) > 0.0);
     let c = sample_color(mats[bitcast<u32>(geo[h.tri * 3u].w)].tex, tri_uv(h.tri, h.uv)).rgb;
-    state[to] = vec4<f32>(L.lamp_at[k].xyz + d * h.t + n, 0.0);
+    state[to] = vec4<f32>(start + d * h.t + n, select(0.0, 1.0, L.lamp_color[k].w > 0.0));
     state[to + 1u] = vec4<f32>(n, 0.0);
-    state[to + 2u] = vec4<f32>(L.lamp_color[k].rgb * 4.0 / f32(mine) * c / PI, 0.0);
+    // No ray looks whether somebody is in the way of this light: that of a shot would fill the
+    // shadow of who fires it.
+    let share = select(1.0, 0.3, L.lamp_color[k].w > 0.0);
+    state[to + 2u] = vec4<f32>(lamp_power(k) * whole * share * 4.0 / f32(mine) * c / PI, 0.0);
 }
 
 struct Shine {
@@ -853,6 +1186,7 @@ fn light_most(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.y * L.size.z + id.x;
     let px = point_of(id.xy);
     let n_all = half_len();
+    my_quarter = (id.x & 1u) + (id.y & 1u) * 2u;
     seed(i, L.frame.x);
     mirror_of_pane(px, i);
     let o = spot_at(vec2<i32>(px), 0);
@@ -899,7 +1233,8 @@ fn light_most(@builtin(global_invocation_id) id: vec3<u32>) {
                 mine = e;
             }
         }
-        sum = probe_light(probe_at(mine), n);
+        my_probe = probe_at(mine);
+        sum = probe_light(my_probe, n);
     }
     let known = sum + lamps;
     // Shadows of the sun have sharp edges: `sun_edges` draws them for every pixel, and only has to
@@ -927,7 +1262,11 @@ fn light_most(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let most = select(top * 0.3, max(lum(lamps) * 8.0, top * 0.1), world);
-    sum += no_spikes(traced / f32(count), most);
+    traced = no_spikes(traced / f32(count), most);
+    if o.kind == GUN {
+        traced = as_on_floor(traced, lum(sum));
+    }
+    sum += traced;
     var gloss = vec3<f32>(0.0);
     var far = -1.0;
     var blur = 0.0;
@@ -948,7 +1287,11 @@ fn light_most(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if L.frame.z > 0u {
-        work[SHORT * n_all + i] = vec4<f32>(no_spikes(short_light(p, n, o.kind), top * 4.0), 0.0);
+        var there = lum(known);
+        if world {
+            there += lum(P.group[0].rgb) * sun * max(dot(P.sun_dir.xyz, n), 0.0) / PI;
+        }
+        work[SHORT * n_all + i] = vec4<f32>(no_spikes(short_light(p, n, o.kind, there), top * 4.0), 0.0);
     }
     work[LIGHT * n_all + i] = vec4<f32>(no_spikes(sum, top), sun);
     work[GLOSS * n_all + i] = vec4<f32>(gloss, far);
@@ -999,6 +1342,8 @@ fn sun_edges(@builtin(global_invocation_id) id: vec3<u32>) {
         / max(abs(dot(o.n, way(vec2<f32>(px)))), 1e-4);
     var hist = vec2<f32>(0.0);
     var weight = 0.0;
+    var nearest = 0.0;
+    var tint = 0.0;
     for (var k = 0u; k < 4u && z > 0.0 && L.more.w == 0u; k++) {
         let s = vec2<f32>(f32(k & 1u), f32(k >> 1u));
         let q = vec2<i32>(base + s);
@@ -1013,6 +1358,10 @@ fn sun_edges(@builtin(global_invocation_id) id: vec3<u32>) {
         let w = w2.x * w2.y + 1e-4;
         hist += e.xy * w;
         weight += w;
+        if w > nearest {
+            nearest = w;
+            tint = e.z;
+        }
     }
     hist /= max(weight, 1e-6);
     let known = select(least, hist.x, weight > 0.0);
@@ -1020,12 +1369,34 @@ fn sun_edges(@builtin(global_invocation_id) id: vec3<u32>) {
         work[to] = vec4<f32>(round(least), min(hist.y + 1.0, 32.0), 262143.0, o.z);
         return;
     }
+    // Known for long: rays in every second picture are enough. Leaves in the sun make edges all over
+    // the picture. Whole blocks rest in turn, a card is not faster when half of a block does.
+    let block = id.xy / 8u;
+    let moving = may_shade(o.p);
+    let as_before = weight > 0.0 && hist.y >= 13.5 && known > least - 0.05 && known < most + 0.05;
+    if as_before && ((block.x + block.y + L.frame.x) & 1u) == 1u && !moving {
+        work[to] = vec4<f32>(hist.x, min(hist.y, 14.0), tint, o.z);
+        return;
+    }
     seed(i, 40503u);
     let v = normalize(P.eye.xyz - o.p);
-    let count = min(hist.y + 1.0, 14.0);
+    var count = min(hist.y + 1.0, 14.0);
     let from_here = o.p + o.n * 0.1 + v * (0.05 + o.z * 0.0005);
-    let light = sun_seen(from_here, o.n, select(8u, 3u, count > 6.0), select(8u, 5u, count >= 14.0));
+    var light = sun_seen(from_here, o.n, select(8u, 3u, count > 6.0), select(8u, 5u, count >= 14.0));
     var now = lum(light);
+    // A shadow that has come or gone: what was there before would pale it and trail behind it.
+    // Broken things are gone without moving, then all the places around say the same.
+    let sure = least >= most - 0.02 && abs(now - least) < 0.02;
+    if (moving || sure) && abs(now - hist.x) > 0.4 {
+        // Few rays may all have met the same leaf by chance.
+        if count > 6.0 {
+            light = sun_seen(from_here, o.n, 8u, 8u);
+            now = lum(light);
+        }
+        if abs(now - hist.x) > 0.4 {
+            count = min(count, 2.0);
+        }
+    }
     // White where nothing came through: the places around may add some light.
     let through = select(vec3<f32>(1.0), light / max(max(light.r, light.g), max(light.b, 1e-4)), now > 0.01);
     let color = vec3<u32>(round(through * 63.0));

@@ -304,7 +304,8 @@ def late():
 #[test]
 fn a_bullet_is_told_and_sent_elsewhere() {
     let source = plugin("portal", PORTAL).replace("\"entities\",", "\"entities\", \"weapons\",");
-    let mut b = Bench::with_host(host_with(&[("portal", &source)]));
+    // Whoever falls for ever hits nobody.
+    let mut b = Bench::on_map(host_with(&[("portal", &source)]), walls());
     b.add_bots(6);
     b.run(20.0);
     assert!(b.active("portal"));

@@ -5,8 +5,16 @@
 //! pictures of the running game with it.
 
 pub mod accel;
+#[cfg(test)]
+mod glow_tests;
+mod lamps;
 pub mod live;
+#[cfg(test)]
+mod rest_tests;
 pub mod scene;
+#[cfg(test)]
+mod shot_tests;
+mod sun;
 mod watch;
 pub mod world;
 

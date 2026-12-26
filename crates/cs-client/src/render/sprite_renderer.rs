@@ -18,6 +18,8 @@ use crate::render::lighting::{
     TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler, dither_byte,
     fill_transparent_edges, lod_bias, upload_rgba_texture_mipmapped_with_config,
 };
+#[cfg(feature = "rtx")]
+use crate::render::scene::{EF_NODRAW, ModelKind, RenderEntity, SceneFrame, fx_blend_amount};
 use crate::render::scene::{
     EntRenderMode, ModelRegistry, SpriteAxes, SpriteDraw, ViewBasis, glow_blend, sprite_axes,
     sprite_quad,
@@ -193,23 +195,33 @@ struct GpuFrame {
     glow: glam::Vec3,
 }
 
-/// Fire that is drawn: an explosion or the flash of a shot.
+/// A sprite that gives light: fire, a flare, the lamp on a bomb.
 #[cfg(feature = "rtx")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fire {
     pub at: glam::Vec3,
     pub radius: f32,
-    /// The light of the picture times its area.
+    /// The light in all directions together: what falls on a thing is this by the distance squared.
     pub power: glam::Vec3,
+    /// Fire, whose light in a mirror is orange whatever the texture says.
+    pub burns: bool,
+    /// The server has it as a thing of the map or of a plugin: the map may have its light already.
+    pub placed: bool,
 }
 
-/// Numbers from here on belong to what the client makes itself: explosions, shots, sparks. What
-/// the map places has a lamp of the map beside it.
+/// How much brighter a fire is than its picture on a screen can be.
 #[cfg(feature = "rtx")]
-const FIRST_OWN_INDEX: u16 = 4096;
+pub(crate) const FIRE: f32 = 3.5;
+
+/// The flashes of shots, whose light is a `GunFlash`, and after them signs over heads and the dust
+/// of walls.
+#[cfg(feature = "rtx")]
+fn is_no_light(index: u16) -> bool {
+    index >= crate::view::FIRST_MUZZLE_FLASH
+}
 
 #[cfg(feature = "rtx")]
-fn glow_of(rgba: &[u8]) -> glam::Vec3 {
+pub(crate) fn glow_of(rgba: &[u8]) -> glam::Vec3 {
     let light = |c: u8| (f32::from(c) / 255.0).powf(2.2);
     let texels = rgba.as_chunks::<4>().0;
     let sum: glam::Vec3 = texels
@@ -717,6 +729,88 @@ impl SpriteRenderer {
         is_some.then_some(id)
     }
 
+    /// Finds the sprites that give light, also those behind the eye or behind a corner.
+    #[cfg(feature = "rtx")]
+    pub(crate) fn find_fires<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vfs: &Vfs,
+        all: impl Iterator<Item = &'a RenderEntity>,
+        models: &ModelRegistry,
+        frame: &SceneFrame,
+    ) {
+        for e in all {
+            let glows = e.rendermode == EntRenderMode::Glow;
+            if (!glows && e.rendermode != EntRenderMode::TransAdd)
+                || e.particle
+                || e.effects & EF_NODRAW != 0
+                || is_no_light(e.index)
+            {
+                continue;
+            }
+            let Some(entry) = models.get(e.model).filter(|m| m.kind == ModelKind::Sprite) else {
+                continue;
+            };
+            let Some(id) = self.ensure_loaded(device, queue, vfs, &entry.name) else {
+                continue;
+            };
+            let Some(Some(spr)) = self.sprites.get(id as usize) else {
+                continue;
+            };
+            let (at, time) = (clamp_frame(e.frame, spr.entries.len()), frame.time);
+            let Some(image) =
+                at.and_then(|at| cs_assets::spr::entry_frame_index(&spr.entries, at, time))
+            else {
+                continue;
+            };
+            let (image, view) = (&spr.frames[image], &frame.view);
+            let Some(axes) = sprite_axes(spr.sprite_type, e.origin, e.angles, view) else {
+                continue;
+            };
+            // How far away the eye is changes the picture of a glow and not its light.
+            let alpha = if glows {
+                f32::from(e.renderamt) / 255.0
+            } else {
+                fx_blend_amount(e, time, view).0 as f32 / 255.0
+            };
+            let paint = |c: [u8; 3]| {
+                let c = if c == [0; 3] { [255; 3] } else { c };
+                glam::Vec3::from(c.map(|c| f32::from(c) / 255.0))
+            };
+            let light = image.glow * (paint(e.rendercolor) * alpha).powf(2.2);
+            // Smoke, dust and steam add to the picture as light does, but they are grey and move.
+            let placed = e.index < crate::view::FIRST_TEMPENT;
+            let colored = light.max_element() > light.min_element() * 1.3;
+            if !(glows || colored || spr.burns || (placed && spr.entries.len() == 1)) {
+                continue;
+            }
+            let scale = if e.scale > 0.0 { e.scale } else { 1.0 };
+            let (w, h) = (image.right - image.left, image.up - image.down);
+            let area = w * h * scale * scale;
+            let mid = axes.right * (image.left + image.right) + axes.up * (image.up + image.down);
+            // A lamp of the map is no larger than this, however wide its halo is, and what is wider
+            // still is mist.
+            const LAMP: f32 = 64.0;
+            let lamp = if placed {
+                area.min(LAMP * LAMP) * (4.0 - area.sqrt() / LAMP).clamp(0.0, 1.0)
+            } else {
+                area
+            };
+            let power = light * lamp;
+            // The picture of a fire is too white to show the colour of its light.
+            let deep = (power / power.max_element().max(1e-9)).powf(0.6);
+            self.fires.push(Fire {
+                at: axes.origin + mid * 0.5 * scale,
+                radius: (area / std::f32::consts::PI).sqrt() * 0.5,
+                // The little lamp of a bomb is a point of light behind its flare.
+                power: power * deep * FIRE * if glows && !placed { 2.5 } else { 1.0 },
+                burns: spr.burns && !glows,
+                placed,
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -783,8 +877,6 @@ impl SpriteRenderer {
         );
         self.scratch_verts.clear();
         self.prepared_batches.clear();
-        #[cfg(feature = "rtx")]
-        self.fires.clear();
         self.draw_starts.clear();
         let mut sprite_count = 0usize;
         // Rain and smoke are hundreds of the same few sprites in a row.
@@ -839,22 +931,6 @@ impl SpriteRenderer {
                 }
             }
             let color = sprite_vertex_color(d.mode, d.color, alpha);
-            #[cfg(feature = "rtx")]
-            if spr.burns
-                && d.index >= FIRST_OWN_INDEX
-                && matches!(d.mode, EntRenderMode::TransAdd | EntRenderMode::Glow)
-            {
-                let (w, h) = (frame.right - frame.left, frame.up - frame.down);
-                let area = w * h * scale * scale;
-                let mid =
-                    axes.right * (frame.left + frame.right) + axes.up * (frame.up + frame.down);
-                let tint = glam::Vec3::new(color[0], color[1], color[2]).powf(2.2);
-                self.fires.push(Fire {
-                    at: axes.origin + mid * 0.5 * scale,
-                    radius: (area / std::f32::consts::PI).sqrt() * 0.5,
-                    power: frame.glow * tint * area,
-                });
-            }
             let quad = match d.quad {
                 // Explicit ground shadow quad (`hw.dll:0x101f4087..0x101f4102`).
                 Some(c) => explicit_quad_vertices(c),

@@ -289,6 +289,31 @@ impl Sim {
     /// second, so that not all of the work falls into one.
     pub fn prepare(&mut self, map: &mut impl Map) {
         self.steps += 1;
+        let mut poses = self.poses();
+        self.look(map, &poses);
+        if self.moving() == 0 {
+            self.ready = true;
+            return;
+        }
+        if self.steps.is_multiple_of(4) {
+            self.swim(map, &poses);
+        }
+        self.lean();
+        let mut motions = self.motions();
+        let mut contacts = Vec::with_capacity(self.contacts.len() + 16);
+        if self.pairs(&poses, &motions, &mut contacts) {
+            // Who slept was like a wall for the others. Awake, they take the hit with their own weight.
+            (poses, motions) = (self.poses(), self.motions());
+            contacts.clear();
+            self.pairs(&poses, &motions, &mut contacts);
+        }
+        self.walls(&poses, &motions, &mut contacts);
+        contacts.sort_by_key(|c| (c.a, c.b));
+        self.contacts = contacts;
+        self.ready = true;
+    }
+
+    fn poses(&self) -> Vec<Pose> {
         let pose = |b: &Body| {
             let turn = Mat3::from_quat(b.turn);
             Pose {
@@ -300,23 +325,7 @@ impl Sim {
                 },
             }
         };
-        let poses: Vec<Pose> = self.bodies.iter().map(pose).collect();
-        self.look(map, &poses);
-        if self.moving() == 0 {
-            self.ready = true;
-            return;
-        }
-        if self.steps.is_multiple_of(4) {
-            self.swim(map, &poses);
-        }
-        self.lean();
-        let motions = self.motions();
-        let mut contacts = Vec::with_capacity(self.contacts.len() + 16);
-        self.walls(&poses, &motions, &mut contacts);
-        self.pairs(&poses, &motions, &mut contacts);
-        contacts.sort_by_key(|c| (c.a, c.b));
-        self.contacts = contacts;
-        self.ready = true;
+        self.bodies.iter().map(pose).collect()
     }
 
     fn motions(&self) -> Vec<Motion> {
@@ -479,8 +488,13 @@ impl Sim {
         }
     }
 
-    /// The bodies that touch each other.
-    fn pairs(&mut self, poses: &[Pose], motions: &[Motion], contacts: &mut Vec<Contact>) {
+    /// The bodies that touch each other. Tells whether some of them woke up from it.
+    fn pairs(
+        &mut self,
+        poses: &[Pose],
+        motions: &[Motion],
+        contacts: &mut Vec<Contact>,
+    ) -> bool {
         let bodies = &self.bodies;
         let left = |i: usize| bodies[i].at.x - poses[i].reach.x;
         if self.order.len() != bodies.len() {
@@ -556,7 +570,9 @@ impl Sim {
                     new
                 }
             };
-            let pressed = contact.points().iter().any(|p| p.gap < 0.0);
+            // Or they come together within this step.
+            let hits = |p: &solver::Point| p.hit > QUIET && p.hit * STEP > p.gap;
+            let pressed = contact.points().iter().any(|p| p.gap < 0.0 || hits(p));
             for (one, other) in [(a, b), (b, a)] {
                 if !one.awake && other.awake && pressed {
                     woken.push(one.group);
@@ -565,6 +581,7 @@ impl Sim {
             contacts.push(contact);
         }
         self.wake_groups(&woken);
+        !woken.is_empty()
     }
 
     /// Where the bodies touch the map.

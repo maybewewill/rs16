@@ -324,7 +324,8 @@ impl CustomizationStore {
 
     pub fn get_by_md5_filename(&self, filename: &str) -> Option<&[u8]> {
         let hex_str = filename.strip_prefix("!MD5")?.trim();
-        if hex_str.len() != 32 {
+        // A player sends this name: with other letters in it, two bytes need not be two letters.
+        if hex_str.len() != 32 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut md5 = [0u8; 16];
@@ -565,7 +566,8 @@ const MAX_PACKED_BYTES: usize = 64 * 1024 * 1024;
 /// them on disk as `NAME.ztmp` next to the file.
 #[derive(Default)]
 pub(crate) struct PackedFiles {
-    /// Per path: a hash of the file it was made from, and the body where packing helped.
+    /// Per path, in small letters since a player may write it in many ways: a hash of the file it
+    /// was made from, and the body where packing helped.
     files: std::collections::HashMap<String, (u64, Option<Vec<u8>>)>,
     held: usize,
 }
@@ -578,7 +580,8 @@ impl PackedFiles {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         let hash = hasher.finish();
-        if let Some((of, packed)) = self.files.get(path)
+        let path = path.to_ascii_lowercase();
+        if let Some((of, packed)) = self.files.get(&path)
             && *of == hash
         {
             return packed.clone();
@@ -590,7 +593,7 @@ impl PackedFiles {
             self.held = 0;
         }
         self.held += len;
-        if let Some((_, Some(old))) = self.files.insert(path.to_string(), (hash, packed.clone())) {
+        if let Some((_, Some(old))) = self.files.insert(path, (hash, packed.clone())) {
             self.held -= old.len();
         }
         packed
@@ -870,6 +873,19 @@ impl<G: GameDll> Server<G> {
             self.refuse_file(slot, path);
             return;
         }
+        // A file that is too big is not even read: a player may ask for it again and again.
+        let max = f64::from(self.cvars.get_f32("sv_filetransfermaxsize"));
+        let max = max.min(MAX_SERVER_DLFILE_BYTES as f64);
+        let files = self.file_provider.as_ref();
+        if !path.starts_with("!MD5")
+            && is_safe_server_download(path)
+            && let Some(len) = files.and_then(|p| p.file_size(path))
+            && f64::from(len) > max
+        {
+            tracing::warn!(slot, path, len, "file is too big to transfer");
+            self.refuse_file(slot, path);
+            return;
+        }
         let payload = if path.starts_with("!MD5") {
             self.customizations
                 .get_by_md5_filename(path)
@@ -888,8 +904,7 @@ impl<G: GameDll> Server<G> {
         let packed = if path.starts_with("!MD5") {
             compress_bz2(&bytes, bytes.len())
         } else {
-            let max = f64::from(self.cvars.get_f32("sv_filetransfermaxsize"));
-            if bytes.len() as f64 > max || bytes.len() > MAX_SERVER_DLFILE_BYTES {
+            if bytes.len() as f64 > max {
                 tracing::warn!(slot, path, len = bytes.len(), "file is too big to transfer");
                 self.refuse_file(slot, path);
                 return;
@@ -1425,6 +1440,53 @@ mod tests {
         srv.handle_dlfile(0, &["dlfile".into(), "models/missing.mdl".into()]);
         assert!(srv.clients[0].chan.pending_reliable_bytes() > 0);
         srv.handle_dlfile(0, &["dlfile".into(), "../server.cfg".into()]);
+    }
+
+    #[test]
+    fn a_name_of_a_spray_with_other_letters_stops_nobody() {
+        let mut srv = dummy_server();
+        connect_slot0(&mut srv);
+        let names = [
+            format!("!MD5a\u{e9}{}", "a".repeat(29)),
+            format!("!MD5{}", "\u{20ac}".repeat(10) + "ab"),
+            format!("!MD5{}", "+f".repeat(16)),
+            "!MD5".to_string(),
+            "!MD5\u{e9}".to_string(),
+        ];
+        for name in names {
+            assert!(srv.customizations.get_by_md5_filename(&name).is_none());
+            srv.handle_dlfile(0, &["dlfile".into(), name.clone()]);
+            assert!(!srv.clients[0].chan.is_file_transfer_active(&name));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_too_big_is_not_even_read() {
+        struct Big(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl ServerFileProvider for Big {
+            fn read_file(&self, _: &str) -> Option<Vec<u8>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(vec![7; 3000])
+            }
+            fn file_size(&self, _: &str) -> Option<u32> {
+                Some(3000)
+            }
+        }
+        let read = std::sync::Arc::default();
+        let mut srv = dummy_server();
+        srv.set_file_provider(Box::new(Big(std::sync::Arc::clone(&read))));
+        connect_slot0(&mut srv);
+        srv.cvars.set("sv_filetransfermaxsize", "2999");
+        srv.handle_dlfile(0, &["dlfile".into(), "models/big.mdl".into()]);
+        assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed), 0);
+        srv.cvars.set("sv_filetransfermaxsize", "3000");
+        srv.handle_dlfile(0, &["dlfile".into(), "models/big.mdl".into()]);
+        assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(
+            srv.clients[0]
+                .chan
+                .is_file_transfer_active("models/big.mdl")
+        );
     }
 
     /// The file stream slot 0 is sent, as its client receives it.

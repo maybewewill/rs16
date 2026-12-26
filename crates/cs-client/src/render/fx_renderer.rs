@@ -12,11 +12,17 @@ use cs_vfs::Vfs;
 use glam::{Mat4, Vec2, Vec3};
 use wgpu::util::DeviceExt;
 
+#[cfg(feature = "rtx")]
+use crate::render::beam_shape::BeamKind;
 use crate::render::beam_shape::{BeamShape, BeamVertex, beam_vertices};
 use crate::render::lighting::{
     TextureFilterMode, create_sampler, lod_bias, upload_rgba_texture_mipmapped,
 };
 use crate::render::scene::{FramePass, ModelRegistry};
+#[cfg(feature = "rtx")]
+use crate::render::scene::{Glow, GlowShape};
+#[cfg(feature = "rtx")]
+use crate::render::sprite_renderer::FIRE;
 use crate::render::sprite_renderer::{sprite_gamma, sprite_texels};
 
 #[repr(C)]
@@ -208,6 +214,9 @@ pub struct FxRenderer {
     /// Slot 0 is the 1x1 white texture, [`DOT_SLOT`] the particle disc; a `None` slot is a sprite that failed to load.
     textures: Vec<Option<Vec<wgpu::BindGroup>>>,
     path_to_slot: HashMap<String, usize>,
+    /// How bright a sprite is in the middle of all its texels, by its slot.
+    #[cfg(feature = "rtx")]
+    glow: HashMap<usize, Vec3>,
     /// The tables the loaded sprites were uploaded with.
     gamma: GammaTables,
     vertex_buf: wgpu::Buffer,
@@ -551,6 +560,8 @@ impl FxRenderer {
             lod_bias: 0.0,
             textures: vec![Some(vec![white_bg]), Some(vec![dot_bg])],
             path_to_slot: HashMap::new(),
+            #[cfg(feature = "rtx")]
+            glow: HashMap::new(),
             gamma: GammaTables::build(GoldSrcGammaConfig::default()),
             vertex_buf,
             vertex_cap,
@@ -618,6 +629,124 @@ impl FxRenderer {
         }
     }
 
+    /// The light of beams, tracers and sparks, wherever the eye looks.
+    #[cfg(feature = "rtx")]
+    pub(crate) fn find_glows(
+        &mut self,
+        (device, queue, vfs, models): (&wgpu::Device, &wgpu::Queue, &Vfs, &ModelRegistry),
+        params: &FxDrawParams,
+        beams: &[FxBeam],
+        out: &mut Vec<Glow>,
+    ) {
+        /// A beam is thin and far brighter than a screen can show it.
+        const BEAM: f32 = 3.0;
+        /// A streak shorter than this is a spark.
+        const SPARK: f32 = 24.0;
+        /// They are weak, and light only what is beside them.
+        const SPARK_REACH: f32 = 60.0;
+        const SPARK_SIZE: f32 = 20.0;
+        let first = out.len();
+        for b in beams.iter().filter(|b| b.additive || b.solid) {
+            let path = match b.tex {
+                // Lines of the debugger.
+                FxTex::White => continue,
+                FxTex::Dot => TRACER_SPRITE.to_owned(),
+                FxTex::Model(index) => {
+                    match models.resolve(i32::from(index)).and_then(|h| models.get(h)) {
+                        Some(m) => m.name.clone(),
+                        None => continue,
+                    }
+                }
+            };
+            let Some(slot) = self.sprite_slot(device, queue, vfs, &path) else {
+                continue;
+            };
+            let paint = |[r, g, b, a]: [f32; 4]| (Vec3::new(r, g, b).max(Vec3::ZERO) * a).powf(2.2);
+            let glow = self.glow.get(&slot).copied().unwrap_or_default() * FIRE * BEAM;
+            let mut width = b.width;
+            let mut light = glow * paint(b.color).max(paint(b.color_end));
+            let mut shape = GlowShape::Line(b.end);
+            let (mut at, mut length) = (b.start, b.start.distance(b.end));
+            match b.shape.as_ref().map(|s| (s, s.kind)) {
+                None if b.tex == FxTex::Dot => {
+                    // Black at one end.
+                    light *= 0.5;
+                    if length < SPARK {
+                        (at, shape) = (b.end, GlowShape::Point);
+                        // A spark is a glowing point, however thin its picture is.
+                        (width, length) = (SPARK_SIZE, 1.0);
+                    }
+                }
+                None => {}
+                Some((_, BeamKind::Line)) => width *= 2.0,
+                Some((_, BeamKind::Trail { fade, .. })) => {
+                    width *= 2.0;
+                    light *= ((fade[0] + fade[1]) * 0.5).clamp(0.0, 1.0).powf(2.2);
+                }
+                Some((s, kind)) => {
+                    // Where the circle is drawn at this moment.
+                    self.scratch_beam.clear();
+                    let mut same = FxRandom::new(1);
+                    beam_vertices(b, s, params, &mut same, &mut self.scratch_beam);
+                    let count = self.scratch_beam.len().max(1) as f32;
+                    let sum: Vec3 = self.scratch_beam.iter().map(|v| v.position).sum();
+                    at = if kind == BeamKind::Ring {
+                        (b.start + b.end) * 0.5
+                    } else {
+                        b.start.with_z(sum.z / count)
+                    };
+                    let far = |v: &BeamVertex| (v.position - at).truncate().length();
+                    let radius = self.scratch_beam.iter().map(far).sum::<f32>() / count;
+                    let bright: f32 = self.scratch_beam.iter().map(|v| v.brightness).sum();
+                    light *= (bright / count).clamp(0.0, 1.0).powf(2.2);
+                    shape = GlowShape::Ring(radius);
+                    length = std::f32::consts::TAU * radius;
+                    width = if kind == BeamKind::Ring {
+                        width * 2.0
+                    } else {
+                        width
+                    };
+                }
+            }
+            let power = light * width * length;
+            if !(power.is_finite() && at.is_finite() && power.max_element() > 1e-3) {
+                continue;
+            }
+            // The sparks of one hit are one light, in the middle of them.
+            if shape == GlowShape::Point
+                && let Some(o) = out[first..]
+                    .iter_mut()
+                    .find(|o| o.shape == GlowShape::Point && o.at.distance(at) < SPARK * 2.0)
+            {
+                let (old, new) = (o.power.element_sum(), power.element_sum());
+                o.at = o.at.lerp(at, new / (old + new));
+                o.power += power;
+                continue;
+            }
+            // A trail is many short pieces, one after the other.
+            if let (GlowShape::Line(to), Some(last)) = (shape, out[first..].last_mut())
+                && let GlowShape::Line(end) = last.shape
+                && b.tex != FxTex::Dot
+                && end.distance(at) < 1.0
+                && (end - last.at)
+                    .normalize_or_zero()
+                    .dot((to - at).normalize_or_zero())
+                    > 0.95
+            {
+                last.shape = GlowShape::Line(to);
+                last.power += power;
+                continue;
+            }
+            let spark = shape == GlowShape::Point;
+            out.push(Glow {
+                shape,
+                reach: if spark { SPARK_REACH } else { 0.0 },
+                limit: if spark { 1.0 } else { 0.0 },
+                ..Glow::point(at, 1.5, power)
+            });
+        }
+    }
+
     /// Texture slot for a sprite path, loading it on first use (`None`: it could not be loaded).
     fn sprite_slot(
         &mut self,
@@ -631,6 +760,8 @@ impl FxRenderer {
             return self.textures[slot].as_ref().map(|_| slot);
         }
         let gamma = sprite_gamma(&lower, &self.gamma);
+        #[cfg(feature = "rtx")]
+        let mut glow = Vec3::ZERO;
         let loaded = match GoldSrcSprite::load(vfs, &lower) {
             // One texture per top-level frame (`ent.frame` indexes entries, not images); a group
             // shows its first image here (beam/tracer sprites are never animated groups).
@@ -639,6 +770,10 @@ impl FxRenderer {
                     .iter()
                     .filter_map(|e| spr.frames.get(e.first))
                     .map(|f| {
+                        #[cfg(feature = "rtx")]
+                        {
+                            glow = glow.max(super::sprite_renderer::glow_of(&f.rgba));
+                        }
                         let view = upload_rgba_texture_mipmapped(
                             device,
                             queue,
@@ -675,6 +810,8 @@ impl FxRenderer {
         let slot = self.textures.len();
         let ok = loaded.is_some();
         self.textures.push(loaded);
+        #[cfg(feature = "rtx")]
+        self.glow.insert(slot, glow);
         self.path_to_slot.insert(lower, slot);
         ok.then_some(slot)
     }

@@ -114,32 +114,38 @@ impl Board {
 
     /// The enemies are at home again.
     fn new_round(&mut self, map: &MapSense, round: &Round) {
-        let home = map.spawn[self.other_side()];
         self.round = round.number;
         self.clear.fill(-1000.0);
         self.next_step = round.now;
         self.telling.clear();
-        self.foes = round.alive[self.other_side()]
-            .iter()
-            .map(|id| {
-                let mut at = vec![0.0; map.len()];
-                match home {
-                    Some(home) => at[usize::from(home)] = 1.0,
-                    None => at.fill(1.0 / map.len().max(1) as f32),
-                }
-                Foe {
-                    id: *id,
-                    alive: true,
-                    own: [None; 2],
-                    known: None,
-                    weapon: None,
-                    bomb: false,
-                    hurt: 0.0,
-                    at,
-                    told: -1000.0,
-                }
-            })
-            .collect();
+        self.foes.clear();
+        self.meet(map, &round.alive[self.other_side()]);
+    }
+
+    /// Takes in the enemies that are not known yet: they start at home.
+    fn meet(&mut self, map: &MapSense, alive: &[Id]) {
+        let home = map.spawn[self.other_side()];
+        for id in alive {
+            if self.foe(*id).is_some() {
+                continue;
+            }
+            let mut at = vec![0.0; map.len()];
+            match home {
+                Some(home) => at[usize::from(home)] = 1.0,
+                None => at.fill(1.0 / map.len().max(1) as f32),
+            }
+            self.foes.push(Foe {
+                id: *id,
+                alive: true,
+                own: [None; 2],
+                known: None,
+                weapon: None,
+                bomb: false,
+                hurt: 0.0,
+                at,
+                told: -1000.0,
+            });
+        }
     }
 
     pub fn foe(&self, id: Id) -> Option<&Foe> {
@@ -228,6 +234,8 @@ impl Board {
         if round.number != self.round || (new && round.age < 25.0) {
             self.new_round(map, round);
         }
+        // Somebody may come in later too, as in the modes where the dead come back.
+        self.meet(map, alive);
         for foe in &mut self.foes {
             foe.alive = alive.contains(&foe.id);
         }

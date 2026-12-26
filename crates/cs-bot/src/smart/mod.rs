@@ -70,13 +70,16 @@ pub struct Me {
     pub white: f32,
 }
 
+/// Whose screen is whiter than this sees nothing.
+pub const BLIND: f32 = 0.7;
+
 impl Me {
     pub fn feet(&self) -> Vec3 {
         self.pos - Vec3::Z * if self.ducked { 18.0 } else { 36.0 }
     }
 
     pub fn blind(&self) -> bool {
-        self.white > 0.7
+        self.white > BLIND
     }
 
     pub fn weapon(&self) -> BotWeapon {

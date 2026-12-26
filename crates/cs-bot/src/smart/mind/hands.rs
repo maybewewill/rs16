@@ -318,6 +318,9 @@ impl Mind {
         let gone = now - eye.last;
         let seen = gone < 0.02 || (gun.auto && self.pulled && gone < self.late);
         let ready = now >= eye.ready;
+        if gone < 0.02 && mate_in_line(me, guess, a.mates) {
+            since(&mut self.masked, now);
+        }
         let close = g.far < 260.0;
 
         self.dance_or_stand(me, i, gun.still, a, act);

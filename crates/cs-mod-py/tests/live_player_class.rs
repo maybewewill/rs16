@@ -39,6 +39,7 @@ def end(player): note("end")
 @mod.timer(5.0, repeat=False)
 def start():
     p = mod.players()[0]
+    p.set_armor(0)  # Bots may have bought some.
     look(p)
     p.give_item("weapon_ak47")
     zombie.give(p)

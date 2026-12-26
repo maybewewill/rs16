@@ -139,6 +139,14 @@ pub struct Mind {
     dares: f32,
     /// Who pushes us back through a narrow way, and until when.
     pushed: (Id, f32),
+    /// Since when mates want to pass while an enemy keeps us here, and when they last did.
+    asked: (f32, f32),
+    /// Since when a mate stands between us and an enemy in sight, and when that was last so.
+    masked: (f32, f32),
+    /// Until when we step out from behind them.
+    beside: f32,
+    /// Until when we go on although one is in sight.
+    goes_on: f32,
     /// The last enemy seen and lost.
     lost: Option<(Id, Vec3, f32)>,
     spray: f32,
@@ -198,6 +206,19 @@ pub struct Mind {
     drop: Option<W>,
 }
 
+/// Notes that something is so `now`: since when without a break, and when last.
+fn since(t: &mut (f32, f32), now: f32) {
+    if !(0.0..0.3).contains(&(now - t.1)) {
+        t.0 = now;
+    }
+    t.1 = now;
+}
+
+/// Whether that is so now, and for longer than `secs`.
+fn long(t: (f32, f32), secs: f32, now: f32) -> bool {
+    (0.0..0.3).contains(&(now - t.1)) && now - t.0 > secs
+}
+
 impl Mind {
     pub fn new(id: Id, seed: u64) -> Self {
         let mut dice = Dice(seed);
@@ -233,6 +254,10 @@ impl Mind {
             cover: None,
             dares: -100.0,
             pushed: (0, -100.0),
+            asked: (-100.0, -100.0),
+            masked: (-100.0, -100.0),
+            beside: -100.0,
+            goes_on: -100.0,
             lost: None,
             spray: 0.0,
             late: 0.1,
@@ -684,7 +709,7 @@ impl Mind {
             return;
         }
         if self.target.is_some() && a.order.is_none_or(|o| o.go.is_none()) {
-            return self.in_fight(me, a, scratch);
+            return self.in_fight(me, a, team, scratch);
         }
         if let Some(order) = a.order {
             return self.obey(me, order, a, team, scratch);
@@ -704,7 +729,8 @@ impl Mind {
             let sniper = me.weapon().is_sniper();
             let wait = lerp(1.6, 0.5, a.skill.aggression) + if sniper { 1.5 } else { 0.0 };
             let urgent = matches!(self.job, Job::Defuse | Job::Plant { .. } | Job::Lead { .. });
-            if now - when < wait && !urgent && !team.all_in {
+            let waits = now - when < wait && !urgent && !team.all_in;
+            if waits && !self.gives_way(me, a, team) {
                 self.stand = true;
                 self.look = Some(at + Vec3::Z * 20.0);
                 self.look_until = now + 0.2;
@@ -813,7 +839,7 @@ impl Mind {
         };
     }
 
-    fn in_fight(&mut self, me: &Me, a: &Around<'_>, scratch: &mut Scratch) {
+    fn in_fight(&mut self, me: &Me, a: &Around<'_>, team: &mut Team, scratch: &mut Scratch) {
         let now = a.round.now;
         let seen: Vec<&Eye> = self
             .eyes
@@ -868,7 +894,8 @@ impl Mind {
             let secs = self.dice.between(1.2, 2.6);
             self.take_cover(me, a, secs);
         }
-        match self.cover {
+        let cover = self.cover;
+        match cover {
             Some(c) => {
                 self.stand = false;
                 self.go(me, a.map.place(c.cell).floor, a, scratch);
@@ -880,6 +907,11 @@ impl Mind {
                     let at = e.trail[0].1 - Vec3::Z * 40.0;
                     self.go(me, at, a, scratch);
                 }
+            }
+            None if self.steps_out(me, a) => self.stand = false,
+            None if self.gives_way(me, a, team) => {
+                self.do_job(me, a, team, scratch);
+                self.stand = self.goal.is_none();
             }
             None => self.stand = true,
         }
@@ -893,6 +925,69 @@ impl Mind {
         {
             self.duck_until = now + self.dice.between(0.6, 1.2);
         }
+    }
+
+    /// Whether mates want to get past somebody whom an enemy keeps here, and for long: then on with
+    /// what we were about. In a door a whole team comes to stand otherwise.
+    fn gives_way(&mut self, me: &Me, a: &Around<'_>, team: &Team) -> bool {
+        let now = a.round.now;
+        // A place to hold is held, and so is one we were told to be at.
+        let holds = match self.job {
+            Job::Hold { at, .. } | Job::Save { at } => {
+                a.map.place(at).floor.distance(me.feet()) < 60.0
+            }
+            Job::Defuse => true,
+            _ => a.order.is_some(),
+        };
+        if holds {
+            return false;
+        }
+        if (0.0..2.0).contains(&(self.goes_on - now)) {
+            return true;
+        }
+        let behind = |k: &Ask| {
+            let off = (me.pos - k.pos).truncate();
+            k.id != self.id
+                && (0.0..0.3).contains(&(now - k.time))
+                && (me.pos.z - k.pos.z).abs() < 90.0
+                && off.length() < 62.0
+                && off.normalize_or_zero().dot(k.dir) > 0.4
+        };
+        if team.asks.iter().any(behind) {
+            since(&mut self.asked, now);
+        }
+        // Three seconds are for the fight: who gives up a good place sooner loses more rounds.
+        if !long(self.asked, 3.0, now) {
+            return false;
+        }
+        self.goes_on = now + 1.5;
+        true
+    }
+
+    /// With a mate between us and the enemy: a step to where the line is free.
+    fn steps_out(&mut self, me: &Me, a: &Around<'_>) -> bool {
+        let now = a.round.now;
+        if (0.0..1.5).contains(&(self.beside - now)) {
+            if now - self.masked.1 < 0.1 {
+                return true;
+            }
+            // Free already.
+            self.beside = now;
+            return false;
+        }
+        if a.order.is_some() || !long(self.masked, 0.5, now) {
+            return false;
+        }
+        let Some(eye) = self.eyes.iter().find(|e| Some(e.id) == self.target) else {
+            return false;
+        };
+        let to = (eye.trail[0].1 - me.pos).truncate().normalize_or_zero();
+        let Some(at) = self.legs.aside(me, a, me.pos, to) else {
+            return false;
+        };
+        self.goal = Some(at);
+        self.beside = now + 1.0;
+        true
     }
 
     /// Where the feet go: straight to a near place over the mesh, to a far one in pieces.

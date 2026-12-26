@@ -169,6 +169,9 @@ impl WebRenderFramePlan {
             lightstyles: &self.lightstyles,
             lights: self.lights,
             elights: &self.elights,
+            flashes: &[],
+            glows: &[],
+            hidden_glows: &[],
             inset,
         }
     }

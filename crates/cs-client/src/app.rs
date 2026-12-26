@@ -2220,10 +2220,11 @@ impl Cs16App {
             if let SoundCommand::RoomType(rt) = &cmd {
                 self.cvars.set("room_type", rt.to_string());
             }
-            if let SoundCommand::Start(start) = &cmd
-                && rings
-            {
-                self.hud_anim.radar.hear(start, local_entity, now);
+            if let SoundCommand::Start(start) = &cmd {
+                self.session.view.hear(start, now);
+                if rings {
+                    self.hud_anim.radar.hear(start, local_entity, now);
+                }
             }
             self.audio
                 .handle_sound_command(self.vfs.as_ref(), &cmd, occ_ref);
@@ -6025,6 +6026,7 @@ impl Cs16App {
             lightstyles_ref,
             lights,
             elights_slice,
+            (flashes, glows, hidden_glows),
         ) = if has_view {
             let v = &self.frame_view;
             // The first-person view set-up is finished in the view builder: the eye with bob, water,
@@ -6083,6 +6085,7 @@ impl Cs16App {
                 &v.lightstyles,
                 v.lights,
                 v.elights.as_slice(),
+                (&v.flashes[..], &v.glows[..], &v.hidden_glows[..]),
             )
         } else {
             (
@@ -6093,6 +6096,7 @@ impl Cs16App {
                 &default_lightstyles,
                 GpuLightsUniform::default(),
                 &[][..],
+                (&[][..], &[][..], &[][..]),
             )
         };
         self.mouse_sens_scale = sensitivity_scale;
@@ -6229,6 +6233,9 @@ impl Cs16App {
             lightstyles: lightstyles_ref,
             lights,
             elights: elights_slice,
+            flashes,
+            glows,
+            hidden_glows,
             inset: inset_request,
         };
 

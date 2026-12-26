@@ -28,8 +28,10 @@
 //! `--decal` puts decals on the wall behind a pixel or at a point of the world. `--frames` draws the
 //! picture that many times and prints how long that takes; use a release build.
 //! `--streak` draws the streak of a ricochet from one point to another.
+//! `--shot X,Y,Z,SCALE,STRENGTH,FROMX,FROMY,FROMZ|...` adds the light of shots.
 //! `--rtx` lights it by rays at that quality (needs the feature `rtx`); use it with `--frames`.
 //! `--fly X,Y,Z,PITCH,YAW` comes from there in `--fly-frames` pictures; `--fly-out DIR` keeps the last ten.
+//! With it `--walk DX,DY,DZ` lets the player of `--player` walk that far to its place.
 //! `--tour DIR` takes pictures to four sides from places all over the map instead, `--tour-places` of them.
 //! `--tour-clear DIR` does so before one of each kind of thing one can see through; with
 //! `--without-clear` those things are missing.
@@ -48,13 +50,14 @@ use cs_client::camera::{Camera, SidePlanes};
 use cs_client::render::decal_renderer::DecalSpawn;
 use cs_client::render::fog::PictureFog;
 use cs_client::render::fx_renderer::{FxBeam, FxPoint, FxTex};
+use cs_client::render::lighting::DLightPool;
 use cs_client::render::mdl_renderer::StudioInstance;
 use cs_client::render::scene::{
-    EntRenderMode, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, SpriteQuad, StudioShadow,
-    ViewBasis, studio_matrix, trace_retail_shadow,
+    EntRenderMode, Glow, GunFlash, ModelHandle, ModelRegistry, RenderEntity, SceneFrame,
+    SpriteQuad, StudioShadow, ViewBasis, angle_vectors, studio_matrix, trace_retail_shadow,
 };
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
-use cs_client::view::studio_player_blend;
+use cs_client::view::{burst_light, flashlight, shell_light, studio_player_blend, told_light};
 use cs_client::weather::{MapWeather, WEATHER_SPRITES, Weather, WeatherFrame};
 use cs_clientcore::tempents::{DynamicLight, FxRandom};
 use cs_pm::collision::{Hull, WorldCollision};
@@ -905,6 +908,114 @@ fn map_entities(map: &BspMap, names: &mut Vec<String>) -> Vec<RenderEntity> {
     entities
 }
 
+/// The pictures of `--fight`, and for each how many shots, sparks and explosions start in it.
+#[cfg(feature = "rtx")]
+fn film_fight(
+    renderer: &mut Renderer,
+    (cam, settings): (&Camera, &mut RenderSettings),
+    vfs: &Vfs,
+    collision: &WorldCollision,
+    (fighters, count): (usize, u32),
+    blasts: &[RenderEntity],
+    dir: &str,
+) {
+    let trace = |a: Vec3, b: Vec3| collision.trace_world(a, b, Hull::Point);
+    let mut rng = FxRandom::new(7);
+    let mut any = |low: f32, high: f32| rng.float(low, high);
+    let mut places = Vec::new();
+    for _ in 0..fighters * 200 {
+        let way = Vec3::new(any(-700.0, 700.0), any(-700.0, 700.0), any(-40.0, 40.0));
+        let at = cam.position + way;
+        if places.len() < fighters && trace(at, at + Vec3::Z * 10.0).fraction >= 1.0 {
+            let turn = any(0.0, std::f32::consts::TAU);
+            places.push((
+                at,
+                Vec3::new(turn.cos(), turn.sin(), 0.0),
+                any(0.0, 120.0) as u32,
+            ));
+        }
+    }
+    for i in 0..count {
+        let mut cam = cam.clone();
+        cam.yaw_deg += 25.0 * (i as f32 / 90.0).sin();
+        settings.time_sec = 1.0 + i as f32 / 60.0;
+        let (mut flashes, mut streaks, mut begins) = (Vec::new(), Vec::new(), 0);
+        for &(at, way, first) in &places {
+            // Bursts of eight shots, ten in a second.
+            let age = (i + first) % 120;
+            let (shot, of) = (age / 6, age % 6);
+            if shot >= 9 {
+                continue;
+            }
+            begins += u32::from(of == 0 && shot < 8);
+            let left = 1.0 - of as f32 / 60.0 / 0.045;
+            if left > 0.0 && shot < 8 {
+                flashes.push(GunFlash {
+                    at: at + way * 20.0,
+                    from: at,
+                    scale: 0.4,
+                    strength: left * left,
+                    gun: (u16::MAX, 0),
+                });
+            }
+            let hit = trace(at, at + way * 2000.0).end_pos;
+            let mut streak = |start: Vec3, end: Vec3, much: f32| {
+                streaks.push(FxBeam {
+                    tex: FxTex::Dot,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    ..FxBeam::flat(start, end, 1.0, [much, much * 0.65, much * 0.07, 1.0], true)
+                });
+            };
+            for k in 0..4 {
+                let side = way.cross(Vec3::Z) * (k as f32 - 1.5) + Vec3::Z * (2.0 - of as f32);
+                let from = hit - way * (2.0 + of as f32) + side * of as f32;
+                streak(from, from + side * 2.0 - way, 1.0 - of as f32 / 6.0);
+            }
+            if shot % 4 == 0 {
+                let far = (of as f32 * 120.0).min(at.distance(hit));
+                streak(
+                    at + way * far,
+                    at + way * (far + 80.0).min(at.distance(hit)),
+                    1.0,
+                );
+            }
+        }
+        // Each lasts a second.
+        let mut shown = Vec::new();
+        if let Some(e) = blasts.get((i / 90) as usize % blasts.len().max(1)) {
+            begins += u32::from(i % 90 == 0);
+            let mut e = e.clone();
+            e.frame = (i % 90) as f32 / 4.0;
+            shown.extend((e.frame < 15.0).then_some(e));
+        }
+        renderer.set_entity_scene(Some(SceneFrame {
+            time: settings.time_sec,
+            view: ViewBasis::from_angles(cam.position, Vec3::new(cam.pitch_deg, cam.yaw_deg, 0.0)),
+            entities: shown,
+            shadows: Vec::new(),
+            quads: Vec::new(),
+        }));
+        let scene = SceneDynamicData {
+            beams: &streaks,
+            flashes: &flashes,
+            vfs: Some(vfs),
+            ..SceneDynamicData::default()
+        };
+        renderer
+            .render_frame(&cam, settings, &scene, Default::default(), &[], 1.0, None)
+            .expect("frame");
+        println!(
+            "picture {i} begins {begins} lamps {}",
+            renderer.traced_lamps().len()
+        );
+        let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("readback");
+        image::RgbaImage::from_raw(w, h, rgba)
+            .expect("size")
+            .save(format!("{dir}/{i:03}.png"))
+            .expect("save");
+    }
+}
+
 /// A player who holds still, from the numbers of `--player` after the two models.
 fn still_player(models: [ModelHandle; 2], numbers: &[f32]) -> RenderEntity {
     let &[x, y, z, pitch, yaw, gait_yaw, sequence, gait, gait_frame] = numbers else {
@@ -1209,7 +1320,9 @@ fn main() {
     if player.is_some() {
         entities.get_or_insert_default();
     }
-    // SPRITE,X,Y,Z,FRAME,SCALE|...
+    let laser = names.len() as u16;
+    names.push("sprites/laserbeam.spr".into());
+    // SPRITE,X,Y,Z,FRAME,SCALE|..., and one more number for a glow of this strength
     for fire in arg(&args, "--fire").iter().flat_map(|f| f.split('|')) {
         let (sprite, rest) = fire
             .split_once(',')
@@ -1225,6 +1338,10 @@ fn main() {
         out.rendermode = EntRenderMode::TransAdd;
         out.frame = n[3];
         out.scale = n[4];
+        if let Some(&much) = n.get(5) {
+            out.rendermode = EntRenderMode::Glow;
+            out.renderamt = much as u8;
+        }
         entities.get_or_insert_default().push(out);
     }
     let weather = arg(&args, "--weather").map(|weather| {
@@ -1328,6 +1445,91 @@ fn main() {
             })
             .into_iter()
             .collect();
+        // own, player or X,Y,Z,SCALE,STRENGTH,FROMX,FROMY,FROMZ|...
+        let flashes: Vec<GunFlash> = arg(&args, "--shot")
+            .iter()
+            .flat_map(|f| f.split('|'))
+            .map(|flash| {
+                let of_gun = |number, from| GunFlash {
+                    at: from,
+                    gun: (number, opt("--barrel", 0.0) as u8),
+                    from,
+                    scale: opt("--flash-size", 0.4),
+                    strength: 1.0,
+                };
+                if flash == "own" {
+                    return of_gun(0, eye);
+                }
+                if let ("player", Some((_, n))) = (flash, &player) {
+                    return of_gun(40, Vec3::new(n[0], n[1], n[2]));
+                }
+                let v: Vec<f32> = flash
+                    .split(',')
+                    .map(|v| v.parse().expect("number"))
+                    .collect();
+                GunFlash {
+                    gun: (u16::MAX, 0),
+                    at: Vec3::new(v[0], v[1], v[2]),
+                    scale: v[3],
+                    strength: v[4],
+                    from: Vec3::new(v[5], v[6], v[7]),
+                }
+            })
+            .collect();
+        let numbers = |name| {
+            let lists = arg(&args, name).into_iter().flat_map(|l| l.split('|'));
+            lists.map(|l| {
+                let numbers = l.split(',').map(|v| v.parse::<f32>().expect("number"));
+                numbers.collect::<Vec<f32>>()
+            })
+        };
+        // X,Y,Z,RADIUS,R,G,B|...: lights of the engine
+        let mut lights = DLightPool::default();
+        for v in numbers("--light") {
+            lights.add_light(DynamicLight {
+                key: 0,
+                entity_light: false,
+                origin: Vec3::new(v[0], v[1], v[2]),
+                radius: v[3],
+                color: [v[4] as u8, v[5] as u8, v[6] as u8],
+                die: f64::MAX,
+                decay: 0.0,
+            });
+        }
+        let posed = player.as_ref().map(|(models, pose)| {
+            let mut pose = pose.clone();
+            (pose[5], pose[8]) = (legs[0], legs[1]);
+            let mut out = still_player(*models, &pose);
+            // R,G,B,AMOUNT: a glow shell for `--player`
+            if let Some(v) = numbers("--shell").next() {
+                out.renderfx = 19;
+                out.rendercolor = [v[0] as u8, v[1] as u8, v[2] as u8];
+                out.renderamt = v[3] as u8;
+            }
+            out
+        });
+        // X,Y,Z,PITCH,YAW,OWN|...: flashlights
+        let glows: Vec<Glow> = numbers("--torch")
+            .map(|v| {
+                let (way, ..) = angle_vectors(Vec3::new(v[3], v[4], 0.0));
+                flashlight(Vec3::new(v[0], v[1], v[2]), way, Vec3::ZERO, v[5] > 0.0)
+            })
+            // X,Y,Z,LEFT|...: flashbangs, LEFT from 1 when they burst to 0
+            .chain(numbers("--flashbang").map(|v| burst_light(Vec3::new(v[0], v[1], v[2]), v[3])))
+            // X,Y,Z,RADIUS,R,G,B|...: `TE_ELIGHT`
+            .chain(numbers("--elight").map(|v| {
+                told_light(&DynamicLight {
+                    key: 0,
+                    entity_light: true,
+                    origin: Vec3::new(v[0], v[1], v[2]),
+                    radius: v[3],
+                    color: [v[4] as u8, v[5] as u8, v[6] as u8],
+                    die: f64::MAX,
+                    decay: 0.0,
+                })
+            }))
+            .chain(posed.iter().filter(|e| e.renderfx == 19).map(shell_light))
+            .collect();
         // The point of the world behind each pixel.
         let behind = (cam.proj_matrix(w as f32, h as f32, settings.fov_deg, settings.aspect_mode)
             * cam.view_matrix())
@@ -1384,11 +1586,6 @@ fn main() {
             rain
         });
         if let Some(entities) = &entities {
-            let posed = player.as_ref().map(|(models, numbers)| {
-                let mut numbers = numbers.clone();
-                (numbers[5], numbers[8]) = (legs[0], legs[1]);
-                still_player(*models, &numbers)
-            });
             let shadows = shadow
                 .iter()
                 .zip(&posed)
@@ -1404,6 +1601,17 @@ fn main() {
                 quads: rain.as_ref().map_or_else(Vec::new, Rain::quads),
             }));
         }
+        // X,Y,Z,X,Y,Z,WIDTH,R,G,B|...: laser beams
+        let lasers = numbers("--laser").map(|v| FxBeam {
+            tex: FxTex::Model(laser),
+            ..FxBeam::flat(
+                Vec3::new(v[0], v[1], v[2]),
+                Vec3::new(v[3], v[4], v[5]),
+                v[6],
+                [v[7] / 255.0, v[8] / 255.0, v[9] / 255.0, 1.0],
+                true,
+            )
+        });
         let streaks: Vec<FxBeam> = arg(&args, "--streak")
             .into_iter()
             .flat_map(|list| list.split('/'))
@@ -1424,13 +1632,18 @@ fn main() {
                     )
                 }
             })
+            .chain(lasers)
             .collect();
         let mut scene = SceneDynamicData {
+            lights: lights.pack_uniform(eye),
             vfs: Some(&vfs),
             beams: &streaks,
             decals: &decals,
             viewmodel,
             elights: &elights,
+            flashes: &flashes,
+            glows: &glows,
+            hidden_glows: &[],
             ..SceneDynamicData::default()
         };
         if hud || settings.fog != PictureFog::default() {
@@ -1463,12 +1676,78 @@ fn main() {
                 waiting = renderer.traced_light_is_preparing();
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            // Eight shots at ten a second, in pictures of a sixtieth.
+            if let Some(dir) = arg(&args, "--burst") {
+                let turn = opt("--turn", 0.0);
+                let bursts: Vec<Vec<GunFlash>> = (-60..66i32)
+                    .map(|i| {
+                        let age = (i % 6) as f32 / 60.0 / 0.045;
+                        let lit = (0..48).contains(&i) && age < 1.0;
+                        let strength = (1.0 - age).powi(2);
+                        let fade = |f: &GunFlash| GunFlash {
+                            strength: f.strength * strength,
+                            ..*f
+                        };
+                        flashes.iter().filter(|_| lit).map(fade).collect()
+                    })
+                    .collect();
+                for (i, lit) in (-60..66i32).zip(&bursts) {
+                    scene.flashes = lit;
+                    let mut cam = cam.clone();
+                    cam.yaw_deg += turn * i.max(0) as f32;
+                    settings.time_sec = opt("--time", 1.0) + i as f32 / 60.0;
+                    if let Some(gun) = &mut scene.viewmodel {
+                        gun.transform =
+                            cs_client::render::mdl_renderer::viewmodel_transform_with_angles(
+                                cam.position - Vec3::Z * opt("--vmdrop", 1.0),
+                                cam.yaw_deg,
+                                cam.pitch_deg,
+                                0.0,
+                                Vec3::ZERO,
+                                mirrored,
+                            );
+                    }
+                    renderer
+                        .render_frame(&cam, &settings, &scene, Default::default(), &[], 1.0, None)
+                        .expect("frame");
+                    if i >= -1 {
+                        let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("readback");
+                        let picture = image::RgbaImage::from_raw(w, h, rgba).expect("size");
+                        picture
+                            .save(format!("{dir}/b{:02}.png", i + 1))
+                            .expect("save");
+                    }
+                }
+                return image::RgbImage::new(1, 1);
+            }
+            // `--fight COUNT --fight-out DIR`: ten seconds of so many who shoot, at 60 pictures a
+            // second, while the eye turns and the explosions of `--fire` go off by turns.
+            let fighters = opt("--fight", 0.0) as usize;
+            if fighters > 0 {
+                film_fight(
+                    &mut renderer,
+                    (&cam, &mut settings),
+                    &vfs,
+                    &collision,
+                    (fighters, opt("--fight-frames", 600.0) as u32),
+                    entities.as_deref().unwrap_or_default(),
+                    arg(&args, "--fight-out").expect("--fight-out DIR"),
+                );
+                return image::RgbImage::new(1, 1);
+            }
             if let Some(from) = arg(&args, "--fly") {
                 let v: Vec<f32> = from
                     .split(',')
                     .map(|v| v.parse().expect("number"))
                     .collect();
                 let count = opt("--fly-frames", 60.0) as u32;
+                let walk = arg(&args, "--walk").map(|walk| {
+                    let v: Vec<f32> = walk
+                        .split(',')
+                        .map(|v| v.parse().expect("number"))
+                        .collect();
+                    Vec3::new(v[0], v[1], v[2])
+                });
                 for i in 0..count {
                     let left = 1.0 - (i + 1) as f32 / count as f32;
                     let mut cam = cam.clone();
@@ -1476,6 +1755,25 @@ fn main() {
                     cam.pitch_deg += (v[3] - pitch) * left;
                     cam.yaw_deg += (v[4] - yaw) * left;
                     settings.time_sec = opt("--time", 1.0) + i as f32 / 60.0;
+                    if let (Some(walk), Some((models, numbers))) = (walk, &player) {
+                        let mut walker = still_player(*models, numbers);
+                        walker.origin -= walk * left;
+                        if let Some((_, frame)) = &mut walker.gait
+                            && walk != Vec3::ZERO
+                        {
+                            *frame = (*frame + i as f32 * 4.0) % 256.0;
+                        }
+                        renderer.set_entity_scene(Some(SceneFrame {
+                            time: settings.time_sec,
+                            view: ViewBasis::from_angles(
+                                cam.position,
+                                Vec3::new(cam.pitch_deg, cam.yaw_deg, 0.0),
+                            ),
+                            entities: entities.iter().flatten().cloned().chain([walker]).collect(),
+                            shadows: Vec::new(),
+                            quads: Vec::new(),
+                        }));
+                    }
                     if let Some(gun) = &mut scene.viewmodel {
                         gun.transform =
                             cs_client::render::mdl_renderer::viewmodel_transform_with_angles(
@@ -1578,8 +1876,31 @@ fn main() {
             }
         }
         let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("readback");
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba).expect("size"))
-            .to_rgb8()
+        #[allow(unused_mut)]
+        let mut picture =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba).expect("size"))
+                .to_rgb8();
+        #[cfg(feature = "rtx")]
+        if args.iter().any(|a| a == "--crosses") {
+            let see = cam.proj_matrix(w as f32, h as f32, settings.fov_deg, settings.aspect_mode)
+                * cam.view_matrix();
+            for at in renderer.traced_lamps() {
+                println!("light at {at}");
+                let on = see * at.extend(1.0);
+                if on.w > 0.0 {
+                    let x = (on.x / on.w * 0.5 + 0.5) * w as f32;
+                    let y = (0.5 - on.y / on.w * 0.5) * h as f32;
+                    for i in -9..=9 {
+                        for (px, py) in [(x as i32 + i, y as i32), (x as i32, y as i32 + i)] {
+                            if (0..w as i32).contains(&px) && (0..h as i32).contains(&py) {
+                                picture.put_pixel(px as u32, py as u32, image::Rgb([0, 255, 0]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        picture
     };
 
     if let Some(dir) = arg(&args, "--tour-clear") {

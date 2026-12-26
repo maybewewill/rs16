@@ -137,6 +137,9 @@ fn the_numbers_of_a_fight_are_those_of_amxx() {
         let mut b = Bench::with_host(host);
         b.add_bots(8);
         b.run(60.0);
+        // Nobody shoots any more, so that both plugins look at the same numbers.
+        let _ = b.server.console_command("bot_stop 1");
+        b.run(3.0);
     });
     let told = |by: &str| -> Vec<String> {
         let all = lines.iter().filter_map(|l| l.split_once(by));
@@ -144,12 +147,25 @@ fn the_numbers_of_a_fight_are_those_of_amxx() {
             .collect()
     };
     let (ours, theirs) = (told("ours "), told("sums "));
-    let shots = |sums: &String| sums.split(' ').next().unwrap().parse::<i32>().unwrap();
+    let numbers = |sums: &String| -> Vec<i32> {
+        let all = sums.split(' ').map(|n| n.parse().unwrap());
+        all.collect()
+    };
     let last = theirs.last().expect("the AMXX plugin counts");
-    assert!(shots(last) > 0, "nobody shot: {last}");
-    // Both look once a second, but not in the same frame: most seconds nothing happens between.
-    let same = theirs.iter().filter(|sums| ours.contains(sums)).count();
-    assert!(same * 2 > theirs.len(), "{ours:?} {theirs:?}");
+    let end = numbers(last);
+    assert!(end[..3].iter().all(|n| *n > 0), "nobody was hit: {last}");
+    assert_eq!(ours.last(), Some(last), "{ours:?} {theirs:?}");
+    // Both look once a second, but not in the same frame: theirs lie between two of ours.
+    let fits = |a: &[i32], b: &[i32]| a.iter().zip(b).all(|(a, b)| a <= b);
+    let ours_in: Vec<_> = ours.iter().map(numbers).collect();
+    for sums in theirs.iter().map(numbers) {
+        let before = ours_in.iter().rposition(|o| fits(o, &sums));
+        let after = ours_in.iter().position(|o| fits(&sums, o));
+        assert!(
+            after.unwrap_or(ours.len()) <= before.map_or(0, |i| i + 1),
+            "{sums:?}: {ours:?} {theirs:?}"
+        );
+    }
     assert_eq!(told("vault ").last().map(String::as_str), Some("yes"));
 }
 

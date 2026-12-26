@@ -381,6 +381,69 @@ pub struct SpriteQuad {
     pub seen: [bool; 2],
 }
 
+/// The light of a shot, for `r_rtx 3`. The original only draws the flash.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GunFlash {
+    /// The end of the barrel. The renderer takes that of the gun it draws, if it draws it.
+    pub at: Vec3,
+    /// Whose gun, 0 for the view model, and which of its attachments.
+    pub gun: (u16, u8),
+    /// Who shoots: the light stays on this side of a wall the barrel sticks into.
+    pub from: Vec3,
+    /// Size of the drawn flash, 0.4 for a rifle.
+    pub scale: f32,
+    /// 1 when it is fired, and soon nothing.
+    pub strength: f32,
+}
+
+/// What gives light, for `r_rtx 3`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GlowShape {
+    Point,
+    /// From the place of the light to here.
+    Line(Vec3),
+    /// A level circle around the place, this wide.
+    Ring(f32),
+    /// Only this way, as far to the sides as the cosine says.
+    Cone(Vec3, f32),
+}
+
+/// A light the original does not have, or has as something simpler.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glow {
+    pub at: Vec3,
+    pub shape: GlowShape,
+    pub radius: f32,
+    /// The light in all directions together: what falls on a thing is this by the distance squared.
+    pub power: Vec3,
+    /// How near to it a model does not count as in the way: whoever carries it.
+    pub margin: f32,
+    /// How far a point shines, 0 for no end.
+    pub reach: f32,
+    /// How bright it can make a thing, 0 for no end.
+    pub limit: f32,
+    /// In the hands of the own player: it does not shine on the gun.
+    pub own: bool,
+    /// Where the original has a light for the same thing.
+    pub instead: Option<Vec3>,
+}
+
+impl Glow {
+    pub fn point(at: Vec3, radius: f32, power: Vec3) -> Self {
+        Self {
+            at,
+            shape: GlowShape::Point,
+            radius,
+            power,
+            margin: 24.0,
+            reach: 0.0,
+            limit: 0.0,
+            own: false,
+            instead: None,
+        }
+    }
+}
+
 /// Entities of one frame plus the data the render-mode math needs.
 #[derive(Debug, Clone)]
 pub struct SceneFrame {

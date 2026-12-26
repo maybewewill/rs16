@@ -57,6 +57,10 @@ pub struct Scene {
     pub styles: Vec<usize>,
     /// How bright it is with the style at 1.
     pub strength: Vec<Vec3>,
+    /// See [`World::night`].
+    pub night: f32,
+    /// Places of the map with the light its compiler gave them.
+    pub probes: Vec<Probe>,
 }
 
 pub fn storage(device: &wgpu::Device, label: &str, data: &[u8]) -> wgpu::Buffer {
@@ -157,6 +161,7 @@ impl Fit<'_> {
     const PROBES: usize = 3000;
     const ROUNDS: u32 = 96;
     const SAMPLES: u32 = 4;
+    const BOUNCES: u32 = 5;
 
     fn run(mut self, map: &BspMap) -> Option<Fitted> {
         let (device, n) = (self.device, self.world.groups.len());
@@ -186,7 +191,7 @@ impl Fit<'_> {
         });
         let pipeline = super::live::pipeline(device, &[&own], &module, "calibrate", &[]);
         self.params.group = [[1.0; 4]; GROUPS];
-        self.params.tile[3] = 5;
+        self.params.tile[3] = Self::BOUNCES;
         self.params.size[3] = Self::SAMPLES;
         for round in 0..Self::ROUNDS {
             self.params.size[2] = round * Self::SAMPLES;
@@ -213,12 +218,13 @@ impl Fit<'_> {
         }
         let got = read(device, self.queue, &sums)?;
         let part = std::f32::consts::PI / (Self::ROUNDS * Self::SAMPLES) as f32;
-        // A wall cannot get more from a painted lamp of brightness one than one. A driver that got
-        // the shader wrong has counted every lamp many times.
+        // Each bounce gives a wall no more than the brightness of the painted lamp, and white rooms
+        // come near that. A driver that got the shader wrong has counted every lamp many times.
+        let most = (1 + Self::BOUNCES) as f32 * 1.2;
         let painted = |g: &usize| *g > 1 && !self.world.groups[*g].name.starts_with('(');
         let too_much = got
             .chunks(n)
-            .filter(|of| (0..n).filter(painted).any(|g| of[g][1] * part > 3.0));
+            .filter(|of| (0..n).filter(painted).any(|g| of[g][1] * part > most));
         if too_much.count() > 2 {
             return None;
         }
@@ -248,6 +254,7 @@ impl Fit<'_> {
             .map(|&i| (luminance(Vec3::from_slice(&got[i * n])) * part, &probes[i]))
             .filter(|(unit, _)| *unit > 0.3)
             .collect();
+        let mut sun_seen = None;
         if in_sun.len() >= 16 {
             let seen = middle_ratio(in_sun.iter().map(|(u, p)| (*u, luminance(p.baked))));
             let is = luminance(strength[0]);
@@ -256,6 +263,7 @@ impl Fit<'_> {
                 in_sun.len()
             );
             strength[0] *= (2.0 * seen / is.max(1e-6)).min(1.0);
+            sun_seen = Some(seen);
         }
         // Lights that can be switched have a layer of the map for themselves, so each place tells
         // how strong the lamp is that gives most of it.
@@ -275,6 +283,7 @@ impl Fit<'_> {
         }
         Some(Fitted {
             strength,
+            sun_seen,
             probes,
             light: got.iter().map(|v| Vec3::from_slice(v) * part).collect(),
         })
@@ -298,6 +307,8 @@ fn middle_ratio(places: impl Iterator<Item = (f32, f32)>) -> f32 {
 
 struct Fitted {
     strength: Vec<Vec3>,
+    /// How strong the sun is by the places in it alone.
+    sun_seen: Option<f32>,
     probes: Vec<Probe>,
     /// For every probe what a unit of each group gives there.
     light: Vec<Vec3>,
@@ -345,7 +356,11 @@ pub fn wait(device: &wgpu::Device, at: wgpu::SubmissionIndex) -> Option<()> {
     device.poll(poll).ok().map(|_| ())
 }
 
-fn read(device: &wgpu::Device, queue: &wgpu::Queue, from: &wgpu::Buffer) -> Option<Vec<[f32; 4]>> {
+pub(super) fn read(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    from: &wgpu::Buffer,
+) -> Option<Vec<[f32; 4]>> {
     read_part(device, queue, from, 0..from.size())
 }
 
@@ -379,7 +394,7 @@ fn read_part(
 
 /// Screens and signs are too small to show in the baked light, and old maps were built without
 /// light from the sky though outdoors there always is some.
-fn correct(world: &World, strength: &mut [Vec3]) {
+fn correct(world: &World, map: &BspMap, strength: &mut [Vec3], sun_seen: Option<f32>) {
     for (g, s) in world.groups.iter().zip(strength.iter_mut()) {
         if ["crt", "comp", "lock", "elev", "exit"]
             .iter()
@@ -388,12 +403,24 @@ fn correct(world: &World, strength: &mut [Vec3]) {
             *s = Vec3::splat(s.element_sum() / 3.0).clamp(Vec3::splat(1.5), Vec3::splat(4.0));
         }
     }
+    // The fit gives a lamp what the walls around it lack or have too much of: a white tube came
+    // out blue on yellow walls. How strong it is stays as it was found.
+    for (g, s) in world.groups.iter().zip(strength.iter_mut()).skip(2) {
+        let color = if g.name.starts_with('(') {
+            Vec3::ONE
+        } else {
+            lamp_color(map, &g.name)
+        };
+        *s = color * (luminance(*s) / luminance(color).max(1e-3));
+    }
     let clear = world.sky_mean * std::f32::consts::PI;
     if world.sun_color == Vec3::ZERO {
         return;
     }
     if luminance(strength[0]) < 0.15 {
-        strength[0] = world.sun_color / luminance(world.sun_color).max(1e-3) * 0.6;
+        // The fit can take the light of a sun for that of the sky. Some maps do have a faint one.
+        let sun = sun_seen.unwrap_or(0.6).clamp(0.15, 0.6);
+        strength[0] = world.sun_color / luminance(world.sun_color).max(1e-3) * sun;
     }
     // The fit cannot tell the yellow of a sun from the blue its sky never had: half way back to the
     // colour of a real one.
@@ -704,6 +731,13 @@ impl Scene {
         world.add_sky(&input.sky, map);
         world.add_map(map, &input.materials);
         world.add_lights(map);
+        let named: Vec<Vec3> = world.suns.iter().map(|s| s.0).collect();
+        if let Some(to_sun) = super::sun::find(map, &named, &world.bright) {
+            world.to_sun = to_sun;
+            if let Some(sun) = world.suns.iter().rev().find(|s| s.0 == to_sun) {
+                world.sun_color = sun.1;
+            }
+        }
         let packed = pack(&mut world);
         let lights = &packed.lights;
         let cells = Cells::new(&world, lights.len(), 80.0, 6e6);
@@ -769,7 +803,7 @@ impl Scene {
         if most {
             as_real(&world, map, &mut strength);
         } else {
-            correct(&world, &mut strength);
+            correct(&world, map, &mut strength, fitted.sun_seen);
         }
         for g in 0..strength.len() {
             let unknown = strength[g].max_element() <= 0.0;
@@ -823,6 +857,8 @@ impl Scene {
             atlas_width: atlas.width,
             styles: world.groups.iter().map(|g| g.style).collect(),
             strength,
+            night: world.night,
+            probes: luxels(map, 12_000, &world.bright),
         })
     }
 }

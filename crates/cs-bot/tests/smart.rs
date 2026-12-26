@@ -714,6 +714,31 @@ fn the_dead_tell_nothing() {
 }
 
 #[test]
+fn an_enemy_who_comes_in_late_is_known_too() {
+    let g = Game::new(3);
+    let mut board = Board::new(BotTeam::CounterTerrorist, &g.map);
+    let mut round = Round {
+        now: 10.0,
+        number: 1,
+        age: 20.0,
+        alive: [vec![20], vec![1, 2]],
+        ..Round::default()
+    };
+    board.follow(&g.map, &round, &[]);
+    board.foe_mut(20).unwrap().hurt = 40.0;
+    (round.now, round.age) = (30.0, 40.0);
+    round.alive[0].push(21);
+    board.follow(&g.map, &round, &[]);
+    assert_eq!(board.alive(), 2);
+    // What was known of the others stays.
+    assert_eq!(board.foe(20).unwrap().hurt, 40.0);
+    round.alive[0] = vec![21];
+    board.follow(&g.map, &round, &[]);
+    assert_eq!(board.alive(), 1);
+    assert!(board.foe(21).unwrap().alive);
+}
+
+#[test]
 fn the_bomb_is_found_and_defused_in_time() {
     for kit in [true, false] {
         let mut g = Game::new(3);
@@ -1575,4 +1600,49 @@ fn who_joins_late_gets_a_job() {
     let jobs = [0, 1].map(|id| g.crews[0].job(id, g.round.now));
     let goes = |j: &Job| matches!(j, Job::Attack { .. } | Job::Plant { .. });
     assert!(jobs.iter().all(goes), "{jobs:?}");
+}
+
+/// Whoever has an enemy in sight goes on or steps aside when mates want to get past for long.
+#[test]
+fn a_fight_in_a_door_lets_mates_pass() {
+    let mut g = Game::new(2);
+    g.add(BotTeam::Terrorist, Vec3::new(1130.0, 250.0, 0.0), 0.0, 5);
+    let enemy = Vec3::new(2300.0, 250.0, 0.0);
+    g.doll(9, BotTeam::CounterTerrorist, enemy, 180.0);
+    g.run(2.0);
+    let at = g.players[0].me.pos;
+    let mut far: f32 = 0.0;
+    for _ in 0..(6.5 / DT) as usize {
+        let me = g.players[0].me.pos;
+        g.crews[0].asks = vec![Ask {
+            id: 5,
+            right: 5,
+            pos: me - Vec3::X * 40.0,
+            dir: Vec2::X,
+            time: g.round.now,
+        }];
+        g.step();
+        far = far.max(g.players[0].me.pos.distance(at));
+    }
+    assert!(far > 130.0, "only {far:.0} units away");
+}
+
+/// Whoever has a mate in the line of fire goes where the line is free, and does not stand behind
+/// them with the gun up.
+#[test]
+fn nobody_stays_behind_a_mate_in_the_line() {
+    let mut g = Game::new(2);
+    g.add(BotTeam::Terrorist, Vec3::new(1130.0, 250.0, 0.0), 0.0, 5);
+    g.people = vec![0];
+    let bot = g.add(BotTeam::Terrorist, Vec3::new(1070.0, 250.0, 0.0), 0.0, 6);
+    // Nobody dances with this one.
+    g.players[bot].me.inv.primary = Some(W::Awp);
+    g.players[bot].me.inv.primary_clip = 10;
+    let enemy = Vec3::new(2300.0, 250.0, 0.0);
+    g.doll(9, BotTeam::CounterTerrorist, enemy, 180.0);
+    g.run(3.0);
+    let (me, mate) = (g.players[bot].me.pos, g.players[0].me.pos);
+    let line = (enemy - me).truncate().normalize();
+    let beside = line.perp_dot((mate - me).truncate()).abs();
+    assert!(beside > 24.0 && me.distance(mate) < 200.0, "at {me:.0}");
 }
