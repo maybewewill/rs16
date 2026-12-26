@@ -1,10 +1,9 @@
 //! Whether the original client can read a message that a plugin wrote or changed.
 //!
-//! The client trusts its server: it copies texts into buffers of a fixed size, takes numbers of
-//! players, weapons and ammunition as places in its lists and stops with an error at a model it
-//! was not told of. The game never sends such values, so nothing here is asked about its messages.
+//! The game itself only sends values that the client knows, so nothing here is asked about its
+//! messages. A plugin may write anything, and what the client has no use for is refused.
 //!
-//! The limits are those of the buffers and lists of HLSDK `cl_dll` (`death.cpp`, `ammo.cpp`,
+//! The limits are those of HLSDK `cl_dll` (`death.cpp`, `ammo.cpp`,
 //! `ammohistory.h`, `statusbar.cpp`, `status_icons.cpp`, `text_message.cpp`), rounded down where
 //! the client of Counter-Strike may differ.
 
@@ -12,7 +11,7 @@ use crate::bitbuf::MsgReader;
 use crate::messages::svc;
 use crate::tempent::{self, te};
 
-/// `MAX_USER_MSG_DATA`: the original client stops with an error above it.
+/// `MAX_USER_MSG_DATA` of the original client.
 pub const MAX_USER_MSG_DATA: usize = 192;
 /// `clgame.dll` keeps 511 bytes of the text of `TE_TEXTMESSAGE`.
 const MAX_HUD_TEXT: usize = 511;

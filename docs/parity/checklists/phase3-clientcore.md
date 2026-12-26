@@ -34,7 +34,7 @@ Notes:
 
 - The checks over 0.1 unit stay below the 0.25 unit smoothing threshold, except one of 0.416 on de_dust2; the stretches of about 0.12 are in the jump and duck-jump phases (a client origin is a 1/128 fixed-point number and the velocity of `clientdata` a 1/8 one on the wire, the original client has the same). `teleports` counts only the walk: the spawn teleport after the class choice is reported separately (1 per client) and is not part of A7.
 - Before the walk started, a first version of the script began as soon as health read 100 and caught the server's round restart as a 1535-unit "teleport"; that was the script, not the client, and is why the walk now waits 8 s after both joined.
-- Our own `cs-server` and stock `hlds.exe` (build 10210) side-by-side matrix measured on 2026-11-25 via [`crates/cs-clientcore/tests/hlds.rs`](file:///c:/Users/slash/cs16-rs/crates/cs-clientcore/tests/hlds.rs):
+- Our own `cs-server` and stock `hlds.exe` (build 10210) side-by-side matrix measured on 2026-11-25 via [`crates/cs-clientcore/tests/hlds.rs`](../../../crates/cs-clientcore/tests/hlds.rs):
   - `cs-server` (`de_dust2`, `CS16_HLDS_UPDATERATE=20`, 20 Hz): 874 datagrams, 0 parse errors, 681 walk checks, worst `2.8972`, mean `0.0185`, over `0.1`: `22`, `0` teleports; 12 `events/usp.sc`, 9 peak tempents.
   - `cs-server` (`de_dust2`, 60 Hz): 2557 datagrams, 0 parse errors, 1776 walk checks, worst `2.1328`, mean `0.0126`, over `0.1`: `63`, `0` teleports; 12 `events/usp.sc`, 9 peak tempents.
   - `cs-server` (`cs_office`, `CS16_HLDS_UPDATERATE=20`, 20 Hz): 883 datagrams, 0 parse errors, 682 walk checks, worst `1.7687`, mean `0.0096`, over `0.1`: `12`, `0` teleports; 12 `events/usp.sc`, 9 peak tempents.

@@ -85,6 +85,7 @@ The longest single frame changes from run to run in both games: 1.2 to 109.9 ms 
 - Command line arguments, menus and plugins for other Half-Life mods are not a goal.
 - Game controllers are not read, although their settings exist.
 - Camera paths of HLTV are not followed.
+- `cs-hltv` in front of an original server shows no teams, score and time if it joins while the match is running, and ReStrike's own client has no free flight through the relay. Once, after a change of map, the view from behind sat inside the player; we have not found out why.
 
 ## What it adds
 
@@ -108,7 +109,7 @@ Everything here is off until you switch it on, except the bots, which the origin
 - **Colour of the HUD**: ten colours, the colour of your team or your own. The new buy menu follows it.
 - **Launcher** that finds your Counter-Strike folder and starts the game.
 - **Plugins** in Python, Rust, C++, Go and compiled AMX Mod X files (`.amxx`), side by side. Players who join with the normal Steam game see their menus and texts too.
-  What AMX Mod X offers its plugins is there in all four languages, plus ready classes for skins, player classes, game modes, zones, shops, saved player data, timers and HUD texts.
+  Most of what AMX Mod X offers its plugins is there in all four languages, plus ready classes for skins, player classes, game modes, zones, shops, saved player data, timers and HUD texts.
 - **Bots that play as a team.** They wait at a corner and go in behind a flash, avenge a mate, close a line of sight with smoke,
   give a rifle to a mate without money, defuse in time and bring hostages home. They get only what a player could see or hear.
   Five levels from easy to elite; aim, reaction, senses, teamwork, grenades and tactics can also be set one by one, for everybody
@@ -274,7 +275,7 @@ They come with the server, switched off. All of them work for players with the n
 
 | | |
 |---|---|
-| `cargo xtask mod new my_gun --kind weapon` | Starts from a small finished plugin with tests: a weapon, a game mode, a menu, an entity or a command |
+| `cargo xtask mod new my_gun --lang py --kind weapon` | Starts from a small finished plugin with tests: a weapon, a game mode, a menu, an entity or a command |
 | Save the file | The running server takes the new version in about half a second, nobody has to join again |
 | `cargo xtask mod test` | Players join, write, press keys and shoot on a server without a window; says what the plugin costs per frame with 32 bots |
 | `py p.set_gravity(0.2)` | Python on the server console, inside the running game (`-pyconsole`, off by default) |

@@ -14,7 +14,7 @@ Branch: `gaps-before-11` -> local `--no-ff` merge into `main`
   - `cs-server cs_office` (20 Hz): `883` dgrams, `682` checks, `worst 1.7687`, `mean 0.0096`, `> 0.1`: `12`
   - `cs-server cs_office` (60 Hz): `2569` dgrams, `1811` checks, `worst 2.1013`, `mean 0.0071`, `> 0.1`: `30`
   - Retail `hlds.exe` build 10210 `de_dust2` (22–25 Hz): `1063` dgrams, `844` checks, `worst 3.2590`, `mean 0.0252`, `> 0.1`: `28`
-- Root cause proven & documented in [phase3-clientcore.md](file:///c:/Users/slash/cs16-rs/docs/parity/checklists/phase3-clientcore.md): `DELTA_WriteField` `1/128` truncation toward zero maps negative-facing axial plane positions (`-1600.000`, `-1528.000`) onto `d == 0.0`, where `PM_HullPointContents` (`d >= 0.0 -> children[0]`, ReHLDS `pmovetst.cpp:125`) returns `CONTENTS_SOLID`, triggering `PM_CheckStuck` (`-0.125` brush nudge or `50 ms` `PM_CHECKSTUCK_MINTIME` cooldown on player bbox contact) identically on both `cs-server` and retail `hlds.exe`.
+- Root cause proven & documented in [phase3-clientcore.md](../../docs/parity/checklists/phase3-clientcore.md): `DELTA_WriteField` `1/128` truncation toward zero maps negative-facing axial plane positions (`-1600.000`, `-1528.000`) onto `d == 0.0`, where `PM_HullPointContents` (`d >= 0.0 -> children[0]`, ReHLDS `pmovetst.cpp:125`) returns `CONTENTS_SOLID`, triggering `PM_CheckStuck` (`-0.125` brush nudge or `50 ms` `PM_CHECKSTUCK_MINTIME` cooldown on player bbox contact) identically on both `cs-server` and retail `hlds.exe`.
 
 ### Gap 2 — WebTransport Honesty (`cs-web`)
 - Clarified in `README.md:37`, `web/transport.js:1-3`, and `docs/parity/checklists/phase4-web.md:23` that browser transport runs over the WebSocket `/relay` bridge and WebTransport remains unimplemented (`docs/parity/web.toml` stays `status = "missing"`).
@@ -24,10 +24,10 @@ Branch: `gaps-before-11` -> local `--no-ff` merge into `main`
 - Verified `r_turbsin_water_warp_matches_xash_warpsin` passes.
 
 ### Gap 4 — Phase 4 / 8 / 9 / 2E Verification & Sound Events Map
-- **Phase 4 (Web):** Verified `cargo build --target wasm32-unknown-unknown -p cs-web` (`0` warnings), `node --check` on all 6 JS files (`web/*.js`), and live `/relay` HTTP/WS smoke test (`GET /` `200 OK`, unallowlisted WS `/relay?target=127.0.0.1:9999` `403`, allowlisted WS `/relay?target=127.0.0.1:27125` `101 Switching Protocols`); updated [phase4-web.md](file:///c:/Users/slash/cs16-rs/docs/parity/checklists/phase4-web.md).
-- **Phase 8 (Render):** Captured & inspected `1280x800` Vulkan headless screenshots (`target/render-parity/{de_dust2,de_aztec,cs_office}.png`) and split Part A vs Part B in [phase8-render.md](file:///c:/Users/slash/cs16-rs/docs/parity/checklists/phase8-render.md).
-- **Phase 2E (Objectives):** Re-verified `full_round` (3/3), `vip_escape` (10/10), `zones` (14/14); recorded in [phase2e-objectives.md](file:///c:/Users/slash/cs16-rs/docs/parity/checklists/phase2e-objectives.md).
-- **Phase 9 (Sound):** Created [sound-events.md](file:///c:/Users/slash/cs16-rs/docs/parity/checklists/sound-events.md) mapping radio, C4, hostage, footstep, weapon/grenade, `env_sound`, occlusion/underwater, `svc_soundfade`, and music events; updated [phase9-sound.md](file:///c:/Users/slash/cs16-rs/docs/parity/checklists/phase9-sound.md).
+- **Phase 4 (Web):** Verified `cargo build --target wasm32-unknown-unknown -p cs-web` (`0` warnings), `node --check` on all 6 JS files (`web/*.js`), and live `/relay` HTTP/WS smoke test (`GET /` `200 OK`, unallowlisted WS `/relay?target=127.0.0.1:9999` `403`, allowlisted WS `/relay?target=127.0.0.1:27125` `101 Switching Protocols`); updated [phase4-web.md](../../docs/parity/checklists/phase4-web.md).
+- **Phase 8 (Render):** Captured & inspected `1280x800` Vulkan headless screenshots (`target/render-parity/{de_dust2,de_aztec,cs_office}.png`) and split Part A vs Part B in [phase8-render.md](../../docs/parity/checklists/phase8-render.md).
+- **Phase 2E (Objectives):** Re-verified `full_round` (3/3), `vip_escape` (10/10), `zones` (14/14); recorded in [phase2e-objectives.md](../../docs/parity/checklists/phase2e-objectives.md).
+- **Phase 9 (Sound):** Created [sound-events.md](../../docs/parity/checklists/sound-events.md) mapping radio, C4, hostage, footstep, weapon/grenade, `env_sound`, occlusion/underwater, `svc_soundfade`, and music events; updated [phase9-sound.md](../../docs/parity/checklists/phase9-sound.md).
 
 ### Gap 5 — Omnibus Test Splits & Parity Ledger Update
 - Replaced mega-tests with focused tests:
@@ -41,7 +41,7 @@ Branch: `gaps-before-11` -> local `--no-ff` merge into `main`
 - Captured & diffed all 25 stock CS 1.6 `.bsp` maps live against retail `hlds.exe` build 10210 via `cs-probe --diff`.
 - Identified and fixed missing `de_cbble` `env_beam` (`#19, #24, #45`) baselines (`BeamEntity::spawn` in `crates/cs-game/src/env.rs`: set `eng.set_model(id, &self.texture)` + `FL_CUSTOMENTITY` for continuous `ServerSide()` beams, verified by `phase7_env_items::env_beam_lightning_and_laser` and re-capture `167/167` exact).
 - Result: **24 / 25 stock maps** match retail `hlds.exe` on exact baseline edict sets (`diff = 0`). `de_airstrip` has `359` vs `363` (`+4`, `#404..#407`) because retail CS 1.6 `mp.dll` omits Condition Zero's `item_generic` while `cs-game` intentionally spawns its 4 `models/pred_plant.mdl` foliage entities per `entities.toml`.
-- Recorded complete 25-map table in [phase7-entities-modes.md](file:///c:/Users/slash/cs16-rs/docs/parity/checklists/phase7-entities-modes.md) and updated `README.md`.
+- Recorded complete 25-map table in [phase7-entities-modes.md](../../docs/parity/checklists/phase7-entities-modes.md) and updated `README.md`.
 
 ### Gap 7 — Constant Citations & `ArmorType` Fix
 - Sourced constant definitions from GPL-3 ReHLDS / ReGameDLL_CS / Xash3D FWGS / FWGS hlsdk-portable and retail Ghidra verification across:

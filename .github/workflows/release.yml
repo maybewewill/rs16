@@ -123,7 +123,7 @@ jobs:
           cp -R sdk/. "${STAGE}/sdk/"
           cp README.md CHANGELOG.md LICENSE THIRD-PARTY-NOTICES.md "${STAGE}/"
           cp docs/*.md "${STAGE}/docs/"
-          cp docs/dev/bots.md docs/dev/bot-arena.md "${STAGE}/docs/dev/"
+          cp docs/dev/bots.md docs/dev/bot-arena.md docs/dev/plugin-core.md "${STAGE}/docs/dev/"
           mkdir -p "${STAGE}/.github"
           cp -R .github/assets "${STAGE}/.github/assets"
 

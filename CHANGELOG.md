@@ -30,7 +30,7 @@ The project is called **ReStrike** now, `rs16` for short. It was `cs16-rs` up to
 
 #### Game
 
-- **All light traced, live** (`r_rtx 3`, off by default, `Options -> Video -> Ray tracing`, desktop only): everything that glows lights the world from the very point where it is drawn: sun, sky, lamps, fire, shots at the tip of the barrel, tracers, sparks, explosions, flashbangs, the lamp of the bomb, beams and glows of plugins, and flashlights. A shot through a silencer gives none. Light bounces off the walls, and metal, wet floors, water and glass mirror the scene. Models and textures stay original. No special graphics card is needed. It works on custom maps too.
+- **All light traced, live** (`r_rtx 3`, off by default, `Options -> Video -> Ray tracing`, desktop only): everything that glows lights the world from the very point where it is drawn: sun, sky, lamps, fire, shots at the tip of the barrel, tracers, sparks, explosions, flashbangs, the lamp of the bomb, beams and glows of plugins, and flashlights. A shot through a silencer gives none. Light bounces off the walls, and metal, wet floors, water and glass mirror the scene. Models and textures stay original. It does not use the ray tracing units of the card, so it should start on other cards too; only an RTX 5070 Laptop was tested. It works on custom maps too.
 - **Ray tracing quality:** `r_rtx_quality` goes from 1 (fast) to 4 (max), default 2. Level 4 adds sun beams, relief in stone and brick and sharp sun shadows. A map or card that cannot take it is drawn as always, and the console says why.
 - **Custom crosshair** (`cl_crosshair_custom 1`, off by default) with the cvars and ten styles of CS2, sized in CS:GO units or pixels. `print_crosshair_code` gives a `CS16-` code, and `apply_crosshair_code` also takes codes of CS:GO and CS2.
 - **Radar like CS2** (`cl_radar_custom 1`, off by default) with the overview picture of the map and cvars for size, place, zoom, icons and opacity. One thin rim in the HUD color, a north mark (`cl_radar_north`), and a disc for each teammate with their view direction (`cl_teammate_colors_show`: 0 one color, 1 a color each, 2 with a letter). 16 colors, none twice in a team.
@@ -43,7 +43,7 @@ The project is called **ReStrike** now, `rs16` for short. It was `cs16-rs` up to
 - **Buy menu like CS2** (`cl_buymenu_style 1`, off by default, also in `Options -> HUD`): all categories side by side, two number keys to buy, and it stays open. It works on every server. `cl_buymenu_icons 0` shows the original pictures, `cl_buymenu_background_alpha` sets how dark it is.
 - **HUD color** (`cl_hud_color`, 0 is the original amber): ten colors, the team color, or your own with `cl_hud_color_r`, `cl_hud_color_g` and `cl_hud_color_b`, with a picker in `Options -> HUD`.
 - **Hide extras:** `cl_mod_hud 0` hides what mods draw over the HUD, and `cl_touch_buttons 0` hides the touch buttons of the web client.
-- **Options with our own pages:** tabs for Crosshair, Radar and HUD, a live crosshair preview, plain explanations for every setting, and a Video page for anti-aliasing, anisotropic filter, frame limit, graphics card, FSR and ray tracing.
+- **Options with our own pages:** tabs for Crosshair, Radar and HUD, a live crosshair preview, plain explanations for every setting, and a Video page for anti-aliasing, anisotropic filter, frame limit, graphics card and ray tracing.
 
 #### Bots
 
@@ -67,7 +67,7 @@ The project is called **ReStrike** now, `rs16` for short. It was `cs16-rs` up to
 
 - **Python on the server console** (`-pyconsole`, off by default): `py p.set_gravity(0.2)` runs at once, `py_file NAME` runs a file of `configs/py`, `py_clear` ends what was started. Only at the server itself, or with the rcon password after `-pyconsole_rcon`. See [tools for plugin authors](docs/MODDING-TOOLS.md).
 - **Tests for plugins:** `cs-server --test-plugin FILE` (or `cargo xtask mod test`) runs the `test_*` functions on a server without a window, with players that join, chat and press keys. The exit code tells a build server the result. See [testing a plugin](docs/MODDING-TOOLS.md#testing-a-plugin).
-- **New plugins from a template:** `cargo xtask mod new --kind weapon|gamemode|menu|entity|command`, in Python or Rust, with tests. Players with the original game need no file for the new weapon.
+- **New plugins from a template:** `cargo xtask mod new NAME --lang py|rust --kind weapon|gamemode|menu|entity|command`, with tests. Players with the original game need no file for the new weapon.
 - **`/inspect` for admins** (`mods/tools/inspect.py`, off by default): shows what you look at, with its texture, plugin and map keys. `/inspect hooks` lists the time each plugin takes (`mod.trace_texture`, `entity.maker()`, `mod.call_times()`).
 - **`/edit` for admins** (`mods/tools/edit.py`, off by default): make, move, turn and delete boxes, points, spawns and models in the game, saved as named places.
 - **Named places of a map:** one file per map, `configs/places/<map>.toml`, read with `mod.places("shop")`, `mod.places_near(point, 5)` and `mod.place_in_view(player)`. See [the guide](docs/MODDING-TOOLS.md#named-places-of-a-map).
@@ -172,7 +172,7 @@ The project is called **ReStrike** now, `rs16` for short. It was `cs16-rs` up to
 - **A map that cannot be read** shows a window with the reason. A broken map no longer stops the server.
 - **Odd data stops nothing:** what players, servers, recordings, sprays, sounds and other files send or hold is checked before it is used, in the server, the client, the browser port and the web admin.
 - **Rounds recorded by the server** are watched like recordings of HLTV, here and in the original game: with names, scores, health and round time, the shots and sounds of the whole map, through the eyes of any player, from behind or in free flight, and with a camera that goes on to a living player by itself. A downloaded recording had no models and sounds before. The replay in the web admin names the weapon of each player and marks only the real carrier of the bomb. In long rounds the players no longer flicker.
-- **The original game can watch through `cs-hltv`.** It connected and was sent away after half a minute. Now it sees the players, names, score and round time, also when it comes in the middle of a round, and it goes along to the next map. `--ip` picks the address the relay uses.
+- **The original game can watch through `cs-hltv`.** It connected and was sent away after half a minute. Now it sees the players, names, score and round time, and it goes along to the next map. In front of an original server the relay has to be there before the match: when it came later, teams, score and time were missing. `--ip` picks the address the relay uses.
 - **Glowing lamps** (`env_glow`) are back on 13 original maps, such as de_train, de_nuke, cs_italy and cs_havana.
 - **A map with very much light** keeps all of it.
 - **Spray:** your chosen picture and color are sprayed (kept as `tempdecal.wad`).

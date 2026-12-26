@@ -464,8 +464,8 @@ New ones beside `entities`, `traces`, `messages`, `cvars` and so on:
 | `raw_messages` | sending, changing and blocking messages by name, temp entities field by field |
 
 Messages are checked before they go out: name known to the client, fields as that message has them,
-at most 192 bytes; models and sprites only if they are precached. The original client ends the
-game with an error otherwise.
+at most 192 bytes; models and sprites only if they are precached. Anything else is refused
+with the reason.
 
 ### How to add a function
 

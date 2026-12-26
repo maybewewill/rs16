@@ -242,6 +242,12 @@ impl AutoDirector {
         )
     }
 
+    /// Forgets the players of the old map: their numbers belong to others in the new one, or to
+    /// nobody yet.
+    pub fn map_changed(&mut self) {
+        (self.current_target, self.killer, self.lost_at) = (0, 0, None);
+    }
+
     /// Whom to look at from now on, if that changes with these delayed messages and entities.
     pub fn observe(
         &mut self,
@@ -1479,6 +1485,9 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                 let spec = &mut self.spectators[idx];
                 spec.stage = SpectatorStage::Active;
                 spec.chan.write_reliable(w.as_slice());
+                if let Some(camera) = spec.camera.as_mut().filter(|c| c.directed) {
+                    camera.target = self.director.current_target;
+                }
 
                 // Send an immediate full entity snapshot so the spectator enters InGame right away.
                 let seen = &snap.latest_entities;
@@ -1548,6 +1557,7 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
                 let first_map = self.last_upstream_spawn_count.is_none();
                 self.last_upstream_spawn_count = Some(sc);
                 if !first_map {
+                    self.director.map_changed();
                     let mut w = MsgWriter::new();
                     write_svc_stufftext(&mut w, "reconnect\n");
                     for spec in &mut self.spectators {
@@ -2387,6 +2397,38 @@ mod tests {
         });
         assert_eq!(files.as_deref(), Some("maps/cs_office.bsp"));
         assert!((watcher.entities[&2] - (now - 5.0) as f32).abs() < 0.3);
+    }
+
+    #[test]
+    fn whom_the_old_map_showed_is_not_named_in_the_new_one() {
+        let mut server = MockUpstreamServer::new();
+        let (mut proxy, mut now) = relay_in_game(&mut server);
+        let mut watcher = Watcher::join(&mut proxy, now);
+        play(&mut server, &mut proxy, &mut watcher, &mut now, 8.0);
+        assert_eq!(proxy.director.current_target, 2);
+
+        // Nobody has the number 2 in the new map.
+        watcher.seen.clear();
+        server.change_map("maps/cs_office.bsp");
+        let end = now + 12.0;
+        while now < end {
+            now += 0.05;
+            server.step();
+            if server.client_active {
+                server.send_entities(now as f32, &[player(3, 5.0)], None);
+            }
+            proxy.step(now);
+            watcher.step();
+        }
+        let named: Vec<u8> = watcher
+            .seen
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::Director(b) if b[0] == drc::CMD_EVENT => Some(b[1]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [3]);
     }
 
     struct MockUpstreamServer {

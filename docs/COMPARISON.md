@@ -6,7 +6,7 @@ window, 4x MSAA, 16x anisotropic filtering, `hl.exe -noforcemparms`.
 
 The recordings, films and packet captures are not in the repository, because they contain files of Valve.
 
-The versions measured: pictures `c45486ab`, speed `340a5a22`, server load `4d47948f`, all shortly before the release
+The pictures were compared on December 26, speed and server load were measured on December 27, 2026, shortly before the release
 1.0.1. Movement, keys, joining and the server were measured in the days before. The tests that belong to them ran
 again on the release.
 
@@ -178,9 +178,9 @@ Window in front, no vertical synchronisation, four seconds for each setting.
 
 Every run of the table in the README, which shows the middle values of them. Each number is the mean of
 pictures per second over the same stretch of the recording. Both games had the focus, nothing was being
-built or tested beside them, and they took turns. Something else on the PC disturbed single runs of both
-games, for example the original's first one on de_aztec; they are left in. In two runs the original did
-not start de_aztec and de_inferno, so those two were run again later in both games.
+built or tested beside them, and they took turns. Other programs on the PC
+slowed the original's first runs of Pistols, Grenades and Bomb; they are left in, and the README counts the
+middle values.
 
 | Recording | Original, runs 1 to 4 | ReStrike, runs 1 to 4 |
 |---|---|---|
