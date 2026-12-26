@@ -120,6 +120,15 @@ pub(super) const FUNCTIONS: &[Function] = &[
         c.with_hooks(|eng, h| h.set_ent_data(ent, eng, "m_flNextAttack", 0, time));
         c.changed_weapon(slot)
     }),
+    // `cs_set_c4_defusing`: the game's own `m_bStartDefuse`.
+    weapon_fn!("c4_set_defusing", "bomb.set_defusing", |c| {
+        let id = c.c4(0)?;
+        let on = c.int(1)? != 0;
+        let ent = id.index;
+        c.with_hooks(|eng, h| h.set_ent_data(ent, eng, "m_bStartDefuse", 0, i32::from(on)));
+        c.touched.entity(ent);
+        Ok(LiveValue::None)
+    }),
     weapon_fn!("c4_set_explode_time", "bomb.explode_time", |c| {
         let id = c.c4(0)?;
         let time = c.float(1)?;

@@ -431,6 +431,17 @@ class _ModFiles:
 
 
 class _ModClients:
+    def add_admin(
+        self, auth: str, access: str, password: str = "", account: str = ""
+    ) -> None:
+        """An admin as a line of ``users.ini``; takes effect when the player comes.
+        Permission ``admins``."""
+        ...
+
+    def flush_admins(self) -> None:
+        """Takes every admin off the list, the ones of the server's files too."""
+        ...
+
     def client_cmd(self, player: Optional["Player"], text: str) -> None:
         """The client runs ``text`` in its console; ``None`` is everybody. Permission
         ``client_cmd``."""
@@ -1347,6 +1358,9 @@ class Entity:
         ...
     def set_explode_time(self, time: "builtins.float") -> None: ...
     def defuser(self) -> Optional["Player"]: ...
+    def set_defusing(self, on: bool) -> None:
+        """``False`` throws away the time the defuser has spent."""
+        ...
 
 
 class Player(
@@ -1417,6 +1431,7 @@ class Player(
     can_plant: bool
     fov: "builtins.int"
     zoom: "builtins.int"
+    """``CS_*_ZOOM``: 0 none, 2 first, 3 second, 4 of the AUG and SG552; can be set."""
     has_primary: bool
     has_shield: bool
     has_bomb: bool
@@ -1453,6 +1468,9 @@ class Player(
     def set_hears(self, other: "Player", listen: bool = True) -> bool: ...
     def info(self, key: str) -> str: ...
     def set_info(self, key: str, value: str) -> None: ...
+    def set_zoom(self, kind: "builtins.int", keep: bool = False) -> None:
+        """``keep`` holds the zoom over shots and reloads."""
+        ...
     def set_flags(self, flags: Union[str, "builtins.int"]) -> None: ...
     def add_flags(self, flags: Union[str, "builtins.int"]) -> None: ...
     def remove_flags(self, flags: Union[str, "builtins.int"]) -> None: ...

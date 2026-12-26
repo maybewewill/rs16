@@ -15,7 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::sync::Arc;
 
+use cs_pm::studio::StudioPoseData;
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::compress::decompress_stream;
 use cs_proto48::crypto::{com_munge, com_unmunge};
@@ -64,6 +66,10 @@ pub trait ResourceFiles: Send {
     /// Bounding box of a studio model, `None` when the file is missing.
     fn studio_bounds(&self, _path: &str) -> Option<([f32; 3], [f32; 3])> {
         None
+    }
+    /// The studio model of the file, when moves meet its hitboxes instead of the box around it.
+    fn model_with_hitboxes(&self, path: &str) -> Option<Arc<StudioPoseData>> {
+        cs_pm::studio::model_with_hitboxes(&self.read(path)?)
     }
     /// Stores a downloaded file. The implementation must write into a download cache of its
     /// own (never the game directory proper) and must not overwrite an existing game file:

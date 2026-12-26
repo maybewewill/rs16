@@ -22,6 +22,7 @@ pub(super) const TOPIC: Topic = Topic {
             from_live,
         ),
         Method("defuser", "c4_defuser", &[], player),
+        Method("set_defusing", "c4_set_defusing", &["on"], from_live),
     ],
     ..Topic::EMPTY
 };

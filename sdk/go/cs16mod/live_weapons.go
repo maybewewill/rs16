@@ -81,6 +81,12 @@ func (e Entity) SetExplodeTime(time float32) error {
 	return err
 }
 
+// SetDefusing with false throws away the time the defuser has spent.
+func (e Entity) SetDefusing(on bool) error {
+	_, err := Live("c4_set_defusing", e, on)
+	return err
+}
+
 // Defuser is who defuses the planted bomb now.
 func (e Entity) Defuser() (by Player, found bool, err error) {
 	value, err := Live("c4_defuser", e)

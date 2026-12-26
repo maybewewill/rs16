@@ -18,12 +18,9 @@
 //! - an equal fraction never replaces the earlier physent (`<`, not `<=`).
 //!
 //! Deviations and gaps, on purpose:
-//! - Studio hitbox hulls (`PM_HullForStudioModel`, `STUDIO_TRACE_HITBOX`, `PM_STUDIO_BOX`) are
-//!   not built. The original reaches them only for a `SOLID_BBOX` entity whose model carries
-//!   the `STUDIO_TRACE_HITBOX` flag (`SV_CopyEdictToPhysent` is the only place that sets
-//!   `physent_t::studiomodel`); a player (`SOLID_SLIDEBOX`) never does, and the engine reads no
-//!   model flags. Such an entity is traced as its box, which is what the original does for a
-//!   model without the flag. `PM_STUDIO_IGNORE` and `PM_STUDIO_BOX` therefore change nothing.
+//! - Studio hitbox hulls (`PM_HullForStudioModel`) are met only where the original can reach
+//!   them: at a `SOLID_BBOX` entity whose model carries the `STUDIO_TRACE_HITBOX` flag. With the
+//!   flag `PM_STUDIO_BOX` changes nothing. A model that cannot be posed is traced as its box.
 //! - `visents` and `PM_TraceLine` (`PM_TRACELINE_PHYSENTSONLY` / `PM_TRACELINE_ANYVISIBLE`)
 //!   trace against solid physents or visible entities (`cl_pmove.c` / `pmovetst.cpp`).
 //! - The `groupinfo` filter and the `SV_AllowPhysent` hook do not exist in this engine.
@@ -44,6 +41,8 @@
 //!   unguarded in the original (it tests the pointer against a magic value). Assumption: such
 //!   a world is empty space, as `point_contents` of the engine says.
 
+use std::sync::Arc;
+
 use glam::Vec3;
 
 use crate::collision::{
@@ -51,6 +50,7 @@ use crate::collision::{
     CONTENTS_WATER, DIST_EPSILON, Geometry, Hull, WorldCollision, in_world,
 };
 use crate::pm::math::sin_cos_deg;
+use crate::studio::{Hitbox, hitbox_hull};
 use cs_assets::bsp::Plane;
 
 /// `SOLID_BSP` (`const.h`): the only solid kind whose angles rotate its hull.
@@ -58,7 +58,7 @@ const SOLID_BSP: i32 = 4;
 
 /// `PM_NORMAL` (`pm_defs.h`): no trace flag.
 pub const PM_NORMAL: i32 = 0;
-/// `PM_STUDIO_IGNORE`: ignore studio-model entities (no effect here, see the module doc).
+/// `PM_STUDIO_IGNORE`: ignore entities that are met by the hitboxes of their model.
 pub const PM_STUDIO_IGNORE: i32 = 1;
 /// `PM_STUDIO_BOX`: use boxes for studio models (no effect here, see the module doc).
 pub const PM_STUDIO_BOX: i32 = 2;
@@ -113,6 +113,9 @@ pub enum PhysModel {
 pub struct PhysEnt {
     pub view: PhysEntView,
     pub model: PhysModel,
+    /// What a move meets instead of the box: the hitboxes of a `SOLID_BBOX` entity whose model says
+    /// so, in its pose ([`hitboxes_for_moves`](crate::studio::hitboxes_for_moves)).
+    pub hitboxes: Option<Arc<[Hitbox]>>,
 }
 
 /// `SV_AddLinksToPM` / `CL_AddLinksToPmove` snapshot for one player's command:
@@ -550,16 +553,21 @@ pub fn player_trace(
         }
         let v = &pe.view;
         // `pe->model && !pe->solid && pe->skin` skips water and ladders; glass is skipped on
-        // request. (The `studiomodel` branch is unreachable, see the module doc.)
+        // request, and models with hitboxes, too.
         if (pe.model != PhysModel::None && v.solid == 0 && v.skin != 0)
             || (trace_flags & PM_GLASS_IGNORE != 0 && v.rendermode != 0)
+            || (trace_flags & PM_STUDIO_IGNORE != 0 && pe.hitboxes.is_some())
         {
             continue;
         }
 
-        let Some(total) = with_hull(coll, pe, uh, |geo, offset| {
-            trace_one(coll, v, geo, offset, start, end)
-        }) else {
+        let total = match &pe.hitboxes {
+            Some(hitboxes) => Some(trace_hitboxes(coll, hitboxes, uh, start, end)),
+            None => with_hull(coll, pe, uh, |geo, offset| {
+                trace_one(coll, v, geo, offset, start, end)
+            }),
+        };
+        let Some(total) = total else {
             continue;
         };
 
@@ -616,8 +624,49 @@ fn trace_one(
         end_l = to_local(end_l);
     }
 
-    let mut total = hull_check(coll, geo, start_l, end_l, end);
+    let total = hull_check(coll, geo, start_l, end_l, end);
+    finish(total, rotated.then_some(v.angles), start, end)
+}
 
+/// The same for the hitboxes of a model: the first one hit, or one the move starts in.
+fn trace_hitboxes(
+    coll: &WorldCollision,
+    hitboxes: &[Hitbox],
+    usehull: usize,
+    start: Vec3,
+    end: Vec3,
+) -> PmTraceResult {
+    let mut best: Option<PmTraceResult> = None;
+    for hitbox in hitboxes {
+        let hull = hitbox_hull(hitbox.planes, half_size(usehull));
+        let mut total = hull_check(coll, Geometry::Box(&hull), start, end, end);
+        // Quirk: with a single hitbox the original leaves the group at 0.
+        if hitboxes.len() > 1 {
+            total.hitgroup = hitbox.group;
+        }
+        match best {
+            Some(old) if !total.allsolid && !total.startsolid && old.fraction <= total.fraction => {
+            }
+            Some(old) => {
+                total.startsolid |= old.startsolid;
+                best = Some(total);
+            }
+            None => best = Some(total),
+        }
+    }
+    best.map_or(PmTraceResult::miss(end), |total| {
+        finish(total, None, start, end)
+    })
+}
+
+/// Half the size of the player's hull.
+fn half_size(usehull: usize) -> Vec3 {
+    (PM_PLAYER_MAXS[usehull] - PM_PLAYER_MINS[usehull]) * 0.5
+}
+
+/// The end of the loop's body: the quirks of a start in solid, the normal of a hull that was turned
+/// by `angles`, and the end of the move.
+fn finish(mut total: PmTraceResult, angles: Option<Vec3>, start: Vec3, end: Vec3) -> PmTraceResult {
     if total.allsolid {
         total.startsolid = true;
     }
@@ -627,8 +676,8 @@ fn trace_one(
     }
 
     if total.fraction != 1.0 {
-        if rotated {
-            let (forward, right, up) = angle_vectors_transpose(v.angles);
+        if let Some(angles) = angles {
+            let (forward, right, up) = angle_vectors_transpose(angles);
             let n = total.plane_normal;
             total.plane_normal = Vec3::new(dot(forward, n), dot(right, n), dot(up, n));
         }
@@ -669,6 +718,16 @@ pub fn test_player_position(
     for (i, pe) in ents.iter().enumerate() {
         let v = &pe.view;
         if pe.model != PhysModel::None && v.solid == 0 && v.skin != 0 {
+            continue;
+        }
+        if let Some(hitboxes) = &pe.hitboxes {
+            let holds = |hitbox: &Hitbox| {
+                let hull = hitbox_hull(hitbox.planes, half_size(uh));
+                hull_contents(coll, Geometry::Box(&hull), pos) == CONTENTS_SOLID
+            };
+            if hitboxes.iter().any(holds) {
+                return (i as i32, tr);
+            }
             continue;
         }
         let inside = with_hull(coll, pe, uh, |geo, offset| {
@@ -840,6 +899,7 @@ pub fn world_physent(coll: Option<&WorldCollision>) -> PhysEnt {
             model_maxs,
         },
         model: PhysModel::Brush(0),
+        hitboxes: None,
     }
 }
 
@@ -1048,6 +1108,7 @@ mod tests {
                 model_maxs: Vec3::ZERO,
             },
             model,
+            hitboxes: None,
         }
     }
 

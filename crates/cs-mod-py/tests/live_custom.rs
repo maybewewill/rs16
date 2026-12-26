@@ -25,7 +25,8 @@ def _meta():
     pass
 
 gun = Weapon.custom("thunder", WeaponId.DEAGLE, "Thunder", damage=0.5, fire_rate=0.25,
-                    clip=3, reserve=9, reload_time=4, speed=180, price=1000,
+                    clip=3, reserve=9, reload_time=4, speed=180, price=1000, recoil=2.0,
+                    w_model="models/thunder/w_thunder.mdl",
                     v_model="models/thunder/v_thunder.mdl",
                     p_model="models/thunder/p_thunder.mdl",
                     fire_sound="weapons/thunder.wav")
@@ -39,7 +40,8 @@ def shot(player):
 
 @gun.on_hit
 def hit(player, victim, damage, hit_group):
-    note(f"hit:{victim.name}:{20 <= damage <= 40}")
+    # Half the damage: the whole shot of the Desert Eagle would leave under 60.
+    note(f"hit:{victim.name}:{20 <= damage <= 40}:{60 < victim.health < 90}")
 
 # The test map has no floor: both are held where they are, or they fall past each other.
 def hold(player):
@@ -63,6 +65,15 @@ def get(player, args):
 def wasm(player, args):
     player.give_custom_weapon("wasm_gun")
     face(player)
+
+@mod.chat_command("/drop")
+def drop(player, args):
+    player.drop_slot(2)
+
+@mod.chat_command("/box")
+def box(player, args):
+    for thing in mod.entities("weaponbox"):
+        note(thing.model)
 
 @mod.chat_command("/tell")
 def tell(player, args):
@@ -190,8 +201,11 @@ fn a_weapon_of_a_plugin_shoots_reloads_and_tells() {
     );
     assert_eq!(
         said(&b, "gun", "said"),
-        "thunder:3:9:180 shot hit:Target:True"
+        "thunder:3:9:180 shot hit:Target:True:True"
     );
+    // Twice the recoil: the view of the plain gun would be back under 2 degrees by now.
+    let punch = b.players[who].probe.client_data().unwrap().punchangle;
+    assert!(punch.x < -2.0, "{punch:?}");
     // A quarter of the rate: the Desert Eagle would be ready again after 0.225 s.
     b.run(0.2);
     take(&mut b, who, ATTACK);
@@ -207,6 +221,14 @@ fn a_weapon_of_a_plugin_shoots_reloads_and_tells() {
     assert_eq!(told(&mut b, who), "thunder:1:9:180", "not yet full");
     b.run(2.0);
     assert_eq!(told(&mut b, who), "thunder:3:7:180");
+    // Dropped, it lies there with the model of its own.
+    b.send(who, "say /drop");
+    let before = said(&b, "gun", "said");
+    b.send(who, "say /box");
+    assert_eq!(
+        said(&b, "gun", "said")[before.len()..].trim(),
+        "models/thunder/w_thunder.mdl"
+    );
     b.finish();
 }
 

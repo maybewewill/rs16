@@ -852,12 +852,18 @@ fn glow_shell_chrome_origin(freq: f32, time: f32) -> Vec3 {
 pub struct PreparedMdlPass {
     total_draws: usize,
     xray_draws: usize,
+    triangles: usize,
 }
 
 impl PreparedMdlPass {
     /// Total prepared draw calls across all studio pipelines.
     pub fn total_draws(&self) -> usize {
         self.total_draws
+    }
+
+    /// Triangles of the models, without the X-Ray silhouettes.
+    pub fn triangles(&self) -> usize {
+        self.triangles
     }
 
     /// Number of wall-occluded X-Ray silhouette draw calls (`MdlPipelineKind::XRay`).
@@ -2375,6 +2381,12 @@ impl MdlRenderer {
         PreparedMdlPass {
             total_draws: self.prepared_draws.len(),
             xray_draws,
+            triangles: self
+                .prepared_draws
+                .iter()
+                .filter(|d| d.pipe_kind != MdlPipelineKind::XRay)
+                .map(|d| d.vertex_count as usize / 3)
+                .sum(),
         }
     }
 

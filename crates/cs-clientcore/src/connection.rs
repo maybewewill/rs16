@@ -56,7 +56,7 @@ use crate::hud::ClientEffects;
 use crate::interp::{MAX_UPDATERATE, MIN_UPDATERATE, interp_bounds, interp_refused};
 use crate::net_graph::NetGraphTelemetry;
 use crate::precache::PrecacheTables;
-use crate::predict::{self, PredictInputs, PredictedCall, Predictor};
+use crate::predict::{self, PredictInputs, PredictedCall, Predictor, SOLID_BBOX};
 use crate::quick_buy::{self, QuickBuy};
 use crate::resources::{
     AllFilesPresent, HttpFetcher, ResourceFiles, ResourceManager, parse_file_stream,
@@ -2900,6 +2900,14 @@ impl<T: PacketTransport> Connection<T> {
         self.frame_times.push_back(now);
         self.last_entity_seq = Some(self.ctx.last_incoming_seq);
         self.signed_on |= self.state == ConnState::Signon;
+        for state in self.entities.values().filter(|e| e.solid == SOLID_BBOX) {
+            let index = state.modelindex;
+            if !self.precache.boxes.knows(index) {
+                let name = self.precache.model(index).filter(|n| n.ends_with(".mdl"));
+                let model = name.and_then(|name| self.files.model_with_hitboxes(name));
+                self.precache.boxes.insert(index, model);
+            }
+        }
     }
 
     /// The first entities complete the sign-on, but the client is active only from the next frame

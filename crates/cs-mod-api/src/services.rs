@@ -1030,6 +1030,31 @@ pub struct AdminEntry {
     pub kick_on_bad_password: bool,
 }
 
+impl AdminEntry {
+    /// A line of `users.ini`: who, the password, the access letters and the account letters.
+    pub fn of(auth: &str, password: &str, access: &str, account: &str) -> Self {
+        let has = |letter| account.contains(letter);
+        let auth_kind = if has('c') || auth.starts_with("STEAM_") || auth.starts_with("VALVE_") {
+            AdminAuthKind::SteamId
+        } else if has('d') || is_ip_or_cidr(auth) {
+            AdminAuthKind::IpOrCidr
+        } else if has('b') {
+            AdminAuthKind::ClanTag
+        } else {
+            AdminAuthKind::Name
+        };
+        Self {
+            auth: auth.to_string(),
+            password: password.to_string(),
+            access_flags: AdminFlags::parse_str(access),
+            auth_kind,
+            skip_password: has('e') || password.is_empty(),
+            case_sensitive: has('k'),
+            kick_on_bad_password: has('a'),
+        }
+    }
+}
+
 /// Shared Admin RBAC registry matching AMX Mod X `users.ini` + `configs/admins.toml`.
 #[derive(Debug, Clone)]
 pub struct AdminRegistry {
@@ -1061,6 +1086,13 @@ impl AdminRegistry {
         self.entries.push(entry);
     }
 
+    /// Adds `entry`; whoever is listed with the same name, id or address gets this one instead.
+    pub fn set_entry(&mut self, entry: AdminEntry) {
+        self.entries
+            .retain(|e| e.auth_kind != entry.auth_kind || e.auth != entry.auth);
+        self.entries.push(entry);
+    }
+
     pub fn clear_entries(&mut self) {
         self.entries.clear();
     }
@@ -1084,32 +1116,9 @@ impl AdminRegistry {
             if tokens.len() < 3 {
                 continue;
             }
-            let auth = tokens[0].clone();
-            let password = tokens[1].clone();
-            let access_flags = AdminFlags::parse_str(&tokens[2]);
-            let acc = tokens.get(3).map(String::as_str).unwrap_or("");
-            let auth_kind =
-                if acc.contains('c') || auth.starts_with("STEAM_") || auth.starts_with("VALVE_") {
-                    AdminAuthKind::SteamId
-                } else if acc.contains('d') || is_ip_or_cidr(&auth) {
-                    AdminAuthKind::IpOrCidr
-                } else if acc.contains('b') {
-                    AdminAuthKind::ClanTag
-                } else {
-                    AdminAuthKind::Name
-                };
-            let skip_password = acc.contains('e') || password.is_empty();
-            let case_sensitive = acc.contains('k');
-            let kick_on_bad_password = acc.contains('a');
-            self.entries.push(AdminEntry {
-                auth,
-                password,
-                access_flags,
-                auth_kind,
-                skip_password,
-                case_sensitive,
-                kick_on_bad_password,
-            });
+            let account = tokens.get(3).map(String::as_str).unwrap_or("");
+            let entry = AdminEntry::of(&tokens[0], &tokens[1], &tokens[2], account);
+            self.entries.push(entry);
             loaded += 1;
         }
         loaded

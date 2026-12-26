@@ -101,6 +101,11 @@ strip = "symbols"
 [profile.release.package.wasmi]
 codegen-units = 1
 
+# Without this the tests of plugins in WASM take about six times as long. Not 3: wasmi 2.0.2 then ends
+# with an access violation in a build with debug assertions, on Windows, and nobody knows yet why.
+[profile.dev.package.wasmi]
+opt-level = 1
+
 [profile.bench]
 inherits = "release"
 strip = false

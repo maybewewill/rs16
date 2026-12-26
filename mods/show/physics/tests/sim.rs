@@ -187,7 +187,7 @@ fn after_a_blast(n: usize) {
     }
 }
 
-/// The server gives a plugin only so much time.
+/// The server gives a plugin only so much time. And all of them come to rest.
 #[test]
 fn a_step_has_an_end_however_many_bodies_fly() {
     let (mut sim, mut yard) = (Sim::new(), Yard::default());
@@ -208,6 +208,8 @@ fn a_step_has_an_end_however_many_bodies_fly() {
         sim.step(&mut yard);
         assert!(yard.rays < 520, "{}", yard.rays);
     }
+    run(&mut sim, &mut yard, 5.0);
+    assert_eq!(sim.moving(), 0);
     for b in &sim.bodies {
         let reach = b.reach(&Mat3::from_quat(b.turn));
         assert!(

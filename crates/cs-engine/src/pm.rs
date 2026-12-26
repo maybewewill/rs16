@@ -6,6 +6,7 @@
 //! under their old names. The entry points on [`EngineApi`](crate::EngineApi) are in
 //! `api_entities.rs`.
 
+use cs_pm::studio::{Shown, StudioPoseData, hitboxes_for_moves};
 use glam::Vec3;
 
 use crate::collision::WorldCollision;
@@ -147,6 +148,7 @@ pub(crate) fn physent_from_edict(
     client_slot: bool,
     true_origin: Option<Vec3>,
     coll: Option<&WorldCollision>,
+    studio: Option<&StudioPoseData>,
 ) -> PhysEnt {
     let info = i32::from(id.index);
     let origin = if client_slot {
@@ -164,8 +166,6 @@ pub(crate) fn physent_from_edict(
             };
             (model, Vec3::ZERO, Vec3::ZERO)
         }
-        // `SOLID_BBOX`: the model is only kept for studio hitboxes (unsupported, module doc).
-        SOLID_BBOX => (PhysModel::None, v.mins, v.maxs),
         _ => (PhysModel::None, v.mins, v.maxs),
     };
     // The bounds are the loaded ones, with the one-unit spread of `Mod_LoadSubmodels` (see
@@ -174,6 +174,19 @@ pub(crate) fn physent_from_edict(
         (PhysModel::Brush(m), Some(c)) => c.model_bounds(m).unwrap_or((Vec3::ZERO, Vec3::ZERO)),
         _ => (Vec3::ZERO, Vec3::ZERO),
     };
+    // Only a `SOLID_BBOX` entity keeps its studio model, for the hitboxes.
+    let studio = studio.filter(|_| v.solid == SOLID_BBOX);
+    let hitboxes = studio.and_then(|model| {
+        let shown = Shown {
+            origin,
+            angles: v.angles,
+            frame: v.frame,
+            sequence: i32::from(v.sequence),
+            controller: v.controller,
+            blending: v.blending,
+        };
+        hitboxes_for_moves(model, &shown)
+    });
     PhysEnt {
         view: PhysEntView {
             info,
@@ -191,6 +204,7 @@ pub(crate) fn physent_from_edict(
             model_maxs,
         },
         model,
+        hitboxes,
     }
 }
 

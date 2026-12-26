@@ -86,8 +86,10 @@ The number is there at once, its entity (class `physics_body`) with one of the n
 | `entity(body)`, `body(entity)` | From the number to the index of the entity and back |
 | `remove(body)`, `clear()`, `count()` | |
 
-A model of your own must have its middle at the origin. Players collide with the box around a body,
-bullets with the model.
+A model of your own must have its middle at the origin, and one hitbox as large as the body. With the
+flag 512 in its header (`$flags 512` for the compiler of the models), as those here have it, players
+and bullets meet the hitbox as it lies there, so one can stand on a slope. Without it players collide
+with the box around the body.
 
 ## How it works
 

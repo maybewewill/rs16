@@ -67,6 +67,10 @@ struct PlantedBomb {
         return live::Answer("c4_set_explode_time", live::Args().entity(entity).number(time)).ok;
     }
     /// `integer()` is the slot of who defuses it; `ok` with nothing when nobody does.
+    /// `false` throws away the time the defuser has spent.
+    bool set_defusing(bool on) const {
+        return live::Answer("c4_set_defusing", live::Args().entity(entity).integer(on)).ok;
+    }
     live::Answer defuser() const { return {"c4_defuser", live::Args().entity(entity)}; }
 };
 

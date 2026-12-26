@@ -403,7 +403,7 @@ pub struct LightmapUploadMetrics {
 
 /// The box hw.dll 0x10249960 tests for a brush entity: moved with it, or as large as its radius on
 /// every side when it is turned.
-fn placed_box(mins: Vec3, maxs: Vec3, matrix: Mat4) -> (Vec3, Vec3) {
+pub(super) fn placed_box(mins: Vec3, maxs: Vec3, matrix: Mat4) -> (Vec3, Vec3) {
     let origin = matrix.w_axis.truncate();
     if glam::Mat3::from_mat4(matrix).abs_diff_eq(glam::Mat3::IDENTITY, 1e-6) {
         return (mins + origin, maxs + origin);

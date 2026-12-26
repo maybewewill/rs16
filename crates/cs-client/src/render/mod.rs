@@ -32,6 +32,7 @@ pub mod sky_bounds;
 pub mod skybox;
 #[cfg(not(target_arch = "wasm32"))]
 mod snapshot;
+pub mod speeds;
 pub mod sprite_renderer;
 #[cfg(feature = "rtx")]
 pub mod traced;
@@ -294,6 +295,8 @@ pub struct SceneCvars {
     pub r_drawentities: f32,
     /// Lines around the faces of the world and of brush entities. With 2 nothing covers them.
     pub gl_wireframe: f32,
+    /// Counts what each picture shows, see [`Renderer::take_speeds`].
+    pub r_speeds: bool,
 }
 
 impl Default for SceneCvars {
@@ -304,6 +307,7 @@ impl Default for SceneCvars {
             r_novis: false,
             r_drawentities: 1.0,
             gl_wireframe: 0.0,
+            r_speeds: false,
         }
     }
 }
@@ -317,6 +321,7 @@ impl SceneCvars {
             r_novis: on("r_novis"),
             r_drawentities: cvars.get_f32("r_drawentities"),
             gl_wireframe: cvars.get_f32("gl_wireframe"),
+            r_speeds: on("r_speeds"),
         }
     }
 }
@@ -586,6 +591,10 @@ pub struct Renderer {
     /// Sky pictures of the map and the [`gamma::display_gamma_key`] they were uploaded with.
     sky_textures: Option<(SkyboxTextures, u64)>,
     sky_bounds: Option<sky_bounds::SkyBounds>,
+    /// Made when `r_speeds` first asks for it.
+    face_counter: Option<speeds::FaceCounter>,
+    /// The pictures since [`take_speeds`](Self::take_speeds), while `r_speeds` is on.
+    speeds: Vec<speeds::PictureCounts>,
     pub decals: DecalRenderer,
     pub mdl_view: MdlRenderer,
     /// Studio entities of the scene API.
@@ -1155,6 +1164,8 @@ impl Renderer {
             skybox,
             sky_textures: None,
             sky_bounds: None,
+            face_counter: None,
+            speeds: Vec::new(),
             decals,
             mdl_view,
             mdl_scene,
@@ -1547,6 +1558,7 @@ impl Renderer {
         self.sky_textures = Some((sky.clone(), gamma::display_gamma_key()));
         self.upload_sky();
         self.sky_bounds = sky_bounds::SkyBounds::from_map(map);
+        self.face_counter = None;
         self.decals.clear();
         let lightmap = self.bsp.lightmap_texture_view();
         self.decals.set_map(&self.device, map, lightmap.as_ref());
@@ -1577,6 +1589,7 @@ impl Renderer {
 
     pub fn unload_map(&mut self) {
         self.sky_bounds = None;
+        self.face_counter = None;
         self.sky_textures = None;
         self.bsp.clear_map();
         self.decals.clear();
@@ -2172,6 +2185,29 @@ impl Renderer {
         )
     }
 
+    /// What the pictures showed since the last call, the spectator's small one before the large one.
+    /// Empty without `r_speeds`.
+    pub fn take_speeds(&mut self) -> Vec<speeds::PictureCounts> {
+        std::mem::take(&mut self.speeds)
+    }
+
+    fn count_faces(
+        &mut self,
+        eye: Vec3,
+        view_proj: Mat4,
+        settings: &RenderSettings<'_>,
+        lists: &Option<DrawLists>,
+    ) -> usize {
+        let Some(map) = &self.loaded_map else {
+            return 0;
+        };
+        let counter = (self.face_counter).get_or_insert_with(|| speeds::FaceCounter::new(map));
+        let brushes = lists
+            .iter()
+            .flat_map(|l| l.solid_brush.iter().chain(&l.trans_brush));
+        counter.count(eye, view_proj, settings.scene.r_novis, brushes)
+    }
+
     /// The lines of `gl_wireframe` around the visible faces of the world and the brush entities.
     fn push_wireframe(
         &mut self,
@@ -2260,6 +2296,8 @@ impl Renderer {
             output = self.acquire();
             output.as_ref()?;
         }
+        let counts = settings.scene.r_speeds && draws_world;
+        let begun = (counts && cfg!(not(target_arch = "wasm32"))).then(std::time::Instant::now);
         let capture_tex = if !on_screen {
             None
         } else if copied {
@@ -3612,6 +3650,16 @@ impl Renderer {
             }
         }
 
+        if counts {
+            let models = prepared_viewmodel.iter().chain(&prepared_scene_studio);
+            let triangles = models.map(mdl_renderer::PreparedMdlPass::triangles).sum();
+            let faces = self.count_faces(camera.position, world_view_proj, settings, &draw_lists);
+            self.speeds.push(speeds::PictureCounts {
+                faces,
+                triangles,
+                ms: begun.map_or(0, |at| at.elapsed().as_millis()),
+            });
+        }
         if let Some(out) = output {
             self.queue.present(out);
         }

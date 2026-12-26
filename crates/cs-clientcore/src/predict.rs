@@ -46,6 +46,7 @@ use cs_pm::physent::{
 };
 use cs_pm::pm::consts::{CONTENTS_EMPTY, FL_DUCKING, FL_ONGROUND, MOVETYPE_WALK};
 use cs_pm::pm::{MoveVars, PlayerMove, PmCmd, PmShared, PmTrace, PmWorld, pm_init, pm_move};
+use cs_pm::studio::{Shown, hitboxes_for_moves};
 use cs_proto48::delta::{GoldSrcEntityState, GoldSrcUserCmd, GoldSrcWeaponData};
 use cs_proto48::messages::MoveVarsMsg;
 use glam::Vec3;
@@ -81,7 +82,7 @@ pub const CHECK_LOG_CAPACITY: usize = 512;
 
 const SOLID_NOT: u8 = 0;
 const SOLID_TRIGGER: u8 = 1;
-const SOLID_BBOX: u8 = 2;
+pub(crate) const SOLID_BBOX: u8 = 2;
 
 /// `CL_RunUsercmd`'s split: a command over [`MAX_USERCMD_MSEC`] becomes two of half the `msec`
 /// (integer division), the second without `impulse` and `weaponselect`; each half is split the
@@ -1857,6 +1858,20 @@ fn solid_entities_of(
             }
             _ => (Vec3::ZERO, Vec3::ZERO),
         };
+        // `CL_CopyEntityToPhysEnt` keeps the studio model of a box for its hitboxes.
+        let boxed = precache.boxes.get(state.modelindex);
+        let boxed = boxed.filter(|_| state.solid == SOLID_BBOX);
+        let hitboxes = boxed.and_then(|model| {
+            let shown = Shown {
+                origin: state.origin,
+                angles: state.angles,
+                frame: state.frame,
+                sequence: i32::from(state.sequence),
+                controller: state.controller,
+                blending: state.blending,
+            };
+            hitboxes_for_moves(model, &shown)
+        });
         let pe = PhysEnt {
             view: PhysEntView {
                 info: i32::from(number),
@@ -1874,6 +1889,7 @@ fn solid_entities_of(
                 model_maxs,
             },
             model,
+            hitboxes,
         };
         if out.num_visents() < MAX_PHYSENTS {
             out.push_visent(pe.clone());
@@ -1962,6 +1978,7 @@ pub fn solid_player(
             model_maxs: Vec3::ZERO,
         },
         model: PhysModel::None,
+        hitboxes: None,
     })
 }
 
@@ -2635,6 +2652,7 @@ mod tests {
                 model_maxs: Vec3::ZERO,
             },
             model: PhysModel::Brush(1),
+            hitboxes: None,
         });
         let mut rng = 1u32;
         let mut last_step_seq = 0u64;

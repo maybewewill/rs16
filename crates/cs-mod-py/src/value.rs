@@ -279,6 +279,9 @@ pub enum NativeObjKind {
         name: String,
         fallback: String,
     },
+    /// `re.compile`.
+    Pattern(crate::regexp::PyPattern),
+    Match(crate::regexp::PyMatch),
     /// `mod.round`.
     Round,
     /// One weapon a player carries.

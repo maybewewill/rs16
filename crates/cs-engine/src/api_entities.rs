@@ -620,7 +620,8 @@ impl EngineApi<'_> {
             }
             let client_slot = (1..=max_clients).contains(&id.index);
             let true_origin = self.world.moved_player(id).map(|m| m.true_origin);
-            let pe = physent_from_edict(id, check, client_slot, true_origin, coll);
+            let studio = self.precache.studio_model(check.modelindex).map(|m| &**m);
+            let pe = physent_from_edict(id, check, client_slot, true_origin, coll, studio);
             if out.num_visents() < MAX_PHYSENTS {
                 out.push_visent(pe.clone(), id);
             }

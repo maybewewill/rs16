@@ -144,7 +144,7 @@ pub fn install_builtins_and_stdlib(vm: &mut PyVm) -> Result<(), PyError> {
     vm.modules
         .insert("json".to_string(), PyVal::Handle(json_id));
 
-    Ok(())
+    crate::regexp::install(vm)
 }
 
 pub fn call_native_fn(
@@ -156,6 +156,9 @@ pub fn call_native_fn(
 ) -> Result<PyVal, PyError> {
     if let Some(cs_fn) = name.strip_prefix("cs16.") {
         return bindings::call_cs16_fn(vm, cs_fn, args, kwargs, host);
+    }
+    if let Some(re_fn) = name.strip_prefix("re.") {
+        return crate::regexp::call_function(vm, re_fn, args, kwargs, host);
     }
     if let Some(m_fn) = name.strip_prefix("math.") {
         return call_math_fn(vm, m_fn, args);

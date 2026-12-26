@@ -641,6 +641,9 @@ pub fn get_native_attr(
                 format!("module '{name}' has no attribute '{attr}'"),
             )
         }),
+        kind @ (NativeObjKind::Pattern(_) | NativeObjKind::Match(_)) => {
+            crate::regexp::get_attr(vm, obj_id, &kind, attr)
+        }
         NativeObjKind::Round => live::round::get_attr(vm, attr, host),
         NativeObjKind::Mod => match attr {
             "time_left" | "objectives" => live::round::mod_attr(vm, attr, host),
@@ -1362,6 +1365,24 @@ pub fn call_native_method(
             return Err(vm.runtime_err("TypeError", "expected CustomWeapon"));
         };
         return live::custom::call_method(vm, spec.id_name, m, args, kwargs, host);
+    }
+    if let Some(m) = method.strip_prefix("re.") {
+        let found = match receiver {
+            PyVal::Handle(id) => match vm.heap.get(id) {
+                Some(HeapObj::Native(kind)) => Some(kind.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        return match (found, m.split_once('.')) {
+            (Some(NativeObjKind::Pattern(p)), Some((_, name))) => {
+                crate::regexp::call_pattern(vm, p, name, args, kwargs, host)
+            }
+            (Some(NativeObjKind::Match(found)), Some((_, name))) => {
+                crate::regexp::call_match(vm, found, name, args, kwargs)
+            }
+            _ => Err(vm.runtime_err("TypeError", "expected a pattern or a match")),
+        };
     }
     if let Some(m) = method.strip_prefix("vfx.") {
         return call_vfx_method(vm, m, args, kwargs, host);

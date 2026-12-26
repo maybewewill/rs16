@@ -16,6 +16,7 @@ pub mod json_codec;
 pub mod lexer;
 mod live;
 pub mod parser;
+mod regexp;
 pub mod reload;
 pub mod runtime;
 pub mod stdlib;

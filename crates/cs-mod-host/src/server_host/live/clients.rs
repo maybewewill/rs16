@@ -3,6 +3,7 @@
 use cs_amxx::natives_modules::parse_amxx_flags;
 use cs_engine::consts::{FL_GODMODE, FL_PROXY, MOVETYPE_NOCLIP};
 use cs_mod_api::AdminFlags;
+use cs_mod_api::services::{AdminEntry, AdminRegistry};
 
 use super::*;
 
@@ -140,7 +141,21 @@ pub(super) const READS: &[Function] = &[
     player_fn!("player_info", "info", Entities, |c| { c.player_info() }),
 ];
 
+/// A plugin cannot fill the memory with admins.
+const MAX_ADMINS: usize = 4096;
+
 pub(super) const FUNCTIONS: &[Function] = &[
+    // `admins_push` and `admins_flush`.
+    ("admin_add", Permission::Admins, Load, |c| {
+        c.add_admin().map_err(|e| match e {
+            LiveError::Value(why) => LiveError::value(format!("mod.add_admin: {why}")),
+            e => e,
+        })
+    }),
+    ("admin_flush", Permission::Admins, Load, |c| {
+        c.admins(|a| a.clear_entries());
+        Ok(LiveValue::None)
+    }),
     player_fn!("player_set_hears", "set_hears", Entities, |c| {
         let (receiver, sender) = (c.known_player(0)?, c.known_player(1)?);
         let listen = match c.arg(2) {
@@ -162,6 +177,15 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
     player_fn!("player_remove_flags", "remove_flags", Admins, |c| {
         c.admin_flags(|old, new| old & !new)
+    }),
+    // `player.zoom = n` and `player.set_zoom(n, keep)`.
+    player_fn!("player_set_zoom", "set_zoom", Entities, |c| {
+        let slot = c.known_player(0)?;
+        let kind = i32::try_from(c.int(1)?).unwrap_or(i32::MAX);
+        let keep = !matches!(c.arg(2), LiveValue::None) && c.int(2)? != 0;
+        let set = c.with_hooks(|eng, h| cs_amxx::set_zoom(eng, h, slot, kind, i32::from(!keep)));
+        set.map_err(LiveError::value)?;
+        c.changed(slot)
     }),
     player_fn!("player_set_vip", "set_vip", Entities, |c| {
         let (slot, vip) = (c.known_player(0)?, c.int(1)? != 0);
@@ -490,6 +514,49 @@ impl Call<'_, '_> {
 
     /// Replaces, adds or takes away admin flags, as letters or as bits. It goes through the
     /// AMX Mod X machine when there is one, so that its plugins see the same.
+    fn admins<R>(&mut self, run: impl FnOnce(&mut AdminRegistry) -> R) -> R {
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let services = core.services.clone();
+        drop(core);
+        let mut services = services.lock();
+        run(&mut services.admins)
+    }
+
+    fn add_admin(&mut self) -> Answer {
+        let auth = self.text(0)?;
+        let access = self.text(1)?;
+        let optional = |c: &mut Self, at| match c.arg(at) {
+            LiveValue::None => Ok(String::new()),
+            _ => c.text(at),
+        };
+        let password = optional(self, 2)?;
+        let account = optional(self, 3)?;
+        if auth.is_empty() || auth.len() > 64 {
+            return Err(self.wrong(0, "a name, SteamID or address of 1 to 64 bytes"));
+        }
+        if access.is_empty() || !access.chars().all(|l| l.is_ascii_lowercase()) {
+            return Err(self.wrong(1, "access letters from a to z"));
+        }
+        if password.len() > 64 {
+            return Err(self.wrong(2, "a password of at most 64 bytes"));
+        }
+        if !account.chars().all(|l| "abcdek".contains(l)) {
+            return Err(self.wrong(3, "account letters of users.ini: a b c d e k"));
+        }
+        let entry = AdminEntry::of(&auth, &password, &access, &account);
+        let full = self.admins(|a| {
+            let full = a.entries().len() >= MAX_ADMINS;
+            if !full {
+                a.set_entry(entry);
+            }
+            full
+        });
+        if full {
+            return Err(LiveError::value("the list of admins is full".to_string()));
+        }
+        Ok(LiveValue::None)
+    }
+
     fn admin_flags(&mut self, with: fn(u32, u32) -> u32) -> Answer {
         let slot = self.known_player(0)?;
         let given = match self.arg(1) {

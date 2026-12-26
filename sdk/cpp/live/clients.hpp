@@ -42,6 +42,10 @@ struct PlayerState {
     int32_t hostage_kills() const { return whole("player_hostage_kills"); }
     float last_activity() const { return number("player_last_activity"); }
 
+    /// `kind` is a `CS_*_ZOOM`; `keep` holds it over shots and reloads.
+    bool set_zoom(int32_t kind, bool keep = false) const {
+        return live::Answer("player_set_zoom", of().integer(kind).integer(keep)).ok;
+    }
     bool set_vip(bool vip) const { return set("player_set_vip", vip); }
     bool set_has_bomb(bool has) const { return set("player_set_has_bomb", has); }
     /// `cs_set_user_tked`: the mark, and `subtract` frags taken.
@@ -89,5 +93,15 @@ private:
     }
     bool with(StrView name, StrView text) const { return live::Answer(name, of().text(text)).ok; }
 };
+
+/// An admin as a line of `users.ini`; it takes effect when the player comes.
+inline bool add_admin(StrView auth, StrView access, StrView password = {}, StrView account = {}) {
+    live::Args args;
+    args.text(auth).text(access).text(password).text(account);
+    return live::Answer("admin_add", args).ok;
+}
+
+/// Takes every admin off the list, the ones of the server's files too.
+inline bool flush_admins() { return live::Answer("admin_flush", live::Args()).ok; }
 
 } // namespace cs16

@@ -33,7 +33,6 @@ use cs_client::input::{
 };
 use cs_client::own_spray;
 use cs_client::render::InsetRequest;
-use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::scene::ModelRegistry;
 use cs_client::resource_files::VfsResourceFiles;
 use cs_client::spectator_keys::{SpecKey, SpecKeys, is_duck_key};
@@ -75,8 +74,7 @@ use cs_client::ui::vgui2::VguiRuntime;
 use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
     CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui,
-    draw_ljstats, draw_r_speeds, draw_showkeys, draw_showpos, draw_showspeed,
-    should_draw_dynamic_crosshair,
+    draw_ljstats, draw_showkeys, draw_showpos, draw_showspeed, should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, MapFxWorld, PlayerPose, ViewBuilder, ViewInputs};
 use cs_clientcore::commands::{engine_forward, goes_to_server, join_command};
@@ -494,9 +492,8 @@ pub struct WebClientState {
     /// demo, and from one game to the next.
     crosshair_body: CrosshairBody,
     last_dt: f32,
-    fps_smooth: f32,
-    frame_ms_smooth: f32,
-    pub last_render_stats: BspRenderStats,
+    /// The clock of the game at the last picture.
+    pub drawn_at: f64,
     pub mouse_sens_scale: f32,
     pub loc: Option<LocalizationTable>,
     pub titles: TitlesTable,
@@ -640,12 +637,7 @@ impl WebClientState {
             crosshair_state: CrosshairState::default(),
             crosshair_body: CrosshairBody::default(),
             last_dt: 0.016,
-            fps_smooth: 60.0,
-            frame_ms_smooth: 16.67,
-            last_render_stats: BspRenderStats {
-                draw_calls: 0,
-                triangles: 0,
-            },
+            drawn_at: 0.0,
             mouse_sens_scale: 1.0,
             loc: None,
             titles: TitlesTable::default(),
@@ -3081,12 +3073,6 @@ impl WebClientState {
         let dt = frame_seconds(elapsed, self.timescale());
         self.last_dt = dt as f32;
         self.time_sec += dt as f32;
-        if dt > 1e-5 {
-            let inst_fps = (1.0 / dt) as f32;
-            let inst_ms = (dt * 1000.0) as f32;
-            self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
-            self.frame_ms_smooth = self.frame_ms_smooth * 0.9 + inst_ms * 0.1;
-        }
 
         let multiplayer = self.current_max_clients() > 1;
         let server_cheats = match &self.session {
@@ -5473,22 +5459,16 @@ impl WebClientState {
 
             let local_speed = self.local_speed();
             let telemetry = FrameTelemetry {
-                fps: self.fps_smooth,
-                frame_ms: self.frame_ms_smooth,
-                map_name: &map_name,
                 pos: self.camera.position.to_array(),
                 yaw_deg: self.camera.yaw_deg,
                 pitch_deg: self.camera.pitch_deg,
                 speed: local_speed,
-                draw_calls: self.last_render_stats.draw_calls,
-                triangles: self.last_render_stats.triangles,
             };
             let vfs = self.vfs.as_ref();
             if self.conn_state() == Some(ConnState::InGame) {
                 draw_connect_message(ctx, &self.cvars, &mut self.vgui_rt, vfs);
             }
             draw_showpos(ctx, &self.cvars, &telemetry);
-            draw_r_speeds(ctx, &self.cvars, &telemetry);
             if in_game {
                 let hud_color =
                     HudColor::from_cvars(&self.cvars).chosen(local_team_owned.as_deref());

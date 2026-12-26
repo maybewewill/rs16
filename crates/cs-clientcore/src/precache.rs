@@ -8,6 +8,9 @@
 //! the loading is the shell's business (read 2026-11-23, `engine/client/cl_parse.c`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use cs_pm::studio::StudioPoseData;
 
 use cs_proto48::messages::ResourceEntry;
 
@@ -32,6 +35,35 @@ pub struct PrecacheTables {
     pub events: BTreeMap<u16, PrecacheEntry>,
     pub generic: BTreeMap<u16, PrecacheEntry>,
     pub decals: BTreeMap<u16, PrecacheEntry>,
+    /// The models of boxes that were in sight.
+    pub boxes: BoxModels,
+}
+
+/// By model index: the model when moves meet its hitboxes, `None` when they meet the box.
+#[derive(Debug, Clone, Default)]
+pub struct BoxModels(BTreeMap<u16, Option<Arc<StudioPoseData>>>);
+
+impl PartialEq for BoxModels {
+    fn eq(&self, other: &Self) -> bool {
+        // The files are the same, so the numbers are enough.
+        self.0.keys().eq(other.0.keys())
+    }
+}
+
+impl Eq for BoxModels {}
+
+impl BoxModels {
+    pub fn insert(&mut self, index: u16, model: Option<Arc<StudioPoseData>>) {
+        self.0.insert(index, model);
+    }
+
+    pub fn knows(&self, index: u16) -> bool {
+        self.0.contains_key(&index)
+    }
+
+    pub fn get(&self, index: u16) -> Option<&StudioPoseData> {
+        self.0.get(&index)?.as_deref()
+    }
 }
 
 impl PrecacheTables {

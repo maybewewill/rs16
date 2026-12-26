@@ -253,3 +253,56 @@ fn a_custom_weapon_stays_one_wherever_it_goes() {
     );
     b.finish();
 }
+
+const DEFUSE: &str = r#"
+from cs16 import mod, HookId
+
+@mod.info(id="defuse", version="1.0.0", permissions=["entities", "commands", "storage"])
+def _meta():
+    pass
+
+@mod.chat_command("/plant")
+def plant(player, args):
+    x, y, z = player.origin
+    mod.server_exec(f"csmod_plant_c4 {x} {y} {z - 36}")
+
+@mod.chat_command("/stop")
+def stop(player, args):
+    mod.bomb().set_defusing(False)
+
+@mod.hook("bomb_defused", phase="post")
+def defused(event):
+    mod.storage.set("said", "defused")
+"#;
+
+#[test]
+fn a_plugin_throws_away_the_time_of_a_defuser() {
+    // A defuser stands on a floor, which only a map with walls has.
+    let host = bench::host_with(&[("defuse", DEFUSE)]);
+    let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let files = ServerAssets::default();
+    let mut b = plain::Bench::on_map(host, &[], files, bench::walls(), &configs);
+    for line in ["mp_freezetime 0", "mp_autoteambalance 0", "mp_limitteams 0"] {
+        let _ = b.server.console_command(line);
+    }
+    let defuser = b.join("Saver", 2, false);
+    b.join("Planter", 1, false);
+    b.run(6.0);
+    b.send(defuser, "say /plant");
+    // Looks down at the bomb and holds use; without a kit it takes 10 seconds.
+    b.players[defuser].angles = [89.0, 0.0, 0.0];
+    b.players[defuser].buttons = 32;
+    b.run(8.0);
+    b.send(defuser, "say /stop");
+    b.run(4.0);
+    let host = &b.server.game().host;
+    assert_eq!(
+        host.stored("defuse").and_then(|m| m.get("said").cloned()),
+        None
+    );
+    b.run(8.0);
+    let host = &b.server.game().host;
+    let said = host.stored("defuse").and_then(|m| m.get("said").cloned());
+    assert_eq!(said.as_deref(), Some("defused"));
+    b.finish();
+}

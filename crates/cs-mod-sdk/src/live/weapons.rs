@@ -107,6 +107,12 @@ impl Entity {
         ask(host, "c4_set_explode_time", &args)
     }
 
+    /// `false` throws away the time the defuser has spent.
+    pub fn set_defusing(self, host: &mut impl HostBridge, on: bool) -> Answer<()> {
+        let args = [LiveValue::Entity(self.0), LiveValue::Int(on.into())];
+        ask(host, "c4_set_defusing", &args)
+    }
+
     /// Who defuses the planted bomb now.
     pub fn defuser(self, host: &mut impl HostBridge) -> Answer<Option<Player>> {
         let slot: Option<i32> = ask(host, "c4_defuser", &[LiveValue::Entity(self.0)])?;

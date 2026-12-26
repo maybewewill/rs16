@@ -57,7 +57,7 @@ pub mod vm;
 pub use amxxfile::AmxError;
 pub use chat::client_print;
 pub use clients::aim;
-pub use cstrike::{set_plant, zoom_of};
+pub use cstrike::{set_plant, set_zoom, zoom_of};
 pub use csx::map_objectives;
 pub use cvars::{TOO_HIGH, TOO_LOW, change_cvar_flags};
 pub use fakemeta::fm_forward::{FM_EMIT_SOUND, FM_SET_MODEL};
@@ -77,5 +77,6 @@ pub use natives::{
     NoCsHooks, PLUGIN_CONTINUE, PLUGIN_HANDLED, reapi_member,
 };
 pub use natives_modules::{WEAPON_ENT_BASE, decode_weapon_ent, encode_weapon_ent};
+pub use regex::{Pattern, Places};
 pub use runtime::{AmxxGame, AmxxPlugin, AmxxPluginResmon, AmxxRuntime, PluginStatus};
 pub use vm::PawnVm;

@@ -47,7 +47,7 @@ fn yard() -> ServerMap {
     place_truth::server_map("yard", place_truth::yard())
 }
 
-/// A plugin that does `body`. The clock of a map starts at 1.
+/// A plugin that does `body`.
 fn bench(body: &str) -> Bench {
     let source = plugin(
         "play",
@@ -67,6 +67,11 @@ def build():
         side = (n % 2 * 34 - 17, n // 2 % 2 * 34 - 17)
         assert physics.box((side[0], 400 + side[1], 16.1 + n // 4 * 32.1), 32)
 "#;
+
+/// A tower for tests that need only something that is there.
+fn small_tower() -> String {
+    TOWER.replace("range(60)", "range(8)")
+}
 
 /// The bodies as entities.
 fn bodies(b: &Bench) -> Vec<(EdictId, EntVars)> {
@@ -103,6 +108,13 @@ fn run(b: &mut Bench, seconds: f64) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Runs until the clock of the server shows this, as the timers of the plugins count.
+fn run_to(b: &mut Bench, time: f64) {
+    let left = time - b.server.sv_time();
+    assert!(left > 0.0, "it is past {time}");
+    run(b, left);
+}
+
 #[test]
 fn a_crate_falls_and_lies_on_the_floor_as_a_thing_to_stand_on() {
     let mut b = bench(
@@ -119,11 +131,11 @@ def look():
     note(f"{physics.body(e.index)} {physics.ray((0, 400, 100), (0, 400, 0))}")
 "#,
     );
-    run(&mut b, 1.3);
+    run_to(&mut b, 2.3);
     let (_, falls) = bodies(&b).remove(0);
     assert!(falls.velocity.z < -50.0, "{:?}", falls.velocity);
     assert!(falls.origin.z < 195.0, "{:?}", falls.origin);
-    run(&mut b, 3.0);
+    run_to(&mut b, 5.3);
     let (_, lies) = bodies(&b).remove(0);
     assert!((lies.origin.z - 16.0).abs() < 0.5, "{:?}", lies.origin);
     assert_eq!(lies.velocity, Vec3::ZERO);
@@ -131,37 +143,6 @@ def look():
     assert_eq!(lies.model, "models/physics/crate.mdl");
     // The number is known at once, the entity with the next frame.
     assert_eq!(b.stored("play", "said").unwrap(), "1 0 1 1 ");
-}
-
-#[test]
-fn a_tower_of_sixty_stands_until_a_blast_and_comes_to_rest() {
-    let mut b = bench(&format!(
-        "{TOWER}
-@mod.timer(7.0, repeat=False)
-def boom():
-    physics.explode((0, 340, 20), 900, 350)
-"
-    ));
-    run(&mut b, 5.5);
-    let before = bodies(&b);
-    assert_eq!(before.len(), 60);
-    let top = |all: &[(EdictId, EntVars)]| all.iter().map(|(_, v)| v.origin.z).fold(0.0, f32::max);
-    assert!(top(&before) > 14.0 * 32.0, "{}", top(&before));
-    assert!(before.iter().all(|(_, v)| v.velocity == Vec3::ZERO));
-    run(&mut b, 1.0);
-    let flying = bodies(&b);
-    let fast = flying.iter().filter(|(_, v)| v.velocity.length() > 100.0);
-    assert!(fast.count() > 20);
-    run(&mut b, 12.0);
-    let after = bodies(&b);
-    assert_eq!(after.len(), 60, "one has left the map");
-    assert!(top(&after) < 300.0, "{}", top(&after));
-    let rest = after
-        .iter()
-        .filter(|(_, v)| v.velocity == Vec3::ZERO)
-        .count();
-    assert_eq!(rest, 60);
-    assert!(after.iter().all(|(_, v)| v.origin.z > 5.0));
 }
 
 /// A grenade tells of what it reaches; a bullet pushes what it hits.
@@ -200,9 +181,9 @@ def shot(e):
     let _ = b.server.console_command("physics_keep 1");
     b.add_bots(8);
     let place = |b: &Bench, n: usize| bodies(b)[n].1.origin;
-    b.run(7.5);
+    run_to(&mut b, 8.5);
     let (first, second) = (place(&b, 0), place(&b, 1));
-    b.run(3.0);
+    run_to(&mut b, 11.5);
     assert!((place(&b, 0) - first).length() > 60.0, "{}", place(&b, 0));
     b.run(20.0);
     assert!(place(&b, 1).x > second.x + 10.0, "{}", place(&b, 1));
@@ -210,23 +191,24 @@ def shot(e):
 
 #[test]
 fn nothing_is_left_after_a_round_a_map_a_reload_or_an_unload() {
-    let mut b = bench(TOWER);
+    let mut b = bench(&small_tower());
     run(&mut b, 2.0);
-    assert_eq!(bodies(&b).len(), 60);
+    assert_eq!(bodies(&b).len(), 8);
     let _ = b.server.console_command("sv_restart 1");
     run(&mut b, 2.0);
     assert_eq!(bodies(&b).len(), 0, "a new round");
 
-    let mut b = bench(TOWER);
+    let mut b = bench(&small_tower());
     run(&mut b, 2.0);
     b.server.change_map(yard());
-    run(&mut b, 0.5);
+    // The timer of the tower has not come again yet.
+    run(&mut b, 0.1);
     assert_eq!(bodies(&b).len(), 0, "a new map");
 
     for how in ["mod_reload physics", "mod_unload physics"] {
-        let mut b = bench(TOWER);
+        let mut b = bench(&small_tower());
         run(&mut b, 2.0);
-        assert_eq!(bodies(&b).len(), 60);
+        assert_eq!(bodies(&b).len(), 8);
         let _ = b.server.console_command(how);
         b.run(0.5);
         assert_eq!(bodies(&b).len(), 0, "{how}");
@@ -298,9 +280,9 @@ def touch():
         let all = bodies(b);
         [0, 1].map(|n| all[n].1.origin.z < 20.0)
     };
-    run(&mut b, 4.5);
+    run_to(&mut b, 5.5);
     assert_eq!(lies(&b), [false, true]);
-    run(&mut b, 3.0);
+    run_to(&mut b, 8.5);
     assert_eq!(lies(&b), [true, true]);
 }
 
@@ -448,10 +430,8 @@ fn most_fuel(b: &mut Bench, frames: impl Iterator<Item = f64>) -> u64 {
     most
 }
 
-/// How long a frame takes, with towers that stand and that a blast throws over.
-/// `cargo test --release -p cs-mod-py --test physics -- --ignored --nocapture speed`
-/// After `/boom` the game goes back, and the tower stands as before, for the players and for the
-/// physics.
+/// A tower stands until a blast. Then the game goes back, and the tower stands as before, for the
+/// players and for the physics: the next blast throws it, too, and all of it comes to rest.
 #[test]
 fn a_blown_up_tower_stands_again_when_the_game_goes_back() {
     let mut b = bench(&format!(
@@ -468,10 +448,17 @@ def look():
 ",
         rewind(8.0, 2.0)
     ));
-    run(&mut b, 5.0);
+    run_to(&mut b, 6.0);
     let before = bodies(&b);
     assert_eq!(before.len(), 60);
-    run(&mut b, 1.9);
+    let top = |all: &[(EdictId, EntVars)]| all.iter().map(|(_, v)| v.origin.z).fold(0.0, f32::max);
+    assert!(top(&before) > 14.0 * 32.0, "{}", top(&before));
+    assert!(before.iter().all(|(_, v)| v.velocity == Vec3::ZERO));
+    run_to(&mut b, 7.0);
+    let flying = bodies(&b);
+    let fast = flying.iter().filter(|(_, v)| v.velocity.length() > 100.0);
+    assert!(fast.count() > 20);
+    run_to(&mut b, 7.9);
     let blown = bodies(&b);
     assert_eq!(blown.len(), 59);
     let far = |a: &[(EdictId, EntVars)], b: &[(EdictId, EntVars)]| {
@@ -482,7 +469,7 @@ def look():
         a.iter().map(moved).fold(0.0, f32::max)
     };
     assert!(far(&blown, &before) > 100.0);
-    run(&mut b, 2.6);
+    run_to(&mut b, 10.5);
     assert_eq!(b.stored("play", "said").unwrap(), "True there ");
     let again = bodies(&b);
     assert_eq!(again.len(), 60);
@@ -490,12 +477,19 @@ def look():
     let off = far(&before, &again);
     assert!(off < 1.0, "{off}");
     // The physics has all of them, too: another blast throws them.
-    run(&mut b, 1.5);
+    run_to(&mut b, 12.0);
     assert!(b.stored("play", "said").unwrap().ends_with("60 "));
     assert!(far(&again, &bodies(&b)) > 100.0);
+    run(&mut b, 11.5);
+    let after = bodies(&b);
+    assert_eq!(after.len(), 60, "one has left the map");
+    assert!(top(&after) < 300.0, "{}", top(&after));
+    assert!(after.iter().all(|(_, v)| v.velocity == Vec3::ZERO));
+    assert!(after.iter().all(|(_, v)| v.origin.z > 5.0));
 }
 
-/// Back into the middle of a blast: everything flies on from there, and nothing is lost.
+/// Back into the middle of a blast: everything flies on from there, and nothing is lost. That what
+/// flies comes to rest is in the test before, and for so many bodies in the tests of the plugin.
 #[test]
 fn many_bodies_go_back_into_the_air_and_fly_on() {
     let mut b = bench(&format!(
@@ -505,15 +499,15 @@ def build():
     for n in range(200):
         physics.box((n % 12 * 60 - 330, 200 + n // 12 % 5 * 60, 40 + n // 60 * 60), 32)
 
-@mod.timer(6.0, repeat=False)
+@mod.timer(2.6, repeat=False)
 def boom():
     for x in (-250, 250):
         physics.explode((x, 300, 0), 500, 300)
 ",
-        rewind(7.2, 0.6)
+        rewind(3.8, 0.6)
     ));
     let _ = b.server.console_command("physics_max 200");
-    run(&mut b, 6.3);
+    run_to(&mut b, 3.7);
     let moving = |b: &Bench| {
         let all = bodies(b);
         all.iter().filter(|(_, v)| v.velocity != Vec3::ZERO).count()
@@ -536,14 +530,13 @@ def boom():
     assert!(flying > 40, "{flying}");
     run(&mut b, 0.1);
     assert!(moving(&b) > flying / 2, "they stopped in the air");
-    run(&mut b, 12.0);
     let all = bodies(&b);
     assert_eq!(all.len(), 200);
-    assert!(moving(&b) < 10, "{} still move", moving(&b));
-    let hangs = |v: &EntVars| v.origin.z < 0.0 || v.origin.z > 200.0;
-    assert!(!all.iter().any(|(_, v)| hangs(v)));
+    assert!(all.iter().all(|(_, v)| v.origin.z > 0.0));
 }
 
+/// How long a frame takes, with towers that stand and that a blast throws over.
+/// `cargo test --release -p cs-mod-py --test physics -- --ignored --nocapture speed`
 #[test]
 #[ignore = "prints numbers, for a release build"]
 fn speed() {

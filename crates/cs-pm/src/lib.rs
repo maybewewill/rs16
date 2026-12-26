@@ -7,3 +7,4 @@ pub mod collision;
 pub mod ljstats;
 pub mod physent;
 pub mod pm;
+pub mod studio;

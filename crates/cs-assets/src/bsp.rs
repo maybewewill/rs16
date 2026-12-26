@@ -1784,6 +1784,16 @@ impl BspMap {
             .collect()
     }
 
+    /// A face that is neither sky nor water.
+    pub fn is_plain_face(&self, face: usize) -> bool {
+        let texinfo = |f: &Face| self.texinfos.get(usize::from(f.texinfo));
+        let texture = self.faces.get(face).and_then(texinfo).and_then(|t| {
+            let index = usize::try_from(t.miptex).ok()?;
+            self.textures.get(index)
+        });
+        texture.is_none_or(|t| !is_sky_texture(&t.name) && !is_water_texture(&t.name))
+    }
+
     /// Index into [`Self::faces`] and corners of every `sky` face of the world.
     pub fn sky_face_polygons(&self) -> Vec<(usize, Vec<Vec3>)> {
         let Some(world) = self.models.first() else {

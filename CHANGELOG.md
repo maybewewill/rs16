@@ -49,6 +49,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- `r_speeds` prints the line of the original into the console after every picture, with its count of faces and model triangles, and no longer draws a text of our own on the screen.
+- The panels of the CSDM and Zombie Plague plugins are in the middle of the top edge, no longer over the radar.
 - **The custom radar looks and works like the one of CS2** (`cl_radar_custom 1`, the picture of the map stays): one thin rim in the color of the HUD with a white mark for north outside of it (`cl_radar_north`), and for every player of the team a disc in a color of their own with a white point to where they look (`cl_teammate_colors_show`: 0 one color, 1 a color each, 2 with a letter). A teammate outside is a triangle on the rim that turns with them; the player with the bomb is an orange square.
 - **Rings on the custom radar show how far your noise is heard** (`cl_radar_noise` sets their opacity). Every step, landing, shot or other sound you make that others can hear sends one from your disc, as wide as the original's rule for volume over distance lets it be heard. Walking and crouching make none. They also show in demos, and without a sound device.
 - **The custom radar shows enemies you see** (`cl_radar_enemies 1`, until now it never showed any): a red disc while an enemy is really to be seen in your picture, then a red `?` at that place that fades within 5 seconds, and a red cross where you saw one die. Nothing is shown of an enemy behind a wall, a door, another player, a hostage, smoke or fog, outside of the picture or the scope, or while you are blind.
@@ -70,6 +72,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A player can drive a `func_tracktrain`, as in the original: the use key at the controls takes and leaves them, forward and back change the speed by a quarter, with the gear on the screen. Nothing happened before.
 - A timer of a plugin that comes again and again goes on after a change of the map. Before, it was silent until the new map was as old as the old one had been.
 - A function that a Python plugin offers to others gets every argument of the call, not only the first number and the first text.
+- Players collide with the hitboxes of a `SOLID_BBOX` entity whose model has the flag 512 (`STUDIO_TRACE_HITBOX`) in its header, turned as the entity is, on the server and in the client, as in the original. They collided with the box around it. A bullet meets such a thing turned, too, when it is no monster; the original takes a yaw of 0 for it.
 
 ## [2.0.0] - 2026-12-25
 
@@ -101,6 +104,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Weapons and the bomb for plugins:** `player.weapon(id)` with clip, reserve ammunition, silencer and burst mode; the planted bomb with the time it goes off and who defuses it.
 - **Commands for plugins:** command flags and descriptions, `mod.commands()`, `player.client_cmd` and `run_command`, `find_target` and `show_activity` with the rules of AMX Mod X.
 - **The round and the map for plugins:** `mod.round` with the clock, freeze time, round number, scores, winner and bomb state; `mod.time_left` and `mod.objectives`.
+- **Regular expressions for Python plugins:** `import re`, on the engine of the AMX Mod X `regex` natives.
 - **Weapons of plugins:** `Weapon.custom` makes a weapon on the base of one of the game, with its own models, sounds, damage, rate of fire, magazine, reload, recoil, spread, speed and price, and functions for every shot and hit, in Python, Rust, C++ and Go.
 - **Every field for plugins:** the whole command of a player in `run_usercmd`, what a client is told of its player in `update_client_data` and of each entity in `add_to_full_pack`, to read and to change (`e.fields`).
 - Plugins can show a player from behind, over the shoulder or from above, or let it look through an entity: `player.camera(...)`, `player.view_entity`. `player.view_angles` and `player.look_dir` tell where a player looks.

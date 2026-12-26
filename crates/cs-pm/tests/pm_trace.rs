@@ -133,6 +133,7 @@ fn box_ent(info: i32, origin: Vec3) -> PhysEnt {
             model_maxs: Vec3::ZERO,
         },
         model: PhysModel::None,
+        hitboxes: None,
     }
 }
 

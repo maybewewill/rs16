@@ -91,6 +91,16 @@ impl Player {
         ask(host, name, &[self.live(), value])
     }
 
+    /// `kind` is a `CS_*_ZOOM`; `keep` holds it over shots and reloads.
+    pub fn set_zoom(self, host: &mut impl HostBridge, kind: i32, keep: bool) -> Answer<()> {
+        let args = [
+            self.into(),
+            LiveValue::Int(kind.into()),
+            LiveValue::Int(keep.into()),
+        ];
+        ask(host, "player_set_zoom", &args)
+    }
+
     pub fn set_vip(self, host: &mut impl HostBridge, vip: bool) -> Answer<()> {
         self.set(host, "player_set_vip", LiveValue::Int(vip.into()))
     }
@@ -234,4 +244,22 @@ impl Player {
             LiveValue::Text(letters.to_string()),
         )
     }
+}
+
+/// An admin as a line of `users.ini`: who, the access letters, the password and the account
+/// letters; the last two may be empty. Takes effect when the player comes.
+pub fn add_admin(
+    host: &mut impl HostBridge,
+    auth: &str,
+    access: &str,
+    password: &str,
+    account: &str,
+) -> Answer<()> {
+    let args = [auth, access, password, account].map(|t| LiveValue::Text(t.to_string()));
+    ask(host, "admin_add", &args)
+}
+
+/// Takes every admin off the list, the ones of the server's files too.
+pub fn flush_admins(host: &mut impl HostBridge) -> Answer<()> {
+    ask(host, "admin_flush", &[])
 }

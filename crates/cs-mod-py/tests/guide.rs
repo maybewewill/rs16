@@ -25,15 +25,15 @@ fn code_after(title: &str) -> String {
 fn example(class: &str) -> (Bench, usize) {
     let head = code_after(CLASSES);
     let body = code_after(&format!("**`{class}`** (permission"));
+    loaded(class, &format!("{head}{body}"))
+}
+
+/// A server with this code as its only plugin, and one player.
+fn loaded(name: &str, code: &str) -> (Bench, usize) {
     let mut host = ServerModHost::new();
     attach_python_runtime(&mut host);
-    host.load_python_source(
-        class,
-        &format!("{class}.py"),
-        &format!("{head}{body}"),
-        None,
-    )
-    .unwrap_or_else(|e| panic!("{class}: {e}"));
+    host.load_python_source(name, &format!("{name}.py"), code, None)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
     let files = ServerAssets {
         model_loader: Some(Arc::new(|_: &str| Some(Vec::new()))),
         ..ServerAssets::default()
@@ -150,6 +150,20 @@ fn game_mode() {
     b.expect_seen(0, "the countdown", "", "1 zombies, 2 humans");
     b.send(0, "say /infection");
     b.run(1.0);
+    b.finish();
+}
+
+#[test]
+fn weapon_of_your_own() {
+    let (mut b, who) = loaded("thunder", &code_after("### Weapons of your own"));
+    b.run(0.8);
+    b.send(who, "say /thunder");
+    b.expect_seen(
+        who,
+        "/thunder with the first money",
+        "",
+        "Thunder costs $2000",
+    );
     b.finish();
 }
 

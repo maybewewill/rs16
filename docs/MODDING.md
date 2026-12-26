@@ -758,6 +758,8 @@ def who(player, args):
 | `hears(other)`, `set_hears(other, listen=True)` | the voice between two players; `set_hears` is `let_hear`, at once | `player.set_hears(other, False)` |
 | `info(key)`, `set_info(key, value)` | a key of its userinfo. `_pw` and `password` need the permission `admins`, `*` keys cannot be set | `player.info("lang")` |
 | `set_flags(f)`, `add_flags(f)`, `remove_flags(f)` | admin flags as letters or bits (permission `admins`); AMX Mod X plugins see the same | `player.add_flags("b")` |
+| `zoom = n`, `set_zoom(n, keep)` | zooms as `CS_*_ZOOM` says; `keep` holds it over shots and reloads | `player.set_zoom(2, keep=True)` |
+| `mod.add_admin(auth, access, password, account)`, `mod.flush_admins()` | an admin as a line of `users.ini`, from the next time the player comes; flushing empties the whole list (permission `admins`) | `mod.add_admin("STEAM_0:1:2", "abc")` |
 
 The hook `client_connect` has `address` (`ip:port`) beside `name`. When the map changes, `client_disconnect` comes for every player before the map ends, and `client_connect` again when the player asks for the new map; the `userid` stays. In Rust the same are methods of `Player` (`player.godmode(host)?`), in Go too (`player.Godmode()`), in C++ `cs16::PlayerState(player).godmode()`.
 
@@ -783,6 +785,7 @@ if bomb:
 | `weapon.entity_number` | the number AMX Mod X plugins know the weapon by (not an `Entity`) |
 | `weapon.custom` | the id given to `register_custom_weapon`, `None` for a weapon of the game; it stays with the weapon that is dropped and picked up |
 | `mod.bomb()` | the planted bomb as an `Entity`, or `None` |
+| `bomb.set_defusing(False)` | throws away the time the defuser has spent; who keeps holding use starts again | `mod.bomb().set_defusing(False)` |
 | `bomb.explode_time()`, `set_explode_time(t)` | when it goes off, in server time |
 | `bomb.defuser()` | the `Player` who defuses it now, or `None` |
 
@@ -836,7 +839,9 @@ def slay(admin, args):
 ### Weapons of your own
 
 ```python
-from cs16 import Weapon, WeaponId
+from cs16 import mod, Weapon, WeaponId
+
+mod.info(id="thunder", permissions=["entities"])
 
 thunder = Weapon.custom("thunder", WeaponId.DEAGLE, "Thunder",
                         damage=1.6, fire_rate=0.6, clip=4, reserve=20, price=2000,
@@ -846,7 +851,10 @@ thunder = Weapon.custom("thunder", WeaponId.DEAGLE, "Thunder",
 def drain(player, victim, damage, hit_group):
     player.health = min(player.health + int(damage / 4), 100)
 
-player.buy_custom_weapon("thunder")     # takes the price; give_custom_weapon(thunder) is free
+@mod.chat_command("/thunder")
+def buy(player, args):
+    if not player.buy_custom_weapon("thunder"):    # takes the price; give_custom_weapon("thunder") is free
+        player.chat(f"Thunder costs ${thunder.cost}")
 ```
 
 | Name | Meaning |
@@ -873,6 +881,20 @@ It stays the same weapon when it is dropped and picked up, and `player.weapon().
 - Name, icon, crosshair and the picture in the kill feed are those of the base weapon. A view model needs the sequences of the base model.
 
 The whole example is `mods/examples/custom_weapon.py`.
+
+### Regular expressions
+
+```python
+import re
+
+@mod.chat_command("/pm")
+def pm(player, args):
+    m = re.match(r"(\S+)\s+(.+)", args)
+    if m:
+        player.chat(f"to {m[1]}: {m[2]}")
+```
+
+Python plugins have `re`: `compile`, `search`, `match`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`, `escape`, the flags `I`, `M`, `S`, `X`, and `re.error`; a match has `group`, `groups`, `groupdict`, `start`, `end`, `span` and `m[1]`. The patterns are PCRE, as in the `regex` natives of AMX Mod X: the same syntax for nearly everything. Texts up to 64 KiB.
 
 ## 5. Players With the Original Client
 

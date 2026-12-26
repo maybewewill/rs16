@@ -9,6 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+cs-amxx = { workspace = true }
 cs-cvar = { workspace = true }
 cs-mod-api = { workspace = true, features = ["services"] }
 cs-mod-host = { workspace = true }

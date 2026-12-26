@@ -298,3 +298,55 @@ fn a_rust_plugin_reads_the_same() {
     let said = b.stored("live_b_rs", "players");
     assert_eq!(said.as_deref(), Some("true true 1 true 0.5 true word true"));
 }
+
+const ROSTER: &str = r#"
+from cs16 import mod, Player
+
+@mod.info(id="roster", version="1.0.0", permissions=["timers", "storage", "admins", "entities"])
+def _meta():
+    pass
+
+def why(call):
+    try:
+        call()
+    except Exception as e:
+        return str(e).replace(" ", "_")
+
+@mod.timer(2.0, repeat=False)
+def look():
+    a = Player(0)
+    a.give_item("weapon_awp")
+    a.zoom = 2
+    first = f"{a.zoom} {a.fov}"
+    a.set_zoom(3, keep=True)
+    near = f"{a.zoom} {a.fov}"
+    a.set_zoom(0)
+    wrong = why(lambda: a.set_zoom(9))
+    mod.add_admin("Somebody", "abc")
+    mod.add_admin("Somebody", "d")
+    bad = why(lambda: mod.add_admin("", "a"))
+    worse = why(lambda: mod.add_admin("x", "A1"))
+    mod.storage.set("said", f"{first} {near} {a.zoom} {a.fov} {wrong} {bad} {worse}")
+"#;
+
+#[test]
+fn a_plugin_sets_the_zoom_and_adds_admins() {
+    let mut b = Bench::with_host(host_with(&[("roster", ROSTER)]));
+    b.add_bots(1);
+    b.run(1.5);
+    let said = b.stored("roster", "said").unwrap_or_default();
+    assert!(
+        said.starts_with("2 40 3 10 0 90 player.set_zoom:_Invalid_zoom_type_9 "),
+        "{said}"
+    );
+    assert!(
+        said.contains("admin_add") || said.contains("add_admin"),
+        "{said}"
+    );
+    let services = b.server.game().host.services();
+    let admins = services.lock();
+    let listed: Vec<_> = admins.admins.entries().iter().collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].auth, "Somebody");
+    assert_eq!(listed[0].access_flags.bits(), 1 << 3);
+}

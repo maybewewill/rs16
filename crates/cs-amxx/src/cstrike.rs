@@ -125,29 +125,47 @@ impl AmxxNativeDispatch<'_, '_> {
 
     fn set_zoom(&mut self, vm: &PawnVm, p: i32) -> Res {
         let slot = self.player(vm, p, 1)?;
-        let ent = u16::from(slot) + 1;
         let (kind, mode) = (vm.param(p, 2)?, vm.param(p, 3)?);
-        self.set_field(ent, "m_Zooming", 0)?;
-        let fov = match kind {
-            0 => return self.set_field(ent, "m_iFOV", NO_ZOOM),
-            1 => NO_ZOOM,
-            2 => 40,
-            // The scout and the automatic sniper rifles do not come as near as the AWP.
-            3 => match self.hooks.get_active_weapon(slot).0 {
-                3 | 13 | 24 => 15,
-                _ => 10,
-            },
-            4 => 55,
-            _ => return fail(format!("Invalid zoom type {kind}")),
-        };
-        if mode == 0 {
-            self.set_field(ent, "m_Zooming", fov)?;
+        match set_zoom(self.eng, self.hooks, slot, kind, mode) {
+            Ok(()) => Ok(1),
+            Err(why) => fail(why),
         }
-        self.set_field(ent, "m_iFOV", fov)
     }
 }
 
 const NO_ZOOM: i32 = 90;
+
+/// `cs_set_user_zoom`: `kind` is a `CS_*_ZOOM`; with a `mode` of 0 the game holds the zoom over
+/// shots and reloads.
+pub fn set_zoom(
+    eng: &mut EngineApi<'_>,
+    hooks: &mut dyn AmxxCsHooks,
+    slot: u8,
+    kind: i32,
+    mode: i32,
+) -> Result<(), String> {
+    let ent = u16::from(slot) + 1;
+    let fov = match kind {
+        0 | 1 => NO_ZOOM,
+        2 => 40,
+        // The scout and the automatic sniper rifles do not come as near as the AWP.
+        3 => match hooks.get_active_weapon(slot).0 {
+            3 | 13 | 24 => 15,
+            _ => 10,
+        },
+        4 => 55,
+        _ => return Err(format!("Invalid zoom type {kind}")),
+    };
+    let held = if mode == 0 && kind != 0 { fov } else { 0 };
+    for (member, value) in [("m_Zooming", held), ("m_iFOV", fov)] {
+        if !hooks.set_ent_data(ent, eng, member, 0, value) {
+            return Err(format!(
+                "\"{member}\" of entity {ent} cannot be changed now"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// The `CS_*_ZOOM` number of a field of view, as `cs_get_user_zoom` tells it.
 pub fn zoom_of(fov: i32) -> i32 {

@@ -170,6 +170,8 @@ pub(super) struct SurfaceTree {
     /// Leafs the eye may see; empty = all of them.
     visible: Vec<bool>,
     marked: Vec<bool>,
+    /// Every leaf may be seen from everywhere.
+    all: bool,
 }
 
 impl SurfaceTree {
@@ -222,6 +224,15 @@ impl SurfaceTree {
             cached_leaf: None,
             visible: Vec::new(),
             marked: vec![false; faces.len()],
+            all: false,
+        }
+    }
+
+    /// `r_novis`: walls hide nothing.
+    pub(super) fn see_all(&mut self, all: bool) {
+        if self.all != all {
+            self.all = all;
+            self.cached_leaf = None;
         }
     }
 
@@ -230,9 +241,10 @@ impl SurfaceTree {
         let leaf = self.pvs.find_leaf(eye);
         if self.cached_leaf != Some(leaf) {
             self.cached_leaf = Some(leaf);
-            if !self
-                .pvs
-                .visible_faces_into(leaf, 0, &mut self.visible, &mut Vec::new())
+            if self.all
+                || !self
+                    .pvs
+                    .visible_faces_into(leaf, 0, &mut self.visible, &mut Vec::new())
             {
                 self.visible.clear();
             }
@@ -393,11 +405,11 @@ impl WorldWater {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Looks level from `eye` to `to`, 90 degrees wide and high.
-    fn view(eye: Vec3, to: Vec3) -> Mat4 {
+    pub(in crate::render) fn view(eye: Vec3, to: Vec3) -> Mat4 {
         let dir = to - eye;
         let camera = crate::camera::Camera {
             position: eye,
@@ -422,7 +434,7 @@ mod tests {
     }
 
     /// Water with texture 1 at x > 0 and with texture 5 at x < 0, both at z = 0.
-    fn two_waters() -> BspMap {
+    pub(in crate::render) fn two_waters() -> BspMap {
         use cs_assets::bsp::{BspModel, Face, Leaf, LightmapAtlas, Node, Plane, TexInfo};
         let node = |plane, children, mins, maxs, first_face, num_faces| Node {
             plane,

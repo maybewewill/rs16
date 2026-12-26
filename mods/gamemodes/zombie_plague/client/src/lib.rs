@@ -13,14 +13,15 @@ pub fn render_zp_hud(host: &mut impl HostBridge, health: i32) {
     let zombie = IS_ZOMBIE.load(Ordering::Relaxed) != 0;
     let ap = AMMO_PACKS.load(Ordering::Relaxed);
     let mut canvas = HudCanvas::new();
-    canvas.vgui_box(0.015, 0.18, 0.22, 0.105, "BIOHAZARD ZP");
+    // In the middle of the top edge: a radar of any size and the menus lie on the left.
+    canvas.vgui_box(0.39, 0.02, 0.22, 0.105, "BIOHAZARD ZP");
     let role = if zombie { "ZOMBIE" } else { "HUMAN" };
     let line = format!("{role} | AP: {ap} | /shop");
     let col = if zombie { vgui::HUD_GREEN } else { vgui::HUD_AMBER };
-    canvas.text(0.025, 0.218, 13.0, col, &line);
+    canvas.text(0.40, 0.058, 13.0, col, &line);
     let max_hp = if zombie { 2200.0 } else { 100.0 };
     let frac = ((health.max(0) as f32) / max_hp).clamp(0.0, 1.0);
-    canvas.vgui_progress_bar(0.025, 0.252, 0.20, 0.016, frac, col);
+    canvas.vgui_progress_bar(0.40, 0.092, 0.20, 0.016, frac, col);
     canvas.flush(host);
 }
 

@@ -64,16 +64,11 @@ impl SizedArea for egui::Area {
     }
 }
 
-pub struct FrameTelemetry<'a> {
-    pub fps: f32,
-    pub frame_ms: f32,
-    pub map_name: &'a str,
+pub struct FrameTelemetry {
     pub pos: [f32; 3],
     pub yaw_deg: f32,
     pub pitch_deg: f32,
     pub speed: f32,
-    pub draw_calls: usize,
-    pub triangles: usize,
 }
 
 /// Live player/weapon inputs driving the authentic `FUN_10043ff0` (`CHudAmmo::DrawCrosshair`) dynamic crosshair.
@@ -523,7 +518,7 @@ pub fn draw_crosshair(ctx: &egui::Context, cvars: &CVarRegistry, dynamic_extra_g
 
 /// Draw `cl_showpos 1` local player position, view angles, and velocity (`SCR_DrawPos`,
 /// Xash3D FWGS `engine/client/cl_scrn.c`, read 2026-11-25).
-pub fn draw_showpos(ctx: &egui::Context, cvars: &CVarRegistry, t: &FrameTelemetry<'_>) {
+pub fn draw_showpos(ctx: &egui::Context, cvars: &CVarRegistry, t: &FrameTelemetry) {
     if cvars.get_f32("cl_showpos") == 0.0 {
         return;
     }
@@ -552,35 +547,6 @@ pub fn draw_showpos(ctx: &egui::Context, cvars: &CVarRegistry, t: &FrameTelemetr
         );
         painter.hinted_text(pos, egui::Align2::RIGHT_TOP, line, font, white);
     }
-}
-
-/// Draw `r_speeds 1` renderer batch/triangle statistics (`SCR_RSpeeds`,
-/// Xash3D FWGS `engine/client/cl_scrn.c`, read 2026-11-25).
-pub fn draw_r_speeds(ctx: &egui::Context, cvars: &CVarRegistry, t: &FrameTelemetry<'_>) {
-    if cvars.get_f32("r_speeds") == 0.0 {
-        return;
-    }
-    let screen = ctx.content_rect();
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("cs16_r_speeds"),
-    ));
-    let font = FontSpec::monospace(12.0);
-    let white = Color32::WHITE;
-    let shadow = Color32::from_black_alpha(220);
-    let line = format!(
-        "map: {}  batches: {}  tris: {}  ({:.2} ms)",
-        t.map_name, t.draw_calls, t.triangles, t.frame_ms
-    );
-    let pos = Pos2::new(screen.right() - 12.0, screen.top() + 64.0);
-    painter.hinted_text(
-        pos + egui::vec2(1.0, 1.0),
-        egui::Align2::RIGHT_TOP,
-        &line,
-        font,
-        shadow,
-    );
-    painter.hinted_text(pos, egui::Align2::RIGHT_TOP, &line, font, white);
 }
 
 pub fn parse_rgb(s: &str) -> (u8, u8, u8) {
@@ -702,43 +668,5 @@ mod tests {
         assert!(!should_draw_dynamic_crosshair(54, 28)); // FOV <= 54
         assert!(should_draw_dynamic_crosshair(55, 8)); // AUG zoomed (55 deg)
         assert!(should_draw_dynamic_crosshair(90, 28)); // AK47 unzoomed
-    }
-
-    #[test]
-    fn cl_showpos_and_r_speeds_gate_on_cvars() {
-        let mut cvars = CVarRegistry::new_with_defaults();
-        let t = FrameTelemetry {
-            fps: 100.0,
-            frame_ms: 10.0,
-            map_name: "de_dust2",
-            pos: [10.0, 20.0, 30.0],
-            yaw_deg: 90.0,
-            pitch_deg: -5.0,
-            speed: 250.0,
-            draw_calls: 12,
-            triangles: 3456,
-        };
-        let ctx = egui::Context::default();
-        let run = |cv: &CVarRegistry| -> usize {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    egui::vec2(1024.0, 768.0),
-                )),
-                ..Default::default()
-            };
-            ctx.begin_pass(input);
-            draw_showpos(&ctx, cv, &t);
-            draw_r_speeds(&ctx, cv, &t);
-            let mut out = ctx.end_pass();
-            out.textures_delta.clear();
-            out.shapes.len()
-        };
-        assert_eq!(run(&cvars), 0);
-        cvars.set("cl_showpos", "1");
-        assert!(run(&cvars) > 0);
-        cvars.set("cl_showpos", "0");
-        cvars.set("r_speeds", "1");
-        assert!(run(&cvars) > 0);
     }
 }

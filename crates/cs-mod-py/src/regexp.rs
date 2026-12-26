@@ -1,0 +1,508 @@
+//! The module `re`: regular expressions, run by the engine of the AMX Mod X `regex` natives.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use cs_amxx::{Pattern, Places};
+
+use crate::error::PyError;
+use crate::value::{HeapObj, NativeObjKind, ObjId, PyKey, PyVal};
+use crate::vm::{HostBridge, PyVm};
+
+const IGNORECASE: i64 = 2;
+const MULTILINE: i64 = 8;
+const DOTALL: i64 = 16;
+const VERBOSE: i64 = 64;
+/// Most matches one call gives.
+const MOST: usize = 4096;
+/// Longest text searched, in bytes.
+const LONGEST: usize = 64 * 1024;
+/// Steps of a search that one unit of fuel pays for.
+const STEPS_PER_FUEL: u64 = 4;
+
+/// What `re.compile` gives.
+#[derive(Debug, Clone)]
+pub struct PyPattern {
+    regex: Arc<Pattern>,
+    source: Arc<str>,
+    flags: i64,
+}
+
+/// One match of a text.
+#[derive(Debug, Clone)]
+pub struct PyMatch {
+    text: Arc<str>,
+    places: Places,
+    names: Arc<[(String, usize)]>,
+}
+
+const FUNCTIONS: [&str; 10] = [
+    "compile",
+    "search",
+    "match",
+    "fullmatch",
+    "findall",
+    "finditer",
+    "split",
+    "sub",
+    "subn",
+    "escape",
+];
+const PATTERN_METHODS: [&str; 8] = [
+    "search",
+    "match",
+    "fullmatch",
+    "findall",
+    "finditer",
+    "split",
+    "sub",
+    "subn",
+];
+const MATCH_METHODS: [&str; 6] = ["group", "groups", "groupdict", "start", "end", "span"];
+
+/// Puts the module `re` into the VM.
+pub(crate) fn install(vm: &mut PyVm) -> Result<(), PyError> {
+    let mut attrs = BTreeMap::new();
+    for name in FUNCTIONS {
+        let id = vm.alloc(HeapObj::NativeFn(format!("re.{name}")))?;
+        attrs.insert(name.to_string(), PyVal::Handle(id));
+    }
+    for (short, long, value) in [
+        ("I", "IGNORECASE", IGNORECASE),
+        ("M", "MULTILINE", MULTILINE),
+        ("S", "DOTALL", DOTALL),
+        ("X", "VERBOSE", VERBOSE),
+    ] {
+        attrs.insert(short.to_string(), PyVal::Int(value));
+        attrs.insert(long.to_string(), PyVal::Int(value));
+    }
+    if let Some(error) = vm.builtins.get("ValueError") {
+        attrs.insert("error".to_string(), error.clone());
+    }
+    let module = NativeObjKind::Module {
+        name: "re".to_string(),
+        attrs,
+    };
+    let id = vm.alloc(HeapObj::Native(module))?;
+    vm.modules.insert("re".to_string(), PyVal::Handle(id));
+    Ok(())
+}
+
+fn refuse(vm: &PyVm, why: impl Into<String>) -> PyError {
+    vm.runtime_err("ValueError", why.into())
+}
+
+/// Runs a search within half of what the fuel left in this frame pays for, and charges it.
+fn charged<T>(
+    vm: &mut PyVm,
+    search: impl FnOnce(&mut u64) -> Result<T, String>,
+) -> Result<T, PyError> {
+    let most = vm.fuel_remaining.saturating_mul(STEPS_PER_FUEL) / 2;
+    let mut left = most;
+    let found = search(&mut left);
+    vm.consume_fuel((most - left) / STEPS_PER_FUEL)?;
+    found.map_err(|why| refuse(vm, why))
+}
+
+fn text_of(vm: &PyVm, value: &PyVal, of: &str) -> Result<Arc<str>, PyError> {
+    match value {
+        PyVal::Str(text) if text.len() <= LONGEST => Ok(text.as_str().into()),
+        PyVal::Str(_) => Err(refuse(
+            vm,
+            format!("re.{of}: the text is longer than 65536"),
+        )),
+        other => {
+            let why = format!("re.{of}: a text is needed, not {}", vm.type_name(other));
+            Err(vm.runtime_err("TypeError", why))
+        }
+    }
+}
+
+fn compile(vm: &mut PyVm, source: &str, flags: i64) -> Result<PyPattern, PyError> {
+    // Compiling costs by the length of the pattern.
+    vm.consume_fuel(source.len() as u64)?;
+    let on = |flag: i64| flags & flag != 0;
+    let regex = Pattern::new(
+        source,
+        on(IGNORECASE),
+        on(MULTILINE),
+        on(DOTALL),
+        on(VERBOSE),
+    )
+    .map_err(|why| refuse(vm, format!("re: {why}")))?;
+    Ok(PyPattern {
+        regex: Arc::new(regex),
+        source: source.into(),
+        flags,
+    })
+}
+
+/// The pattern an argument stands for: a text, or a compiled one.
+fn pattern_of(vm: &mut PyVm, value: &PyVal, flags: i64) -> Result<PyPattern, PyError> {
+    if let PyVal::Str(source) = value {
+        return compile(vm, source, flags);
+    }
+    if let PyVal::Handle(id) = value
+        && let Some(HeapObj::Native(NativeObjKind::Pattern(pattern))) = vm.heap.get(*id)
+    {
+        return Ok(pattern.clone());
+    }
+    Err(vm.runtime_err(
+        "TypeError",
+        "re: the pattern is a text or a compiled pattern",
+    ))
+}
+
+fn arg(args: &[PyVal], kwargs: &BTreeMap<String, PyVal>, at: usize, name: &str) -> PyVal {
+    let given = args.get(at).or_else(|| kwargs.get(name));
+    given.cloned().unwrap_or(PyVal::None)
+}
+
+/// A function of the module: `re.name(pattern, ...)`.
+pub(crate) fn call_function(
+    vm: &mut PyVm,
+    name: &str,
+    mut args: Vec<PyVal>,
+    kwargs: BTreeMap<String, PyVal>,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError> {
+    let first = arg(&args, &kwargs, 0, "pattern");
+    if name == "escape" {
+        let text = text_of(vm, &first, "escape")?;
+        return Ok(PyVal::Str(escape(&text)));
+    }
+    // Where the flags stand among the arguments.
+    let at = match name {
+        "compile" => 1,
+        "split" => 3,
+        "sub" | "subn" => 4,
+        _ => 2,
+    };
+    let flags = arg(&args, &kwargs, at, "flags").as_int().unwrap_or(0);
+    let pattern = pattern_of(vm, &first, flags)?;
+    if name == "compile" {
+        let pattern = NativeObjKind::Pattern(pattern);
+        return Ok(PyVal::Handle(vm.alloc(HeapObj::Native(pattern))?));
+    }
+    args.truncate(at);
+    if !args.is_empty() && !kwargs.contains_key("pattern") {
+        args.remove(0);
+    }
+    run(vm, &pattern, name, args, kwargs, host)
+}
+
+/// `pattern.name(...)`.
+pub(crate) fn call_pattern(
+    vm: &mut PyVm,
+    pattern: PyPattern,
+    name: &str,
+    args: Vec<PyVal>,
+    kwargs: BTreeMap<String, PyVal>,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError> {
+    run(vm, &pattern, name, args, kwargs, host)
+}
+
+/// What the functions and the methods share; `args` start after the pattern.
+fn run(
+    vm: &mut PyVm,
+    pattern: &PyPattern,
+    name: &str,
+    args: Vec<PyVal>,
+    kwargs: BTreeMap<String, PyVal>,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError> {
+    let replaces = matches!(name, "sub" | "subn");
+    let text = arg(&args, &kwargs, usize::from(replaces), "string");
+    let text = text_of(vm, &text, name)?;
+    vm.consume_fuel(1 + text.len() as u64 / 16)?;
+    let names: Arc<[(String, usize)]> = pattern.regex.names().into();
+    let found = |places: Places| PyMatch {
+        text: text.clone(),
+        places,
+        names: names.clone(),
+    };
+    match name {
+        "search" => {
+            let all = charged(vm, |n| pattern.regex.matches(&text, 1, n))?;
+            let first = all.into_iter().next();
+            match_value(vm, first.map(found))
+        }
+        "match" => {
+            let first = charged(vm, |n| pattern.regex.at_start(&text, n))?;
+            match_value(vm, first.map(found))
+        }
+        "fullmatch" => {
+            // A line end keeps a comment of a verbose pattern from taking the bracket.
+            let end = if pattern.flags & VERBOSE != 0 {
+                "\n"
+            } else {
+                ""
+            };
+            let whole = format!("(?:{}{end})\\z", pattern.source);
+            let whole = compile(vm, &whole, pattern.flags)?;
+            let first = charged(vm, |n| whole.regex.at_start(&text, n))?;
+            match_value(vm, first.map(found))
+        }
+        "findall" | "finditer" => {
+            let all = charged(vm, |n| pattern.regex.matches(&text, MOST, n))?;
+            let mut out = Vec::with_capacity(all.len());
+            for places in all {
+                vm.consume_fuel(1)?;
+                if name == "finditer" {
+                    out.push(match_value(vm, Some(found(places)))?);
+                    continue;
+                }
+                let group = |at: usize| PyVal::Str(part(&text, &places, at).to_string());
+                out.push(match pattern.regex.groups() {
+                    0 => group(0),
+                    1 => group(1),
+                    n => PyVal::Tuple((1..=n).map(group).collect()),
+                });
+            }
+            Ok(PyVal::Handle(vm.alloc(HeapObj::List(out))?))
+        }
+        "split" => {
+            let most = arg(&args, &kwargs, 1, "maxsplit").as_int().unwrap_or(0);
+            let most = usize::try_from(most).ok().filter(|n| *n > 0);
+            let most = most.unwrap_or(MOST);
+            let all = charged(vm, |n| pattern.regex.matches(&text, most, n))?;
+            let mut out = Vec::new();
+            let mut last = 0;
+            for places in all {
+                vm.consume_fuel(1)?;
+                let (from, to) = places[0].unwrap_or((last, last));
+                out.push(PyVal::Str(slice(&text, last, from).to_string()));
+                for group in places.iter().skip(1) {
+                    let piece = group.map(|(a, b)| PyVal::Str(slice(&text, a, b).to_string()));
+                    out.push(piece.unwrap_or(PyVal::None));
+                }
+                last = to;
+            }
+            out.push(PyVal::Str(slice(&text, last, text.len()).to_string()));
+            Ok(PyVal::Handle(vm.alloc(HeapObj::List(out))?))
+        }
+        "sub" | "subn" => {
+            let with = arg(&args, &kwargs, 0, "repl");
+            let most = arg(&args, &kwargs, 2, "count").as_int().unwrap_or(0);
+            let most = usize::try_from(most).ok().filter(|n| *n > 0);
+            let most = most.unwrap_or(MOST);
+            let all = charged(vm, |n| pattern.regex.matches(&text, most, n))?;
+            let count = all.len();
+            let mut out = String::new();
+            let mut last = 0;
+            let mut host = host;
+            for places in all {
+                vm.consume_fuel(1)?;
+                let (from, to) = places[0].unwrap_or((last, last));
+                out.push_str(slice(&text, last, from));
+                if let PyVal::Str(template) = &with {
+                    expand(vm, template, &found(places), &mut out)?;
+                } else {
+                    let m = match_value(vm, Some(found(places)))?;
+                    let host = host.as_deref_mut();
+                    let said = vm.call_callback_flexible(with.clone(), vec![m], host)?;
+                    out.push_str(&vm.val_to_str(&said));
+                }
+                if out.len() > LONGEST {
+                    return Err(refuse(vm, "re.sub: the answer is longer than 65536"));
+                }
+                last = to;
+            }
+            out.push_str(slice(&text, last, text.len()));
+            Ok(match name {
+                "sub" => PyVal::Str(out),
+                _ => PyVal::Tuple(vec![PyVal::Str(out), PyVal::Int(count as i64)]),
+            })
+        }
+        _ => {
+            let why = format!("module 're' has no attribute '{name}'");
+            Err(vm.runtime_err("AttributeError", why))
+        }
+    }
+}
+
+fn match_value(vm: &mut PyVm, found: Option<PyMatch>) -> Result<PyVal, PyError> {
+    let Some(found) = found else {
+        return Ok(PyVal::None);
+    };
+    let found = NativeObjKind::Match(found);
+    Ok(PyVal::Handle(vm.alloc(HeapObj::Native(found))?))
+}
+
+/// A piece of the text; empty for places that do not make one.
+fn slice(text: &str, from: usize, to: usize) -> &str {
+    text.get(from..to).unwrap_or("")
+}
+
+/// The text of group `at`, empty when it took no part.
+fn part<'a>(text: &'a str, places: &Places, at: usize) -> &'a str {
+    let place = places.get(at).copied().flatten();
+    place.map_or("", |(a, b)| slice(text, a, b))
+}
+
+/// The replacement text of one match: `\1`, `\g<name>` and the usual escapes.
+fn expand(vm: &PyVm, template: &str, m: &PyMatch, out: &mut String) -> Result<(), PyError> {
+    let mut rest = template.chars().peekable();
+    while let Some(c) = rest.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match rest.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('g') => {
+                if rest.next() != Some('<') {
+                    return Err(refuse(vm, "re.sub: \\g is followed by <group>"));
+                }
+                let name: String = rest.by_ref().take_while(|c| *c != '>').collect();
+                let at = name.parse().ok().or_else(|| group_named(m, &name));
+                let at = at.filter(|at| *at < m.places.len());
+                let at = at.ok_or_else(|| refuse(vm, format!("re.sub: no group '{name}'")))?;
+                out.push_str(part(&m.text, &m.places, at));
+            }
+            Some(digit @ '1'..='9') => {
+                let mut at = digit as usize - '0' as usize;
+                if let Some(next @ '0'..='9') = rest.peek().copied() {
+                    rest.next();
+                    at = at * 10 + (next as usize - '0' as usize);
+                }
+                if at >= m.places.len() {
+                    return Err(refuse(vm, format!("re.sub: no group {at}")));
+                }
+                out.push_str(part(&m.text, &m.places, at));
+            }
+            Some(other) if other.is_ascii_alphanumeric() => {
+                return Err(refuse(vm, format!("re.sub: bad escape \\{other}")));
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => return Err(refuse(vm, "re.sub: the text ends with \\")),
+        }
+    }
+    Ok(())
+}
+
+fn escape(text: &str) -> String {
+    const SPECIAL: &str = "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c";
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if SPECIAL.contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn group_named(m: &PyMatch, name: &str) -> Option<usize> {
+    m.names.iter().find(|n| n.0 == name).map(|n| n.1)
+}
+
+/// The group an argument means, by number or name.
+fn group_at(vm: &PyVm, m: &PyMatch, which: &PyVal) -> Result<usize, PyError> {
+    let at = match which {
+        PyVal::Str(name) => group_named(m, name),
+        other => other.as_int().and_then(|x| usize::try_from(x).ok()),
+    };
+    at.filter(|at| *at < m.places.len())
+        .ok_or_else(|| vm.runtime_err("IndexError", "no such group"))
+}
+
+/// `m[group]`.
+pub(crate) fn item(vm: &PyVm, m: &PyMatch, which: &PyVal) -> Result<PyVal, PyError> {
+    let at = group_at(vm, m, which)?;
+    let place = m.places[at].map(|(a, b)| PyVal::Str(slice(&m.text, a, b).to_string()));
+    Ok(place.unwrap_or(PyVal::None))
+}
+
+/// `m.name(...)`.
+pub(crate) fn call_match(
+    vm: &mut PyVm,
+    m: PyMatch,
+    name: &str,
+    args: Vec<PyVal>,
+    kwargs: BTreeMap<String, PyVal>,
+) -> Result<PyVal, PyError> {
+    let which = match args.first() {
+        Some(value) => value.clone(),
+        None => PyVal::Int(0),
+    };
+    // Python counts letters, not bytes.
+    let letters = |byte: usize| PyVal::Int(slice(&m.text, 0, byte).chars().count() as i64);
+    let span = |vm: &PyVm| -> Result<(PyVal, PyVal), PyError> {
+        let at = group_at(vm, &m, &which)?;
+        Ok(match m.places[at] {
+            Some((a, b)) => (letters(a), letters(b)),
+            None => (PyVal::Int(-1), PyVal::Int(-1)),
+        })
+    };
+    let missing = args.first().or_else(|| kwargs.get("default"));
+    let missing = missing.cloned().unwrap_or(PyVal::None);
+    let group = |at: usize| {
+        let place = m.places.get(at).copied().flatten();
+        let text = |(a, b)| PyVal::Str(slice(&m.text, a, b).to_string());
+        place.map_or_else(|| missing.clone(), text)
+    };
+    Ok(match name {
+        "group" if args.len() > 1 => {
+            let all: Result<Vec<PyVal>, PyError> = args.iter().map(|a| item(vm, &m, a)).collect();
+            PyVal::Tuple(all?)
+        }
+        "group" => item(vm, &m, &which)?,
+        "groups" => PyVal::Tuple((1..m.places.len()).map(group).collect()),
+        "groupdict" => {
+            let entries = m.names.iter();
+            let entries = entries.map(|(n, at)| (PyKey::Str(n.clone()), group(*at)));
+            let entries = entries.collect();
+            PyVal::Handle(vm.alloc(HeapObj::Dict(entries))?)
+        }
+        "start" => span(vm)?.0,
+        "end" => span(vm)?.1,
+        _ => {
+            let (from, to) = span(vm)?;
+            PyVal::Tuple(vec![from, to])
+        }
+    })
+}
+
+/// `pattern.search`, `match.group` and the others as values.
+pub(crate) fn get_attr(
+    vm: &mut PyVm,
+    obj_id: ObjId,
+    kind: &NativeObjKind,
+    attr: &str,
+) -> Result<PyVal, PyError> {
+    let (prefix, methods, name): (&str, &[&str], &str) = match kind {
+        NativeObjKind::Pattern(p) => {
+            match attr {
+                "pattern" => return Ok(PyVal::Str(p.source.to_string())),
+                "flags" => return Ok(PyVal::Int(p.flags)),
+                "groups" => return Ok(PyVal::Int(p.regex.groups() as i64)),
+                _ => {}
+            }
+            ("re.pattern", &PATTERN_METHODS, "Pattern")
+        }
+        NativeObjKind::Match(m) => {
+            if attr == "string" {
+                return Ok(PyVal::Str(m.text.to_string()));
+            }
+            ("re.match", &MATCH_METHODS, "Match")
+        }
+        _ => return Err(vm.runtime_err("TypeError", "expected a pattern or a match")),
+    };
+    if !methods.contains(&attr) {
+        let why = format!("'{name}' has no attribute '{attr}'");
+        return Err(vm.runtime_err("AttributeError", why));
+    }
+    let method = HeapObj::BoundNativeMethod {
+        receiver: PyVal::Handle(obj_id),
+        method: format!("{prefix}.{attr}"),
+    };
+    Ok(PyVal::Handle(vm.alloc(method)?))
+}

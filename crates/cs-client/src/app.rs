@@ -57,7 +57,6 @@ use cs_client::local_servers::LocalServers;
 use cs_client::movie::{Movie, fixed_frame_seconds};
 use cs_client::own_spray;
 use cs_client::pitch_drift::{DriftFrame, PitchDrift};
-use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::fog::PictureFog;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
@@ -104,8 +103,7 @@ use cs_client::ui::vgui2::{
 use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
     CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui,
-    draw_ljstats, draw_r_speeds, draw_showkeys, draw_showpos, draw_showspeed,
-    should_draw_dynamic_crosshair,
+    draw_ljstats, draw_showkeys, draw_showpos, draw_showspeed, should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, PlayerPose, ViewInputs, ViewStats};
 use cs_client::window_events::{HeardKeys, LastCursor, always_for_egui};
@@ -375,7 +373,8 @@ pub struct Cs16App {
     cmd_clock: CmdClock,
     mouse_sens_scale: f32,
     view_stats: ViewStats,
-    last_stats: BspRenderStats,
+    /// The clock of the game at the last picture.
+    drawn_at: f64,
     feeds: HudFeeds,
     cvar_watch: CvarWatch,
     /// Console lines of `cvar_watch` for the next frame.
@@ -466,8 +465,6 @@ pub struct Cs16App {
     fake_window: Option<(bool, ClientArea)>,
     /// Set when the pacer let a frame start; the redraw that follows renders it.
     frame_due: Option<Instant>,
-    fps_smooth: f32,
-    frame_ms_smooth: f32,
     frame_count: u64,
     pending_screenshot: Option<PathBuf>,
     /// `startmovie` is running: every frame goes to a picture.
@@ -688,10 +685,7 @@ impl Cs16App {
             cmd_clock: CmdClock::default(),
             mouse_sens_scale: 1.0,
             view_stats: ViewStats::default(),
-            last_stats: BspRenderStats {
-                draw_calls: 0,
-                triangles: 0,
-            },
+            drawn_at: 0.0,
             feeds: HudFeeds::default(),
             cvar_watch: CvarWatch::default(),
             put_back: Vec::new(),
@@ -759,8 +753,6 @@ impl Cs16App {
             #[cfg(test)]
             fake_window: None,
             frame_due: None,
-            fps_smooth: 100.0,
-            frame_ms_smooth: 10.0,
             frame_count: 0,
             pending_screenshot: None,
             movie: None,
@@ -3775,7 +3767,6 @@ impl Cs16App {
     fn render_and_step(&mut self, event_loop: Option<&ActiveEventLoop>) -> bool {
         let now = self.frame_due.take().unwrap_or_else(Instant::now);
         let elapsed = now.saturating_duration_since(self.last_frame);
-        let raw_dt = elapsed.as_secs_f32();
         // `f64` up to the usercmd: `msec` carries its remainder.
         let fixed = self.fixed_frame_seconds();
         let real_dt = fixed.unwrap_or_else(|| frame_seconds(elapsed, self.timescale()));
@@ -3790,15 +3781,9 @@ impl Cs16App {
         let dt = frame_dt as f32;
         self.last_frame = now;
 
-        let timing_dt = if self.headless_fixed_dt.is_some() {
+        if self.headless_fixed_dt.is_some() {
             self.headless_time_sec += dt;
-            dt
-        } else {
-            raw_dt
-        };
-        let inst_fps = 1.0 / timing_dt.max(0.0001);
-        self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
-        self.frame_ms_smooth = self.frame_ms_smooth * 0.9 + (timing_dt * 1000.0) * 0.1;
+        }
         self.poll_rcon();
         // `FCVAR_SPONLY` locks apply while the running game has more than one client slot.
         // Cheats are on for a server this process hosts when its own `sv_cheats` is set; a
@@ -5428,18 +5413,12 @@ impl Cs16App {
                 pending_actions.extend(spec_actions);
             }
             let telemetry = FrameTelemetry {
-                fps: self.fps_smooth,
-                frame_ms: self.frame_ms_smooth,
-                map_name: &map_name,
                 pos: self.camera.position.to_array(),
                 yaw_deg: self.camera.yaw_deg,
                 pitch_deg: self.camera.pitch_deg,
                 speed: local_speed,
-                draw_calls: self.last_stats.draw_calls,
-                triangles: self.last_stats.triangles,
             };
             draw_showpos(&rt.egui_ctx, &self.cvars, &telemetry);
-            draw_r_speeds(&rt.egui_ctx, &self.cvars, &telemetry);
             if in_game {
                 let hud_color =
                     HudColor::from_cvars(&self.cvars).chosen(local_team_owned.as_deref());
@@ -6308,8 +6287,12 @@ impl Cs16App {
         if let Some(prev_scene) = rt.renderer.take_entity_scene() {
             self.frame_view.restore_scene(prev_scene);
         }
-        if let Some(stats) = render_result {
-            self.last_stats = stats;
+        let clock = self.session.now();
+        for picture in rt.renderer.take_speeds() {
+            self.cvars.print(&picture.line(clock - self.drawn_at));
+        }
+        self.drawn_at = clock;
+        if render_result.is_some() {
             if record_this_frame {
                 self.recorded_frames += 1;
                 if self.recorded_frames >= record_target {

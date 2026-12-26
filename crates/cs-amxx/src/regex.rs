@@ -1283,6 +1283,8 @@ struct Run<'r> {
     stack: Vec<Back>,
     call: Option<Arc<Frame>>,
     steps: u32,
+    /// Most steps this search may take.
+    limit: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1372,7 +1374,13 @@ impl Regex {
     }
 
     /// The first match at or after `from`. `retry`: only right there, and not an empty one.
-    fn search(&self, text: &[u8], from: usize, retry: bool) -> Result<Option<Match>, i32> {
+    fn search(
+        &self,
+        text: &[u8],
+        from: usize,
+        retry: bool,
+        left: &mut u64,
+    ) -> Result<Option<Match>, i32> {
         let mut run = Run {
             regex: self,
             text,
@@ -1381,32 +1389,42 @@ impl Regex {
             stack: Vec::new(),
             call: None,
             steps: 0,
+            limit: step_limit(*left),
         };
         let mut at = from;
-        loop {
-            if let Some(m) = run.at(at, retry || self.has(flag::NOTEMPTY))? {
-                return Ok(Some(m));
+        let found = loop {
+            match run.at(at, retry || self.has(flag::NOTEMPTY)) {
+                Ok(None) => {}
+                done => break done,
             }
             let past_line = self.has(flag::FIRSTLINE) && text.get(at) == Some(&b'\n');
             if retry || self.has(flag::ANCHORED) || past_line {
-                return Ok(None);
+                break Ok(None);
             }
             match decode(text, at, self.has(flag::UTF8)) {
                 Some((_, n)) => at += n,
-                None => return Ok(None),
+                None => break Ok(None),
             }
-        }
+        };
+        *left = left.saturating_sub(u64::from(run.steps));
+        found
     }
 
     /// The matches of a text, one after the other; `most`: how many at most.
     fn matches(&self, text: &[u8], most: usize) -> Result<Vec<Match>, i32> {
+        let mut unlimited = u64::MAX;
+        self.matches_within(text, most, &mut unlimited)
+    }
+
+    /// `left`: the steps all the searches may take together.
+    fn matches_within(&self, text: &[u8], most: usize, left: &mut u64) -> Result<Vec<Match>, i32> {
         if self.has(flag::UTF8) && std::str::from_utf8(text).is_err() {
             return Err(BAD_UTF8);
         }
         let mut all = Vec::new();
         let (mut at, mut empty) = (0, false);
         while all.len() < most {
-            match self.search(text, at, empty)? {
+            match self.search(text, at, empty, left)? {
                 Some(m) => {
                     let (from, to) = m.whole();
                     // With `\K` a match can end where the search began without being empty.
@@ -1604,7 +1622,7 @@ impl Run<'_> {
         let (mut pc, mut at) = (0, start);
         loop {
             self.steps += 1;
-            if self.steps > MAX_STEPS || self.stack.len() > MAX_STACK {
+            if self.steps > self.limit || self.stack.len() > MAX_STACK {
                 return Err(MATCH_LIMIT);
             }
             let step = |c: bool, n: usize| c.then(|| (pc + 1, at + n));
@@ -1739,6 +1757,87 @@ impl Run<'_> {
 /// `REGEX_FORMAT_*` of `regex.inc`.
 const FORMAT_NOCOPY: i32 = 1;
 const FORMAT_FIRSTONLY: i32 = 2;
+
+/// Where a match and its groups are in a text, in bytes; a group that took no part is `None`.
+pub type Places = Vec<Option<(usize, usize)>>;
+
+/// A compiled pattern for the other plugin languages: the engine of the `regex` natives over
+/// UTF-8 text.
+#[derive(Debug, Clone)]
+pub struct Pattern(Regex);
+
+impl Pattern {
+    pub fn new(
+        pattern: &str,
+        ignore_case: bool,
+        multiline: bool,
+        dotall: bool,
+        verbose: bool,
+    ) -> Result<Self, String> {
+        let mut flags = flag::UTF8 | flag::UCP;
+        for (on, flag) in [
+            (ignore_case, flag::CASELESS),
+            (multiline, flag::MULTILINE),
+            (dotall, flag::DOTALL),
+            (verbose, flag::EXTENDED),
+        ] {
+            if on {
+                flags |= flag;
+            }
+        }
+        Regex::new(pattern.as_bytes(), flags)
+            .map(Self)
+            .map_err(|e| format!("{} at position {}", e.text, e.offset))
+    }
+
+    /// How many groups a match has beside itself.
+    pub fn groups(&self) -> usize {
+        self.0.groups
+    }
+
+    pub fn names(&self) -> Vec<(String, usize)> {
+        let names = self.0.names.iter();
+        names
+            .map(|(name, at)| (String::from_utf8_lossy(name).into_owned(), *at))
+            .collect()
+    }
+
+    /// At most `most` matches, one after the other.
+    /// `steps`: how long it may still search; what it used is taken off.
+    pub fn matches(&self, text: &str, most: usize, steps: &mut u64) -> Result<Vec<Places>, String> {
+        let all = self.0.matches_within(text.as_bytes(), most, steps);
+        Ok(all
+            .map_err(gave_up)?
+            .into_iter()
+            .map(|m| m.groups)
+            .collect())
+    }
+
+    /// A match that starts where the text starts; an empty one counts.
+    pub fn at_start(&self, text: &str, steps: &mut u64) -> Result<Option<Places>, String> {
+        let mut run = Run {
+            regex: &self.0,
+            text: text.as_bytes(),
+            search_start: 0,
+            registers: Vec::new(),
+            stack: Vec::new(),
+            call: None,
+            steps: 0,
+            limit: step_limit(*steps),
+        };
+        let found = run.at(0, false);
+        *steps = steps.saturating_sub(u64::from(run.steps));
+        Ok(found.map_err(gave_up)?.map(|m| m.groups))
+    }
+}
+
+fn step_limit(left: u64) -> u32 {
+    u32::try_from(left).unwrap_or(MAX_STEPS).min(MAX_STEPS)
+}
+
+fn gave_up(code: i32) -> String {
+    format!("the search gave up (error {code})")
+}
 
 /// What a `Regex:` handle stands for: the expression and the parts of its last match.
 #[derive(Debug)]

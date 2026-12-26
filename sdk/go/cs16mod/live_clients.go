@@ -63,6 +63,12 @@ func (p Player) set(name string, value any) error {
 	return err
 }
 
+// SetZoom takes a `CS_*_ZOOM`; keep holds it over shots and reloads.
+func (p Player) SetZoom(kind int32, keep bool) error {
+	_, err := Live("player_set_zoom", p, kind, keep)
+	return err
+}
+
 func (p Player) SetVIP(vip bool) error        { return p.set("player_set_vip", vip) }
 func (p Player) SetHasBomb(has bool) error    { return p.set("player_set_has_bomb", has) }
 func (p Player) SetSubmodel(body int32) error { return p.set("player_set_submodel", body) }
@@ -142,3 +148,16 @@ func (p Player) SetInfo(key, value string) error {
 func (p Player) SetFlags(letters string) error    { return p.set("player_set_flags", letters) }
 func (p Player) AddFlags(letters string) error    { return p.set("player_add_flags", letters) }
 func (p Player) RemoveFlags(letters string) error { return p.set("player_remove_flags", letters) }
+
+// AddAdmin takes what a line of users.ini has; the password and account letters may be empty.
+// It takes effect when the player comes.
+func AddAdmin(auth, access, password, account string) error {
+	_, err := Live("admin_add", auth, access, password, account)
+	return err
+}
+
+// FlushAdmins takes every admin off the list, the ones of the server's files too.
+func FlushAdmins() error {
+	_, err := Live("admin_flush")
+	return err
+}

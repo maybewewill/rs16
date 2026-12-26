@@ -61,7 +61,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | change_task, task_exists, RequestFrame | 3 | have | class `Scheduler`: `after`, `every`, `next_frame`, change and look up |
 |  | get_user_flags, admins_num, admins_lookup | 3 | have | `admins.toml`, `users.ini`, `player.has_flag` |
 |  | set_user_flags, remove_user_flags | 2 | have | `player.set_flags`, `add_flags`, `remove_flags` |
-|  | admins_push, admins_flush | 2 | tier 1 | admins added by a plugin |
+|  | admins_push, admins_flush | 2 | have | `mod.add_admin`, `mod.flush_admins` |
 |  | register_clcmd, register_concmd, register_srvcmd | 3 | have | `@mod.chat_command`, `@mod.console_command` |
 |  | get_clcmd, get_clcmdsnum, get_srvcmd, get_srvcmdsnum, get_concmd, get_concmd_plid, get_concmdsnum | 7 | have | description and admin flag of a command; list of all commands |
 |  | register_menuid, register_menucmd | 2 | have | `Menu`, hook `menu_select` |
@@ -91,13 +91,13 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | set_user_hitzones, get_user_hitzones | 2 | tier 2 | needs a mask in the bullet trace |
 | `cstrike` | cs_get_user_deaths, cs_set_user_deaths, cs_get_user_bpammo, cs_set_user_bpammo, cs_get_user_defuse, cs_set_user_defuse, cs_set_user_model, cs_reset_user_model, cs_get_user_money, cs_set_user_money, cs_get_user_nvg, cs_set_user_nvg, cs_set_user_team, cs_get_user_team, cs_get_user_armor, cs_set_user_armor, cs_user_spawn, cs_get_user_weapon | 18 | have | fields and methods of `Player` |
 |  | cs_get_user_buyzone, cs_get_user_hasprim, cs_get_user_model, cs_get_user_plant, cs_set_user_plant, cs_get_user_vip, cs_set_user_vip, cs_get_user_tked, cs_set_user_tked, cs_get_user_shield, cs_get_user_mapzones, cs_get_user_zoom, cs_get_user_submodel, cs_set_user_submodel, cs_get_user_lastactivity, cs_set_user_lastactivity, cs_get_user_hostagekills, cs_set_user_hostagekills | 18 | have | `player.in_buyzone`, `zones`, `has_bomb`, `can_plant`, `has_shield`, `zoom`, `vip`, `has_primary`, `model`, `submodel`, `last_activity`, `team_killer`, `hostage_kills` |
-|  | cs_set_user_zoom | 1 | tier 1 | forcing a zoom |
+|  | cs_set_user_zoom | 1 | have | `player.zoom = n`, `player.set_zoom(n, keep)` |
 |  | cs_get_user_driving, cs_get_user_stationary | 2 | tier 2 | rarely used and not kept by the game here |
 |  | cs_get_weapon_burst, cs_set_weapon_burst, cs_get_weapon_silen, cs_set_weapon_silen, cs_get_weapon_ammo, cs_set_weapon_ammo, cs_get_weapon_id, cs_get_user_weapon_entity | 8 | have | `player.weapon(id)`: `clip`, `reserve`, `silenced`, `burst`, `id`, `entity_number` |
 |  | cs_get_hostage_foll, cs_set_hostage_foll, cs_get_hostage_id, cs_get_hostage_lastuse, cs_set_hostage_lastuse, cs_get_hostage_nextuse, cs_set_hostage_nextuse | 7 | tier 2 | hostages |
 |  | cs_get_no_knives, cs_set_no_knives, cs_get_armoury_type, cs_set_armoury_type, cs_get_weaponbox_item | 5 | tier 2 | armoury, weapon box, knives |
 |  | cs_get_c4_explode_time, cs_set_c4_explode_time | 2 | have | `mod.bomb()`: `explode_time()`, `set_explode_time(t)` |
-|  | cs_get_c4_defusing, cs_set_c4_defusing | 2 | tier 1 | `bomb.defuser()` says who defuses; setting it is not there |
+|  | cs_get_c4_defusing, cs_set_c4_defusing | 2 | have | `bomb.defuser()`, `bomb.set_defusing(on)` |
 |  | cs_create_entity, cs_find_ent_by_class, cs_find_ent_by_owner, cs_set_ent_class | 4 | have | `mod.create_entity`, `mod.entities(class)`, `classname` |
 |  | cs_get_item_id, cs_get_item_alias, cs_get_translated_item_alias, cs_get_weapon_info, cs_get_weapon_class, cs_is_valid_itemid | 6 | tier 2 | table of weapons and items (price, slot, clip) |
 |  | CS_InternalCommand, CS_OnBuyAttempt, CS_OnBuy | 3 | have | hooks `buy_attempt`, `can_buy_item` and `client_command` |
@@ -177,7 +177,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 | `dbi` | all | 14 | tier 2 | needs a new dependency (older form of `sqlx`) |
 | `sockets` | all | 8 | tier 2 | raw sockets: needs its own guard against the server's network; `http_post_json` is there |
 | `geoip` | all | 15 | tier 2 | needs a database and a new dependency |
-| `regex` | all | 10 | language | Rust, C++ and Go have it; the Python here gets module `re` from `cs-amxx/regex.rs` (tier 1 work, no dependency) |
+| `regex` | all | 10 | language | Rust, C++ and Go have it; Python here has module `re`, on the engine of the natives |
 | `json` | all | 58 | language | `json` of the language; Rust, Go: their libraries |
 | `time` | get_time_length | 1 | language | text of a duration |
 | `float` | all | 59 | language | numbers of the language |

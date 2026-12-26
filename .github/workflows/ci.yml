@@ -67,6 +67,9 @@ jobs:
       - name: Test (dedicated server with Python)
         run: cargo test -p cs-server --features "mod-py" --no-fail-fast
 
+      - name: Test (physics plugin, a workspace of its own)
+        run: cargo test --manifest-path mods/show/physics/Cargo.toml
+
       - name: wasm32 check (shared library crates)
         run: >-
           cargo check --target wasm32-unknown-unknown

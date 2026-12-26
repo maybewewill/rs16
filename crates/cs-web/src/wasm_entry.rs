@@ -1130,7 +1130,7 @@ fn step_and_render(rt_cell: &Rc<RefCell<WebRuntime>>, now_ms: f64) {
             );
             let dynamic = plan.scene_dynamic_data(state.vfs.as_ref(), inset_request);
             r.decals.set_local_spray_player(plan.local_spray_player);
-            if let Some(stats) = r.render_frame(
+            let _ = r.render_frame(
                 &plan.camera,
                 &settings,
                 &dynamic,
@@ -1138,9 +1138,12 @@ fn step_and_render(rt_cell: &Rc<RefCell<WebRuntime>>, now_ms: f64) {
                 &paint_jobs,
                 full_output.pixels_per_point,
                 None,
-            ) {
-                state.last_render_stats = stats;
+            );
+            let clock = state.session_time();
+            for picture in r.take_speeds() {
+                state.cvars.print(&picture.line(clock - state.drawn_at));
             }
+            state.drawn_at = clock;
         }
     }
 

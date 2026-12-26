@@ -2456,6 +2456,9 @@ impl PyVm {
                 Ok(items[pos].clone())
             }
             PyVal::Handle(id) => match self.heap.get(*id) {
+                Some(HeapObj::Native(NativeObjKind::Match(found))) => {
+                    crate::regexp::item(self, found, idx)
+                }
                 Some(HeapObj::List(items)) => {
                     let i = idx.as_int().ok_or_else(|| {
                         self.runtime_err("TypeError", "list indices must be integers")
@@ -3680,6 +3683,8 @@ impl PyVm {
                     NativeObjKind::Menu(_) => "Menu".to_string(),
                     NativeObjKind::CustomWeapon(_) => "CustomWeapon".to_string(),
                     NativeObjKind::Cvar { .. } => "Cvar".to_string(),
+                    NativeObjKind::Pattern(_) => "re.Pattern".to_string(),
+                    NativeObjKind::Match(_) => "re.Match".to_string(),
                     NativeObjKind::Round => "Round".to_string(),
                     NativeObjKind::Weapon { .. } => "Weapon".to_string(),
                     NativeObjKind::Module { name, .. } => format!("module '{name}'"),

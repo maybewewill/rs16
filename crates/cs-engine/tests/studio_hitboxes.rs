@@ -1217,3 +1217,79 @@ fn gap_001_a_sequence_of_two_blends_still_blends_by_the_engines_weight_and_takes
     assert!((yaw(&mut h, 255) - 90.0).abs() < 0.1);
     assert!((yaw(&mut h, 127) - 90.0 * 127.0 / 255.0).abs() < 0.2);
 }
+
+/// 128 units long, 24 wide and 6 high, with its middle at its origin and the flag
+/// `STUDIO_TRACE_HITBOX`.
+const PLANK: &[u8] = include_bytes!("../../../mods/show/physics/assets/models/physics/plank.mdl");
+
+/// A plank at (0, 0, 0) and what `look` sees of it.
+fn with_plank<T: 'static>(
+    bytes: &[u8],
+    angles: Vec3,
+    solid: u8,
+    look: impl FnOnce(&mut EngineApi<'_>, EdictId) -> T + 'static,
+) -> T {
+    let mut h = harness_with_model(bytes.to_vec());
+    run(&mut h, move |eng| {
+        let (mins, maxs) = (Vec3::new(-57.0, -12.0, -34.0), Vec3::new(57.0, 12.0, 34.0));
+        let id = studio_entity(eng, Vec3::ZERO, mins, maxs, 0);
+        let v = eng.ent_mut(id).unwrap();
+        (v.angles, v.solid) = (angles, solid);
+        look(eng, id)
+    })
+}
+
+#[test]
+fn a_player_meets_a_tilted_plank_by_its_hitbox() {
+    // The numbers are worked out in `cs-pm`'s `tilted_boxes.rs`.
+    let landing = |bytes: &[u8], solid: u8| {
+        with_plank(bytes, Vec3::new(30.0, 0.0, 0.0), solid, |eng, plank| {
+            let player = eng.client_edict(0);
+            eng.set_origin(player, Vec3::new(20.0, 0.0, 100.0));
+            let near = eng.pm_physents(player);
+            let to = Vec3::new(20.0, 0.0, 0.0);
+            let from = Vec3::new(20.0, 0.0, 100.0);
+            let hit = eng.pm_player_trace(&near, from, to, 0, cs_engine::PM_NORMAL, -1);
+            assert_eq!(near.edict_of(hit.ent), Some(plank));
+            hit.endpos.z
+        })
+    };
+    let tilted = landing(PLANK, SOLID_BBOX);
+    assert!((tilted - 60.2848).abs() < 0.0001, "{tilted}");
+
+    // Everything else is met by its box: a thing that is no `SOLID_BBOX`, and a model without the
+    // flag.
+    let mut plain = PLANK.to_vec();
+    plain[136..140].fill(0);
+    for z in [landing(PLANK, SOLID_SLIDEBOX), landing(&plain, SOLID_BBOX)] {
+        assert!((z - 70.03125).abs() < 0.0001, "{z}");
+    }
+}
+
+#[test]
+fn a_bullet_meets_a_turned_plank_as_it_lies_there() {
+    let hit = |flags: u32| {
+        with_plank(
+            PLANK,
+            Vec3::new(0.0, 90.0, 0.0),
+            SOLID_BBOX,
+            move |eng, plank| {
+                // The box around a plank that is turned by 90 degrees.
+                eng.set_size(
+                    plank,
+                    Vec3::new(-12.0, -64.0, -3.0),
+                    Vec3::new(12.0, 64.0, 3.0),
+                );
+                eng.ent_mut(plank).unwrap().flags = flags;
+                ray(eng, Vec3::new(0.0, 200.0, 0.0), Vec3::ZERO)
+                    .trace
+                    .end_pos
+                    .y
+            },
+        )
+    };
+    assert!(near(hit(0), 64.0 + 0.03125), "{}", hit(0));
+    // A monster keeps the yaw 0 of the retail game.
+    let monster = cs_engine::consts::FL_MONSTER;
+    assert!(near(hit(monster), 12.0 + 0.03125), "{}", hit(monster));
+}

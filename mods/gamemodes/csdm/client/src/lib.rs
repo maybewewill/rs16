@@ -13,16 +13,17 @@ pub fn render_csdm_hud(host: &mut impl HostBridge, health: i32) {
     let streak = STREAK.load(Ordering::Relaxed);
     let prot = PROTECTED.load(Ordering::Relaxed) != 0;
     let mut canvas = HudCanvas::new();
-    canvas.vgui_box(0.015, 0.18, 0.19, 0.095, "CSDM");
+    // In the middle of the top edge: a radar of any size and the menus lie on the left.
+    canvas.vgui_box(0.405, 0.02, 0.19, 0.095, "CSDM");
     let status = if prot {
         format!("PROTECTED | STREAK {streak}")
     } else {
         format!("STREAK {streak} | /guns")
     };
-    canvas.amber_text(0.025, 0.215, 13.0, &status);
+    canvas.amber_text(0.415, 0.055, 13.0, &status);
     let frac = (health.clamp(0, 100) as f32) / 100.0;
     let bar_col = if prot { vgui::HUD_CT_BLUE } else { vgui::HUD_AMBER };
-    canvas.vgui_progress_bar(0.025, 0.248, 0.17, 0.016, frac, bar_col);
+    canvas.vgui_progress_bar(0.415, 0.088, 0.17, 0.016, frac, bar_col);
     canvas.flush(host);
 }
 

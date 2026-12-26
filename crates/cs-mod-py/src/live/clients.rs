@@ -8,6 +8,15 @@ use crate::value::{HeapObj, NativeObjKind, PyVal};
 use crate::vm::PyVm;
 
 pub(super) const TOPIC: Topic = Topic {
+    module: &[
+        Method(
+            "add_admin",
+            "admin_add",
+            &["auth", "access", "password", "account"],
+            from_live,
+        ),
+        Method("flush_admins", "admin_flush", &[], from_live),
+    ],
     player: &[
         Method("aiming_at", "player_aim", &["distance"], tuple),
         Method("hears", "player_hears", &["other"], yes_no),
@@ -17,6 +26,7 @@ pub(super) const TOPIC: Topic = Topic {
             &["other", "listen"],
             yes_no,
         ),
+        Method("set_zoom", "player_set_zoom", &["kind", "keep"], from_live),
         Method("info", "player_info", &["key"], from_live),
         Method("set_info", "player_set_info", &["key", "value"], from_live),
         Method(
@@ -54,7 +64,7 @@ pub(super) const TOPIC: Topic = Topic {
         read("has_primary", "player_has_primary", yes_no),
         read("zones", "player_zones", from_live),
         read("fov", "player_fov", from_live),
-        read("zoom", "player_zoom", from_live),
+        both("zoom", "player_zoom", "player_set_zoom", from_live),
         read("last_attacker", "player_last_attacker", attacker),
         both("vip", "player_vip", "player_set_vip", yes_no),
         both("has_bomb", "player_has_bomb", "player_set_has_bomb", yes_no),
