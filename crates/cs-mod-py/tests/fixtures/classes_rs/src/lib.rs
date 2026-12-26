@@ -216,6 +216,7 @@ const TANK: PlayerClass = PlayerClass {
     weapons: Some("m249 deagle"),
     glow: Some([0, 0, 255]),
     menu: "/class",
+    voice: Some(80.0),
     ..PlayerClass::named("Tank")
 };
 const SHOP: Shop = Shop("/shop");

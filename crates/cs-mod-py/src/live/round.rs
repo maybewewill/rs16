@@ -2,12 +2,20 @@
 
 use cs_mod_host::live::LiveValue;
 
-use super::{Topic, call, from_live};
+use super::{Method, Topic, call, from_live, yes_no};
 use crate::error::PyError;
 use crate::value::PyVal;
 use crate::vm::{HostBridge, PyVm};
 
-pub(super) const TOPIC: Topic = Topic::EMPTY;
+pub(super) const TOPIC: Topic = Topic {
+    module: &[Method(
+        "end_round",
+        "end_round",
+        &["winner", "text"],
+        yes_no,
+    )],
+    ..Topic::EMPTY
+};
 
 /// `mod.time_left` and `mod.objectives`.
 pub(crate) fn mod_attr(

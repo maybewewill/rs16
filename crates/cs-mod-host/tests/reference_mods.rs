@@ -174,7 +174,7 @@ fn all_six_reference_mods_discover_and_repack_cleanly_as_csmod() {
 
 #[test]
 fn ref_mod_deathmatch_respawns_and_announces() {
-    let (mut server, mut hub, mut conn, mut now) = connect_player("gamemodes/csdm", false, false);
+    let (mut server, mut hub, mut conn, mut now) = connect_player("gamemodes/csdm", false, true);
     pump_pair(&mut server, &mut hub, &mut conn, &mut now, 15);
     assert_eq!(
         conn.fx().hud.center_print.as_deref(),
@@ -190,8 +190,7 @@ fn ref_mod_deathmatch_respawns_and_announces() {
 
 #[test]
 fn ref_mod_gungame_tracks_levels_and_announces_victory() {
-    let (mut server, mut hub, mut conn, mut now) =
-        connect_player("gamemodes/gungame", false, false);
+    let (mut server, mut hub, mut conn, mut now) = connect_player("gamemodes/gungame", false, true);
     for _ in 0..3 {
         conn.send_stringcmd("gg_kill");
         pump_pair(&mut server, &mut hub, &mut conn, &mut now, 10);

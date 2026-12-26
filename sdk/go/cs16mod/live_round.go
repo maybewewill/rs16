@@ -39,6 +39,12 @@ func RoundBomb() (string, error) {
 	return state, err
 }
 
+// EndRound ends the round: 1 terrorists, 2 counter-terrorists, 0 draw. Everybody reads the text in
+// the middle. It is false when the round is over already.
+func EndRound(winner int32, text string) (bool, error) {
+	return liveBool("end_round", winner, text)
+}
+
 // MapTimeLeft is the seconds until mp_timelimit ends the map, 0 without a limit.
 func MapTimeLeft() (int32, error) { return roundNumber("map_time_left") }
 

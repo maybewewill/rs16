@@ -39,6 +39,12 @@ impl Round {
     pub fn bomb(self, host: &mut impl HostBridge) -> Answer<Option<String>> {
         ask(host, "round_bomb", &[])
     }
+
+    /// Ends the round: 1 terrorists, 2 counter-terrorists, 0 draw. Everybody reads the text in the
+    /// middle. False when the round is over already.
+    pub fn end(self, host: &mut impl HostBridge, winner: i32, text: &str) -> Answer<bool> {
+        ask(host, "end_round", &[winner.into(), text.into()])
+    }
 }
 
 /// Seconds until `mp_timelimit` ends the map; 0 without a limit.

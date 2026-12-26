@@ -34,6 +34,7 @@ from cs16 import mod, vfx, Color, HookAction, Armor, Team, Menu
         "traces",
         "vfx",
         "sound",
+        "admins",
     ],
 )
 def _meta():
@@ -61,6 +62,8 @@ M1V1_BANNER_CHAMP = "ARENA 1 [SERVER CHAMPION] — {p1} vs {p2} ({mode})"
 M1V1_BANNER_ARENA = "ARENA {arena} — {p1} vs {p2} ({mode})"
 M1V1_WAIT_QUEUE = "\\x04[Arena Wait]\\x01 Waiting 1 round for the next 1v1 arena."
 M1V1_NO_BUY = "No buying here: choose your weapons with /guns"
+M1V1_ROUND_OVER = "All duels are decided"
+M1V1_NO_ACCESS = "\\x04[Multi-1v1]\\x01 This is only for admins."
 M1V1_DUEL_WIN = "\\x04{tag}\\x01 {winner} defeated {loser}! (+{delta} Elo -> {elo})"
 M1V1_CHAMP_DEFEND = "\\x04[Arena 1]\\x01 {winner} defended the Server Champion crown ({defenses} defenses)!"
 M1V1_PROMOTED = "\\x04[Arena {arena}]\\x01 Promoted UP to Arena {arena}!"
@@ -83,6 +86,8 @@ M1V1_BANNER_CHAMP = "АРЕНА 1 [ЧЕМПИОН СЕРВЕРА] — {p1} пр�
 M1V1_BANNER_ARENA = "АРЕНА {arena} — {p1} против {p2} ({mode})"
 M1V1_WAIT_QUEUE = "\\x04[Арена Ожидание]\\x01 Ожидание 1 раунд до следующей дуэли 1v1."
 M1V1_NO_BUY = "Покупка отключена: выберите оружие через /guns"
+M1V1_ROUND_OVER = "Все дуэли завершены"
+M1V1_NO_ACCESS = "\\x04[Multi-1v1]\\x01 Это только для админов."
 M1V1_DUEL_WIN = "\\x04{tag}\\x01 {winner} победил {loser}! (+{delta} Elo -> {elo})"
 M1V1_CHAMP_DEFEND = "\\x04[Арена 1]\\x01 {winner} защитил корону Чемпиона сервера (защит: {defenses})!"
 M1V1_PROMOTED = "\\x04[Арена {arena}]\\x01 Повышение на Арену {arena}!"
@@ -386,7 +391,7 @@ def equip_duelist(player, pref, mode):
 
 def sync_ladder_with_active():
     global ladder
-    active_players = [p for p in mod.players() if p.team != Team.SPECTATOR]
+    active_players = [p for p in mod.players() if p.alive]
     active_slots = [p.slot for p in active_players]
     active_set = set(active_slots)
 
@@ -540,6 +545,19 @@ def promote_and_relegate_ladder():
             pl.chat(pl.tr("M1V1_RELEGATED", arena=arena_num + 1))
 
 
+def end_decided_round():
+    """When all duels are decided the round is over, although winners of both teams live."""
+    if not active_arenas or any(a["winner"] is None for a in active_arenas):
+        return
+    promote_and_relegate_ladder()
+    # The first of an arena is the terrorist. The team with more duels has won.
+    t = len([a for a in active_arenas if a["winner"] == a["slot_a"]])
+    ct = len(active_arenas) - t
+    if mod.end_round(Team.TERRORIST if t > ct else Team.CT if ct > t else None):
+        for p in mod.players():
+            p.center_print(p.tr("M1V1_ROUND_OVER"))
+
+
 def format_enabled_modes(pref):
     enabled = []
     if pref.get("allow_rifle", True):
@@ -687,20 +705,17 @@ def on_client_join(ev):
     get_pref(p)
 
 
-@mod.hook("client_disconnect", phase="post")
-def on_client_leave(ev):
-    global waiting_slot
-    slot = ev.slot
-    if slot in ladder:
-        ladder.remove(slot)
-    if waiting_slot == slot:
-        waiting_slot = None
-    slot_to_arena.pop(slot, None)
-
-
 @mod.hook("round_start", phase="post")
 def on_round_start(ev):
     start_arena_round()
+
+
+@mod.hook("round_end_check", phase="pre")
+def on_round_end_check(ev):
+    """The round ends with the last duel, not before it."""
+    if any(a["winner"] is None for a in active_arenas):
+        return HookAction.SUPERCEDE
+    return HookAction.CONTINUE
 
 
 @mod.hook("can_buy_item", phase="pre")
@@ -775,8 +790,7 @@ def on_player_killed(ev):
             for p in mod.players():
                 p.chat(p.tr("M1V1_CHAMP_DEFEND", winner=pw.name, defenses=sw["defenses"]))
 
-    if all(a["winner"] is not None for a in active_arenas):
-        promote_and_relegate_ladder()
+    end_decided_round()
 
 
 @mod.hook("round_end", phase="post")
@@ -789,9 +803,14 @@ def on_client_disconnect(ev):
     global ladder, waiting_slot
     slot = ev.slot
     ladder = [s for s in ladder if s != slot]
-    slot_to_arena.pop(slot, None)
     if waiting_slot == slot:
         waiting_slot = None
+    arena = slot_to_arena.pop(slot, None)
+    if arena is not None and arena["winner"] is None:
+        # Who leaves has lost the duel, but it counts for nobody's Elo.
+        arena["winner"] = arena["slot_b"] if slot == arena["slot_a"] else arena["slot_a"]
+        arena["loser"] = slot
+        end_decided_round()
 
 
 @mod.chat_command("/guns", "!guns", "guns")
@@ -835,5 +854,9 @@ def cmd_rank_console(player, args):
 
 @mod.console_command("arena_start")
 def cmd_arena_start(player, args):
+    # None is the console of the server.
+    if player is not None and not any(player.has_flag(flag) for flag in "ach"):
+        player.chat(player.tr("M1V1_NO_ACCESS"))
+        return HookAction.HANDLED
     start_arena_round()
     return HookAction.HANDLED

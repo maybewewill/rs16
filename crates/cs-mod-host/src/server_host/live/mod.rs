@@ -134,9 +134,11 @@ pub(super) use classes::{Classes, round_starts, tick as tick_classes};
 pub(super) use data::joined as player_joined;
 pub(super) use huds::other_text;
 pub(super) use looking::{CallWatch, tick_watch};
-pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as player_spawned};
+pub(super) use looks::{
+    box_dropped, deployed as weapon_deployed, model_to_wear, spawned as player_spawned,
+};
 pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
-pub(super) use modes::{holds_round, infected, is_peace, stops_end};
+pub(super) use modes::{holds_round, infected, spares, stops_end};
 pub(super) use open_menu::{leave_menu_of_game, note_menu};
 pub(super) use pauses::{pause, unpause};
 pub(super) use player_class::{knife_damage, may_have};

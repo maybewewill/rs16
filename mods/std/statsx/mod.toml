@@ -5,6 +5,6 @@ version = "1.0.0"
 api_version = 2
 side = "server"
 entry_server = "server.wasm"
-permissions = ["entities", "messages", "commands", "storage", "sound", "rpc"]
+permissions = ["entities", "messages", "commands", "storage", "sound", "rpc", "cvars"]
 fuel_per_frame = 2000000
 max_memory_bytes = 4194304

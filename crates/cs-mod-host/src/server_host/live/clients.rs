@@ -8,6 +8,7 @@ use cs_mod_api::services::{AdminEntry, AdminRegistry};
 use cs_amxx::csx::MapStats;
 
 use super::*;
+use crate::own_models;
 
 /// What a client is asked about: it needs no permission, as the old fields of a player.
 pub(super) fn is_read(name: &str) -> bool {
@@ -95,9 +96,10 @@ pub(super) const READS: &[Function] = &[
     )),
     read!("player_rendering", "rendering", |c, s| c.rendering(s)),
     read!("player_footsteps", "footsteps", |c, s| flag(!c.silent(s))),
-    read!("player_model", "model", |c, s| Ok(LiveValue::Text(
-        c.with_hooks_or_none(|eng, h| h.get_user_model(s, eng))
-    ))),
+    read!("player_model", "model", |c, s| {
+        let folder = c.with_hooks_or_none(|eng, h| h.get_user_model(s, eng));
+        Ok(LiveValue::Text(own_models::name(&folder).to_string()))
+    }),
     read!("player_in_buyzone", "in_buyzone", |c, s| flag(
         c.with_hooks(|_, h| h.get_user_buyzone(s))
     )),

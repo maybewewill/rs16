@@ -103,42 +103,33 @@ jobs:
           set -euo pipefail
           NAME="cs16-rs-${TAG}-${PLATFORM}"
           STAGE="release-stage/${NAME}"
-          mkdir -p "${STAGE}/mods/std" "${STAGE}/mods/community" "${STAGE}/mods/gamemodes" "${STAGE}/mods/tools" "${STAGE}/mods/packages" "${STAGE}/docs" "${STAGE}/configs" "${STAGE}/sdk"
+          mkdir -p "${STAGE}/mods/packages" "${STAGE}/docs/dev" "${STAGE}/configs" "${STAGE}/sdk"
 
           for bin in cs16-launcher cs-client cs-server cs-hltv cs-master cs-relay cs-probe; do
             cp "target/${TARGET}/release/${bin}${EXT}" "${STAGE}/"
           done
 
-          for group in std gamemodes; do
-            for dir in mods/${group}/*/; do
-              [ -f "${dir}mod.toml" ] || continue
-              mod_name="$(basename "${dir}")"
-              dest="${STAGE}/mods/${group}/${mod_name}"
-              mkdir -p "${dest}"
-              cp "${dir}mod.toml" "${dest}/"
-              [ -f "${dir}lang.toml" ] && cp "${dir}lang.toml" "${dest}/"
-              for wasm in "${dir}"*.wasm; do
-                [ -f "${wasm}" ] && cp "${wasm}" "${dest}/"
-              done
-              [ -d "${dir}assets" ] && cp -R "${dir}assets" "${dest}/assets"
+          # All plugins with what they need, but not what they are built from.
+          git ls-files mods | grep -vE '\.(rs|cpp|go|mod|lock)$|/(Cargo\.toml|compile_commands\.json)$' |
+            while read -r file; do
+              mkdir -p "${STAGE}/$(dirname "${file}")"
+              cp "${file}" "${STAGE}/${file}"
             done
-          done
-          if ls mods/community/*.py >/dev/null 2>&1; then
-            cp mods/community/*.py "${STAGE}/mods/community/"
-          fi
-          if ls mods/gamemodes/*.py >/dev/null 2>&1; then
-            cp mods/gamemodes/*.py "${STAGE}/mods/gamemodes/"
-          fi
-          cp mods/tools/*.py "${STAGE}/mods/tools/"
           if ls dist/mods/*.csmod >/dev/null 2>&1; then
             cp dist/mods/*.csmod "${STAGE}/mods/packages/"
           fi
           cp -R configs/. "${STAGE}/configs/"
           cp -R sdk/. "${STAGE}/sdk/"
           cp README.md CHANGELOG.md LICENSE THIRD-PARTY-NOTICES.md "${STAGE}/"
-          cp docs/MODDING.md docs/MODDING-TOOLS.md docs/DEPLOYMENT.md docs/COMPARISON.md docs/LICENSING.md docs/REWRITE_ADVANTAGES.md "${STAGE}/docs/"
+          cp docs/*.md "${STAGE}/docs/"
+          cp docs/dev/bots.md docs/dev/bot-arena.md "${STAGE}/docs/dev/"
           mkdir -p "${STAGE}/.github"
           cp -R .github/assets "${STAGE}/.github/assets"
+
+          # Every plugin that the list names is there.
+          sed -n 's/^path = "\(.*\)".*/\1/p' configs/plugins.toml | while read -r path; do
+            [ -e "${STAGE}/configs/${path}" ] || { echo "Not in the package: ${path}"; exit 1; }
+          done
 
           mkdir -p release-out
           if [ "${ARCHIVE}" = "zip" ]; then

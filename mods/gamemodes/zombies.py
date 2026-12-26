@@ -25,10 +25,10 @@ def _meta():
 # True: every map starts with this mode. False: an admin starts it with /zombies.
 AUTO = True
 
-# The look of the zombies: the name of a folder in models/player. This one is in every
-# Counter-Strike, and a green glow makes a zombie of it. A model of your own must be made for
-# players of Counter-Strike (it has 111 sequences): monsters of Half-Life do not work.
-ZOMBIE_MODEL = "guerilla"
+# The look of the zombies: "zombie" is the server's own model, with claws in the place of the
+# knife. The players get it when they join. A model of your own is the name of a folder in
+# models/player; it must be made for players of Counter-Strike (it has 111 sequences).
+ZOMBIE_MODEL = "zombie"
 
 # The sounds are in every Half-Life. Your own ones go into the folder sound/ of the server, and
 # the players download them.
@@ -38,7 +38,7 @@ SOUND_HUMANS = "radio/ctwin.wav"
 # ---- Who is who ----
 
 zombie = PlayerClass("Zombie", health=1500, speed=275, gravity=0.8, model=ZOMBIE_MODEL,
-                     glow=(0, 160, 0), knife_damage=70, weapons=[])
+                     knife_damage=70, weapons=[])
 
 mode = GameMode("Zombies", countdown=15, infect=True, respawn=5, respawn_as="zombies",
                 time_wins="humans", auto=AUTO)

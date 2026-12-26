@@ -45,6 +45,9 @@ fn load_gamemodes_lang() -> String {
 
 fn load_multi_1v1(services: SharedPlatformServices) -> (PyModInstance, BTreeMap<String, String>) {
     let src = std::fs::read_to_string(multi_1v1_path()).expect("read multi_1v1.py");
+    // These tests have no game whose round could end; `game_modes.rs` has one.
+    let src =
+        src.replace("mod.end_round(", "no_game(") + "\ndef no_game(winner):\n    return False\n";
     let mut inst = PyModInstance::from_source(
         "multi_1v1",
         "multi_1v1.py",

@@ -30,7 +30,7 @@ pub struct PlayerClass {
     pub speed: Option<f32>,
     /// 1.0 is usual.
     pub gravity: Option<f32>,
-    /// The folder in `models/player`.
+    /// The folder in `models/player`, or `"zombie"`: the server's own zombie, with claws.
     pub model: &'static str,
     pub glow: Option<[u8; 3]>,
     /// What each hit with the knife takes.
@@ -47,6 +47,9 @@ pub struct PlayerClass {
     pub team: &'static str,
     /// Letters of admin flags; empty for everybody.
     pub access: &'static str,
+    /// The pitch of their cries, 100 is usual. With less they groan, too. `None`: 60 for the
+    /// model `"zombie"`, 100 for all others.
+    pub voice: Option<f32>,
 }
 
 impl PlayerClass {
@@ -66,6 +69,7 @@ impl PlayerClass {
             menu: "",
             team: "",
             access: "",
+            voice: None,
         }
     }
 
@@ -87,6 +91,7 @@ impl PlayerClass {
             or_none(self.team),
             or_none(self.access),
             or_none(self.knife),
+            number(self.voice),
         ];
         ask(host, "class_open", &args)
     }

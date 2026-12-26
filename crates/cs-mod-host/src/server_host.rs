@@ -1716,6 +1716,11 @@ impl ServerModHost {
     fn start_instance(&mut self, pkg: LoadedPackage, binary_sha256: String) -> Result<(), String> {
         self.id_is_free(&pkg)?;
         let id = pkg.manifest.id.clone();
+        if id.eq_ignore_ascii_case(crate::OWN_MODELS_ID) {
+            return Err(format!(
+                "the name `{id}` belongs to the models of the server; give the plugin another id"
+            ));
+        }
         let is_py = is_python_manifest(&pkg.manifest);
         let rpc_dispatcher = self.make_rpc_dispatcher();
         if let Some(texts) = crate::package::texts(&pkg) {
@@ -3326,6 +3331,28 @@ impl ServerHostUserMsgInterceptor {
             UserMsgIntercept::Pass
         }
     }
+
+    /// Lets a sound of a player go out in the voice of their class. False for all others.
+    fn say_with_own_voice(&self, eng: &mut EngineApi<'_>, sound: &SoundCall<'_>) -> bool {
+        let slot = sound.ent.index.wrapping_sub(1);
+        if slot >= u16::from(eng.max_clients()) {
+            return false;
+        }
+        let pitch = {
+            let Ok(core) = self.core.try_lock() else {
+                return false;
+            };
+            let classes = &core.classes.player_classes;
+            classes.pitch_of(slot as u8, sound.sample, sound.pitch, eng.clock())
+        };
+        pitch.is_some_and(|pitch| {
+            let (ent, channel, sample) = (sound.ent, sound.channel, sound.sample);
+            let (volume, attenuation, flags) = (sound.volume, sound.attenuation, sound.flags);
+            // This one is not asked about again.
+            eng.emit_sound_flags(ent, channel, sample, volume, attenuation, flags, pitch);
+            true
+        })
+    }
 }
 
 impl UserMsgInterceptor for ServerHostUserMsgInterceptor {
@@ -3397,6 +3424,9 @@ impl UserMsgInterceptor for ServerHostUserMsgInterceptor {
             amxx.forward_emit_sound(eng, hooks, sound, post)
         });
         self.sound_stopped = !post && !goes_out;
+        if goes_out && !post && self.say_with_own_voice(eng, sound) {
+            return false;
+        }
         goes_out
     }
 
@@ -4885,7 +4915,9 @@ fn run_ops(
                 let _ = cs_hooks::set_player_rendering(eng, slot, fx, rgb, mode, amount);
             }
             EngineOp::SetPlayerModel { slot, model } => {
-                if let Some(g) = game.as_deref_mut() {
+                if let Some(g) = game.as_deref_mut()
+                    && let Some(model) = live::model_to_wear(core_arc, eng, mod_id, &model)
+                {
                     let _ = cs_hooks::set_player_model(g, eng, slot, &model);
                 }
             }
@@ -5824,8 +5856,9 @@ impl CsHookSink for ServerModHostSink {
             ctx.damage = damage;
         }
         if phase == HookPhase::Pre
-            && ctx.attacker.is_some_and(|a| a != ctx.victim)
-            && live::is_peace(&self.core)
+            && ctx
+                .attacker
+                .is_some_and(|a| a != ctx.victim && live::spares(&self.core, ctx.victim, a))
         {
             return HookAction::Supercede;
         }
@@ -6128,9 +6161,7 @@ impl CsHookSink for ServerModHostSink {
         phase: HookPhase,
         ctx: &mut CanBuyItemCtx,
     ) -> HookAction {
-        if phase == HookPhase::Pre && !live::may_have(&self.core, ctx.slot, ctx.item_id) {
-            return HookAction::Supercede;
-        }
+        let refused = phase == HookPhase::Pre && !live::may_have(&self.core, ctx.slot, ctx.item_id);
         let ev = ActiveEvent {
             i32_args: [
                 i32::from(ctx.slot),
@@ -6142,7 +6173,11 @@ impl CsHookSink for ServerModHostSink {
             ],
             ..Default::default()
         };
+        // The plugins hear of it all the same, so that they can tell the player why.
         let res = dispatch_hook_core(&self.core, Some(g), eng, HookId::CanBuyItem, phase, &ev);
+        if refused {
+            return HookAction::Supercede;
+        }
         if phase == HookPhase::Pre
             && res.action == HookAction::Override
             && let Some(new_price) = res.override_i32

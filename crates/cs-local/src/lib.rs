@@ -688,6 +688,10 @@ impl LocalGame {
                 let _ = host.load_configs_dir(v.root().join("cstrike"));
                 host.set_game_dirs(vec![v.root().join(v.game_dir()), v.root().join("valve")]);
             }
+            if let Some(ref mut v) = vfs {
+                v.mount_mod_assets(cs_mod_host::OWN_MODELS_ID, cs_mod_host::own_models())
+                    .map_err(|e| e.to_string())?;
+            }
             if let Some(ref toml_path) = opts.plugins_toml {
                 let _ = host.load_plugins_toml(toml_path)?;
                 if let Some(ref mut v) = vfs {

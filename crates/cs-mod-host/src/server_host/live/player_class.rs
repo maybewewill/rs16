@@ -9,6 +9,7 @@ use cs_mod_api::{AdminFlags, ArmorKind};
 use super::classes::{Plugins, lock, player_value};
 use super::menus::{self, Kind as Menu, Line, words};
 use super::*;
+use crate::own_models;
 
 pub(super) const FUNCTIONS: &[Function] = &[
     ("class_open", Entities, Load, |c| c.class_open()),
@@ -28,6 +29,27 @@ pub(super) const FUNCTIONS: &[Function] = &[
 const GLOW: u8 = 19;
 const GLOW_AMOUNT: u8 = 16;
 const KNIFE: u8 = WeaponId::Knife as u8;
+
+/// The voice of the game: everybody's cries at their own pitch.
+const USUAL_VOICE: f32 = 100.0;
+/// `CHAN_VOICE` and `ATTN_NORM`. Two sounds on one channel of a player are never heard at once.
+const VOICE: u8 = 2;
+const FAR: f32 = 0.8;
+/// What a player cries when hit or killed.
+const CRIES: [&str; 8] = [
+    "player/bhit_flesh",
+    "player/headshot",
+    "player/pl_pain",
+    "player/pl_shot",
+    "player/pl_fallpain",
+    "player/pl_die",
+    "player/die",
+    "player/death",
+];
+/// Cries that are a groan and a growl when they are slow. Every player of the game has them.
+const GROANS: [&str; 2] = ["player/die2.wav", "player/death6.wav"];
+const GROWL: &str = "player/die1.wav";
+
 /// The keys an ability can wait for.
 const KEYS: &[(&str, u16)] = &[
     ("use", buttons::IN_USE),
@@ -63,8 +85,12 @@ struct Class {
     knife_damage: Option<f32>,
     /// The model of the knife as the player sees it, claws for instance.
     knife: String,
+    /// The pitch of their cries, 100 is usual.
+    voice: f32,
     /// The knife is always among them.
     weapons: Option<Vec<u8>>,
+    /// They are the zombie of the server, which has claws in the place of the knife.
+    zombie: bool,
     /// It is still theirs in the next life.
     keep: bool,
     menu: Option<String>,
@@ -81,6 +107,8 @@ struct Member {
     pressed: u16,
     /// When each ability can be used again.
     ready: BTreeMap<String, f64>,
+    /// When they groan the next time.
+    groans: Option<f64>,
 }
 
 #[derive(Default)]
@@ -108,6 +136,19 @@ impl Class {
     fn allows(&self, weapon: u8) -> bool {
         let all = self.weapons.as_ref();
         weapon == KNIFE || all.is_none_or(|all| all.contains(&weapon))
+    }
+
+    /// Whether they have claws, so that no knife is to be seen in the hand. Players get the files
+    /// when a map starts, so those of a plugin that is loaded later are not there yet.
+    fn has_claws(&self, eng: &EngineApi<'_>) -> bool {
+        let there = |file: &str| skins::there(eng, file).is_some();
+        self.zombie && there(&own_models::player_file(&self.model)) && there(&self.knife)
+    }
+
+    /// A zombie that does not look like one glows, so that everybody knows it.
+    fn glow(&self, eng: &EngineApi<'_>) -> Option<[u8; 3]> {
+        let unknown = self.zombie && !self.has_claws(eng);
+        self.glow.or(unknown.then_some(own_models::GLOW))
     }
 }
 
@@ -176,8 +217,36 @@ impl PlayerClasses {
         (!model.is_empty()).then(|| model.clone())
     }
 
-    pub fn knife_of(&self, slot: u8) -> &str {
-        self.class_of(slot).map_or("", |c| &c.knife)
+    pub fn knife_of(&self, slot: u8, eng: &EngineApi<'_>) -> &str {
+        let class = self.class_of(slot);
+        let class = class.filter(|c| !c.zombie || c.has_claws(eng));
+        class.map_or("", |c| &c.knife)
+    }
+
+    pub fn has_claws(&self, slot: u8, eng: &EngineApi<'_>) -> bool {
+        self.class_of(slot).is_some_and(|c| c.has_claws(eng))
+    }
+
+    fn voice_of(&self, slot: u8) -> f32 {
+        self.class_of(slot).map_or(USUAL_VOICE, |c| c.voice)
+    }
+
+    /// The pitch of a sound that the player makes, when their class gives it another one. The
+    /// sounds of the knife go half the way with the voice.
+    pub fn pitch_of(&self, slot: u8, sample: &str, pitch: i32, now: f64) -> Option<i32> {
+        let voice = self.voice_of(slot);
+        if voice == USUAL_VOICE {
+            return None;
+        }
+        let much = if sample.starts_with("weapons/knife_") {
+            (voice + USUAL_VOICE) / 2.0
+        } else if CRIES.iter().any(|c| sample.starts_with(c)) {
+            // No two cries are quite the same.
+            voice * (0.94 + 0.12 * chance(slot, now) as f32)
+        } else {
+            return None;
+        };
+        Some(((pitch as f32 * much / USUAL_VOICE) as i32).clamp(1, 255))
     }
 
     pub fn allows(&self, slot: u8, weapon: u8) -> bool {
@@ -213,6 +282,7 @@ impl PlayerClasses {
             class: class.to_string(),
             pressed: u16::MAX,
             ready: BTreeMap::new(),
+            groans: None,
         };
         self.members.insert(slot, member);
         self.had.insert(slot);
@@ -257,7 +327,7 @@ pub(super) fn apply(
         let mut core = lock(core_arc);
         core.classes.looks.changed(slot);
         let class = core.classes.player_classes.class_of(slot);
-        let values = class.map(|c| (c.health, c.armor, c.speed, c.gravity, c.glow));
+        let values = class.map(|c| (c.health, c.armor, c.speed, c.gravity, c.glow(eng)));
         (values, class.and_then(|c| c.weapons.clone()))
     };
     let was = g.players.get(usize::from(slot)).and_then(Option::as_ref);
@@ -399,11 +469,16 @@ pub(super) fn tick(
             });
         }
     }
-    let (calls, used) = {
+    let (calls, used, groaning) = {
         let mut core = lock(core_arc);
         let classes = &mut core.classes.player_classes;
-        (std::mem::take(&mut classes.calls), used(classes, g, eng))
+        let calls = std::mem::take(&mut classes.calls);
+        (calls, used(classes, g, eng), groaning(classes, g, eng))
     };
+    for slot in groaning {
+        let groan = GROANS[(chance(slot, now) * 1.99) as usize];
+        eng.emit_sound(eng.client_edict(slot), VOICE, groan, 0.5, FAR, 100);
+    }
     if !calls.is_empty() {
         let mut plugins = Plugins::new(core_arc, Some(&mut *g), eng);
         for (mod_id, cb, slot) in calls {
@@ -436,6 +511,35 @@ pub(super) fn tick(
             }
         }
     }
+}
+
+/// A number from 0 to 1 that is another one for each player and moment.
+fn chance(slot: u8, now: f64) -> f64 {
+    let seed = now.to_bits() ^ u64::from(slot);
+    let mixed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    let mixed = (mixed ^ seed).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (mixed >> 32) as f64 / f64::from(u32::MAX)
+}
+
+/// The players with a low voice who groan now: each after 5 to 11 seconds.
+fn groaning(classes: &mut PlayerClasses, g: &GameState, eng: &EngineApi<'_>) -> Vec<u8> {
+    let now = eng.clock();
+    let low = |slot: &u8| classes.voice_of(*slot) < USUAL_VOICE;
+    let slots: Vec<u8> = classes.members.keys().copied().filter(low).collect();
+    let mut groaning = Vec::new();
+    for slot in slots {
+        let Some(member) = classes.members.get_mut(&slot) else {
+            continue;
+        };
+        if member.groans.is_none_or(|at| at <= now) {
+            let next = now + 5.0 + 6.0 * chance(slot, now);
+            let first = member.groans.replace(next).is_none();
+            if !first && cs_hooks::is_player_alive(g, eng, slot) {
+                groaning.push(slot);
+            }
+        }
+    }
+    groaning
 }
 
 /// The abilities whose keys went down since the last frame.
@@ -573,7 +677,7 @@ impl Call<'_, '_> {
     }
 
     /// `name, health, armor, speed, gravity, model, glow, knife_damage, weapons, keep, menu, team,
-    /// access, knife`
+    /// access, knife, voice`
     fn class_open(&mut self) -> Answer {
         let name = self.text(0)?;
         if name.is_empty() || name.len() > 48 {
@@ -587,6 +691,16 @@ impl Call<'_, '_> {
             LiveValue::None => None,
             _ => Some(self.command(10)?),
         };
+        let model = self.player_model(5)?;
+        let mut knife = self.model_file(13)?;
+        let mut voice = self.in_bounds(14, 1.0, 255.0)?;
+        let claws = own_models::claws(&model);
+        if let Some(claws) = claws {
+            if knife.is_empty() {
+                knife = claws.to_string();
+            }
+            voice = voice.or(Some(own_models::VOICE));
+        }
         let class = Class {
             mod_id: self.mod_id.to_string(),
             name: name.clone(),
@@ -594,14 +708,16 @@ impl Call<'_, '_> {
             armor: self.in_bounds(2, 0.0, 999.0)?.map(|x| x as i32),
             speed: self.in_bounds(3, 1.0, 2000.0)?,
             gravity: self.in_bounds(4, 0.01, 10.0)?,
-            model: self.player_model(5)?,
+            model,
             glow: match self.arg(6) {
                 LiveValue::None => None,
                 _ => Some(self.color(6, [0; 3])?),
             },
             knife_damage: self.in_bounds(7, 0.0, 1_000_000.0)?,
-            knife: self.model_file(13)?,
+            knife,
+            voice: voice.unwrap_or(USUAL_VOICE),
             weapons,
+            zombie: claws.is_some(),
             keep: *self.arg(9) == LiveValue::None || self.yes(9)?,
             menu: menu.clone(),
             team: self.team(11)?,
@@ -625,7 +741,7 @@ impl Call<'_, '_> {
         })?;
         let model = match class.model.as_str() {
             "" => String::new(),
-            model => skins::player_file(model),
+            model => own_models::player_file(model),
         };
         // The class is there without its model, too: the usual one is better than none of it.
         let models = [
@@ -767,6 +883,10 @@ impl Call<'_, '_> {
         }
         let yaw = v.v_angle.y.to_radians();
         v.velocity = Vec3::new(yaw.cos() * speed, yaw.sin() * speed, up);
+        if self.classes(|c| c.player_classes.voice_of(slot)) < USUAL_VOICE {
+            let id = self.eng.client_edict(slot);
+            self.eng.emit_sound(id, VOICE, GROWL, 0.8, FAR, 80);
+        }
         Ok(true.into())
     }
 }

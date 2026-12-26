@@ -15,7 +15,7 @@ type PlayerClass struct {
 	Health, Armor float32
 	// Speed is usually 250 with the knife, Gravity 1.
 	Speed, Gravity float32
-	// Model is the folder in models/player.
+	// Model is the folder in models/player, or "zombie": the server's own zombie, with claws.
 	Model string
 	// Glow is red, green and blue.
 	Glow [3]uint8
@@ -33,6 +33,9 @@ type PlayerClass struct {
 	Team string
 	// Access has letters of admin flags; empty for everybody.
 	Access string
+	// Voice is the pitch of their cries, 100 is usual. With less they groan, too. 0 is 60 for the
+	// model "zombie" and 100 for all others.
+	Voice float32
 }
 
 func (c PlayerClass) Open() error {
@@ -55,7 +58,7 @@ func (c PlayerClass) Open() error {
 	}
 	_, err := Live("class_open", c.Name, number(c.Health), number(c.Armor), number(c.Speed),
 		number(c.Gravity), orNil(c.Model), glow, number(c.KnifeDamage), weapons, !c.OneLife,
-		orNil(c.Menu), orNil(c.Team), orNil(c.Access), orNil(c.Knife))
+		orNil(c.Menu), orNil(c.Team), orNil(c.Access), orNil(c.Knife), number(c.Voice))
 	return err
 }
 

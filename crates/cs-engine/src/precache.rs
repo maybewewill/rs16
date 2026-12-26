@@ -213,6 +213,11 @@ impl PrecacheTables {
             .is_some_and(|read| read(name).is_some())
     }
 
+    /// The file `name` of the server; also `None` when it cannot look.
+    pub fn read_file(&self, name: &str) -> Option<Vec<u8>> {
+        self.loader.as_ref().and_then(|read| read(name))
+    }
+
     /// Sets where studio models are read from and reads the `.mdl` models precached so far.
     pub fn set_model_loader(&mut self, loader: Option<ModelLoader>) {
         self.loader = loader;

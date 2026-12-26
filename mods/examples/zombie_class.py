@@ -13,14 +13,11 @@ def _meta():
     pass
 
 
-# The look of the zombie: the name of a folder in models/player. This one is in every
-# Counter-Strike. If you have a zombie model, put its folder there and its name here. It must be
-# made for players of Counter-Strike (it has 111 sequences): monsters of Half-Life do not work.
-ZOMBIE_MODEL = "guerilla"
-
-# What is left out is as in the game.
-zombie = PlayerClass("Zombie", health=1500, speed=290, gravity=0.7, model=ZOMBIE_MODEL,
-                     glow=(0, 255, 0), knife_damage=60, weapons=[], team="t", menu="/class")
+# "zombie" is the server's own model, with claws in the place of the knife. For a model of your
+# own put its folder into models/player and write its name here. What is left out is as in the
+# game.
+zombie = PlayerClass("Zombie", health=1500, speed=290, gravity=0.7, model="zombie",
+                     knife_damage=60, weapons=[], team="t", menu="/class")
 
 scout = PlayerClass("Scout", health=80, speed=300, weapons=["scout", "deagle"], menu="/class")
 

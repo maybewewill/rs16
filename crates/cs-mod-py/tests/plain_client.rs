@@ -99,7 +99,7 @@ fn a_text_that_begins_with_a_hash_is_seen() {
 #[test]
 fn zombie_plague_shows_its_box_as_a_text() {
     let mut b = Bench::new(&["mods/gamemodes/zombie_plague"]);
-    let who = b.join("Tester", 1, false);
+    let who = b.join("Admin", 1, false);
     let own = b.join("Ours", 2, true);
     b.run(0.5);
     b.expect_seen(who, "joining", FREE_PLACE, "HUMAN | AP: 25 | /shop");
@@ -129,7 +129,7 @@ fn zombie_plague_shows_its_box_as_a_text() {
 #[test]
 fn gungame_always_shows_the_level() {
     let mut b = Bench::new(&["mods/gamemodes/gungame"]);
-    let who = b.join("Tester", 1, false);
+    let who = b.join("Admin", 1, false);
     let own = b.join("Ours", 2, true);
     const FIRST: &str = "Level 1/26 GLOCK18 | Next: USP";
     b.expect_seen(own, "joining", FREE_PLACE, FIRST);

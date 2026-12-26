@@ -20,6 +20,7 @@ pub mod live;
 pub mod map_places;
 pub mod menu;
 pub mod natives;
+mod own_models;
 pub mod package;
 pub mod places;
 mod plugin_files;
@@ -38,6 +39,7 @@ pub use client_host::{ClientModHost, ClientModStatus};
 pub use data_dir::DataDirStorage;
 pub use lang::{LANG_PLAYER, LANG_SERVER, LangCatalog};
 pub use menu::{MenuManager, MenuSelectOutcome, RenderedMenu};
+pub use own_models::{OWN_MODELS_ID, own_models};
 pub use package::{
     LoadedPackage, PackageError, discover_packages, load_package_csmod, load_package_dir,
 };

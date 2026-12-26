@@ -440,6 +440,8 @@ fn build_unified_mod_host(
         vfs.root().join(vfs.game_dir()),
         vfs.root().join("valve"),
     ]);
+    vfs.mount_mod_assets(cs_mod_host::OWN_MODELS_ID, cs_mod_host::own_models())
+        .map_err(|e| e.to_string())?;
     #[cfg(feature = "mod-py")]
     cs_mod_py::attach_python_runtime(&mut host);
     host.set_fault_dump_dir("logs/mod_faults");

@@ -8,6 +8,6 @@ entry_server = "server.wasm"
 entry_client = "client.wasm"
 assets = ["sprites/csdm_badge.txt"]
 custom_usermsgs = ["csdm_hud"]
-permissions = ["entities", "messages", "commands", "menus", "timers", "storage", "weapons", "hud", "net_custom"]
+permissions = ["entities", "messages", "commands", "menus", "timers", "storage", "weapons", "hud", "net_custom", "admins"]
 fuel_per_frame = 2000000
 max_memory_bytes = 4194304

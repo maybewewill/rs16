@@ -867,7 +867,7 @@ fn gap_210_retakes_plants_armed_c4_at_bombsite() {
 }
 
 #[test]
-fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class_hp() {
+fn gap_210_zombie_plague_golden_ak_lasermine_and_frost_detonation() {
     let wasm = build_rust_showcase_wasm("mods/gamemodes/zombie_plague", "zombie_plague");
     let pkg = load_pkg_with_override_wasm("mods/gamemodes/zombie_plague", wasm);
     let rt = WasmiRuntime::new();
@@ -969,53 +969,6 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
         |op| matches!(op, EngineOp::PrecacheSound { sample } if sample == "weapons/ak47-1.wav")
     ));
 
-    // Infect slot 1 via zp_infect, then switch class to Tank -> max_health updates immediately to 4000!
-    let infect_ev = ActiveEvent {
-        i32_args: [1, 0, 0, 0, 0, 0],
-        str_args: ["zp_infect".into(), String::new(), "zp_infect".into()],
-        ..Default::default()
-    };
-    let _ = inst
-        .call_hook(
-            HookId::ClientCommand,
-            HookPhase::Pre,
-            &cs_mod_host::runtime::ModExecContext {
-                snapshot: &snap,
-                event: &infect_ev,
-                storage: &storage,
-                fuel_budget: DEFAULT_FUEL_PER_FRAME,
-                live: None,
-            },
-        )
-        .unwrap();
-    let tank_ev = ActiveEvent {
-        str_args: ["tank".into(), String::new(), String::new()],
-        ..Default::default()
-    };
-    let tank_out = inst
-        .call_menu(
-            2,
-            1,
-            1,
-            2,
-            &cs_mod_host::runtime::ModExecContext {
-                snapshot: &snap,
-                event: &tank_ev,
-                storage: &storage,
-                fuel_budget: DEFAULT_FUEL_PER_FRAME,
-                live: None,
-            },
-        )
-        .unwrap();
-    assert!(
-        tank_out.ops.iter().any(|op| matches!(
-            op,
-            EngineOp::SetPlayerMaxHealth { slot: 1, max_health } if (*max_health - 4000.0).abs() < 0.1
-        )),
-        "picking Tank class while infected must update max_health immediately: {:?}",
-        tank_out.ops
-    );
-
     // 2. Buying Frost Grenade in shop equips flashbang without exploding immediately at buyer's feet.
     let buy_frost_ev = ActiveEvent {
         str_args: ["frost_nade".into(), String::new(), String::new()],
@@ -1049,7 +1002,8 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
     );
 
     // Throwing the flashbang (ent #42 at x=340 near zombie at x=350) arms fuse, then detonates at
-    // grenade's impact origin and freezes the zombie + removes entity #42!
+    // grenade's impact origin and removes entity #42. Whom it freezes, and whom a mine hurts, needs
+    // the sides of the mode: `cs-mod-py/tests/zombie_plague.rs`.
     let throw_ev = ActiveEvent {
         i32_args: [0, 25, 42, 0, 0, 0],
         ..Default::default()
@@ -1089,10 +1043,6 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
         op,
         EngineOp::EmitVfx(VfxOp::ShockwaveRing { origin, .. }) if (origin[0] - 340.0).abs() < 1.0
     )));
-    assert!(frost_det.ops.iter().any(|op| matches!(
-        op,
-        EngineOp::SetPlayerMaxspeed { slot: 1, maxspeed } if *maxspeed <= 1.5
-    )));
     assert!(
         frost_det
             .ops
@@ -1100,8 +1050,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
             .any(|op| matches!(op, EngineOp::RemoveEntity { index: 42 }))
     );
 
-    // 3. LaserMine tripwire: human places mine from (0,0,64) to (192,0,64); zombie walks onto
-    //    (100,0,64) and trips it -> explosion VFX + 600 damage!
+    // 3. LaserMine tripwire: human places mine from (0,0,64) to (192,0,64).
     let lm_ev = ActiveEvent {
         i32_args: [0, 0, 0, 0, 0, 0],
         str_args: ["/lm".into(), String::new(), String::new()],
@@ -1121,37 +1070,6 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
         )
         .unwrap();
     assert!(lm_out.timers.iter().any(|t| t.cb_id == 33));
-
-    snap.entities.get_mut(&2).unwrap().origin = [100.0, 0.0, 64.0];
-    snap.time_secs = 2.7;
-    let trip_out = inst
-        .call_timer(
-            33,
-            0,
-            &cs_mod_host::runtime::ModExecContext {
-                snapshot: &snap,
-                event: &ActiveEvent::default(),
-                storage: &storage,
-                fuel_budget: DEFAULT_FUEL_PER_FRAME,
-                live: None,
-            },
-        )
-        .unwrap();
-    assert!(
-        trip_out
-            .ops
-            .iter()
-            .any(|op| matches!(op, EngineOp::EmitVfx(VfxOp::Explosion { .. })))
-    );
-    assert!(trip_out.ops.iter().any(|op| matches!(
-        op,
-        EngineOp::DamagePlayer {
-            victim: 1,
-            attacker: Some(0),
-            damage,
-            ..
-        } if *damage >= 500.0
-    )));
 }
 
 #[test]

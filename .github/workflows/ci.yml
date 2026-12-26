@@ -70,6 +70,9 @@ jobs:
       - name: Test (physics plugin, a workspace of its own)
         run: cargo test --manifest-path mods/show/physics/Cargo.toml
 
+      - name: Test (maker of the zombie, a workspace of its own)
+        run: cargo test --manifest-path crates/cs-mod-host/zombie/Cargo.toml
+
       - name: wasm32 check (shared library crates)
         run: >-
           cargo check --target wasm32-unknown-unknown

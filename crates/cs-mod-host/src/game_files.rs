@@ -595,8 +595,8 @@ mod tests {
     }
 
     fn of_the_server(name: &str) -> bool {
-        let all = cs_cvar::CVarRegistry::new_with_defaults();
-        let flags = all.get(name).map(|cvar| cvar.flags);
+        thread_local!(static ALL: cs_cvar::CVarRegistry = cs_cvar::CVarRegistry::new_with_defaults());
+        let flags = ALL.with(|all| all.get(name).map(|cvar| cvar.flags));
         flags.is_some_and(|flags| flags.contains(cs_cvar::CVarFlags::PROTECTED))
     }
 

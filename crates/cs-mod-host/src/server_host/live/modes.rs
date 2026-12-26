@@ -30,6 +30,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("mode_put", Entities, Live, |c| c.mode_put()),
     ("mode_side_of", Entities, Live, |c| c.mode_side_of()),
     ("mode_players", Entities, Live, |c| c.mode_players()),
+    ("end_round", Entities, Live, |c| c.end_round()),
 ];
 
 /// How long before its end the time of the round is over for a mode: the game itself would let a
@@ -266,6 +267,16 @@ impl Modes {
         })
     }
 
+    /// Whether this attacker cannot hurt the victim now: nobody can before the sides are made, and
+    /// in an infection nobody hurts their own side, whatever `mp_friendlyfire` says.
+    fn spares(&self, victim: u8, attacker: u8) -> bool {
+        let own_side = self.mode().is_some_and(|(mode, now)| {
+            let side = now.sides.get(&victim);
+            mode.infect && side.is_some() && side == now.sides.get(&attacker)
+        });
+        self.is_peace() || own_side
+    }
+
     /// The side that takes the victim over instead of killing them.
     fn infects(&self, victim: u8, killer: u8) -> Option<String> {
         let (mode, now) = self.mode()?;
@@ -354,10 +365,11 @@ fn playing(g: &GameState, eng: &EngineApi<'_>) -> Vec<u8> {
     (0..eng.max_clients()).filter(plays).collect()
 }
 
-/// Mixes the slots, each order as likely as the others.
-fn shuffle(core: &mut ServerModHostCore, slots: &mut [u8]) {
+/// Mixes the slots, each order as likely as the others, and not the same after each start of the
+/// server.
+fn shuffle(core: &mut ServerModHostCore, now: f64, slots: &mut [u8]) {
     for i in (1..slots.len()).rev() {
-        let other = core.next_call_rng_seed() % (i as u64 + 1);
+        let other = (core.next_call_rng_seed() ^ now.to_bits()) % (i as u64 + 1);
         slots.swap(i, other as usize);
     }
 }
@@ -396,7 +408,7 @@ pub(super) fn round_starts(
             now.phase = Phase::Waiting;
         }
         classes.modes.tell(On::Round, Vec::new());
-        shuffle(&mut core, &mut slots);
+        shuffle(&mut core, eng.clock(), &mut slots);
         (left, mix)
     };
     if mix {
@@ -427,9 +439,13 @@ pub(in crate::server_host) fn stops_end(
     lock(core).classes.modes.stops_end(g)
 }
 
-/// Before the sides are made nobody can hurt another player.
-pub(in crate::server_host) fn is_peace(core: &Arc<Mutex<ServerModHostCore>>) -> bool {
-    lock(core).classes.modes.is_peace()
+/// Whether the attacker, another player, cannot hurt the victim now.
+pub(in crate::server_host) fn spares(
+    core: &Arc<Mutex<ServerModHostCore>>,
+    victim: u8,
+    attacker: u8,
+) -> bool {
+    lock(core).classes.modes.spares(victim, attacker)
 }
 
 /// Somebody would die now. True when they change the side instead.
@@ -634,7 +650,7 @@ fn set_phase(core: &mut ServerModHostCore, phase: Phase) -> Step {
 fn begin(core: &mut ServerModHostCore, g: &GameState, eng: &EngineApi<'_>) -> Step {
     let mut slots = playing(g, eng);
     slots.retain(|slot| cs_hooks::is_player_alive(g, eng, *slot));
-    let Some((mode, _)) = core.classes.modes.mode() else {
+    let Some((mode, now)) = core.classes.modes.mode() else {
         return Step::Nothing;
     };
     if let Some(side) = mode.unknown_side() {
@@ -653,8 +669,13 @@ fn begin(core: &mut ServerModHostCore, g: &GameState, eng: &EngineApi<'_>) -> St
     }
     let sides = mode.sides.clone();
     let usual = mode.usual().map(|s| s.name.clone());
-    shuffle(core, &mut slots);
     let count = slots.len();
+    // Whom the plugin has put on a side during the countdown stays there.
+    let chosen: Vec<String> = slots
+        .extract_if(.., |slot| now.sides.contains_key(slot))
+        .map(|slot| now.sides[&slot].clone())
+        .collect();
+    shuffle(core, eng.clock(), &mut slots);
     let mut slots = slots.into_iter();
     let mut all = Vec::new();
     for side in sides.iter().filter(|s| s.first > 0.0) {
@@ -662,8 +683,11 @@ fn begin(core: &mut ServerModHostCore, g: &GameState, eng: &EngineApi<'_>) -> St
             true => (count as f32 * side.first).round().max(1.0),
             false => side.first,
         };
+        let there = chosen.iter().filter(|name| **name == side.name).count();
         // Somebody has to be left for the others.
-        let part = (part as usize).min(slots.len().saturating_sub(1));
+        let left = usize::from(chosen.len() == there);
+        let part = (part as usize).saturating_sub(there);
+        let part = part.min(slots.len().saturating_sub(left));
         all.extend(slots.by_ref().take(part).map(|s| (s, side.name.clone())));
     }
     if let Some(usual) = usual {
@@ -947,6 +971,24 @@ impl Call<'_, '_> {
             }
         });
         Ok(true.into())
+    }
+
+    /// `winner, text`: ends the round of the game. The winner has the number of the hook
+    /// `round_end`; without one it is a draw.
+    fn end_round(&mut self) -> Answer {
+        let winner = match self.arg(0) {
+            LiveValue::None | LiveValue::Int(0) => None,
+            LiveValue::Int(1) => Some(Team::Terrorist),
+            LiveValue::Int(2) => Some(Team::Ct),
+            _ => return Err(LiveError::value("the winner is 1, 2, or 0 for a draw")),
+        };
+        let text = self.text_or_none(1)?.unwrap_or_default();
+        self.touched.all = true;
+        self.the_game();
+        let ended = with_hooks(self.core, self.game.as_deref_mut(), self.eng, |g, eng| {
+            g.is_some_and(|g| cs_hooks::end_round(g, eng, winner, &text, NEXT_ROUND))
+        });
+        Ok(ended.into())
     }
 
     /// `mode, player, side`

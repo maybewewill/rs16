@@ -111,6 +111,26 @@ def next_round():
 }
 
 #[test]
+fn whom_the_plugin_chooses_in_the_countdown_stays_on_the_side() {
+    let body = r#"
+chosen = []
+
+@mode.on_countdown
+def choose(left):
+    if not chosen:
+        chosen.extend(mod.players()[1:3])
+        for p in chosen:
+            mode.put(p, "zombies")
+
+@mod.timer(8.0, repeat=False)
+def war():
+    note(f"{sides()} {[p.slot for p in mode.players('zombies')]}")
+"#;
+    let told = play(&format!("{START}{body}"), 8.5);
+    assert_eq!(told, "round in1 begin 2:2:True [1, 2]");
+}
+
+#[test]
 fn the_time_and_the_plugin_can_end_the_round() {
     let body = r#"
 @mod.timer(8.5, repeat=False)

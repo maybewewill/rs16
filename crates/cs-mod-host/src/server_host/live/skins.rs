@@ -5,6 +5,8 @@ use cs_game::weapons::{WeaponId, item_info};
 use cs_mod_api::AdminFlags;
 use cs_mod_api::Permission::Entities;
 
+use crate::own_models;
+
 use super::classes::Classes;
 use super::data::{self, Place};
 use super::menus::{self, Event, Kind as Menu, Line, words};
@@ -171,10 +173,6 @@ fn closed(
 }
 
 /// The file of a player model.
-pub(super) fn player_file(model: &str) -> String {
-    format!("models/player/{model}/{model}.mdl")
-}
-
 /// What the player chose, whether they may have it now or not.
 fn chosen(
     core: &ServerModHostCore,
@@ -237,7 +235,7 @@ pub(super) fn model_of(
     slot: u8,
 ) -> Option<String> {
     let skin = worn(core, game, eng, PLAYER, slot)?;
-    eng.model_index(&player_file(&skin.model))?;
+    eng.model_index(&own_models::player_file(&skin.model))?;
     Some(skin.model.clone())
 }
 
@@ -542,7 +540,7 @@ impl Call<'_, '_> {
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"_-".contains(&b);
         // `models/player/NAME/NAME.mdl` has at most 63 bytes.
         match (1..=22).contains(&name.len()) && name.bytes().all(plain) {
-            true => Ok(name),
+            true => Ok(own_models::folder(self.eng, &name).to_string()),
             false => Err(self.wrong(at, "the name of a folder in models/player, like \"arctic\"")),
         }
     }
@@ -624,7 +622,7 @@ impl Call<'_, '_> {
             return Err(LiveError::value(why));
         }
         let files = match of_player {
-            true => vec![player_file(&skin.model)],
+            true => vec![own_models::player_file(&skin.model)],
             false => vec![skin.view.clone(), skin.hand.clone(), skin.world.clone()],
         };
         self.want_models(&files)?;

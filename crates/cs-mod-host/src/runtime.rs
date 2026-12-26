@@ -861,6 +861,39 @@ fn register_live_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi
     Ok(())
 }
 
+/// What a function of the host needs in the manifest; without it the call does nothing and answers
+/// with an error. What `live_call` needs depends on the name in it, so it is not here.
+pub fn permissions_of(function: &str) -> &'static [Permission] {
+    let kind = function.split('_').next().unwrap_or_default();
+    match (kind, function) {
+        (_, "player_max_clients" | "player_is_active" | "player_is_alive" | "player_is_bot")
+        | (_, "player_get_ping" | "player_get_loss" | "rpc_set_return_str") => &[],
+        (_, "register_custom_weapon" | "give_custom_weapon") => {
+            &[Permission::Weapons, Permission::Entities]
+        }
+        (_, "precache_model" | "precache_generic") => &[Permission::Entities],
+        (_, "hud_message" | "center_print" | "say_text" | "show_motd" | "plain_hud")
+        | (_, "bar_time")
+        | ("print" | "dhud" | "screen", _) => &[Permission::Messages],
+        (_, "register_command" | "server_exec" | "change_level") => &[Permission::Commands],
+        (_, "trace_line" | "stand_spot" | "walk_area") => &[Permission::Traces],
+        (_, "precache_sound" | "emit_sound") => &[Permission::Sound],
+        (_, "send_custom_usermsg") => &[Permission::NetCustom],
+        (_, "show_menu") | ("menu", _) => &[Permission::Menus],
+        (_, "client_exec") => &[Permission::Input],
+        (_, "http_post_json") => &[Permission::Http],
+        ("ent" | "player", _) => &[Permission::Entities],
+        ("cvar", _) => &[Permission::Cvars],
+        ("timer", _) => &[Permission::Timers],
+        ("storage" | "nvault" | "leaderboard", _) => &[Permission::Storage],
+        ("hud", _) => &[Permission::Hud],
+        ("vfx", _) => &[Permission::Vfx],
+        ("admin", _) => &[Permission::Admins],
+        ("rpc", _) => &[Permission::Rpc],
+        _ => &[],
+    }
+}
+
 fn register_host_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::Error> {
     register_live_natives(linker)?;
     register_v1_natives(linker)?;

@@ -16,6 +16,13 @@ struct Round {
     live::Answer winner() const { return {"round_winner", live::Args()}; }
     /// `text()`: carried, dropped, planted, defused or exploded; nothing without a bomb.
     live::Answer bomb() const { return {"round_bomb", live::Args()}; }
+    /// Ends the round: 1 terrorists, 2 counter-terrorists, 0 draw. Everybody reads the text in the
+    /// middle. False when the round is over already.
+    bool end(int32_t winner, StrView text = {}) const {
+        live::Args args;
+        args.integer(winner).text(text);
+        return live::Answer("end_round", args).integer() != 0;
+    }
     /// Seconds until `mp_timelimit` ends the map; 0 without a limit.
     int32_t map_time_left() const { return read("map_time_left"); }
     /// 1 bomb, 2 hostages, 4 VIP, 8 escape.

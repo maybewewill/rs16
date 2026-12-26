@@ -3029,9 +3029,9 @@ fn bot_speak(
         return false;
     };
     let bank = g.bots.voice_bank_of(profile);
-    let vfs = g.vfs.clone();
+    let vfs = g.vfs.as_ref();
     let wav_ms = |path: &str| -> u32 {
-        vfs.as_ref().map_or(0, |vfs| {
+        vfs.map_or(0, |vfs| {
             [path.to_string(), format!("cstrike/{path}")]
                 .iter()
                 .find_map(|cand| vfs.read_bytes(cand).ok())

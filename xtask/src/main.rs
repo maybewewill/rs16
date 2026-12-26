@@ -667,15 +667,14 @@ mod tests {
         assert!(dockerfile.contains("/src/mods /app/mods"));
         assert!(dockerfile.contains("/src/configs /app/configs"));
 
-        // 3. release.yml builds & copies `cs-relay` and preserves `mods/std` + `mods/gamemodes`
-        // directory structure matching `configs/plugins.toml` (not flattening `.csmod` directly
-        // into `mods/`).
+        // 3. release.yml builds & copies `cs-relay` and keeps the folders of `mods` that
+        // `configs/plugins.toml` names (not flattening `.csmod` directly into `mods/`). It takes
+        // the files that git knows, so every plugin of the list has to be one of them.
         let release_yml = std::fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
             .expect("read release.yml");
         assert!(release_yml.contains("-p cs-relay"));
         assert!(release_yml.contains("cs-relay cs-probe"));
-        assert!(release_yml.contains("mods/std"));
-        assert!(release_yml.contains("mods/gamemodes"));
+        assert!(release_yml.contains("git ls-files mods"));
         assert!(!release_yml.contains("cp dist/mods/*.csmod \"${STAGE}/mods/\""));
 
         // 4. scripts/visual_diff.ps1 has no hardcoded Git/Steam install paths.

@@ -6,13 +6,16 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use cs_mod_sdk::live::find_target;
 use cs_mod_sdk::{
-    ArmorKind, HookAction, HookId, HookPhase, HostBridge, Player, cs_mod_init, vfx,
+    ArmorKind, HookAction, HookId, HookPhase, HostBridge, Player, TeamKind, cs_mod_init, vfx,
 };
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
 
 const LANG_TOML: &str = include_str!("../lang.toml");
+/// For [`find_target`]: admins may name themselves.
+const ALLOW_SELF: u32 = 2;
 const TIMER_RESPAWN: i32 = 20;
 
 const LADDER: [&str; 26] = [
@@ -48,6 +51,13 @@ const LADDER: [&str; 26] = [
 struct GgState {
     levels: [u8; 32],
     leader_slot: Option<u8>,
+    /// Who has been alive since they came to the server.
+    has_played: [bool; 32],
+    /// Who has done nothing in this round. When they have not played yet, they are not at the
+    /// computer, or read the menu of the teams and looks.
+    idle: [bool; 32],
+    /// The death of a team does not end this round.
+    round_holds: bool,
 }
 
 static STATE: OnceLock<Mutex<GgState>> = OnceLock::new();
@@ -155,20 +165,78 @@ fn advance_player(host: &mut impl HostBridge, slot: u8) {
     refresh_leader_glow(host);
 }
 
+/// A dead team does not end the round, for its players come back. Somebody new, who has not played
+/// yet, gets in with the next round; until then a round ends as in the game.
+fn holds_round(host: &impl HostBridge) -> bool {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let (mut players, mut living, mut new) = ([0; 2], [0; 2], false);
+    for slot in 0..host.player_max_clients() {
+        let side = match Player::new(slot).team(host) {
+            TeamKind::Terrorist => 0,
+            TeamKind::Ct => 1,
+            _ => continue,
+        };
+        let alive = host.player_is_alive(slot);
+        players[side] += 1;
+        living[side] += u8::from(alive);
+        new |= !(alive || st.has_played[usize::from(slot)] || st.idle[usize::from(slot)]);
+    }
+    st.round_holds &= !new && !players.contains(&0);
+    st.round_holds && living.contains(&0)
+}
+
+/// A command for admins and the server console, for the admin or for the player named by `word`.
+fn chosen(host: &mut impl HostBridge, admin: Option<Player>, word: &str) -> Option<Player> {
+    if let Some(p) = admin {
+        let flags = ['a', 'c', 'h'];
+        if !flags.into_iter().any(|flag| p.has_flag(host, flag)) {
+            p.say_tr(host, "GG_NO_ACCESS", &[]);
+            return None;
+        }
+        if word.is_empty() {
+            return Some(p);
+        }
+    }
+    find_target(host, admin, word, ALLOW_SELF).ok().flatten()
+}
+
 #[cs_mod_init]
 pub fn init_mod(host: &mut impl HostBridge) -> i32 {
     host.lang_load_toml(LANG_TOML);
+    host.hook_register(HookId::RoundStart, HookPhase::Post, 0);
+    host.hook_register(HookId::RoundEndCheck, HookPhase::Pre, 0);
     host.hook_register(HookId::PlayerSpawn, HookPhase::Post, 0);
     host.hook_register(HookId::PlayerKilled, HookPhase::Post, 0);
     host.hook_register(HookId::ClientDisconnect, HookPhase::Post, 0);
     host.hook_register(HookId::CanBuyItem, HookPhase::Pre, 0);
     host.hook_register(HookId::ClientCommand, HookPhase::Pre, 0);
+    host.hook_register(HookId::ServerCommand, HookPhase::Pre, 0);
     host.register_command("gg_kill");
     0
 }
 
 pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase) -> HookAction {
     match (hook, phase) {
+        (HookId::RoundStart, HookPhase::Post) => {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.round_holds = true;
+            st.idle = [true; 32];
+            HookAction::Continue
+        }
+        (HookId::RoundEndCheck, HookPhase::Pre) => match holds_round(host) {
+            true => HookAction::Supercede,
+            false => HookAction::Continue,
+        },
+        (HookId::ServerCommand, HookPhase::Pre) => {
+            if host.hook_arg_str(0).as_deref() != Some("gg_kill") {
+                return HookAction::Continue;
+            }
+            let word = host.hook_arg_str(1).unwrap_or_default();
+            if let Some(p) = chosen(host, None, word.trim()) {
+                advance_player(host, p.slot());
+            }
+            HookAction::Handled
+        }
         (HookId::CanBuyItem, HookPhase::Pre) => {
             let p = Player::new(host.hook_arg_i32(0).clamp(0, 31) as u8);
             let text = p.tr(host, "GG_NO_BUY", &[]);
@@ -177,7 +245,11 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
         }
         (HookId::PlayerSpawn, HookPhase::Post) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
-            let lv = state().lock().unwrap_or_else(|e| e.into_inner()).levels[usize::from(slot)];
+            let lv = {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                st.has_played[usize::from(slot)] = host.player_is_alive(slot);
+                st.levels[usize::from(slot)]
+            };
             equip_level(host, slot, lv);
             HookAction::Continue
         }
@@ -214,15 +286,20 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                 st.levels[usize::from(slot)] = 0;
+                st.has_played[usize::from(slot)] = false;
             }
             refresh_leader_glow(host);
             HookAction::Continue
         }
         (HookId::ClientCommand, HookPhase::Pre) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
+            state().lock().unwrap_or_else(|e| e.into_inner()).idle[usize::from(slot)] = false;
             let cmd = host.hook_arg_str(0).unwrap_or_default();
             if cmd.eq_ignore_ascii_case("gg_kill") {
-                advance_player(host, slot);
+                let word = host.hook_arg_str(1).unwrap_or_default();
+                if let Some(p) = chosen(host, Some(Player::new(slot)), word.trim()) {
+                    advance_player(host, p.slot());
+                }
                 return HookAction::Handled;
             }
             HookAction::Continue

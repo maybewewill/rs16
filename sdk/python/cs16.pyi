@@ -1080,10 +1080,14 @@ class PlayerClass:
         team: Optional[str] = None,
         access: Optional[str] = None,
         knife: Optional[str] = None,
+        voice: Optional[float] = None,
     ) -> None:
-        """``model``: a folder in models/player. ``weapons``: those they may have besides the
-        knife, like ``["ak47"]``. ``keep``: it is still theirs in the next life. ``menu``: a
-        command for the chat. ``knife``: the file of the knife as the player sees it."""
+        """``model``: a folder in models/player, or ``"zombie"``, the server's own zombie, with
+        claws. ``weapons``: those they may have besides the knife, like ``["ak47"]``. ``keep``:
+        it is still theirs in the next life. ``menu``: a command for the chat. ``knife``: the
+        file of the knife as the player sees it. ``voice``: the pitch of their cries, 100 is
+        usual; with less they groan, too. Without it 60 for ``model="zombie"`` and 100 for all
+        others."""
         ...
     def on_begin(self, func: _F) -> _F:
         """Decorator: a player becomes one of them."""
@@ -2475,6 +2479,10 @@ class Mod(
     ) -> None: ...
     def change_level(self, map_name: str) -> None: ...
     def server_exec(self, line: str) -> None: ...
+    def end_round(self, winner: Optional[int] = None, text: Optional[str] = None) -> bool:
+        """Ends the round for ``Team.T``, ``Team.CT`` or, without a winner, as a draw. Everybody
+        reads the text in the middle. False when the round is over already."""
+        ...
     def trace_fraction(self, start: Vec3, end: Vec3) -> float: ...
     def stand_spot(self, point: Vec3, max_drop: float = 64.0) -> Optional[Vec3]:
         """Origin of a standing player dropped from ``point`` onto the floor, or ``None`` if

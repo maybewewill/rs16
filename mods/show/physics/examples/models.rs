@@ -500,20 +500,32 @@ fn file(name: &str, m: &Model) -> Vec<u8> {
     f.int(164, 1);
     f.int(168, at);
 
-    let corners: Vec<&Corner> = m.flats.iter().flat_map(|flat| &flat.1).collect();
+    // Each mesh has its own lights: first all of the first one, then those of the second.
     let mut places: Vec<Vec3> = Vec::new();
     let mut lights: Vec<Vec3> = Vec::new();
-    let number = |list: &mut Vec<Vec3>, v: Vec3| {
-        let known = list.iter().position(|k| k.distance_squared(v) < 1e-8);
+    let mut own_lights = Vec::new();
+    let number = |list: &mut Vec<Vec3>, first: usize, v: Vec3| {
+        let known = (first..list.len()).find(|n| list[*n].distance_squared(v) < 1e-8);
         known.unwrap_or_else(|| {
             list.push(v);
             list.len() - 1
         })
     };
-    let numbers: Vec<[usize; 2]> = corners
-        .iter()
-        .map(|c| [number(&mut places, c.0), number(&mut lights, c.1)])
-        .collect();
+    let mut numbers = vec![[[0; 2]; 4]; m.flats.len()];
+    for skin in 0..m.textures.len() {
+        let first = lights.len();
+        for ((own, flat), numbers) in m.flats.iter().zip(&mut numbers) {
+            if *own == skin {
+                *numbers = flat.map(|(place, light, _)| {
+                    [
+                        number(&mut places, 0, place),
+                        number(&mut lights, first, light),
+                    ]
+                });
+            }
+        }
+        own_lights.push(lights.len() - first);
+    }
     let place_bones = f.room(places.len());
     let place_at = f.room(places.len() * 12);
     let light_bones = f.room(lights.len());
@@ -535,7 +547,7 @@ fn file(name: &str, m: &Model) -> Vec<u8> {
             f.0.extend(4_i16.to_le_bytes());
             // A strip goes from side to side.
             for corner in [0, 1, 3, 2] {
-                let [place, light] = numbers[n * 4 + corner];
+                let [place, light] = numbers[n][corner];
                 let on = flat[corner].2 * SIZE as f32;
                 for x in [place, light, on.x as usize, on.y as usize] {
                     f.0.extend((x as i16).to_le_bytes());
@@ -544,7 +556,7 @@ fn file(name: &str, m: &Model) -> Vec<u8> {
             count += 2;
         }
         f.0.extend(0_i16.to_le_bytes());
-        meshes.push([count, start, skin, lights.len(), 0]);
+        meshes.push([count, start, skin, own_lights[skin], 0]);
     }
     let mesh_at = f.room(meshes.len() * 20);
     for (n, value) in meshes.iter().flatten().enumerate() {

@@ -184,7 +184,7 @@ func props() {
 
 func shops() {
 	tank := sdk.PlayerClass{Name: "Tank", Health: 500, Armor: 100, Glow: [3]uint8{0, 0, 255},
-		Weapons: []string{"m249", "deagle"}, Menu: "/class"}
+		Weapons: []string{"m249", "deagle"}, Menu: "/class", Voice: 80}
 	told("shops", tank.Open())
 	told("shops", tank.OnBegin(func(p sdk.Player) { p.Say("a tank") }))
 	told("shops", tank.Ability("Boom", "use", 60, func(p sdk.Player) sdk.Reply {

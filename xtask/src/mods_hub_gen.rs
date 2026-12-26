@@ -475,7 +475,7 @@ fn curated_or_inferred_summary(id: &str, name: &str, src: &str) -> String {
         "csdm" => "Counter-Strike Deathmatch: instant respawn with spawn protection, paginated primary/secondary weapon menus, and client VGUI2 HUD.".to_string(),
         "gungame" => "26-level GunGame weapon escalation arena with knife-steal demotions, turbo refill, level-up shockwave VFX, and victory celebration.".to_string(),
         "semiclip" => "Zero-jitter C++20 teammate semiclip hooking PlayersShouldCollide with proximity-based TransAlpha fade.".to_string(),
-        "zombie_plague" => "Full Biohazard infection mode: first-zombie countdown, knockback/HP scaling, glowing auras, laser/shockwave VFX, and client biohazard HUD.".to_string(),
+        "zombie_plague" => "Full Biohazard infection mode: first-zombie countdown, knockback/HP scaling, zombies with a body and claws of their own, laser/shockwave VFX, and client biohazard HUD.".to_string(),
         "retakes" => "Competitive post-plant Bombsite A/B 3T vs 4CT retakes with pistol/force/full-buy weapon allocator menus, site DHUD callouts, and team rotation.".to_string(),
         _ => infer_summary_from_source(id, name, src),
     }

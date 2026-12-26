@@ -28,7 +28,7 @@ Build and validate all 16 plugins with `cargo xtask mod build`:
 | Gamemode | `mods/gamemodes/semiclip` | Rust WASM | Teammate pass-through + fade |
 | Gamemode | `mods/gamemodes/csdm` | Rust WASM | Deathmatch instant respawn, weapon menu, spawn protection |
 | Gamemode | `mods/gamemodes/gungame` | Rust WASM | 24-level weapon ladder, knife steal, turbo |
-| Gamemode | `mods/gamemodes/zombie_plague` | Rust WASM | Infection rounds, Nemesis/Survivor, laser mines, shop |
+| Gamemode | `mods/gamemodes/zombie_plague` | Rust WASM | Infection rounds, three classes of zombies, frost grenades, laser mines, shop |
 | Gamemode | `mods/gamemodes/retakes` | Rust WASM | 3T vs 4CT A/B post-plant scenarios, `/guns`, AWP cap, scramble |
 | Gamemode | `mods/gamemodes/multi_1v1.py` | Python 3 | Multi-arena 1v1 ladder, `/guns`, Elo `/top1v1` & `!rank` |
 | Gamemode | `mods/gamemodes/timer.py` | Python 3 | Clock for `kz_`, `bhop_`, `surf_`, `deathrun_`: buttons or `/edit` boxes, `/cp` `/tp`, `/top` for each map |
@@ -620,8 +620,8 @@ def fly(player, args):
 
 ```python
 from cs16 import PlayerClass
-zombie = PlayerClass("Zombie", health=1500, speed=290, gravity=0.7, model="guerilla",
-                     glow=(0, 255, 0), knife_damage=60, weapons=[])
+zombie = PlayerClass("Zombie", health=1500, speed=290, gravity=0.7, model="zombie",
+                     knife_damage=60, weapons=[])
 
 @zombie.ability("Leap", key="use", cooldown=5)
 def leap(player):
@@ -637,7 +637,8 @@ def change(player, args):
 - What is left out is as in the game. `weapons=["scout", "deagle"]` are all the weapons they can have besides the knife; others cannot be picked up or bought, and are gone when the class begins. Who has nothing but the knife when the class ends gets what a new life begins with, the pistol of the team for instance. With `weapons=[]` they can buy nothing at all, no armour or other equipment either.
 - More to choose: `armor=`, `knife="models/v_claws.mdl"` (the knife as the player sees it), `keep=False` (only for this life), `team=`, `access=`, and `menu="/class"`: a menu of all classes with this command, where players choose for their next life; the chat tells them what they chose.
 - `key` is `use`, `reload`, `attack2` or `duck`. `@zombie.on_begin`, `@zombie.on_spawn` and `@zombie.on_end` get the player.
-- **Zombie models.** `model` is a folder in `models/player`. It must be made for players of Counter-Strike, with their 111 sequences in the same order; the zombies of Half-Life have others and would stand and slide. A normal model with a green `glow` always works. If the server does not have the file, the log says so when the map starts, and the players wear their usual model: no client is asked for a file that is not there.
+- **Models.** `model="zombie"` is a zombie that comes with the server: a body of its own, which walks, runs, strikes and dies like a zombie, and claws in the place of the knife (another `knife=` goes before them). Players with the original game get both files, 0.9 MB, when they join. Every other `model` is a folder in `models/player`. It must be made for players of Counter-Strike, with their 111 sequences in the same order; the zombies of Half-Life have others and would stand and slide. If the server does not have the file, the log says so when the map starts, and the players wear their usual model: no client is asked for a file that is not there. Players get such files when a map starts: until the next one, the zombies of a plugin that is loaded in the middle of it glow green and hold a knife. A server that has a player model of its own in `models/player/zombie` keeps that one. A `glow` goes with every model.
+- **Voice.** `voice=60` is the pitch of their cries when they are hit and when they die, 100 is usual; the sounds of their knife go half the way. With less than 100 they also groan every 5 to 11 seconds and growl when they `leap`. No player downloads anything for it: these are cries of the game, played slower. A class with `model="zombie"` has 60 when it says nothing about it; `voice=100` gives it the voice of a player. It is the same in every language: nothing said is `None` in Python and Rust, and 0 in Go and C++.
 - A class with a model goes before the skin that the player has chosen. A player has one class at a time.
 - Rust: `PlayerClass { health: Some(1500.0), ..PlayerClass::named("Zombie") }` with `open`; there `weapons: Some("ak47 deagle")` is a text. Go: `PlayerClass{Name: "Zombie", Health: 1500, Weapons: []string{}}`. C++: `PlayerClass{.name = "Zombie", .health = 1500, .only_knife = true}`; `leap(player, 600, 300)` is a function of its own there.
 
@@ -645,7 +646,7 @@ def change(player, args):
 
 ```python
 from cs16 import GameMode, PlayerClass
-zombie = PlayerClass("Zombie", health=1500, glow=(0, 255, 0), weapons=[])
+zombie = PlayerClass("Zombie", health=1500, model="zombie", weapons=[])
 
 mode = GameMode("Infection", countdown=15, infect=True, time_wins="humans")
 mode.side("humans", team="ct", text="The humans live!")
@@ -668,9 +669,10 @@ def infected(player, by):
 - `first` is how many players begin on a side, or below 1 which part of them (`0.125` is one in eight, at least one). All others begin on the first side without it. The server chooses them when the `countdown` after the freeze time is over; until then players cannot hurt each other.
 - `infect=True`: whom a side with `first` would kill joins it instead. `respawn=5` brings the dead back after so many seconds, `respawn_as="zombies"` on this side.
 - A side wins when nobody else lives (`last_side_wins=False` turns that off), or when the time of the round is over and it is `time_wins`. `mode.win("humans", text=, sound=)` ends the round for a reason of your own, `mode.win()` with a draw.
+- In a mode with `infect=True` nobody hurts their own side, also with `mp_friendlyfire 1`; they can still hurt themselves.
 - While a mode runs, the bomb, hostages and the death of a team do not end the round; `round_ends=True` leaves that as it is. When the mode stops, its plugin goes or the map changes, everything is as in the game again.
 - `@mode.on_round`, `@mode.on_countdown` (gets the seconds that are left; without it the server shows them), `@mode.on_begin`, `@mode.on_infect` (the player, and by whom), `@mode.on_end` (the side that won, or `None`).
-- `mode.put(player, "zombies")` changes the side, `mode.side_of(player)`, `mode.players("zombies")` are the living ones, `mode.running()`.
+- `mode.put(player, "zombies")` changes the side; who is put on one during the countdown stays there and counts for `first`. `mode.side_of(player)`, `mode.players("zombies")` are the living ones, `mode.running()`.
 - One mode runs at a time; to start a second one is an error that names the first.
 - Rust: `GameMode { infect: true, ..GameMode::named("Infection") }` and `Side { first: 1.0, ..Side::named("zombies") }`. Go: `GameMode{Name: ...}` with `OnBegin` and so on, where `Always: true` is `last_side_wins=False`. C++: `GameMode{.name = "Infection", .infect = true}`, `mode.side({.name = "zombies", .player_class = "Zombie"})`; `auto` is a word of that language, so it is `.autostart` there.
 
@@ -932,10 +934,11 @@ if r.bomb == "planted" and mod.time_left:
 | `mod.round.ct_score`, `t_score` | rounds won |
 | `mod.round.winner` | 1 terrorists, 2 counter-terrorists, 0 draw, `None` while it is played |
 | `mod.round.bomb` | `carried`, `dropped`, `planted`, `defused`, `exploded` or `None` |
+| `mod.end_round(winner=None, text=None)` | ends the round for `Team.T`, `Team.CT` or as a draw; all read the text in the middle. False when it is over already |
 | `mod.time_left` | seconds until `mp_timelimit` ends the map, 0 without a limit |
 | `mod.objectives` | what the map has to do: 1 bomb, 2 hostages, 4 VIP, 8 escape |
 
-Needs no permission. In Rust `Round.number(host)?` and `time_left(host)?`, in Go `RoundNumber()`, in C++ `cs16::Round`.
+Only `end_round` needs a permission, `entities`. In Rust `Round.number(host)?`, `Round.end(host, 0, "")?` and `time_left(host)?`, in Go `RoundNumber()` and `EndRound(0, "")`, in C++ `cs16::Round`.
 
 ### Commands
 

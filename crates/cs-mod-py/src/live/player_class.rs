@@ -51,6 +51,7 @@ fn new(
         ("team", None),
         ("access", None),
         ("knife", None),
+        ("voice", None),
     ];
     let args = fields(vm, "PlayerClass", &params, args, kwargs)?;
     call(vm, host, "class_open", &args)?;

@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- `mod.end_round(winner, text)` for plugins ends the round for a side or as a draw, in Rust, Go and C++ too.
 - **Python on the server console** (`-pyconsole`, off by default): `py p.set_gravity(0.2)` runs at once inside the running server and shows its value, names stay between lines, `py_file NAME` runs a file of `configs/py`, `py_clear` ends what the lines have started. Only at the server itself; with the rcon password only after `-pyconsole_rcon`. Nothing on a running server can turn it on. See [tools for plugin authors](docs/MODDING-TOOLS.md).
 - **Tests for plugins**: `cs-server --test-plugin FILE` (or `cargo xtask mod test`) runs the functions `test_*` of a plugin in any language on a server without a window: players join, write, press keys and look, time runs faster, and a test sees what each player was told. The end code tells a build server the result, and a run with 32 bots says what the plugin costs.
 - **`cargo xtask mod new --kind weapon|gamemode|menu|entity|command`**: starts from a small finished plugin with tests, in Python or Rust. The weapon is one of its own, with damage, rate of fire, clip, speed, price, sound and lightning on every hit; players with the original game need no file for it.
@@ -27,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `Prop`: things in the world that tell who touches and who uses them, and that fly along a curve; they go when a round starts.
   - `Shop`: a menu of things with prices, for the money of the game or for points, with limits for a round and a map.
   - `PlayerClass`: health, speed, gravity, model, weapons, damage of the knife and abilities on a key; a zombie in a few lines.
+  - **A zombie of our own**, `PlayerClass("Zombie", model="zombie")`: body, skin, all movements of a player and claws in first person, for players with the original game, too. It cries, groans and growls with a low voice, `voice=60`. Until the players have its files, with a plugin that is loaded in the middle of a map for instance, the zombies glow green and hold a knife; a server with a player model `zombie` of its own keeps that one. The mode `zombies.py`, Zombie Plague and the examples use it. A small program makes the files (`crates/cs-mod-host/zombie`); nothing in them is from another game.
   - `GameMode`: sides, a countdown, infection, the dead that come back, and who wins the round. `mods/gamemodes/zombies.py` puts all of it together.
   - `Camera`: the view of a player on a flight along a curve, with the eyes on a place, on a player or ahead.
 - **The game can go back in time:** the class `Rewind` for plugins keeps the last seconds of the server, up to 60. `back(6)` lets everybody see them run backwards, and the game goes on from there; `watch(...)` shows one player the last seconds through the eyes of another. Both work with the original client.
@@ -46,12 +48,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A gravity gun (`mods/show/gravity_gun.py`, switched off): `/gravity`, then pull, carry and throw crates, grenades and dropped weapons.
 - Portals (`mods/show/portals`, switched off): `/portal`, then a blue and an orange hole on walls, floors and ceilings. Players, bots, bullets, grenades, dropped weapons and crates go in at one and out at the other, with their speed.
 - `entity.goes_back()` for plugins: an entity that a plugin made goes back in time with the game (`Rewind`), too. The crates of `physics` do: `/rewind 6` after a blast, and the tower stands again.
+- The models that come with the server and its plugins (the zombie, barrels, dominoes, portals): each mesh now has its own normal count.
 - What plugins store is put into its files by the thread that writes them, so that a large file no longer holds up a frame.
 
 ### Changed
 
 - `r_speeds` prints the line of the original into the console after every picture, with its count of faces and model triangles, and no longer draws a text of our own on the screen.
 - The panels of the CSDM and Zombie Plague plugins are in the middle of the top edge, no longer over the radar.
+- **Zombie Plague has real rounds:** the first zombie is chosen by chance and is a terrorist, everybody else a counter-terrorist, and whoever is hit changes the team at once, alive and in the same place. Nobody hurts their own side, also with `mp_friendlyfire 1`. The zombies win as soon as no human is left, the humans when no zombie is left or the time is over; there is no bomb, and every round begins with humans only, in two even teams. `zp_infect [player]` is for admins now and chooses the first zombie during the countdown. Humans run as fast as their weapon lets them, no longer always at 250.
 - **The custom radar looks and works like the one of CS2** (`cl_radar_custom 1`, the picture of the map stays): one thin rim in the color of the HUD with a white mark for north outside of it (`cl_radar_north`), and for every player of the team a disc in a color of their own with a white point to where they look (`cl_teammate_colors_show`: 0 one color, 1 a color each, 2 with a letter). A teammate outside is a triangle on the rim that turns with them; the player with the bomb is an orange square.
 - **Rings on the custom radar show how far your noise is heard** (`cl_radar_noise` sets their opacity). Every step, landing, shot or other sound you make that others can hear sends one from your disc, as wide as the original's rule for volume over distance lets it be heard. Walking and crouching make none. They also show in demos, and without a sound device.
 - **The custom radar shows enemies you see** (`cl_radar_enemies 1`, until now it never showed any): a red disc while an enemy is really to be seen in your picture, then a red `?` at that place that fades within 5 seconds, and a red cross where you saw one die. Nothing is shown of an enemy behind a wall, a door, another player, a hostage, smoke or fog, outside of the picture or the scope, or while you are blind.
@@ -67,6 +71,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- In deathmatch and GunGame the death of a team no longer ends the round, for the dead come back. With one player on each side that was every kill.
+- The round of the 1v1 arenas ends as soon as every duel is decided. When a terrorist won in one arena and a counter-terrorist in another, all waited for the end of the round time. Who leaves in the middle of a duel has lost it, and nobody is paired any more with a player who has not chosen a team yet.
+- `gg_kill` of GunGame, `dm_respawn` of deathmatch and `arena_start` of the 1v1 arenas are only for admins and the console of the server; the first two take the name of a player.
+- The text about the planted bomb of the statistics plugin says the seconds of `mp_c4timer`. It always said 35.
+- In a mode with `infect=True` nobody hurts their own side, also with `mp_friendlyfire 1`. Whom a plugin puts on a side during the countdown stays there.
+- The hook `can_buy_item` comes also for a purchase that the class of the player forbids.
 - A key pressed in a menu of the game (radio, buying, team) no longer chooses in the menu of a plugin that was open before: the plugin hears that its menu was left.
 - Two plugins whose hooks `entity_sound` or `set_model` answer each other through a function of a third one no longer stop the server. No plugin is asked about what a function that it called does, also between AMX Mod X plugins and others, and one frame has at most 4096 answers to answers; the log names the plugins.
 - A plugin whose menu another plugin covers, or a plain `ShowMenu` message, hears that its menu was left, at most once a second for each player, and the keys go to the menu that the player sees. A menu of the game that a plugin's covers no longer counts as open.

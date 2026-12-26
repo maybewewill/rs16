@@ -3,6 +3,7 @@
 
 use super::super::*;
 use super::{player_class, skins};
+use crate::own_models;
 use cs_game::weapons::WeaponId;
 
 /// The usual models for the weapon in the hands.
@@ -79,7 +80,7 @@ fn put_on(core: &mut ServerModHostCore, g: &mut GameState, eng: &mut EngineApi<'
 fn dress(core: &mut ServerModHostCore, g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     // The class of the player goes before what they chose.
     let class = core.classes.player_classes.model_of(slot);
-    let class = class.filter(|m| skins::there(eng, &skins::player_file(m)).is_some());
+    let class = class.filter(|m| skins::there(eng, &own_models::player_file(m)).is_some());
     let wanted = class.or_else(|| skins::model_of(core, g, eng, slot));
     let models = &mut core.classes.looks.models;
     let old = models.get(&slot);
@@ -101,6 +102,35 @@ fn dress(core: &mut ServerModHostCore, g: &mut GameState, eng: &mut EngineApi<'_
             models.remove(&slot);
         }
     }
+}
+
+/// The folder of the model that a plugin puts on a player itself. The players get the zombie of the
+/// server when a map starts: for one that runs already it is too late, and `None`.
+pub(in crate::server_host) fn model_to_wear(
+    core: &Arc<Mutex<ServerModHostCore>>,
+    eng: &mut EngineApi<'_>,
+    mod_id: &str,
+    name: &str,
+) -> Option<String> {
+    let folder = own_models::folder(eng, name);
+    let file = own_models::player_file(folder);
+    // Every other model is a file that the plugin offers itself.
+    if folder == name || skins::there(eng, &file).is_some() {
+        return Some(folder.to_string());
+    }
+    let wanted = (mod_id.to_string(), PluginFile::Model(file.clone()));
+    {
+        let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
+        if core.init_files.contains(&wanted) {
+            return None;
+        }
+        core.init_files.push(wanted);
+    }
+    if !eng.file_missing(&file) && eng.precache_model(&file).is_ok() {
+        return Some(folder.to_string());
+    }
+    warn!("[{mod_id}] the players do not have the model `{name}` yet: it comes with the next map");
+    None
 }
 
 /// The models of the weapon in the hands.
@@ -126,8 +156,11 @@ fn hold(core: &mut ServerModHostCore, g: &GameState, eng: &mut EngineApi<'_>, sl
         None => NOTHING,
     };
     if id == WeaponId::Knife {
-        let knife = core.classes.player_classes.knife_of(slot);
-        wanted.0 = skins::there(eng, knife).or(wanted.0);
+        let classes = &core.classes.player_classes;
+        wanted.0 = skins::there(eng, classes.knife_of(slot, eng)).or(wanted.0);
+        if classes.has_claws(slot, eng) {
+            wanted.1 = Some(0);
+        }
     }
     let held = &mut core.classes.looks.held;
     let weapon = id as i32 as u8;

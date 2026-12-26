@@ -1,9 +1,13 @@
 //! Zombie Plague Biohazard (`zombie_plague`) server mod — Rust -> WASM (`side = "both"`).
 //!
 //! Features:
-//! - Outbreak countdown selecting Patient Zero with green `vfx::aura_light` & biohazard `GlowShell`
-//! - 3 Zombie classes (`Classic`, `Raptor`, `Tank`) selectable via `/zclass`, claws-only (`CanHavePlayerItem`
-//!   blocks gun pickups), NVG enabled, bullet knockback
+//! - A `GameMode`: after five seconds one player, chosen by chance, becomes a zombie and a terrorist,
+//!   all others are counter-terrorists. Whom a zombie hits is one, too, where they stand. The
+//!   zombies win when no human is left, the humans when no zombie is or when the time is over
+//! - `zp_infect [player]`: an admin chooses a zombie, during the five seconds the first one
+//! - Zombies have the body and the claws of the server's own zombie model (`PlayerClass`)
+//! - 3 Zombie classes (`Classic`, `Raptor`, `Tank`) selectable via `/zclass`, claws only, NVG
+//!   enabled, bullet knockback
 //! - Human Ammo Packs earned per damage dealt + Extra-Items shop (`/shop`, `/zp`):
 //!   - **Golden AK-47** via declarative `CustomWeaponBuilder` (`register_custom_weapon`)
 //!   - **Frost Grenade** (`vfx::shockwave_ring` cyan freeze ring)
@@ -13,6 +17,8 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use cs_mod_sdk::live::files::log_event;
+use cs_mod_sdk::live::{Answer, GameMode, PlayerClass, Side, find_target};
 use cs_mod_sdk::{
     CustomWeaponBuilder, HookAction, HookId, HookPhase, HostBridge, MENU_EXIT, PaginatedMenu,
     Player, cs_mod_init, vfx, weapon_id,
@@ -23,7 +29,6 @@ cs_mod_sdk::cs16_wasm_host_bridge!();
 const LANG_TOML: &str = include_str!("../lang.toml");
 const CB_SHOP_MENU: i32 = 1;
 const CB_CLASS_MENU: i32 = 2;
-const TIMER_OUTBREAK: i32 = 30;
 const TIMER_UNFREEZE: i32 = 31;
 const TIMER_WELCOME: i32 = 32;
 const TIMER_LASERMINE_TICK: i32 = 33;
@@ -34,6 +39,19 @@ const LASERMINE_DAMAGE: f32 = 600.0;
 const LASERMINE_LIFETIME_MS: i64 = 45_000;
 const FROST_FUSE_MS: i64 = 1_400;
 const DMG_BLAST: u32 = 1 << 6;
+
+const HUMANS: &str = "humans";
+const ZOMBIES: &str = "zombies";
+const MODE: GameMode = GameMode {
+    countdown: 5.0,
+    time_wins: HUMANS,
+    infect: true,
+    auto: true,
+    ..GameMode::named("Zombie Plague")
+};
+/// For [`find_target`]: admins may name themselves, and only living players.
+const ALLOW_SELF: u32 = 2;
+const ONLY_ALIVE: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ZombieClass {
@@ -50,6 +68,21 @@ impl ZombieClass {
             Self::Tank => ("Tank Zombie", 4000.0, 225.0),
         }
     }
+
+    /// The same for the server, with the body of a zombie. Each hit is enough for an infection.
+    fn class(self) -> PlayerClass {
+        let (name, health, speed) = self.stats();
+        PlayerClass {
+            health: Some(health),
+            speed: Some(speed),
+            model: "zombie",
+            knife_damage: Some(1000.0),
+            weapons: Some(""),
+            ..PlayerClass::named(name)
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Classic, Self::Raptor, Self::Tank];
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +103,6 @@ struct PendingFrost {
 }
 
 struct ZpState {
-    is_zombie: [bool; 32],
     zclass: [ZombieClass; 32],
     ammo_packs: [u32; 32],
     dmg_accum: [f32; 32],
@@ -79,13 +111,11 @@ struct ZpState {
     mine_timer_armed: bool,
     pending_frosts: Vec<PendingFrost>,
     frost_timer_armed: bool,
-    outbreak_started: bool,
 }
 
 impl Default for ZpState {
     fn default() -> Self {
         Self {
-            is_zombie: [false; 32],
             zclass: [ZombieClass::Classic; 32],
             ammo_packs: [25; 32],
             dmg_accum: [0.0; 32],
@@ -94,7 +124,6 @@ impl Default for ZpState {
             mine_timer_armed: false,
             pending_frosts: Vec::new(),
             frost_timer_armed: false,
-            outbreak_started: false,
         }
     }
 }
@@ -122,53 +151,117 @@ fn send_zp_hud(host: &mut impl HostBridge, slot: u8, zombie: bool, ap: u32) {
     Player::new(slot).plain_hud(host, 4, [-1.0, 0.02], rgb, &text);
 }
 
-fn infect_player(host: &mut impl HostBridge, slot: u8, attacker: Option<u8>) {
-    let (zclass, ap) = {
+/// The classes, and the rounds of the mode.
+fn open_mode(host: &mut impl HostBridge) -> Answer<()> {
+    for zclass in ZombieClass::ALL {
+        let class = zclass.class();
+        class.open(host)?;
+        class.on_begin(host, move |host, p| becomes_zombie(host, p, zclass))?;
+    }
+    MODE.open(host)?;
+    MODE.side(
+        host,
+        Side {
+            team: "ct",
+            sound: "radio/ctwin.wav",
+            ..Side::named(HUMANS)
+        },
+    )?;
+    MODE.side(
+        host,
+        Side {
+            class: ZombieClass::Classic.stats().0,
+            team: "t",
+            first: 1.0,
+            sound: "zombie/zo_alert10.wav",
+            ..Side::named(ZOMBIES)
+        },
+    )?;
+    MODE.on_countdown(host, |host, left| {
+        tell_all(host, "ZP_COUNTDOWN", &[("secs", &left.to_string())]);
+    })?;
+    MODE.on_begin(host, |host| {
+        let first = MODE.players(host, ZOMBIES).unwrap_or_default();
+        let names: Vec<String> = first.into_iter().map(|p| p.name(host)).collect();
+        tell_all(host, "ZP_OUTBREAK", &[("player", &names.join(", "))]);
+    })?;
+    MODE.on_infect(host, |host, victim, attacker| {
+        let (victim, attacker) = (victim.name(host), attacker.name(host));
+        for p in everybody(host) {
+            let args = [("victim", victim.as_str()), ("attacker", &attacker)];
+            p.say_tr(host, "ZP_INFECTED", &args);
+        }
+    })?;
+    MODE.on_end(host, |host, side| match side.as_deref() {
+        Some(ZOMBIES) => tell_all(host, "ZP_ZOMBIES_WIN", &[]),
+        Some(HUMANS) => tell_all(host, "ZP_HUMANS_WIN", &[]),
+        _ => {}
+    })
+}
+
+fn everybody(host: &impl HostBridge) -> Vec<Player> {
+    let slots = 0..host.player_max_clients();
+    let here = slots.filter(|s| host.player_is_active(*s));
+    here.map(Player::new).collect()
+}
+
+/// In the middle of the screen, for each player in their language.
+fn tell_all(host: &mut impl HostBridge, key: &str, args: &[(&str, &str)]) {
+    for p in everybody(host) {
+        let text = p.tr(host, key, args);
+        p.center_print(host, &text);
+    }
+}
+
+fn is_zombie(host: &mut impl HostBridge, slot: u8) -> bool {
+    let side = MODE.side_of(host, Player::new(slot));
+    side.is_ok_and(|side| side.as_deref() == Some(ZOMBIES))
+}
+
+/// The server has made a zombie of the player. All begin as the classic one.
+fn becomes_zombie(host: &mut impl HostBridge, p: Player, zclass: ZombieClass) {
+    let i = usize::from(p.slot());
+    let (chosen, ap) = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.is_zombie[usize::from(slot)] = true;
-        (
-            st.zclass[usize::from(slot)],
-            st.ammo_packs[usize::from(slot)],
-        )
+        st.mines.retain(|m| m.owner != p.slot());
+        (st.zclass[i], st.ammo_packs[i])
     };
-    let (_, hp, speed) = zclass.stats();
-    let p = Player::new(slot);
-    p.strip_weapons(host);
-    p.give_item(host, "weapon_knife");
-    p.set_max_health(host, hp);
-    p.set_health(host, hp);
-    p.set_maxspeed(host, speed);
+    if chosen != zclass {
+        let _ = chosen.class().give(host, p);
+        return;
+    }
     p.set_nvg(host, true);
-    p.set_glow(host, [80, 255, 80], 18);
     if let Some(pos) = p.origin(host) {
         vfx::aura_light(host, pos, 28, [64, 255, 64], 15, 10, None);
     }
-    send_zp_hud(host, slot, true, ap);
-    if let Some(att) = attacker {
-        let vname = p.name(host);
-        let aname = Player::new(att).name(host);
-        for s in 0..host.player_max_clients() {
-            if host.player_is_active(s) {
-                Player::new(s).say_tr(
-                    host,
-                    "ZP_INFECTED",
-                    &[("victim", &vname), ("attacker", &aname)],
-                );
-            }
-        }
+    send_zp_hud(host, p.slot(), true, ap);
+}
+
+/// `zp_infect [player]`; without a player the admin becomes a zombie. `admin` is `None` for the
+/// console of the server.
+fn infect_command(host: &mut impl HostBridge, admin: Option<Player>, word: &str) {
+    if let Some(p) = admin
+        && !['a', 'c', 'h']
+            .into_iter()
+            .any(|flag| p.has_flag(host, flag))
+    {
+        p.say_tr(host, "ZP_NO_ACCESS", &[]);
+        return;
+    }
+    let target = match admin {
+        Some(p) if word.is_empty() => Some(p).filter(|p| host.player_is_alive(p.slot())),
+        _ => find_target(host, admin, word, ALLOW_SELF | ONLY_ALIVE)
+            .ok()
+            .flatten(),
+    };
+    if let Some(p) = target {
+        let _ = MODE.put(host, p, ZOMBIES);
     }
 }
 
 fn trigger_frost_nova(host: &mut impl HostBridge, origin: [f32; 3], caster: u8) {
     vfx::shockwave_ring(host, origin, 240.0, [0, 220, 255, 240], 10, 14, None);
-    let zombies: Vec<u8> = {
-        let st = state().lock().unwrap_or_else(|e| e.into_inner());
-        (0..host.player_max_clients())
-            .filter(|&s| st.is_zombie[usize::from(s)] && host.player_is_active(s))
-            .collect()
-    };
-    for z in zombies {
-        let zp = Player::new(z);
+    for zp in MODE.players(host, ZOMBIES).unwrap_or_default() {
         if let Some(zpos) = zp.origin(host) {
             let dx = zpos[0] - origin[0];
             let dy = zpos[1] - origin[1];
@@ -177,7 +270,7 @@ fn trigger_frost_nova(host: &mut impl HostBridge, origin: [f32; 3], caster: u8) 
                 zp.set_maxspeed(host, 1.0);
                 zp.set_glow(host, [0, 210, 255], 24);
                 zp.screen_fade(host, 0.4, 2.5, 0, [0, 180, 255, 120]);
-                host.timer_after(3000, TIMER_UNFREEZE, i32::from(z));
+                host.timer_after(3000, TIMER_UNFREEZE, i32::from(zp.slot()));
             }
         }
     }
@@ -235,29 +328,25 @@ fn deploy_lasermine(host: &mut impl HostBridge, slot: u8) {
 
 fn tick_lasermines(host: &mut impl HostBridge) {
     let now = host.time_ms();
-    let (mines_snap, zombies) = {
+    let mines_snap = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         st.mines.retain(|m| m.expires_ms > now);
         if st.mines.is_empty() {
             st.mine_timer_armed = false;
             return;
         }
-        let zombies: Vec<u8> = (0..host.player_max_clients())
-            .filter(|&s| {
-                st.is_zombie[usize::from(s)] && host.player_is_active(s) && host.player_is_alive(s)
-            })
-            .collect();
-        (st.mines.clone(), zombies)
+        st.mines.clone()
     };
 
-    let zombie_positions: Vec<(u8, [f32; 3])> = zombies
+    let zombies = MODE.players(host, ZOMBIES).unwrap_or_default();
+    let zombie_positions: Vec<(Player, [f32; 3])> = zombies
         .into_iter()
-        .filter_map(|z| Player::new(z).origin(host).map(|pos| (z, pos)))
+        .filter_map(|z| Some((z, z.origin(host)?)))
         .collect();
 
     let mut remaining = Vec::with_capacity(mines_snap.len());
     for mut mine in mines_snap {
-        let mut tripped_at: Option<(u8, [f32; 3])> = None;
+        let mut tripped_at: Option<(Player, [f32; 3])> = None;
         for &(z, zpos) in &zombie_positions {
             if point_to_segment_dist_sq(zpos, mine.start, mine.end) <= LASERMINE_TRIP_RADIUS_SQ {
                 tripped_at = Some((z, zpos));
@@ -267,7 +356,7 @@ fn tick_lasermines(host: &mut impl HostBridge) {
         if let Some((z, zpos)) = tripped_at {
             vfx::explosion(host, zpos, 25, 0, None);
             vfx::sparks(host, zpos, None);
-            Player::new(z).damage(
+            z.damage(
                 host,
                 Some(Player::new(mine.owner)),
                 LASERMINE_DAMAGE,
@@ -358,8 +447,7 @@ fn tick_pending_frosts(host: &mut impl HostBridge) {
 
 /// The items of the shop are for living humans; tells everybody else so.
 fn may_buy(host: &mut impl HostBridge, slot: u8) -> bool {
-    let zombie = state().lock().unwrap_or_else(|e| e.into_inner()).is_zombie[usize::from(slot)];
-    let ok = !zombie && host.player_is_alive(slot);
+    let ok = !is_zombie(host, slot) && host.player_is_alive(slot);
     if !ok {
         Player::new(slot).say_tr(host, "ZP_HUMANS_ONLY", &[]);
     }
@@ -411,6 +499,11 @@ pub fn init_mod(host: &mut impl HostBridge) -> i32 {
         .cost(15)
         .register(host);
 
+    if let Err(why) = open_mode(host) {
+        let _ = log_event(host, &format!("Zombie Plague does not start: {why}"));
+    }
+
+    host.hook_register(HookId::RoundStart, HookPhase::Pre, 0);
     host.hook_register(HookId::RoundStart, HookPhase::Post, 0);
     host.hook_register(HookId::PlayerSpawn, HookPhase::Post, 0);
     host.hook_register(HookId::ClientPutInServer, HookPhase::Post, 0);
@@ -422,6 +515,7 @@ pub fn init_mod(host: &mut impl HostBridge) -> i32 {
     host.hook_register(HookId::GrenadeThrow, HookPhase::Post, 0);
     host.hook_register(HookId::PlayerSay, HookPhase::Pre, 0);
     host.hook_register(HookId::ClientCommand, HookPhase::Pre, 0);
+    host.hook_register(HookId::ServerCommand, HookPhase::Pre, 0);
     host.register_command("zp_shop");
     host.register_command("zp_infect");
     0
@@ -429,57 +523,31 @@ pub fn init_mod(host: &mut impl HostBridge) -> i32 {
 
 pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase) -> HookAction {
     match (hook, phase) {
-        (HookId::RoundStart, HookPhase::Post) => {
-            {
-                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                st.is_zombie = [false; 32];
-                st.frost_nades = [0; 32];
-                st.mines.clear();
-                st.mine_timer_armed = false;
-                st.pending_frosts.clear();
-                st.frost_timer_armed = false;
-                st.outbreak_started = false;
-            }
-            for s in 0..host.player_max_clients() {
-                if host.player_is_active(s) {
-                    let p = Player::new(s);
-                    p.clear_rendering(host);
-                    p.set_max_health(host, 100.0);
-                    p.set_health(host, 100.0);
-                    p.set_maxspeed(host, 250.0);
-                    p.set_nvg(host, false);
-                    let ap = state().lock().unwrap_or_else(|e| e.into_inner()).ammo_packs
-                        [usize::from(s)];
-                    send_zp_hud(host, s, false, ap);
-                    let msg = p.tr(host, "ZP_COUNTDOWN", &[("secs", "5")]);
-                    p.center_print(host, &msg);
+        (HookId::RoundStart, HookPhase::Pre) => {
+            // The mode takes only the class of its side away.
+            for p in everybody(host) {
+                for zclass in ZombieClass::ALL {
+                    let _ = zclass.class().take(host, p);
                 }
             }
-            host.timer_after(5000, TIMER_OUTBREAK, 0);
+            HookAction::Continue
+        }
+        (HookId::RoundStart, HookPhase::Post) => {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.frost_nades = [0; 32];
+            st.mines.clear();
+            st.mine_timer_armed = false;
+            st.pending_frosts.clear();
+            st.frost_timer_armed = false;
             HookAction::Continue
         }
         (HookId::PlayerSpawn, HookPhase::Post) => {
-            let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
-            let (is_z, zclass, ap) = {
-                let st = state().lock().unwrap_or_else(|e| e.into_inner());
-                let i = usize::from(slot);
-                (st.is_zombie[i], st.zclass[i], st.ammo_packs[i])
-            };
-            let p = Player::new(slot);
-            if is_z {
-                let (_, hp, speed) = zclass.stats();
-                p.set_max_health(host, hp);
-                p.set_health(host, hp);
-                p.set_maxspeed(host, speed);
-                p.set_nvg(host, true);
-            } else {
-                p.clear_rendering(host);
-                p.set_max_health(host, 100.0);
-                p.set_health(host, 100.0);
-                p.set_maxspeed(host, 250.0);
-                p.set_nvg(host, false);
-            }
-            send_zp_hud(host, slot, is_z, ap);
+            let p = Player::new(host.hook_arg_i32(0).clamp(0, 31) as u8);
+            let ap =
+                state().lock().unwrap_or_else(|e| e.into_inner()).ammo_packs[usize::from(p.slot())];
+            p.clear_rendering(host);
+            p.set_nvg(host, false);
+            send_zp_hud(host, p.slot(), false, ap);
             HookAction::Continue
         }
         (HookId::ClientPutInServer, HookPhase::Post) => {
@@ -493,16 +561,14 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
         (HookId::ClientDisconnect, HookPhase::Post) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as usize;
             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.is_zombie[slot] = false;
+            st.mines.retain(|m| usize::from(m.owner) != slot);
             st.frost_nades[slot] = 0;
             st.dmg_accum[slot] = 0.0;
             HookAction::Continue
         }
         (HookId::CanBuyItem, HookPhase::Pre) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
-            let is_z =
-                state().lock().unwrap_or_else(|e| e.into_inner()).is_zombie[usize::from(slot)];
-            if is_z {
+            if is_zombie(host, slot) {
                 let p = Player::new(slot);
                 let text = p.tr(host, "ZP_NO_BUY", &[]);
                 p.center_print(host, &text);
@@ -511,28 +577,20 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             HookAction::Continue
         }
         (HookId::CanHavePlayerItem, HookPhase::Pre) => {
-            let slot = host.hook_arg_i32(0).clamp(0, 31) as usize;
-            let wid = host.hook_arg_i32(1) as u8;
-            let is_z = state().lock().unwrap_or_else(|e| e.into_inner()).is_zombie[slot];
-            if is_z && wid != weapon_id::KNIFE {
-                return HookAction::Supercede;
+            // The rounds of this mode have no bomb.
+            match host.hook_arg_i32(1) as u8 {
+                weapon_id::C4 => HookAction::Supercede,
+                _ => HookAction::Continue,
             }
-            HookAction::Continue
         }
         (HookId::PlayerTakeDamage, HookPhase::Pre) => {
             let victim = host.hook_arg_i32(0).clamp(0, 31) as u8;
             let attacker = host.hook_arg_i32(1);
+            // Also with `mp_friendlyfire 1` nobody hurts their own side.
             if attacker >= 0 && attacker != i32::from(victim) {
-                let att = attacker.clamp(0, 31) as u8;
-                let (att_z, vic_z) = {
-                    let st = state().lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        st.is_zombie[usize::from(att)],
-                        st.is_zombie[usize::from(victim)],
-                    )
-                };
-                if att_z && !vic_z {
-                    infect_player(host, victim, Some(att));
+                let attacker = Player::new(attacker.clamp(0, 31) as u8);
+                let side = MODE.side_of(host, attacker).ok().flatten();
+                if side.is_some() && MODE.side_of(host, Player::new(victim)) == Ok(side) {
                     return HookAction::Supercede;
                 }
             }
@@ -544,8 +602,8 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             let dmg = host.hook_arg_f32(0).max(0.0);
             if attacker >= 0 && attacker != i32::from(victim) && dmg > 0.0 {
                 let att = attacker.clamp(0, 31) as u8;
-                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                if !st.is_zombie[usize::from(att)] && st.is_zombie[usize::from(victim)] {
+                if !is_zombie(host, att) && is_zombie(host, victim) {
+                    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                     st.dmg_accum[usize::from(att)] += dmg;
                     while st.dmg_accum[usize::from(att)] >= 200.0 {
                         st.dmg_accum[usize::from(att)] -= 200.0;
@@ -572,10 +630,11 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
                 .or_else(|| Player::new(slot).origin(host))
                 .unwrap_or([0.0; 3]);
                 let now = host.time_ms();
+                let zombie = is_zombie(host, slot);
                 let should_arm = {
                     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                     let idx = usize::from(slot);
-                    if st.is_zombie[idx] {
+                    if zombie {
                         false
                     } else {
                         st.frost_nades[idx] = st.frost_nades[idx].saturating_sub(1);
@@ -614,11 +673,20 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
                     HookAction::Handled
                 }
                 "zp_infect" => {
-                    infect_player(host, slot, None);
+                    let word = host.hook_arg_str(1).unwrap_or_default();
+                    infect_command(host, Some(Player::new(slot)), word.trim());
                     HookAction::Handled
                 }
                 _ => HookAction::Continue,
             }
+        }
+        (HookId::ServerCommand, HookPhase::Pre) => {
+            if host.hook_arg_str(0).as_deref() != Some("zp_infect") {
+                return HookAction::Continue;
+            }
+            let word = host.hook_arg_str(1).unwrap_or_default();
+            infect_command(host, None, word.trim());
+            HookAction::Handled
         }
         (HookId::PlayerSay, HookPhase::Pre) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
@@ -656,43 +724,19 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
 
 pub fn dispatch_timer(host: &mut impl HostBridge, cb_id: i32, arg: i32) -> HookAction {
     match cb_id {
-        TIMER_OUTBREAK => {
-            let first_active = (0..host.player_max_clients()).find(|&s| host.player_is_active(s));
-            if let Some(pz) = first_active {
-                {
-                    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                    if st.outbreak_started {
-                        return HookAction::Continue;
-                    }
-                    st.outbreak_started = true;
-                }
-                infect_player(host, pz, None);
-                let pname = Player::new(pz).name(host);
-                for s in 0..host.player_max_clients() {
-                    if host.player_is_active(s) {
-                        let msg = Player::new(s).tr(host, "ZP_OUTBREAK", &[("player", &pname)]);
-                        Player::new(s).center_print(host, &msg);
-                    }
-                }
-            }
-        }
         TIMER_UNFREEZE => {
             let slot = arg.clamp(0, 31) as u8;
-            let (is_z, zclass) = {
-                let st = state().lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    st.is_zombie[usize::from(slot)],
-                    st.zclass[usize::from(slot)],
-                )
-            };
-            let zp = Player::new(slot);
-            if is_z {
-                let (_, _, speed) = zclass.stats();
-                zp.set_maxspeed(host, speed);
-                zp.set_glow(host, [80, 255, 80], 18);
-            } else {
-                zp.set_maxspeed(host, 250.0);
-                zp.clear_rendering(host);
+            if is_zombie(host, slot) {
+                let zclass =
+                    state().lock().unwrap_or_else(|e| e.into_inner()).zclass[usize::from(slot)];
+                let p = Player::new(slot);
+                p.set_maxspeed(host, zclass.stats().2);
+                // Those without the body of a zombie glow, as the server has made them.
+                if p.model(host).as_deref() == Ok("zombie") {
+                    p.clear_rendering(host);
+                } else {
+                    p.set_glow(host, [80, 255, 80], 16);
+                }
             }
         }
         TIMER_WELCOME => {
@@ -781,19 +825,11 @@ pub fn dispatch_menu(
                 "tank" => ZombieClass::Tank,
                 _ => ZombieClass::Classic,
             };
-            let is_z = {
-                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                let idx = usize::from(slot);
-                st.zclass[idx] = chosen;
-                st.is_zombie[idx]
-            };
-            let (label, hp, speed) = chosen.stats();
-            if is_z {
-                p.set_max_health(host, hp);
-                p.set_health(host, hp);
-                p.set_maxspeed(host, speed);
+            state().lock().unwrap_or_else(|e| e.into_inner()).zclass[usize::from(slot)] = chosen;
+            if is_zombie(host, slot) {
+                let _ = chosen.class().give(host, p);
             }
-            p.say_tr(host, "ZP_CLASS_PICKED", &[("class", label)]);
+            p.say_tr(host, "ZP_CLASS_PICKED", &[("class", chosen.stats().0)]);
         }
         _ => {}
     }

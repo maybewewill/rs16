@@ -76,7 +76,7 @@ void props() {
     crate.clear();
 }
 
-const PlayerClass zombie{.name = "Zombie", .health = 1500, .glow = {0, 255, 0}, .only_knife = true};
+const PlayerClass zombie{.name = "Zombie", .health = 1500, .model = "zombie", .only_knife = true, .voice = 50};
 const Shop shop{"/shop"};
 const Shop dear{"/dear"};
 

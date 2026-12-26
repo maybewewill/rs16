@@ -27,7 +27,7 @@ struct PlayerClass {
     float speed = 0.0f;
     /// 1 is usual.
     float gravity = 0.0f;
-    /// The folder in `models/player`.
+    /// The folder in `models/player`, or `"zombie"`: the server's own zombie, with claws.
     StrView model = {};
     /// Red, green and blue.
     Vec3 glow = {0, 0, 0};
@@ -46,6 +46,9 @@ struct PlayerClass {
     StrView team = {};
     /// Letters of admin flags; empty for everybody.
     StrView access = {};
+    /// The pitch of their cries, 100 is usual. With less they groan, too. 0 is 60 for the model
+    /// "zombie" and 100 for all others.
+    float voice = 0.0f;
 
     bool open() const {
         live::Args all = args();
@@ -66,7 +69,9 @@ struct PlayerClass {
             all.text_or_none(weapons);
         }
         all.integer(!one_life).text_or_none(menu).text_or_none(team).text_or_none(access);
-        return live::Answer("class_open", all.text_or_none(knife)).ok;
+        all.text_or_none(knife);
+        number(all, voice);
+        return live::Answer("class_open", all).ok;
     }
 
     /// A player becomes one of them.

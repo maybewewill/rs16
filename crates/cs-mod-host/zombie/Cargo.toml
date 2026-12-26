@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "zombie"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Makes the model of the zombie: body, skin, skeleton and movements"
+
+[dependencies]
+glam = "0.34"
+
+[profile.dev]
+opt-level = 3
+debug = false
+strip = "symbols"
