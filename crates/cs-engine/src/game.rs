@@ -7,6 +7,7 @@ use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::delta::{
     DeltaMarks, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd, GoldSrcWeaponData,
 };
+use cs_proto48::handshake::set_star_info_value;
 use cs_proto48::info::InfoString;
 use cs_proto48::messages::{ENTITY_BEAM, ENTITY_NORMAL};
 use cs_proto48::usermsg::UserMsgRegistry;
@@ -16,6 +17,7 @@ use glam::Vec3;
 use crate::client::ClientState;
 use crate::edict::{EdictId, EdictPool, EntVars};
 use crate::map::ServerMap;
+use crate::oob::MAX_INFO_STRING;
 use crate::precache::PrecacheTables;
 use crate::server::MAX_RELIABLE_BACKLOG;
 use crate::signon::default_light_styles;
@@ -527,7 +529,8 @@ impl EngineApi<'_> {
 
     /// `SET_CLIENT_KEY_VALUE` (`swds.dll` `0x101e2930`): sets a userinfo key and marks the slot's
     /// userinfo to go out at once. A key that has the value already changes and sends nothing; a
-    /// free slot is left alone.
+    /// free slot is left alone. What does not fit into the 256 bytes is dropped as in the original
+    /// (`hw.dll` `0x101e55f1`).
     pub fn set_client_key(&mut self, slot: u8, key: &str, value: &str) {
         if let Some(client) = self.clients.get_mut(usize::from(slot))
             && client.in_use
@@ -535,10 +538,36 @@ impl EngineApi<'_> {
             if client.userinfo.get(key).unwrap_or("") == value {
                 return;
             }
-            client.userinfo.set(key, value);
+            if let Err(why) = set_star_info_value(&mut client.userinfo, key, value, MAX_INFO_STRING)
+            {
+                tracing::debug!(slot, key, why, "a userinfo key is not set");
+            }
             client.userinfo_dirty = true;
             client.userinfo_at_once = true;
         }
+    }
+
+    /// As [`set_client_key`](Self::set_client_key) for a plugin, which is told why a pair cannot be
+    /// set. Nothing else of the userinfo goes to make room.
+    pub fn set_client_info(
+        &mut self,
+        slot: u8,
+        key: &str,
+        value: &str,
+    ) -> Result<(), &'static str> {
+        crate::info::check_pair(key, value)?;
+        if let Some(client) = self.clients.get(usize::from(slot)) {
+            let others = client
+                .userinfo
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(key));
+            let used: usize = others.map(|(k, v)| k.len() + v.len() + 2).sum();
+            if used + key.len() + value.len() + 2 >= MAX_INFO_STRING {
+                return Err("the info of this player is full");
+            }
+        }
+        self.set_client_key(slot, key, value);
+        Ok(())
     }
 
     /// `SET_PHYSICS_KEY_VALUE` (`PF_SetPhysicsKeyValue`, ReHLDS `pr_cmds.cpp`, read 2026-11-22):
@@ -1596,6 +1625,37 @@ mod tests {
         assert!(f.outbox.unreliable.iter().all(MsgWriter::is_empty));
         assert!(f.outbox.kicks.is_empty());
         assert!(f.clients.iter().all(|c| !c.userinfo_dirty));
+    }
+
+    /// Longer ones are cut off by the original, and stop the client's own `setinfo` here.
+    #[test]
+    fn a_userinfo_never_gets_longer_than_the_original_has_room_for() {
+        let mut f = Fixture::new(2);
+        f.clients[0].in_use = true;
+        let mut eng = f.api();
+        let long = "x".repeat(127);
+        eng.set_client_key(0, "name", "One");
+        eng.set_client_key(0, "a", &long);
+        assert_eq!(eng.client_key(0, "a"), Some(&*long));
+        assert!(eng.set_client_info(0, "b", &long).is_err());
+        eng.set_client_key(0, "b", &long);
+        assert_eq!(eng.client_key(0, "b"), None);
+        eng.set_client_key(0, "c", &"x".repeat(128));
+        assert_eq!(eng.client_key(0, "c"), None);
+        // The game's own keys push others out, a plugin's never do.
+        eng.set_client_info(0, "b", &"x".repeat(100)).unwrap();
+        let model = "m".repeat(60);
+        assert!(eng.set_client_info(0, "model", &model).is_err());
+        eng.set_client_key(0, "model", &model);
+        assert_eq!(eng.client_key(0, "model"), Some(&*model));
+        assert_eq!(eng.client_key(0, "a"), None);
+        assert_eq!(eng.client_key(0, "name"), Some("One"));
+        for (key, value) in [("a\n", "x"), ("a", "x\u{1}"), ("a..", "x"), ("*a", "x")] {
+            assert!(eng.set_client_info(0, key, value).is_err(), "{key:?}");
+        }
+        eng.set_client_info(0, "b", "").unwrap();
+        assert_eq!(eng.client_key(0, "b"), None);
+        assert!(f.clients[0].userinfo.to_wire_string().len() < MAX_INFO_STRING);
     }
 
     #[test]

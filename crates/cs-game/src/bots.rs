@@ -57,6 +57,7 @@ use crate::teams::{
 };
 use crate::weapons::{AmmoType, WeaponId, item_info};
 
+#[cfg(not(target_arch = "wasm32"))]
 mod nav_work;
 mod smart;
 mod state;
@@ -1357,14 +1358,13 @@ fn maintain_quota(g: &mut GameState, eng: &mut EngineApi<'_>) {
         }
     }
 
-    if g.bots.settings.bot_join_after_player && humans == 0 {
-        return;
-    }
-
-    let raw_quota = if g.bots.settings.bot_quota_match > 0.0 {
-        ((humans as f32) * g.bots.settings.bot_quota_match)
-            .round()
-            .max(0.0) as usize
+    // `CCSBotManager::MaintainBotQuota` (`mp.dll 0x10022A70`): bots come for people in a team.
+    // Somebody who still reads the message of the day, or only looks on, takes a slot and no more.
+    let playing = crate::rules::humans_in_game(g, eng, true);
+    let raw_quota = if g.bots.settings.bot_join_after_player && playing == 0 {
+        0
+    } else if g.bots.settings.bot_quota_match > 0.0 {
+        ((playing as f32) * g.bots.settings.bot_quota_match) as usize
     } else {
         eng.cvar_f32("bot_quota").max(0.0) as usize
     };
@@ -1445,16 +1445,15 @@ fn planted_c4_defuse(eng: &EngineApi<'_>, now_f32: f32) -> (Option<u32>, Option<
     (None, None)
 }
 
+/// Where the dropped bomb lies by now (`dropped_bomb_origin` has the place it was dropped at, and
+/// it flies and slides from there).
 fn find_dropped_c4(eng: &EngineApi<'_>) -> Option<Vec3> {
-    for id in eng.entity_ids() {
-        if let Some(ent) = eng.private::<Box<dyn GameEntity>>(id)
-            && let Some(v) = eng.ent(id)
-            && let Some(pos) = ent.dropped_bomb_origin(v.origin)
-        {
-            return Some(pos);
-        }
-    }
-    None
+    eng.entity_ids().into_iter().find_map(|id| {
+        let bomb = eng.private::<Box<dyn GameEntity>>(id)?;
+        bomb.is_dropped_bomb()
+            .then(|| eng.ent(id))?
+            .map(|v| v.origin)
+    })
 }
 
 /// An `ActiveGrenade` of a smoke grenade (mp.dll `0x100319F0`, made by `CGrenade::SG_Detonate`
@@ -1757,7 +1756,9 @@ fn has_spawn_game_player_equip(eng: &EngineApi<'_>) -> bool {
     false
 }
 
-fn collect_ground_pickups(eng: &EngineApi<'_>) -> Vec<GroundPickup> {
+/// What lies on the floor, and how many of it, from the first on, belong to the map: everybody who
+/// knows the map knows those.
+fn collect_ground_pickups(eng: &EngineApi<'_>) -> (Vec<GroundPickup>, usize) {
     let mut out = Vec::new();
     let mut cursor = None;
     while let Some(id) = eng.find_by_classname(cursor, "armoury_entity") {
@@ -1772,6 +1773,7 @@ fn collect_ground_pickups(eng: &EngineApi<'_>) -> Vec<GroundPickup> {
         }
         cursor = Some(id);
     }
+    let of_the_map = out.len();
     let mut cursor = None;
     while let Some(id) = eng.find_by_classname(cursor, "weaponbox") {
         if let Some(ent) = eng.private::<Box<dyn GameEntity>>(id)
@@ -1787,7 +1789,7 @@ fn collect_ground_pickups(eng: &EngineApi<'_>) -> Vec<GroundPickup> {
         }
         cursor = Some(id);
     }
-    out
+    (out, of_the_map)
 }
 
 fn reachable_pickups_for_bot(
@@ -2361,7 +2363,9 @@ fn find_blocking_breakable(
         Some((id, reached, dist_box))
     };
 
-    for z_off in [12.0_f32, 26.0, (eye.z - origin.z).max(16.0)] {
+    // Last the knees: a crate may be too high to climb and too low for the rest.
+    let knees = 20.0 - Hull::Standing.half_extents().z;
+    for z_off in [12.0_f32, 26.0, (eye.z - origin.z).max(16.0), knees] {
         let start = Vec3::new(origin.x, origin.y, origin.z + z_off);
         let end = start + Vec3::new(probe_delta.x, probe_delta.y, 0.0);
         let tr = eng.trace_line(start, end, MoveFilter::NoMonsters, Some(self_edict));
@@ -3117,6 +3121,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
     // scan of the objective entities.
     let max_clients = usize::from(eng.max_clients()).min(MAX_PLAYERS);
     let has_bots = (0..max_clients).any(|slot| eng.is_fake_client(slot as u8));
+    // Whoever is connected will play soon: the mesh is ready by then.
     let has_humans =
         (0..max_clients).any(|slot| g.players[slot].is_some() && !eng.is_fake_client(slot as u8));
     let quota_pending = g.bots.quota_enabled
@@ -3247,7 +3252,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         let any_player_has_firearm = (0..max_clients)
             .filter_map(|s| g.players[s].as_ref())
             .any(|p| p.alive && (p.has_primary || !p.items[PISTOL_SLOT].is_empty()));
-        let has_gun_pickup = ground_pickups.iter().any(|gp| {
+        let has_gun_pickup = ground_pickups.0.iter().any(|gp| {
             matches!(
                 gp.kind,
                 GroundPickupKind::Weapon(w) if w.is_primary() || w.is_pistol()
@@ -3306,7 +3311,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             PathObstacles::default(),
             false,
             false,
-            Vec::new(),
+            (Vec::new(), 0),
             false,
             false,
             Vec::new(),
@@ -3343,6 +3348,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             continue;
         }
 
+        // His team has the VIP on the radar; the others have to find him.
+        let vip_pos = vip_pos.filter(|_| my_team == Team::Ct);
         crate::bot_buy::update(g, eng, slot);
 
         // During `mp_freezetime`, bots finish buying and stand completely calm at their spawn
@@ -3472,8 +3479,26 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     .as_ref()
                     .map_or((0.0, &[][..]), |b| (b.pickups.0, &b.pickups.1[..]));
                 if (now >= *until || now < *until - 2.0) && !g.bots.path_scratch.tired() {
+                    // A weapon that somebody dropped has to be seen first.
+                    let sees = |p: &GroundPickup| {
+                        let to = p.pos + Vec3::Z * 6.0 - eye;
+                        let yaw = to.y.atan2(to.x).to_degrees();
+                        angle_diff(hv.v_angle.y, yaw).abs() < 60.0
+                            && eng
+                                .trace_line(eye, eye + to, MoveFilter::NoMonsters, None)
+                                .trace
+                                .fraction
+                                >= 1.0
+                    };
+                    let (all, of_the_map) = &ground_pickups;
+                    let all: Vec<GroundPickup> = all
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, p)| i < of_the_map || known.contains(p) || sees(p))
+                        .map(|(_, p)| *p)
+                        .collect();
                     let new = reachable_pickups_for_bot(
-                        &ground_pickups,
+                        &all,
                         g.bots.nav_mesh.as_ref(),
                         hv.origin,
                         &profile,
@@ -3486,7 +3511,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 } else {
                     known
                         .iter()
-                        .filter(|p| ground_pickups.contains(p))
+                        .filter(|p| ground_pickups.0.contains(p))
                         .copied()
                         .collect()
                 }
@@ -4449,6 +4474,9 @@ pub(crate) fn look_along(g: &mut GameState, slot: u8, angles: Vec3) {
         let look = &mut b.brain.combat;
         (look.pitch_deg, look.yaw_deg) = (angles.x, angles.y);
         (look.pitch_vel, look.yaw_vel) = (0.0, 0.0);
+        if let Some(body) = b.body.as_mut() {
+            body.look_along(angles.y, angles.x);
+        }
         if b.spawn_yaw.is_some() {
             b.spawn_yaw = Some(angles.y);
         }

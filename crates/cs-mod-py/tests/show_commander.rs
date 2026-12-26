@@ -244,11 +244,15 @@ fn a_commander_leads_the_bots_from_above() {
     // Everybody, below the roof.
     b.expect(ann, "menuselect 1", "menu", "Everybody");
     assert_eq!(rings(&mut b, ann, 1.0).len(), 2);
-    click(&mut b, ann, ATTACK2, Vec3::new(0.0, 0.0, 216.0));
+    let roof = Vec3::new(0.0, 0.0, 216.0);
+    // She looks at it from the side, from wherever her bots were when she went up.
+    let eye = place(&mut b, "Ann");
+    let below = eye + (roof - eye) * (eye.z / (eye.z - roof.z));
+    click(&mut b, ann, ATTACK2, roof);
     assert_eq!(told(&mut b, "tasks"), "go go");
     // One of them was free until now and may be anywhere, also behind the wall.
     for name in told(&mut b, "bots").split(' ') {
-        let there = |at: Vec3| at.length() < 160.0 && at.z < 60.0;
+        let there = |at: Vec3| at.distance(below) < 160.0 && at.z < 60.0;
         for _ in 0..20 {
             if !there(place(&mut b, name)) {
                 b.run(1.0);

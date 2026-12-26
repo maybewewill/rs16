@@ -106,6 +106,125 @@ cargo xtask mod test mods/my_shop
 
 `--kind` starts from a small finished plugin instead of the plain one: `weapon` (an own weapon to buy), `gamemode` (one bullet each, with respawns and a score), `menu` (a shop), `entity` (a medkit that is thrown), `command` (for players and for admins). They exist for `--lang py` and `--lang rust`, do the same in both, and each comes with its tests. The plain plugin of all four languages has a test, too; the one in C++ is not compiled by us so far.
 
+### A weapon of your own
+
+```bash
+cargo xtask mod new my_gun --lang py --kind weapon
+cargo xtask mod test mods/my_gun
+```
+
+makes this `main.py`, and `mod.toml` with the permissions it needs. Every number is yours to change. The tests beside it know the damage (against a usual Desert Eagle), the price, the rounds and the speed: change one of them in the plugin, and they are red until `plugin_test.py` says the same.
+
+```python
+# My Gun: /thunder buys a heavy Desert Eagle whose hits call down lightning.
+from cs16 import Color, Weapon, WeaponId, mod, vfx
+
+
+@mod.info(id="my_gun", name="My Gun", version="0.1.0")
+def info():
+    pass
+
+
+# It looks like the weapon it is made of. What is left out here is as with that one, too.
+thunder = Weapon.custom(
+    "my_gun",
+    WeaponId.DEAGLE,
+    "Thunder",
+    damage=1.6,  # times that of a Desert Eagle
+    fire_rate=0.6,  # 6 shots in the time of 10
+    clip=4,
+    reserve=20,
+    speed=230,  # how fast one runs with it; a Desert Eagle has 250
+    price=2000,
+    fire_sound="weapons/electro5.wav",  # a file of the game, so every player has it
+    # Own models: v_model="models/thunder/v_thunder.mdl", p_model=..., w_model=...
+)
+
+
+@thunder.on_hit
+def lightning(player, victim, damage, hit_group):
+    x, y, z = victim.origin
+    vfx.laser_beam((x, y, z), (x, y, z + 600), (120, 170, 255, 255), 4, 40, 40)
+    vfx.aura_light((x, y, z), 40, (120, 170, 255), 3)
+    victim.set_velocity((0, 0, 300))  # up into the air
+
+
+@mod.chat_command("/thunder")
+def buy(player, args):
+    if player.buy_custom_weapon(thunder.id):
+        player.chat(f"{Color.GREEN}Thunder{Color.DEFAULT} is in your hands.")
+    else:
+        player.chat(f"Thunder costs ${thunder.cost} and is for the living.")
+```
+
+`--lang rust` makes the same weapon in `src/lib.rs`:
+
+```rust
+//! My Gun: /thunder buys a heavy Desert Eagle whose hits call down lightning.
+
+use cs_mod_sdk::live::custom::{CustomWeapon, Hit};
+use cs_mod_sdk::{HookAction, HookId, HookPhase, HostBridge, Player, vfx, weapon_id};
+
+cs_mod_sdk::cs16_wasm_host_bridge!();
+
+const THUNDER: &str = "my_gun";
+const PRICE: i32 = 2000;
+
+pub fn init(host: &mut impl HostBridge) -> i32 {
+    // It looks like the weapon it is made of. What is left out here is as with that one, too.
+    CustomWeapon::new(THUNDER, weapon_id::DEAGLE)
+        .name("Thunder")
+        .damage(1.6) // times that of a Desert Eagle
+        .fire_rate(0.6) // 6 shots in the time of 10
+        .clip(4)
+        .reserve(20)
+        .speed(230.0) // how fast one runs with it; a Desert Eagle has 250
+        .price(PRICE)
+        .fire_sound("weapons/electro5.wav") // a file of the game, so every player has it
+        // Own models: .v_model("models/thunder/v_thunder.mdl").p_model(...).w_model(...)
+        .register(host);
+    host.hook_register(HookId::PlayerSay, HookPhase::Pre, 0);
+    let ready = CustomWeapon::on_hit(host, THUNDER, lightning);
+    i32::from(ready.is_err()) // anything but 0: the plugin does not start
+}
+
+fn lightning(host: &mut impl HostBridge, hit: Hit) {
+    let Some([x, y, z]) = hit.victim.origin(host) else {
+        return;
+    };
+    let (body, sky) = ([x, y, z], [x, y, z + 600.0]);
+    vfx::laser_beam(host, body, sky, [120, 170, 255, 255], 4, 40, 40, None);
+    vfx::aura_light(host, body, 40, [120, 170, 255], 3, 15, None);
+    host.ent_set_velocity(hit.victim.edict_index(), [0.0, 0.0, 300.0]); // up into the air
+}
+
+pub fn on_say(host: &mut impl HostBridge) -> HookAction {
+    let player = Player::new(host.hook_arg_i32(0) as u8);
+    if host.hook_arg_str(0).as_deref() != Some("/thunder") {
+        return HookAction::Continue;
+    }
+    if player.buy_custom_weapon(host, THUNDER) == Ok(true) {
+        player.say(host, "\x04Thunder\x01 is in your hands.");
+    } else {
+        player.say(host, &format!("Thunder costs ${PRICE} and is for the living."));
+    }
+    HookAction::Supercede // the others do not see the command
+}
+
+cs_mod_sdk::cs16_wasm_exports! {
+    init: init,
+    hooks: [(HookId::PlayerSay, HookPhase::Pre) => on_say],
+}
+```
+
+Players with the original game join and use it at once. It needs no file that they do not have.
+
+- **They get** the damage, the 4 rounds, the slower shots and running, the price, the lightning, the flight into the air and the sound of `fire_sound`: all of it comes from the server.
+- **They do not get** its name or a picture of its own. The kill feed, the icon and the crosshair are those of the Desert Eagle, and "Thunder" stands only where the plugin writes it. The buy menu belongs to their game, too, and takes no new line: `/thunder` sells the weapon, anywhere and at any time. `--kind menu` makes a menu with prices.
+- **Who shoots** may hear the Desert Eagle as well, because their own game plays its shot. What else that game does on its own, with a high ping for example, stands in [the modding guide](MODDING.md) under "Weapons of your own", with all the values of a weapon.
+
+If `on_hit` does more harm itself, with `victim.damage(10, player)`, that is one more hit of this weapon: it is multiplied by `damage` and calls `on_hit` again.
+
 ## Named places of a map
 
 `configs/places/<map>.toml` keeps boxes, points, spawns and models under names of your choice. A plugin reads them with one line, at any time while the map runs:

@@ -282,6 +282,8 @@ struct ServerModHostCore {
     storage: Box<dyn ConfigStorage + Send>,
     mods_dir: Option<PathBuf>,
     configs_dir: Option<PathBuf>,
+    /// The files of the admins were read: those who play get their flags anew.
+    admins_reread: bool,
     custom_usermsgs: BTreeSet<String>,
     pending_client_requests: Vec<(u8, u8, u32)>,
     pending_custom_weapons: Vec<CustomWeaponSpec>,
@@ -875,6 +877,7 @@ impl ServerModHost {
             storage,
             mods_dir: None,
             configs_dir: None,
+            admins_reread: false,
             custom_usermsgs: BTreeSet::new(),
             pending_client_requests: Vec::new(),
             pending_custom_weapons: Vec::new(),
@@ -1097,6 +1100,7 @@ impl ServerModHost {
         let (services, amxx_opt) = {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
             core.configs_dir = Some(dir.clone());
+            core.admins_reread = true;
             (core.services.clone(), core.amxx.clone())
         };
         let lang_dirs = [
@@ -1116,7 +1120,8 @@ impl ServerModHost {
         for ld in &lang_dirs {
             lang_entries += load_lang_dir(&mut svc.lang, ld);
         }
-        let admin_entries = load_admins_from_dir(&mut svc.admins, &dir);
+        let load = |admins: &mut crate::admins::AdminRegistry| load_admins_from_dir(admins, &dir);
+        let admin_entries = svc.admins.reload_files(load);
         (lang_entries, admin_entries)
     }
 
@@ -4031,6 +4036,7 @@ fn read_touched(
         (slot, client)
     });
     Refresh {
+        work: 0,
         whole: None,
         cvars,
         clients: clients.collect(),
@@ -8056,6 +8062,13 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             }
         }
         self.host.restart_broken(eng.clock());
+        if std::mem::take(&mut self.host.core().admins_reread) {
+            let services = self.host.services();
+            let mut svc = services.lock();
+            for slot in (0..32).filter(|slot| eng.is_client_active(*slot)) {
+                let _ = sync_player_admin(&mut svc.admins, eng, slot);
+            }
+        }
         self.tick_plugins(eng);
         let structs = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
             amxx.dispatch_server_frame(eng, hooks);

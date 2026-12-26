@@ -12,6 +12,7 @@ fn small() -> Options {
         games: 2,
         secs: 20,
         jobs: 2,
+        set: vec![("bot_brain".to_string(), "0".to_string())],
         ..Options::default()
     }
 }
@@ -22,33 +23,50 @@ fn look(o: &Options) -> Honest {
     maps.remove(0)
 }
 
-#[test]
-fn the_smart_brain_does_not_react_to_what_is_hidden() {
-    let seen = look(&Options {
-        set: vec![("bot_brain".to_string(), "1".to_string())],
+/// Everything hidden that there is. The map is one open house: what lies on its floor soon comes
+/// into sight, and then the comparison ends. So these games are short, and there are more of them.
+fn look_at_all(brain: &str) -> Honest {
+    let on_floor = |(vary, _): &(Vary, &str)| matches!(vary, Vary::Loot | Vary::Bomb);
+    let kinds = |floor: bool| -> Vec<Vary> {
+        let all = Vary::ALL.iter().filter(|v| on_floor(v) == floor);
+        all.map(|(vary, _)| *vary).collect()
+    };
+    let set = vec![("bot_brain".to_string(), brain.to_string())];
+    let mut seen = look(&Options {
+        set: set.clone(),
+        kinds: kinds(false),
         ..small()
     });
+    let floor = look(&Options {
+        set,
+        kinds: kinds(true),
+        games: 10,
+        secs: 12,
+        ..small()
+    });
+    seen.pairs.extend(floor.pairs);
+    seen.errors.extend(floor.errors);
+    println!("{}", seen.text());
+    seen
+}
+
+#[test]
+fn the_smart_brain_does_not_react_to_what_is_hidden() {
+    let seen = look_at_all("1");
     assert!(seen.passed(), "{}", seen.text());
 }
 
-/// What the classic brain knows and should not. These are faults, no passes: whoever repairs one
-/// takes it off this list, and the test asks for that.
-const CLASSIC_KNOWS: [(Vary, &str); 2] = [
-    (
-        Vary::Gone,
-        "it aims at the real place of an enemy until its next look, up to a tenth of a second \
-         after the enemy went behind a wall",
-    ),
-    (
-        Vary::Loot,
-        "it chooses from all weapons on the floor of the map, seen or not \
-         (`collect_ground_pickups`)",
-    ),
-];
+/// What the classic brain knows and a player would not, because the original does it as well: whoever
+/// changes it takes it off this list, and the test asks for that.
+const CLASSIC_KNOWS: [(Vary, &str); 1] = [(
+    Vary::Gone,
+    "it aims at the real place of an enemy until its next look, up to a tenth of a second after \
+     the enemy went behind a wall, as the bots of the original do",
+)];
 
 #[test]
-fn the_classic_brain_knows_two_hidden_things_and_no_more() {
-    let mut seen = look(&small());
+fn the_classic_brain_knows_one_hidden_thing_and_no_more() {
+    let mut seen = look_at_all("0");
     for (vary, why) in CLASSIC_KNOWS {
         let of = |p: &&Pair| p.vary == vary;
         let knew = seen.pairs.iter().filter(of).any(|p| p.apart.is_some());

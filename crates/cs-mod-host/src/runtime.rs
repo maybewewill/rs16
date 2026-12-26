@@ -466,9 +466,16 @@ impl WasmiInstance {
             };
             let ops = std::mem::take(&mut self.store.data_mut().ops);
             let (result, refresh) = live.call(ops, &call.name, &call.args);
+            let work = refresh.fuel();
             let state_now = self.store.data_mut();
             state_now.snapshot.refresh(refresh);
             let answer = state_now.answer(result);
+            if work > 0 {
+                let work = work.saturating_mul(state_now.instructions_per_fuel);
+                let left = self.store.get_fuel().unwrap_or(0).checked_sub(work);
+                let left = left.ok_or_else(|| fault(TrapCode::OutOfFuel.into()))?;
+                self.store.set_fuel(left).map_err(fault)?;
+            }
             state = waiting
                 .resume(&mut self.store, &[Val::I32(answer)])
                 .map_err(fault)?;

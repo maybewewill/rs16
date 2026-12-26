@@ -224,3 +224,42 @@ fn the_same_in_rust_and_go() {
         assert_eq!(text, format!("x{}ß!", "ö".repeat(5000)), "{id}");
     }
 }
+
+const MUCH: &str = r#"
+@mod.timer(0.4, repeat=False)
+def read():
+    for _ in range(400):
+        mod.read_file("large.txt")
+    note("read")
+
+@mod.timer(0.6, repeat=False)
+def hashes():
+    for _ in range(400):
+        mod.hash_file("large.txt", "crc32")
+    note("hashed")
+
+@mod.timer(0.8, repeat=False)
+def names():
+    for _ in range(9):
+        mod.read_file("small.txt")
+        mod.list_files()
+    note("a little")
+"#;
+
+#[test]
+fn work_with_files_costs_what_it_is() {
+    let dir = Folder::new("much");
+    std::fs::create_dir_all(dir.0.join("much")).unwrap();
+    std::fs::write(dir.0.join("much/large.txt"), "x".repeat(4_000_000)).unwrap();
+    std::fs::write(dir.0.join("much/small.txt"), "x").unwrap();
+    let source = plugin("much", MUCH);
+    let mut host = host_with(&[("much", &source)]);
+    host.set_files_dir(&dir.0);
+    let (said, lines) = logged(|| {
+        let mut b = Bench::with_host(host);
+        b.run(1.0);
+        b.stored("much", "said").unwrap_or_default()
+    });
+    assert_eq!(said.trim(), "a little", "{lines:#?}");
+    assert!(lines.iter().any(|l| l.contains("fuel")), "{lines:#?}");
+}

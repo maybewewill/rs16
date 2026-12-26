@@ -29,7 +29,7 @@ func PrecacheGeneric(file string) int32 {
 	return rawPrecacheGeneric(p, n)
 }
 
-// What goes over at once.
+// What goes over at once. The file changes with the last piece.
 const filePiece = 3 * 1024
 
 // ReadFile gives the text of a file in the plugin's own folder. It is false if there is no such
@@ -57,18 +57,18 @@ func WriteFile(path, text string) error { return putFile(path, text, false) }
 // AppendFile puts text behind what is in the file.
 func AppendFile(path, text string) error { return putFile(path, text, true) }
 
-func putFile(path, text string, more bool) error {
-	for {
-		end := min(len(text), filePiece)
+func putFile(path, text string, behind bool) error {
+	for from := 0; ; {
+		end := min(len(text), from+filePiece)
 		for end < len(text) && !utf8.RuneStart(text[end]) {
 			end--
 		}
-		if _, err := Live("file_write", path, text[:end], more); err != nil {
+		more := end < len(text)
+		_, err := Live("file_write", path, text[from:end], behind, int64(from), more)
+		if err != nil || !more {
 			return err
 		}
-		if text, more = text[end:], true; text == "" {
-			return nil
-		}
+		from = end
 	}
 }
 
@@ -95,15 +95,15 @@ func bytesWith(call, path string) ([]byte, bool, error) {
 }
 
 // WriteBytes puts bytes in the place of what is in the file, or behind it.
-func WriteBytes(path string, bytes []byte, more bool) error {
-	for {
-		end := min(len(bytes), filePiece)
-		if _, err := Live("file_put_bytes", path, bytes[:end], more); err != nil {
+func WriteBytes(path string, bytes []byte, behind bool) error {
+	for from := 0; ; {
+		end := min(len(bytes), from+filePiece)
+		more := end < len(bytes)
+		_, err := Live("file_put_bytes", path, bytes[from:end], behind, int64(from), more)
+		if err != nil || !more {
 			return err
 		}
-		if bytes, more = bytes[end:], true; len(bytes) == 0 {
-			return nil
-		}
+		from = end
 	}
 }
 

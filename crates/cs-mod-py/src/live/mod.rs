@@ -351,7 +351,11 @@ pub(crate) fn call(
         Some(h) if h.lent.is_some() && name.starts_with("test_") => {
             return crate::runtime::testing::act(vm, h, name, args);
         }
-        Some(h) => h.live(name, args),
+        Some(h) => {
+            let (result, fuel) = h.live_at_a_price(name, args);
+            vm.consume_fuel(fuel)?;
+            result
+        }
         None if at_load(name).is_some() => {
             let (name, args) = (name.to_string(), args.to_vec());
             vm.init_ops.push(EngineOp::Live { name, args });

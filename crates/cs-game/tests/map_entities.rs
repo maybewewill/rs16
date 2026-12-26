@@ -628,6 +628,24 @@ fn glow_keeps_the_render_keys_of_the_map() {
     });
 }
 
+/// The lamps of de_aztec, de_airstrip and de_chateau: nothing else precaches their sprite.
+#[test]
+fn glow_shows_a_sprite_that_only_the_map_names() {
+    let mut b = bench(vec![entity(&[
+        ("classname", "env_glow"),
+        ("targetname", "glow"),
+        ("model", "sprites/glow02.spr"),
+        ("rendermode", "3"),
+        ("renderamt", "200"),
+        ("scale", "1"),
+    ])]);
+    b.run(|_, eng| {
+        let v = eng.ent(named(eng, "glow")).unwrap();
+        assert_eq!(v.model, "sprites/glow02.spr");
+        assert_eq!(eng.model_name(v.modelindex), Some("sprites/glow02.spr"));
+    });
+}
+
 #[test]
 fn light_ignores_a_use_for_the_state_it_has() {
     let mut b = bench(vec![entity(&[

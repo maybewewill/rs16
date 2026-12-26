@@ -32,7 +32,7 @@ macro_rules! kind {
 pub const KINDS: [Kind; 5] = [
     kind!(
         "weapon",
-        r#""entities", "messages""#,
+        r#""entities", "messages", "vfx""#,
         "a weapon of its own that players buy with a command"
     ),
     kind!(

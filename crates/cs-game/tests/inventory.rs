@@ -1026,6 +1026,8 @@ fn a_shield_is_lowered_dropped_and_picked_up_as_in_retail() {
             .expect("the shield lies in the world");
         // `CWShield::Spawn` (`0x100a0d40`): touched where it is, not 16 units around it.
         assert_eq!(eng.ent(shield).unwrap().maxs, glam::Vec3::ZERO);
+        // It belongs to who dropped it, so it flies through them.
+        assert_eq!(eng.ent(shield).unwrap().owner, Some(eng.client_edict(0)));
         shield
     });
     b.step(210);

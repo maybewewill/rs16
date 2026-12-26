@@ -527,10 +527,13 @@ fn find_node_at(
     let gx = (pos.x / step).round() as i32;
     let gy = (pos.y / step).round() as i32;
     let tol = 0.45 * step;
+    // Nobody fits between two floors that close: it is one floor, measured with a line and with a
+    // body.
+    let high = Hull::Crouched.half_extents().z * 2.0 - 6.0;
     let bucket = grid_buckets.get(&(gx, gy))?;
     for &idx in bucket {
         let p = nodes[idx].pos;
-        if (p.x - pos.x).abs() < tol && (p.y - pos.y).abs() < tol && (p.z - pos.z).abs() < tol {
+        if (p.x - pos.x).abs() < tol && (p.y - pos.y).abs() < tol && (p.z - pos.z).abs() < high {
             return Some(idx);
         }
     }
@@ -785,8 +788,14 @@ fn sample_walkable_nodes<W: NavWorld + ?Sized>(
                     continue;
                 }
             }
-            let tr_line = world.trace_line_ignore_obstacles(from_probe, to_probe);
-            if tr_line.fraction < 1.0 || tr_line.start_solid {
+            let free = |a: Vec3, b: Vec3| {
+                let hit = world.trace_line_ignore_obstacles(a, b);
+                hit.fraction >= 1.0 && !hit.start_solid
+            };
+            // Off an edge that is close to `to` one gets level first, then down.
+            let off = to_probe.with_z(from_probe.z);
+            let over = delta_z < -0.5 && free(from_probe, off) && free(off, to_probe);
+            if !free(from_probe, to_probe) && !over {
                 continue;
             }
 

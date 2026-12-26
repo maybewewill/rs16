@@ -340,7 +340,7 @@ fn bot_join_after_player_waits_for_human() {
         max_clients: 8,
         ..Default::default()
     };
-    let mut b = Bench::with_game(map, cfg, &[], false, &[], game);
+    let mut b = Bench::with_game(map, cfg, &[], true, &[], game);
     b.run(|g, eng| g.client_disconnect(eng, 0));
     let _ = b.server.console_command("bot_join_after_player 1");
     let _ = b.server.console_command("bot_quota 4");
@@ -352,15 +352,25 @@ fn bot_join_after_player_waits_for_human() {
         "bot_join_after_player=1 must hold bots while humans == 0"
     );
 
+    let count = |b: &mut Bench| b.run(|_, eng| bot_slots(eng).len());
+    let command = |b: &mut Bench, line: &[&str]| {
+        let line: Vec<String> = line.iter().map(|s| (*s).to_string()).collect();
+        b.run(move |g, eng| g.client_command(eng, 0, &line));
+    };
+    // At the message of the day, and in the menu of the teams.
     b.run(|g, eng| g.client_put_in_server(eng, 0));
-    for _ in 0..300 {
-        b.step(10);
-        if b.run(|_, eng| bot_slots(eng).len()) >= 4 {
-            break;
-        }
-    }
-    let bots_after = b.run(|_, eng| bot_slots(eng).len());
-    assert_eq!(bots_after, 4, "expected 4 bots once human joined");
+    b.step(300);
+    assert_eq!(count(&mut b), 0, "nobody is in a team yet");
+    command(&mut b, &["jointeam", "2"]);
+    b.step(300);
+    assert_eq!(count(&mut b), 0, "still in the menu of the models");
+    command(&mut b, &["joinclass", "1"]);
+    b.step(600);
+    assert_eq!(count(&mut b), 4, "expected 4 bots once human joined");
+    // Who only looks on does not count either.
+    command(&mut b, &["jointeam", "6"]);
+    b.step(600);
+    assert_eq!(count(&mut b), 0, "nobody plays any more");
 }
 
 #[test]

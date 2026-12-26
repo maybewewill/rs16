@@ -115,9 +115,17 @@ pub struct Refresh {
     pub(crate) clients: Vec<(u8, Option<ClientSnap>)>,
     /// `None` for an entity that is gone.
     pub(crate) entities: Vec<(u16, Option<(EntitySnap, EntBox)>)>,
+    /// What the call has done with files, see [`fuel`](Self::fuel).
+    pub(crate) work: u64,
 }
 
 impl Refresh {
+    /// What the plugin pays for the work of the call with files: about 8 for a KB that is read,
+    /// written or hashed.
+    pub fn fuel(&self) -> u64 {
+        self.work * 8
+    }
+
     fn is_empty(&self) -> bool {
         self.whole.is_none()
             && self.cvars.is_none()

@@ -5,7 +5,7 @@ use cs_mod_api::LiveValue;
 use super::{Answer, ask};
 use crate::bridge::HostBridge;
 
-/// What goes over at once.
+/// What goes over at once. The file changes with the last piece.
 const PIECE: usize = 3 * 1024;
 
 /// The text of a file, `None` if there is no such file.
@@ -36,20 +36,47 @@ pub fn append(host: &mut impl HostBridge, path: &str, text: &str) -> Answer<()> 
     put(host, path, text, true)
 }
 
-fn put(host: &mut impl HostBridge, path: &str, text: &str, mut append: bool) -> Answer<()> {
-    let mut rest = text;
+fn put(host: &mut impl HostBridge, path: &str, text: &str, append: bool) -> Answer<()> {
+    let mut from = 0;
     loop {
-        let (piece, more) = rest.split_at(rest.floor_char_boundary(PIECE));
-        ask::<()>(
+        let rest = &text[from..];
+        let piece = &rest[..rest.floor_char_boundary(PIECE)];
+        from = put_piece(
             host,
             "file_write",
-            &[path.into(), piece.into(), append.into()],
+            path,
+            piece.into(),
+            append,
+            from,
+            text.len(),
         )?;
-        if more.is_empty() {
+        if from == text.len() {
             return Ok(());
         }
-        (rest, append) = (more, true);
     }
+}
+
+/// Sends the piece from the byte `from` on of a file with `len` bytes; gives where the next one
+/// starts.
+fn put_piece(
+    host: &mut impl HostBridge,
+    call: &str,
+    path: &str,
+    piece: LiveValue,
+    append: bool,
+    from: usize,
+    len: usize,
+) -> Answer<usize> {
+    let next = from
+        + match &piece {
+            LiveValue::Text(text) => text.len(),
+            LiveValue::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        };
+    let (start, more) = (LiveValue::Int(from as i64), next < len);
+    let args = [path.into(), piece, append.into(), start, more.into()];
+    ask::<()>(host, call, &args)?;
+    Ok(next)
 }
 
 /// The bytes of a file, `None` if there is no such file.
@@ -79,17 +106,24 @@ pub fn write_bytes(
     host: &mut impl HostBridge,
     path: &str,
     bytes: &[u8],
-    mut append: bool,
+    append: bool,
 ) -> Answer<()> {
-    let mut rest = bytes;
+    let mut from = 0;
     loop {
-        let (piece, more) = rest.split_at(rest.len().min(PIECE));
-        let args = [path.into(), LiveValue::Bytes(piece.to_vec()), append.into()];
-        ask::<()>(host, "file_put_bytes", &args)?;
-        if more.is_empty() {
+        let piece = &bytes[from..bytes.len().min(from + PIECE)];
+        let piece = LiveValue::Bytes(piece.to_vec());
+        from = put_piece(
+            host,
+            "file_put_bytes",
+            path,
+            piece,
+            append,
+            from,
+            bytes.len(),
+        )?;
+        if from == bytes.len() {
             return Ok(());
         }
-        (rest, append) = (more, true);
     }
 }
 

@@ -51,7 +51,7 @@ pub(super) fn tick(
     if events.is_empty() {
         return;
     }
-    let calls: Vec<(String, i32, Vec<LiveValue>)> = {
+    let calls: Vec<(String, i32, bool, Vec<LiveValue>)> = {
         let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
         let mut calls = Vec::new();
         for event in events {
@@ -79,7 +79,7 @@ pub(super) fn tick(
             let args: Vec<LiveValue> = [player_value(slot)].into_iter().chain(args).collect();
             let listeners = core.classes.weapons.0.iter();
             for l in listeners.filter(|l| l.hit == hit && l.weapon == id) {
-                calls.push((l.mod_id.clone(), l.cb, args.clone()));
+                calls.push((l.mod_id.clone(), l.cb, hit, args.clone()));
             }
         }
         calls
@@ -88,8 +88,10 @@ pub(super) fn tick(
         return;
     }
     let mut plugins = Plugins::new(core_arc, game, eng);
-    for (mod_id, cb, args) in calls {
+    for (mod_id, cb, hit, args) in calls {
+        plugins.telling_hit(hit);
         plugins.call(&mod_id, cb, false, &args);
+        plugins.telling_hit(false);
     }
 }
 

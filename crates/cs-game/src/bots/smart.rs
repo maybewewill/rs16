@@ -96,6 +96,13 @@ pub(super) struct Body {
     go: Vec2,
 }
 
+impl Body {
+    /// Turns the view at once, as plugins do.
+    pub(super) fn look_along(&mut self, yaw: f32, pitch: f32) {
+        self.mind.hand.set(yaw, pitch);
+    }
+}
+
 fn side_of(team: Team) -> Option<usize> {
     to_bot_team(team).map(|t| usize::from(t == BotTeam::CounterTerrorist))
 }
@@ -591,7 +598,14 @@ pub(super) fn doing(g: &GameState, slot: u8) -> Option<&'static str> {
 
 pub(super) fn why(g: &GameState, slot: u8) -> Option<String> {
     let bot = g.bots.slots.get(usize::from(slot))?.as_ref()?;
-    bot.body.as_ref().map(|b| b.mind.why())
+    let p = g.players.get(usize::from(slot))?.as_ref()?;
+    let blind = match p.blind_until_time > bot.prev_cmd_time {
+        true => "blind, ",
+        false => "",
+    };
+    bot.body
+        .as_ref()
+        .map(|b| format!("{blind}{}", b.mind.why()))
 }
 
 fn say(g: &mut GameState, eng: &mut EngineApi<'_>, slot: Id, message: RadioMessage) {
@@ -618,7 +632,7 @@ fn say(g: &mut GameState, eng: &mut EngineApi<'_>, slot: Id, message: RadioMessa
 
 /// Weapons players can pick up: from the map, and those somebody lost.
 fn lying_weapons(eng: &EngineApi<'_>) -> Vec<Lying> {
-    let all = collect_ground_pickups(eng).into_iter();
+    let all = collect_ground_pickups(eng).0.into_iter();
     all.filter_map(|p| match p.kind {
         GroundPickupKind::Weapon(weapon) => Some(Lying { pos: p.pos, weapon }),
         _ => None,
@@ -656,9 +670,11 @@ fn blocked(
     me: &Me,
     go: Vec2,
     last_door: Option<(EdictId, f64)>,
-    climbs: bool,
+    to_ladder: Option<Vec2>,
 ) -> Option<(Block, EdictId)> {
-    if climbs && let Some(found) = hatch(s, eng, id, me) {
+    if to_ladder.is_some()
+        && let Some(found) = hatch(s, eng, id, me)
+    {
         return Some(found);
     }
     if go == Vec2::ZERO {
@@ -682,26 +698,17 @@ fn blocked(
             door,
         ));
     }
-    if near(&s.obstacles.breakables)
-        && let Some((it, at, far)) = find_blocking_breakable(
-            eng,
-            id,
-            me.pos,
-            me.eye,
-            me.pos + (go * 100.0).extend(0.0),
-            false,
-        )
-    {
-        return Some((
-            Block {
-                at,
-                far,
-                door: false,
-            },
-            it,
-        ));
+    if !near(&s.obstacles.breakables) {
+        return None;
     }
-    None
+    // Beside a ladder the feet also go around it: what stands on its upper end counts as well.
+    let ways = [Some(go), to_ladder.filter(|to| *to != Vec2::ZERO)];
+    let door = false;
+    ways.into_iter().flatten().find_map(|go| {
+        let to = me.pos + (go * 100.0).extend(0.0);
+        let (it, at, far) = find_blocking_breakable(eng, id, me.pos, me.eye, to, false)?;
+        Some((Block { at, far, door }, it))
+    })
 }
 
 /// One command of the bot in `slot`.
@@ -831,7 +838,7 @@ pub(super) fn command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: usize, n
             &me,
             body.go,
             b.last_used_door,
-            body.mind.climbs(),
+            body.mind.to_ladder(&me),
         );
         let order = ordered
             .map(|o| Order {
@@ -892,6 +899,16 @@ pub(super) fn command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: usize, n
     g.bots.smart_scratch = scratch;
 
     // ---- The hands of the game. ----
+    // Who lets go of the key half ducked and has no room to get up stays half ducked, and with a
+    // third of the speed: then it is held until the end of it.
+    let half = eng.ent(id).is_some_and(|v| v.b_in_duck) && !me.ducked;
+    let hold_duck = half && {
+        let up = me.pos + Vec3::Z * 18.0;
+        let mine = Some(id);
+        let filter = MoveFilter::Normal;
+        let hit = eng.trace_hull_ents(me.pos, up, Hull::Standing, filter, mine);
+        hit.trace.fraction < 1.0
+    };
     let (forward, right) = world_dir_to_move(act.go, act.yaw);
     let speed = act.go.length().min(1.0);
     let cmd = BotCmd {
@@ -903,7 +920,7 @@ pub(super) fn command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: usize, n
         secondary_attack: act.fire2,
         // Only a key that goes down jumps.
         jump: act.jump && old & IN_JUMP == 0,
-        duck: act.duck,
+        duck: act.duck || hold_duck,
         use_key: act.hold_use,
         reload: act.reload,
         walk: act.quiet || walk,

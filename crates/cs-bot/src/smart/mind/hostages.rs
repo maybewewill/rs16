@@ -57,7 +57,12 @@ impl Mind {
         let now = a.round.now;
         let free = a.round.hostages.iter();
         let free = free.filter(|h| h.follows.is_none() && !team.left_behind(h.id, now));
-        let near = free.min_by(|x, y| x.pos.distance(me.pos).total_cmp(&y.pos.distance(me.pos)));
+        // Not to and fro between two that are as near.
+        let far = |h: &crate::smart::Hostage| {
+            let chosen = self.goal.is_some_and(|g| g.distance(h.pos) < 40.0);
+            h.pos.distance(me.pos) - if chosen { 150.0 } else { 0.0 }
+        };
+        let near = free.min_by(|x, y| far(x).total_cmp(&far(y)));
         let Some(h) = near else {
             self.goal = None;
             return;

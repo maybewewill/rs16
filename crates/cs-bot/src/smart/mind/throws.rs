@@ -84,6 +84,99 @@ impl Mind {
         });
     }
 
+    /// Before a group goes in: a flash that goes off where those who wait for it look.
+    pub(super) fn flash_for_all(
+        &mut self,
+        me: &Me,
+        a: &Around<'_>,
+        team: &mut Team,
+        scratch: &mut Scratch,
+        free: bool,
+    ) {
+        if let Some((_, Some(go))) = self.opens {
+            self.opens = None;
+            team.flash_flies(self.id, Some(go));
+        } else if self.throwing.is_none() {
+            self.opens = None;
+        }
+        let Job::Attack {
+            goal,
+            route,
+            go: false,
+        } = self.job
+        else {
+            self.opens_tried = 0;
+            return;
+        };
+        let g = &a.map.goals[usize::from(goal)];
+        let (Some(r), Some(here)) = (g.routes.get(usize::from(route)), self.cell) else {
+            return;
+        };
+        if me.inv.flash_count == 0
+            || a.skill.grenades < 0.3
+            || a.map.secs(here, r.cells[r.gather]) > 1.6
+        {
+            return;
+        }
+        team.has_flash(self.id);
+        if !free || !team.throws_first(self.id) || !me.ground || scratch.throws == 0 {
+            return;
+        }
+        // The next places of the way that they look at, those most of them see first.
+        let mut run = 0.0;
+        let mut spots: Vec<(f32, Vec3)> = Vec::new();
+        for w in r.cells[r.gather..].windows(2) {
+            run += a.map.secs(w[0], w[1]);
+            if run > 4.5 {
+                break;
+            }
+            let sees = g.posts.iter().filter(|p| a.map.sees(p.cell, w[1]));
+            let many: f32 = sees.map(|p| 0.5 + team.board.threat(p.cell)).sum();
+            if many > 0.0 {
+                let at = a.map.place(w[1]).floor + Vec3::Z * 70.0;
+                spots.push((many - run * 0.4, at));
+            }
+        }
+        spots.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let Some((_, want)) = spots.get(usize::from(self.opens_tried)).copied() else {
+            return team.flash_flies(self.id, None);
+        };
+        self.opens_tried += 1;
+        if self.opens_tried > 5 {
+            return team.flash_flies(self.id, None);
+        }
+        scratch.throws -= 1;
+        let near = 230.0;
+        let Some(t) = throw::aim(a.world, W::Flashbang, me.eye, want, near) else {
+            return;
+        };
+        let end = t.flight.end + Vec3::Z * 4.0;
+        let lit = |c: Cell| {
+            let eye = a.map.place(c).floor + Vec3::Z * super::super::map::EYES;
+            eye.distance(end) < 1300.0 && a.world.trace_line(end, eye).fraction >= 1.0
+        };
+        if !g.posts.iter().any(|p| lit(p.cell)) || !safe(&t, me, a) {
+            return;
+        }
+        let mut run = 0.0;
+        for w in r.cells[r.gather..].windows(2) {
+            if lit(w[0]) {
+                break;
+            }
+            run += a.map.secs(w[0], w[1]);
+        }
+        team.thrown.push((want, W::Flashbang, a.round.now));
+        self.opens = Some((run, None));
+        self.throwing = Some(Throwing {
+            throw: t,
+            want: (want, near),
+            from: me.eye,
+            since: a.round.now,
+            pin: None,
+            had: me.inv.flash_count,
+        });
+    }
+
     /// Where a smoke grenade closes a line of sight on us: between the way we take and a place where
     /// somebody waits for us, nearer to them. When the bomb is being defused: on the bomb.
     pub(super) fn line_to_close(
@@ -139,7 +232,11 @@ impl Mind {
         if left < t.had {
             // It flies. Nobody looks into their own flash.
             if t.throw.kind == W::Flashbang {
-                self.away = Some((t.throw.flight.end, now + t.throw.flight.secs + 0.1));
+                let off = now + t.throw.flight.secs + 0.1;
+                self.away = Some((t.throw.flight.end, off));
+                if let Some((run, go)) = &mut self.opens {
+                    *go = Some((off - *run).max(now));
+                }
             }
             self.throwing = None;
             self.next_idea = now + 2.5;

@@ -42,6 +42,21 @@ def shot(player):
 def hit(player, victim, damage, hit_group):
     # Half the damage: the whole shot of the Desert Eagle would leave under 60.
     note(f"hit:{victim.name}:{20 <= damage <= 40}:{60 < victim.health < 90}")
+    if more:
+        more["left"] = victim.health
+        victim.damage(10, player)
+
+more = {}
+
+@mod.chat_command("/more")
+def harm(player, args):
+    if more:
+        for other in mod.players():
+            if other.name != player.name:
+                lost = more["left"] - other.health
+                note(f"more:{lost:.0f}")
+    else:
+        more["left"] = 0
 
 # The test map has no floor: both are held where they are, or they fall past each other.
 def hold(player):
@@ -229,6 +244,20 @@ fn a_weapon_of_a_plugin_shoots_reloads_and_tells() {
         said(&b, "gun", "said")[before.len()..].trim(),
         "models/thunder/w_thunder.mdl"
     );
+    b.finish();
+}
+
+#[test]
+fn harm_done_for_a_hit_is_not_another_hit() {
+    let (mut b, who) = start(bench::host_with(&[]));
+    b.send(who, "say /gun");
+    b.run(2.0);
+    b.send(who, "say /more");
+    take(&mut b, who, ATTACK);
+    b.run(1.0);
+    b.send(who, "say /more");
+    let expected = "shot hit:Target:True:True more:10";
+    assert_eq!(said(&b, "gun", "said"), expected);
     b.finish();
 }
 

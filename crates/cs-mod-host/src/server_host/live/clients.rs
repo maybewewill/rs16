@@ -508,14 +508,8 @@ impl Call<'_, '_> {
     fn player_set_info(&mut self) -> Answer {
         let slot = self.known_player(0)?;
         let (key, value) = (self.info_key(1)?, self.text(2)?);
-        // `*` keys are the server's own; the two marks would break the list of keys.
-        let broken = |t: &str| t.contains(['\\', '"']);
-        if key.is_empty() || key.starts_with('*') || broken(&key) || broken(&value) {
-            return Err(LiveError::value(format!(
-                "the key `{key}` or its value cannot be set"
-            )));
-        }
-        self.eng.set_client_key(slot, &key, &value);
+        let set = self.eng.set_client_info(slot, &key, &value);
+        set.map_err(|why| LiveError::value(format!("the key `{key}` cannot be set: {why}")))?;
         self.changed(slot)
     }
 

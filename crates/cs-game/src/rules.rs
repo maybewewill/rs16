@@ -2244,14 +2244,15 @@ fn clamp_chat_time(eng: &mut EngineApi<'_>) -> i32 {
     }
 }
 
-/// `UTIL_HumansInGame(false)` (`mp.dll 0x10034870..0x1003494f`): count connected non-bot players
-/// with a non-empty netname (bots carry `FL_FAKECLIENT` and are excluded).
-fn humans_in_game(g: &GameState, eng: &EngineApi<'_>) -> usize {
+/// `UTIL_HumansInGame(ignoreSpectators)` (`mp.dll 0x10034870..0x1003494f`): count connected
+/// non-bot players with a non-empty netname (bots carry `FL_FAKECLIENT` and are excluded); with
+/// `playing` only those who are in one of the two teams and done with joining it.
+pub(crate) fn humans_in_game(g: &GameState, eng: &EngineApi<'_>, playing: bool) -> usize {
     g.players
         .iter()
         .enumerate()
         .filter(|&(slot, p)| {
-            p.is_some()
+            p.as_ref().is_some_and(|p| !playing || p.in_play())
                 && !eng.is_fake_client(slot as u8)
                 && !teams::player_name(eng, slot as u8).is_empty()
         })
@@ -2267,7 +2268,7 @@ fn check_game_over(g: &mut GameState, eng: &mut EngineApi<'_>) -> bool {
     }
     let chat_time = clamp_chat_time(eng);
     let now = eng.time();
-    let no_humans = humans_in_game(g, eng) == 0;
+    let no_humans = humans_in_game(g, eng, false) == 0;
     let r = &mut g.rules;
     r.intermission_end_time = r.intermission_start_time + f64::from(chat_time);
     if r.intermission_end_time < now

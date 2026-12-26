@@ -648,6 +648,8 @@ pub struct CustomWeaponRegistry {
     /// `(slot, base WeaponId)` -> registered `id_name`.
     player_weapons: BTreeMap<(u8, WeaponId), String>,
     events: Vec<CustomWeaponEvent>,
+    /// While a plugin is told of a hit: the harm it does then is not another hit of the weapon.
+    pub telling_hit: bool,
 }
 
 impl CustomWeaponRegistry {

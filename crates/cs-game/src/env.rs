@@ -246,7 +246,7 @@ impl GameEntity for EnvGlow {
     }
 
     /// `CGlow::Spawn`: the render keys and the scale are the engine's.
-    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, _: &[(String, String)]) -> bool {
+    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
         let now = eng.time();
         let Some(v) = eng.ent_mut(id) else {
             return false;
@@ -255,9 +255,10 @@ impl GameEntity for EnvGlow {
         v.movetype = MOVETYPE_NONE;
         v.effects = 0;
         v.frame = 0.0;
-        let model = v.model.clone();
-        precache_nonempty_model(eng, &model);
-        eng.set_model(id, &model);
+        // Not `v.model`: it is empty as long as nothing has precached the sprite.
+        let model = key_str(keys, "model").unwrap_or("");
+        precache_nonempty_model(eng, model);
+        eng.set_model(id, model);
         let index = eng.ent(id).map_or(0, |v| v.modelindex);
         self.max_frame = eng.model_frames(index) as f32 - 1.0;
         self.last_time = now;

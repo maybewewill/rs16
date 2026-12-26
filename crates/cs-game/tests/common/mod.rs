@@ -389,6 +389,8 @@ impl Bench {
 pub fn probe_cvars() -> CVarRegistry {
     let mut cvars = CVarRegistry::new_with_defaults();
     cvars.set("mp_consistency", "0");
+    // The bots of the original, which most tests are about.
+    cvars.set("bot_brain", "0");
     cvars
 }
 

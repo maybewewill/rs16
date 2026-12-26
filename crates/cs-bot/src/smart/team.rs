@@ -122,6 +122,8 @@ pub struct Team {
     order: Vec<Id>,
     /// Which bomb site it is, once somebody saw or heard it.
     pub bomb_at: Option<u8>,
+    /// Sites where somebody stood and did not hear it.
+    not_at: Vec<u8>,
     next: f32,
     dice: Dice,
     /// The grenades thrown lately: where, what and when, so that no two do the same.
@@ -139,6 +141,21 @@ pub struct Team {
     pub all_in: bool,
     /// "Let me through": who, where, which way and when.
     pub asks: Vec<Ask>,
+    opening: Opening,
+}
+
+/// The flash a group goes in behind.
+#[derive(Debug, Clone, Default)]
+pub struct Opening {
+    /// Those who wait at the gathering place and have one.
+    ready: Vec<Id>,
+    /// Those who found no throw: nobody waits for them again.
+    tried: Vec<Id>,
+    /// Who throws it, and since when.
+    by: Option<(Id, f32)>,
+    /// When the others start to run.
+    go: Option<f32>,
+    over: bool,
 }
 
 /// Somebody who cannot get on because of a mate.
@@ -205,6 +222,7 @@ impl Team {
             round: u32::MAX,
             order: Vec::new(),
             bomb_at: None,
+            not_at: Vec::new(),
             next: 0.0,
             dice: Dice(seed),
             thrown: Vec::new(),
@@ -214,6 +232,7 @@ impl Team {
             near_since: 0.0,
             all_in: false,
             asks: Vec::new(),
+            opening: Opening::default(),
             contact_noted: false,
         }
     }
@@ -412,11 +431,13 @@ impl Team {
         self.round = d.round.number;
         self.next = now;
         self.bomb_at = None;
+        self.not_at.clear();
         self.contact_noted = false;
         self.thrown.clear();
         self.closed.clear();
         self.lost.clear();
         self.asks.clear();
+        self.opening = Opening::default();
         self.dice.0 ^= u64::from(self.round) << 32;
         let mut order: Vec<(f32, Id)> = d.mates.iter().map(|m| (self.dice.unit(), m.id)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -464,6 +485,15 @@ impl Team {
         let poor = self.budget == Budget::Save;
         let learnt = |s: Style| 0.3 + rate(self.lessons.styles[s as usize]) * 1.4;
         let can = |yes: bool, w: f32| if yes { w } else { 0.0 };
+        // Where the others are long before us they have their places already, and who runs in
+        // runs into their sights.
+        let from = |side: usize| {
+            let (home, goal) = (d.map.spawn[side], d.map.goals.get(usize::from(goal)));
+            home.zip(goal).map_or(0.0, |(h, g)| d.map.secs(h, g.cell))
+        };
+        let ours = usize::from(self.side == BotTeam::CounterTerrorist);
+        let first = from(ours) < from(1 - ours) + 4.0;
+        let hurry = if first { 1.0 } else { 1.0 - 0.8 * clever };
         let styles = [
             Style::Rush,
             Style::Default,
@@ -472,7 +502,7 @@ impl Team {
             Style::Slow,
         ];
         let weights = [
-            (0.25 + push * 1.1 + can(poor, 1.0)) * learnt(Style::Rush),
+            (0.25 + push * 1.1 + can(poor, 1.0)) * hurry * learnt(Style::Rush),
             1.2 * learnt(Style::Default),
             can(routes > 1 && n > 2, 0.3 + clever) * learnt(Style::Split),
             can(other.is_some() && n > 3, clever * 0.8) * learnt(Style::Fake),
@@ -530,6 +560,53 @@ impl Team {
             }
         }
         all > 0 && there * 4 >= all * 3
+    }
+
+    /// Somebody stands where the group gathers and could throw a flash for it.
+    pub fn has_flash(&mut self, id: Id) {
+        let o = &mut self.opening;
+        if !o.over && !o.ready.contains(&id) && !o.tried.contains(&id) {
+            o.ready.push(id);
+        }
+    }
+
+    pub fn throws_first(&self, id: Id) -> bool {
+        self.opening.go.is_none() && self.opening.by.is_some_and(|b| b.0 == id)
+    }
+
+    /// The flash is in the air, and the others are where it can be seen in time if they start at
+    /// `go`. `None`: there is no throw from here.
+    pub fn flash_flies(&mut self, id: Id, go: Option<f32>) {
+        if go.is_none() {
+            self.opening.ready.retain(|r| *r != id);
+            self.opening.tried.push(id);
+            self.opening.by = None;
+        }
+        self.opening.go = go;
+        self.next = go.map_or(self.next, |t| self.next.min(t));
+    }
+
+    /// Whether the group may go in: somebody throws a flash around the corner first.
+    fn opened(&mut self, d: &Desk<'_>) -> bool {
+        let now = d.round.now;
+        let o = &mut self.opening;
+        o.ready.retain(|id| d.mates.iter().any(|m| m.id == *id));
+        if let Some(go) = o.go {
+            o.over |= now >= go;
+        }
+        if o.over || o.go.is_some() {
+            return o.over;
+        }
+        if let Some((id, since)) = o.by {
+            if now - since < 4.5 && o.ready.contains(&id) {
+                return false;
+            }
+            o.ready.retain(|r| *r != id);
+            o.tried.push(id);
+        }
+        o.by = o.ready.first().map(|id| (*id, now));
+        o.over = o.by.is_none();
+        o.over
     }
 
     /// Sends all `bots` to the goals but those of `but`, who have something better to do. (Giving
@@ -615,7 +692,8 @@ impl Team {
             let ahead = self.board.alive() < d.mates.len();
             let ready = now >= self.plan.go_at && self.gathered(d, self.plan.goal);
             let much = now >= self.plan.go_at + 14.0;
-            if ready || much || late || (killed && ahead) || self.plan.style == Style::Rush {
+            let now_or_never = late || (killed && ahead) || self.plan.style == Style::Rush;
+            if now_or_never || (ready || much) && self.opened(d) {
                 self.plan.phase = Phase::Go;
                 self.plan.since = now;
             }
@@ -714,8 +792,8 @@ impl Team {
         while !free.is_empty() {
             let mut best: Option<(f32, usize, Cell)> = None;
             for c in 0..d.map.len() as Cell {
-                let near = d.map.secs(c, at);
-                if near > within || d.map.place(c).crouch || (see && !d.map.sees(c, at)) {
+                let (near, place) = (d.map.secs(c, at), d.map.place(c));
+                if near > within || place.crouch || place.tight() || see && !d.map.sees(c, at) {
                     continue;
                 }
                 let apart = taken.iter().map(|t| d.map.secs(c, *t)).fold(3.0, f32::min);
@@ -828,7 +906,8 @@ impl Team {
                 let hidden = if d.map.sees(at, *c) { 0.0 } else { 2.0 };
                 away + hidden - d.map.secs(here, *c) * 0.9 - self.board.threat(*c) * 3.0
             };
-            let all = (0..d.map.len() as Cell).filter(|c| d.map.secs(here, *c) < 14.0);
+            let room = |c: &Cell| d.map.secs(here, *c) < 14.0 && !d.map.place(*c).tight();
+            let all = (0..d.map.len() as Cell).filter(room);
             if let Some(c) = all.max_by(|a, b| far(a).total_cmp(&far(b))) {
                 self.give(*id, Job::Save { at: c }, now);
             }
@@ -1016,7 +1095,23 @@ impl Team {
     ) {
         let now = d.round.now;
         self.plan.phase = Phase::After;
-        let sites: Vec<u8> = self.kinds(d.map);
+        let mut sites: Vec<u8> = self.kinds(d.map);
+        if bomb.is_none() {
+            let there = |g: &u8| {
+                let cell = d.map.goals[usize::from(*g)].cell;
+                bots.iter().any(|id| d.secs(*id, cell) < 1.0)
+            };
+            sites.retain(|g| !self.not_at.contains(g));
+            self.not_at.extend(sites.extract_if(.., |g| there(g)));
+            self.bomb_at = self.bomb_at.filter(|g| sites.contains(g));
+            if sites.is_empty() {
+                // Somewhere nobody thinks of: everybody looks for it.
+                for id in bots {
+                    self.give(*id, Job::Hunt, now);
+                }
+                return;
+            }
+        }
         // The beeping tells where it is; from far away one has to go and see.
         match bomb {
             Some(at) => self.bomb_at = self.site_of(d, at),
@@ -1184,7 +1279,9 @@ impl Team {
         let ready = now >= self.plan.go_at && self.gathered(d, goal);
         let late = self.all_in || d.round.left < Self::slowest(d, bots, cell) * 2.0 + 40.0;
         if self.plan.phase == Phase::Setup
-            && (ready || late || now >= self.plan.go_at + 14.0 || self.plan.style == Style::Rush)
+            && (late
+                || self.plan.style == Style::Rush
+                || (ready || now >= self.plan.go_at + 14.0) && self.opened(d))
         {
             self.plan.phase = Phase::Go;
         }
@@ -1281,10 +1378,11 @@ impl Team {
     fn escort(&mut self, d: &Desk<'_>, bots: &[Id], vip: &Mate) {
         let now = d.round.now;
         if self.plan.phase == Phase::Setup
-            && (self.gathered(d, self.plan.goal)
-                && now >= self.plan.go_at.min(d.round.now - d.round.age + 40.0)
-                || now >= self.plan.go_at + 14.0
-                || self.plan.style == Style::Rush)
+            && (self.plan.style == Style::Rush
+                || (self.gathered(d, self.plan.goal)
+                    && now >= self.plan.go_at.min(d.round.now - d.round.age + 40.0)
+                    || now >= self.plan.go_at + 14.0)
+                    && self.opened(d))
         {
             self.plan.phase = Phase::Go;
         }

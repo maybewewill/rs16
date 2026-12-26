@@ -213,7 +213,7 @@ A model (`modelindex`, `weaponmodel`, `viewmodel`) can be given by its name. Wha
 
 ### What the server says about itself
 
-`mod.server_info(key)` and `mod.set_server_info(key, value)` are the console command `serverinfo`: what a server browser and everybody else can ask for. A cvar of the same name changes with it; passwords and keys that begin with `*` are refused. `mod.local_info` and `mod.set_local_info` are `localinfo`, which only the server and its plugins see (AMXX: `get_localinfo`, `set_localinfo`); it lasts over map changes. `mod.is_map_valid(name)` says whether the server has a map. The permission is `cvars`. Rust: module `server`, Go: `ServerInfo`, `LocalInfo`, `IsMapValid`, C++: `server_info`, `local_info`, `is_map_valid`.
+`mod.server_info(key)` and `mod.set_server_info(key, value)` are the console command `serverinfo`: what a server browser and everybody else can ask for. A cvar of the same name changes with it; passwords and keys that begin with `*` are refused, and so is what `player.set_info` refuses; there is room for 512 bytes in all. `mod.local_info` and `mod.set_local_info` are `localinfo`, which only the server and its plugins see (AMXX: `get_localinfo`, `set_localinfo`); it lasts over map changes. `mod.is_map_valid(name)` says whether the server has a map. The permission is `cvars`. Rust: module `server`, Go: `ServerInfo`, `LocalInfo`, `IsMapValid`, C++: `server_info`, `local_info`, `is_map_valid`.
 
 `mod.set_game_name("Zombie Escape")` changes what the list of servers shows as the game, until the plugin is unloaded (permission `cvars`); `mod.game_name()` reads it. `mod.is_dedicated_server()` is false in a game that a player hosts in its own client. `@mod.on_pause` and `@mod.on_unpause` (permission `timers`) are functions that hear that their own plugin is paused with `mod_pause` or in the web admin, and that it goes on: to take its entities away and bring them back. The plugin is paused with the next frame, after its function has run.
 
@@ -305,7 +305,7 @@ def open_doors(player, args):
 - `ent.use(by, how, value)`, `ent.touch(other)` and `ent.think()` let the game do what the entity does when it is used, touched or when its time has come. They are not for players.
 - `ent.drop_to_floor()` puts it on the floor at most 256 units below, `ent.walk(yaw, distance)` moves it a step over the ground, stairs too. Both say whether it worked.
 - `ent.play("walk", speed=1.0)` plays a sequence of the model, `ent.find_sequence(name)` tells about it, `ent.set_controller(0, 45)` turns a part of the model, `ent.model_box(sequence)` is the box around it. They read the model file on the server; a model without sequences is an error.
-- `player.can_see(other)` says whether a wall is between them, `player.in_view_cone(point)` whether the point is in front of the player. Together they are "does it see it now". Both work for entities, too.
+- `player.can_see(other)` is true when no wall is between them, `player.in_view_cone(point)` whether the point is in front of the player. Together they are "does it see it now". Both work for entities, too.
 - All of this needs the permission `entities`. In Rust it is in `live::acts` and in `Entity`, in Go methods of `Entity` and `Player` and `RadiusDamage`, in C++ functions in `live/acts.hpp`.
 
 ### The map and its light
@@ -769,7 +769,8 @@ def joined(ev):
 
 - `read_file`, `write_file`, `delete_file`, `rename_file`, `list_files`, `file_info` (its bytes and when it was written). In Rust they are in `live::files`, in Go `ReadFile` and so on, in C++ `read_file`, which gives 4000 bytes at once.
 - A path is below the folder of the plugin, with `/` between its parts, the same on every system. `..`, absolute paths, names that start with a dot, names Windows has for devices (`con`, `nul.txt`) and the characters `< > : " | ? * \` are refused, and links are not followed. Folders are made when they are needed.
-- A plugin has at most 64 MB in 1024 files and folders, a file at most 4 MB. Text is UTF-8.
+- A plugin has at most 64 MB in 1024 files and folders, a file at most 4 MB. Text is UTF-8. A write that goes wrong leaves the old file as it was. When the plugin has too much, the server counts the folder again at most once a second.
+- Work with files costs fuel by its size: about 8 for each KB that is read or written, twice that for a hash, and some hundred for each call.
 - The disk is asked at once, in the middle of the game. Read a file once and keep what is in it, and do not write large files during a round. For values of players there is `mod.storage` and `PlayerData`.
 - With the permission `game_files` a plugin also reads the files of the game folder, and of `valve` for what is not there: `mod.read_game_file("maps/de_dust2.txt")`, `mod.list_game_files("maps")`, `mod.game_file_info("maps/de_dust2.nav")`. It cannot write them. Maps, `.nav`, lists, sprites, models, sounds, `.ini` and `.txt` can be read. Refused are configuration (every `.cfg` and `.rc`), the folders `data`, `logs`, `demos`, `mods` and `plugins`, and names that look like passwords, admins or accounts (`users.ini`, `admins.ini`, `sql.ini`). Rust: `files::read_game`, `list_game`, `game_info`, Go: `ReadGameFile` and so on, C++: `read_game_file` and so on.
 - `mod.hash("text")`, `mod.hash_file("words.txt")` and, with `game_files`, `mod.hash_game_file("maps/de_dust2.bsp")` give a hash in hexadecimal digits: `sha256`, or with a second argument `crc32`, `md5`, `sha1`, `sha3_224` to `sha3_512`, `keccak_224` to `keccak_512`. A hash without a secret in it does not keep a password safe.
@@ -789,8 +790,8 @@ def tidy(ev):
 
 @mod.hook("client_put_in_server", phase="post")
 def back(ev):
-    money = int(bank.get(ev.player.authid, "800"))
-    bank.touch(ev.player.authid)
+    money = int(bank.get(ev.player.steamid, "800"))
+    bank.touch(ev.player.steamid)
 ```
 
 `set(key, value, keep=True)` writes a value that `prune` leaves. `written(key)` is when it was written, `remove` and `keys` are there, too. A key has at most 128 bytes, a value 4000. While the plugin is loaded there are no vaults yet.
@@ -829,7 +830,9 @@ A function can follow a cvar, or ask a client what one of theirs is set to:
 def changed(name, old, new):
     mod.log(f"{name}: {old} -> {new}")
 
-mod.get_cvar("mp_timelimit").on_change(changed)      # permission cvars; off_change(number) ends it
+@mod.hook("server_activate", phase="post")           # the cvars of the server are there now
+def follow(ev):
+    mod.get_cvar("mp_timelimit").on_change(changed)  # permission cvars; off_change(number) ends it
 
 def told(player, name, value):
     player.chat(f"your {name} is {value}")
@@ -864,10 +867,10 @@ def who(player, args):
 | `last_attacker` | `(Player or None, weapon, hit place)` of the last damage | `who = player.last_attacker[0]` |
 | `aiming_at(distance=9999)` | `(entity or None, hit group, distance)` of what it looks at | `player.aiming_at(100)[0]` |
 | `hears(other)`, `set_hears(other, listen=True)` | the voice between two players; `set_hears` is `let_hear`, at once | `player.set_hears(other, False)` |
-| `info(key)`, `set_info(key, value)` | a key of its userinfo. `_pw` and `password` need the permission `admins`, `*` keys cannot be set | `player.info("lang")` |
+| `info(key)`, `set_info(key, value)` | a key of its userinfo. `_pw` and `password` need the permission `admins`, `*` keys cannot be set. A key and a value have at most 127 bytes and no quote, backslash, `..` or control character, and all of the info 255 bytes: more is an error | `player.info("lang")` |
 | `set_flags(f)`, `add_flags(f)`, `remove_flags(f)` | admin flags as letters or bits (permission `admins`); AMX Mod X plugins see the same | `player.add_flags("b")` |
 | `zoom = n`, `set_zoom(n, keep)` | zooms as `CS_*_ZOOM` says; `keep` holds it over shots and reloads | `player.set_zoom(2, keep=True)` |
-| `mod.add_admin(auth, access, password, account)`, `mod.flush_admins()` | an admin as a line of `users.ini`, from the next time the player comes; flushing empties the whole list (permission `admins`) | `mod.add_admin("STEAM_0:1:2", "abc")` |
+| `mod.add_admin(auth, access, password, account)`, `mod.flush_admins()` | an admin as a line of `users.ini`. A player who is there gets the flags with the next change of their name or info or with the next map. The entry stays when the plugin goes and when the files are read again, until the server ends or somebody flushes the list, which empties all of it (permission `admins`) | `mod.add_admin("STEAM_0:1:2", "abc")` |
 
 The hook `client_connect` has `address` (`ip:port`) beside `name`. When the map changes, `client_disconnect` comes for every player before the map ends, and `client_connect` again when the player asks for the new map; the `userid` stays. In Rust the same are methods of `Player` (`player.godmode(host)?`), in Go too (`player.Godmode()`), in C++ `cs16::PlayerState(player).godmode()`.
 
@@ -986,7 +989,7 @@ def buy(player, args):
 | `speed` | how fast its owner runs, in units per second; a scope slows as the base does |
 | `price` | what `buy_custom_weapon` takes |
 | `fire_sound`, `reload_sound`, `deploy_sound` | files under `sound/` |
-| `on_shot(player)`, `on_hit(player, victim, damage, hit_group)` | called after the shot or the hit, with the next frame at the latest |
+| `on_shot(player)`, `on_hit(player, victim, damage, hit_group)` | called after the shot or the hit, with the next frame at the latest. Harm that `on_hit` does itself, `victim.damage(10, player)`, is not another hit: `damage` does not change it, and `on_hit` is not called for it |
 
 It stays the same weapon when it is dropped and picked up, and `player.weapon().custom` tells its id. `on_shot`, `on_hit` and buying need the permission `entities`. In Rust `CustomWeapon::new("thunder", 26).damage(1.6).register(host)` and `CustomWeapon::on_hit(host, "thunder", ...)`; in Go `CustomWeapon{ID: "thunder", Base: 26, Damage: 1.6}.Register()`; in C++ `cs16::CustomWeapon` with `register_weapon()`.
 

@@ -696,6 +696,7 @@ impl<G: GameDll> Server<G> {
         self.outbox.init_open = true;
         self.spawn_map_entities();
         self.with_game(|game, eng| game.server_activate(eng));
+        self.precache_map_resources();
         // HLDS sets `ss_active` before the settle passes, so a think that precaches during
         // them is refused.
         self.precache.lock();

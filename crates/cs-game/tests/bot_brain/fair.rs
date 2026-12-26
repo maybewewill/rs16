@@ -242,7 +242,7 @@ fn first_seen(frames: &[Frame], i: usize) -> usize {
     frames.iter().position(|f| f.seen[i]).unwrap_or(LONG)
 }
 
-/// When one of the CTs of `frames` could first see somebody at each of `at`; coarse and quick.
+/// When one of the CTs of `frames` could first see somebody at each of `at`, a few times a second.
 fn when_seen(p: &mut Play, frames: &[Frame], at: &[Vec3]) -> Vec<usize> {
     let eyes: Vec<(usize, Vec<Vec3>)> = frames
         .iter()
@@ -252,15 +252,10 @@ fn when_seen(p: &mut Play, frames: &[Frame], at: &[Vec3]) -> Vec<usize> {
         .collect();
     let at = at.to_vec();
     p.bench.run(move |_, eng| {
-        let sees = |at: Vec3, eyes: &[Vec3]| {
-            let body = [Vec3::Z * 17.0, Vec3::ZERO, Vec3::Z * -24.0];
-            eyes.iter()
-                .any(|eye| body.iter().any(|b| free(eng, *eye, at + *b)))
-        };
         let first = |at: &Vec3| {
-            eyes.iter()
-                .find(|(_, e)| sees(*at, e))
-                .map_or(LONG, |e| e.0)
+            let sees =
+                |(_, eyes): &&(usize, Vec<Vec3>)| eyes.iter().any(|eye| could_see(eng, *eye, *at));
+            eyes.iter().find(sees).map_or(LONG, |e| e.0)
         };
         at.iter().map(first).collect()
     })

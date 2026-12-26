@@ -59,9 +59,11 @@ The report says how long the games were compared and how often the hidden thing 
 
 Read the report from the top: bots that know places will also differ in the rows below that move somebody. What a bot knows shows in the first command that differs, not why. A bot that draws random numbers for every enemy it thinks about is found out as well, and rightly so.
 
-`--set bot_brain=1` and the like choose the bots, `--games` and `--secs` how much is played.
+Without more words the smart brain plays, which is the default; `--set bot_brain=0` and the like choose other bots, `--games` and `--secs` how much is played.
 
-A small version of this is a test of the crate (`tests/honest.rs`). The smart brain has to be clean in every row. The classic one has known faults, which the test names: it follows an enemy until its next look, up to a tenth of a second after the enemy went behind a wall, and it chooses from all weapons on the floor of the map. On maps with a VIP its terrorists also walk to where the VIP is; the map of the test has none.
+The two rows with things on the floor end when a bot comes to where it can see the thing. The report says when, and which bot could see it from where. So the things are dropped at places that can be seen from few others. A row proves something only if its games went on for 3 seconds after the hidden difference, all together; bots look for weapons every 0.4 to 0.8 seconds.
+
+A small version of this is a test of the crate (`tests/honest.rs`). Its map is one open house where nothing on the floor stays hidden for long, so it plays more and shorter games for these two rows. The smart brain has to be clean in every row. The classic one has one known fault, which the test names: like the bots of the original it follows an enemy until its next look, up to a tenth of a second after the enemy went behind a wall ([why](bots.md)).
 
 The enemies of these games stand still and are silent, so nothing here says whether bots hear more than they should.
 

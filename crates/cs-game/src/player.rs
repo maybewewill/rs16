@@ -3296,7 +3296,7 @@ fn custom_weapon(
     thrown: bool,
 ) -> Option<cs_mod_api::CustomWeaponSpec> {
     let (slot, weapon) = slot.zip(weapon)?;
-    if thrown && weapon != WeaponId::HeGrenade {
+    if g.custom_weapons.telling_hit || (thrown && weapon != WeaponId::HeGrenade) {
         return None;
     }
     g.custom_weapons.active_for(slot as u8, weapon).cloned()

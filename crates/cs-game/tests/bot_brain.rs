@@ -1,5 +1,7 @@
 //! What bots do on a floor with walls: orders from outside, and a game that goes back in time.
 
+#[path = "bot_brain/bomb.rs"]
+mod bomb;
 #[path = "common/boxes.rs"]
 mod boxes;
 mod common;
@@ -135,6 +137,25 @@ fn a_bot_goes_where_it_is_sent_and_stays(brain: u8) {
     assert_ne!(task(&mut b, bot), "hold");
     let again = b.run(move |g, _| bot_orders::free(g.state_mut(), bot));
     assert_eq!(again, Ok(false));
+}
+
+/// One of them is near, the other one has to go around the end of the wall.
+fn two_bots_get_to_the_same_place(brain: u8) {
+    let mut b = field(brain, 0, 2);
+    let ts = team(&mut b, Team::Terrorist);
+    let there = Vec3::new(400.0, 0.0, 0.0);
+    put(&mut b, ts[0], Vec3::new(400.0, 500.0, 37.0));
+    put(&mut b, ts[1], Vec3::new(-400.0, 100.0, 37.0));
+    for &bot in &ts {
+        assert_eq!(give(&mut b, bot, BotOrder::Go(there)), Ok(true));
+    }
+    let near = |b: &mut Bench, bot: u8| place(b, bot).distance(there) < 160.0;
+    let both = until(&mut b, 14, |b| ts.iter().all(|bot| near(b, *bot)));
+    let at: Vec<Vec3> = ts.iter().map(|bot| place(&mut b, *bot)).collect();
+    assert!(both, "{at:?}");
+    // And both stay there.
+    b.step(300);
+    assert!(ts.iter().all(|bot| near(&mut b, *bot)));
 }
 
 fn a_holding_bot_does_not_stare_at_the_wall(brain: u8) {
@@ -293,6 +314,7 @@ macro_rules! both {
 
 both! {
     a_bot_goes_where_it_is_sent_and_stays
+    two_bots_get_to_the_same_place
     a_holding_bot_does_not_stare_at_the_wall
     a_bot_follows_and_attacks_who_it_is_told_to
     an_order_ends_with_the_round_and_with_the_death

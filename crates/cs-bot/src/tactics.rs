@@ -1529,9 +1529,11 @@ impl BotTacticalBrain {
                 }
                 BotTeam::Terrorist => {
                     self.state = BotTacticalState::AssassinateVip;
-                    self.move_goal = ctx
-                        .vip_pos
-                        .or_else(|| nearest_point(ctx.pos, ctx.vip_safety_zones));
+                    // Not everybody at the same way out (`IdleState::OnUpdate`, mp.dll
+                    // `0x10015d90`: "I'm guarding an escape zone", any of them).
+                    let zones = ctx.vip_safety_zones;
+                    let mine = zones.get(ctx.self_id as usize % zones.len()).copied();
+                    self.move_goal = ctx.vip_pos.or(mine);
                     return;
                 }
             }

@@ -31,6 +31,24 @@ fn server(files: &[(&str, &str)]) -> (Harness, Asked) {
     (h, asked)
 }
 
+/// `maps/<map>.res`: the players hear of the files that a map needs besides itself.
+#[test]
+fn the_files_that_a_map_names_are_offered_until_the_next_map() {
+    let list = (
+        "maps/kz_tower.res",
+        "// made by hand\r\nkz_tower.wad\r\nsound/kz/wind.wav\r\nserver.cfg\r\n",
+    );
+    let (mut h, _) = server(&[list]);
+    let offered = |h: &Harness| h.server.precache().generic_names().to_vec();
+    let before = offered(&h);
+    h.server.change_map(ServerMap::stub("kz_tower"));
+    let now = offered(&h);
+    assert_eq!(now[now.len() - 2..], ["kz_tower.wad", "sound/kz/wind.wav"]);
+    assert_eq!(now.len(), before.len() + 2);
+    h.server.change_map(ServerMap::stub("kz_other"));
+    assert_eq!(offered(&h), before);
+}
+
 const KZ: (&str, &str) = (
     "configs/maps/kz.cfg",
     "mp_freezetime 0\nmp_roundtime 9 // long\n",

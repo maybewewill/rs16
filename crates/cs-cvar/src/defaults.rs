@@ -3520,7 +3520,7 @@ fn register_bot_brain_cvars(reg: &mut CVarRegistry) {
     for (name, value, help) in [
         (
             "bot_brain",
-            "0",
+            "1",
             "How bots think: 0 = as in Condition Zero, 1 = the new brain that plays as a team",
         ),
         (

@@ -147,6 +147,11 @@ pub struct Mind {
     head: bool,
 
     throwing: Option<Throwing>,
+    /// This throw is the flash the group waits for: the seconds the others run until they see it,
+    /// and the moment to start once it is in the air.
+    opens: Option<(f32, Option<f32>)>,
+    /// How many ways to throw it were tried.
+    opens_tried: u8,
     next_idea: f32,
     away: Option<(Vec3, f32)>,
 
@@ -170,6 +175,12 @@ pub struct Mind {
     settled_at: f32,
     /// Until when we get away from a place no way begins at.
     astray: f32,
+    /// Places the feet were at lately, the newest last.
+    trail: Vec<Vec3>,
+    /// Where the feet are since when, although they want to go.
+    jam: (Vec3, f32),
+    /// Since when the place for the bomb is near.
+    at_plant: f32,
     /// Whether a wall is right in front of the eyes: nobody turns away from that slowly.
     hurry: bool,
     /// Where the view is wider than at `look`.
@@ -227,6 +238,8 @@ impl Mind {
             late: 0.1,
             head: true,
             throwing: None,
+            opens: None,
+            opens_tried: 0,
             next_idea: 0.0,
             away: None,
             heard: 0.0,
@@ -242,6 +255,9 @@ impl Mind {
             locked: None,
             settled_at: 0.0,
             astray: 0.0,
+            trail: Vec::new(),
+            jam: (Vec3::ZERO, 0.0),
+            at_plant: 0.0,
             wide: None,
             hurry: false,
             button: None,
@@ -308,9 +324,9 @@ impl Mind {
         )
     }
 
-    /// Whether the way goes over a ladder next.
-    pub fn climbs(&self) -> bool {
-        self.legs.climbs()
+    /// Where the ladder is that the way goes over next.
+    pub fn to_ladder(&self, me: &Me) -> Option<Vec2> {
+        self.legs.climbs().then(|| self.legs.heading(me))
     }
 
     pub fn job(&self) -> Job {
@@ -375,14 +391,15 @@ impl Mind {
         if moves || me.ladder.is_some() {
             step = self.legs.walk(me, a, &mut self.dice);
             if self.legs.halted(now) && me.ladder.is_none() {
-                self.ask(me, step.go, a, team);
+                self.ask(me, self.legs.heading(me), a, team);
             }
         }
         (act.go, act.way) = (step.go, step.go);
         act.jump = step.jump;
         act.duck = step.duck || now < self.duck_until;
-        // Ducked one makes no noise anyway, and with both keys one hardly moves at all.
-        act.quiet = self.quiet && !step.ladder && !me.ducked;
+        // Ducked one makes no noise anyway, and with both keys, or with half of the speed as in
+        // front of a ladder, one hardly moves at all.
+        act.quiet = self.quiet && !step.ladder && !me.ducked && step.go.length() > 0.8;
         self.act_with_hands(me, a, &step, &mut act, dt);
         act.yaw = self.hand.yaw;
         act.pitch = self.hand.pitch;
@@ -424,11 +441,10 @@ impl Mind {
             self.stand = false;
         }
         self.decide(me, a, team, scratch);
-        if self.throwing.is_none()
-            && self.target.is_none()
-            && a.order.is_none()
-            && now >= self.next_idea
-        {
+        let free = self.throwing.is_none() && self.target.is_none() && a.order.is_none();
+        self.flash_for_all(me, a, team, scratch, free);
+        let free = free && self.throwing.is_none();
+        if free && now >= self.next_idea {
             self.next_idea = now + 0.7 + self.dice.unit() * 0.6;
             self.throw_something(me, a, team, scratch);
         }
@@ -442,6 +458,7 @@ impl Mind {
 
     fn see(&mut self, me: &Me, a: &Around<'_>, team: &mut Team) {
         let now = a.round.now;
+        let enters = self.enters(a);
         for o in a.others {
             let Some(g) = sight::look(a.world, me, o, a.smokes) else {
                 continue;
@@ -495,7 +512,7 @@ impl Mind {
                 if o.vel.length_squared() > 100.0 * 100.0 {
                     rate *= 1.3;
                 }
-                if now - self.alarm < 3.0 {
+                if now - self.alarm < 3.0 || enters {
                     rate *= 1.5;
                 }
                 if a.noises.iter().any(|n| {
@@ -1056,12 +1073,16 @@ impl Mind {
             self.goal = None;
             return;
         };
-        if self.make_way(me, a, team) || self.go_press(me, a, scratch) {
+        if self.make_way(me, a, team, scratch) || self.go_press(me, a, scratch) {
             return;
         }
         team.closed.extend(self.locked.take());
+        if self.back_off(me, a, scratch) {
+            return;
+        }
         let leads = matches!(self.job, Job::Lead { .. });
         self.legs.upright(leads);
+        self.legs.exact(matches!(self.job, Job::Fetch(_)));
         if !leads {
             self.behind = (0.0, 0.0, 0);
         }
@@ -1317,8 +1338,13 @@ impl Mind {
             return;
         }
         let near = (at - me.feet()).truncate().length();
-        // Close enough, or stuck a step before it.
-        if me.in_site && me.ground && (near < 24.0 || self.legs.stuck() > 2 || a.round.left < 6.0) {
+        let now = a.round.now;
+        if near > 130.0 || self.at_plant > now {
+            self.at_plant = now;
+        }
+        // Close enough, or somebody or something is in the way a step before it.
+        let blocked = self.legs.stuck() > 2 || now - self.at_plant > 2.5;
+        if me.in_site && me.ground && (near < 24.0 || blocked || a.round.left < 6.0) {
             self.goal = None;
             self.stand = true;
             return;
@@ -1340,6 +1366,11 @@ impl Mind {
             self.goal = None;
             return;
         };
+        let known = a.round.planted.is_some_and(|b| b.pos.is_some());
+        if near_bomb(me, at) && !known {
+            // It is not here.
+            return self.wait_here(me, a);
+        }
         if near_bomb(me, at) {
             self.goal = None;
             self.stand = true;
@@ -1369,6 +1400,7 @@ impl Mind {
                 .retain(|k| k.id != self.id && now - k.time < 1.0 && k.time <= now);
             // Whoever is pushed back pushes those behind with the same right.
             let right = match self.pushed {
+                _ if matches!(self.job, Job::Plant { .. } | Job::Defuse) => Id::MAX,
                 (id, until) if now < until => id.max(self.id),
                 _ => self.id,
             };
@@ -1382,9 +1414,44 @@ impl Mind {
         }
     }
 
+    /// Whoever gets nowhere for long goes back the way they came: head to head with somebody in a
+    /// vent, or with somebody on the shoulders, no other step helps.
+    fn back_off(&mut self, me: &Me, a: &Around<'_>, scratch: &mut Scratch) -> bool {
+        let (now, feet) = (a.round.now, me.feet());
+        if me.ground && self.trail.last().is_none_or(|t| t.distance(feet) > 70.0) {
+            if self.trail.len() == 6 {
+                self.trail.remove(0);
+            }
+            self.trail.push(feet);
+        }
+        let busy = matches!(self.job, Job::Defuse | Job::Plant { .. } | Job::Lead { .. });
+        let wants = self.goal.is_some() && !self.stand && me.top >= 30.0 && !busy;
+        let held = now - self.jam.1;
+        if !wants || self.jam.0.distance(feet) > 80.0 || !(0.0..30.0).contains(&held) {
+            self.jam = (feet, now);
+            return false;
+        }
+        // Not all of them at once.
+        if held < 7.0 + (self.id % 5) as f32 * 1.2 {
+            return false;
+        }
+        self.jam = (feet, now);
+        let far = |t: &&Vec3| t.distance(feet) > 120.0;
+        let Some(back) = self.trail.iter().rev().find(far).copied() else {
+            return false;
+        };
+        self.legs.give_up(now);
+        if !self.legs.plan(me, back, a, scratch) {
+            return false;
+        }
+        self.goal = Some(back);
+        self.astray = now + 3.0;
+        true
+    }
+
     /// A mate wants to go where we stand, and we do not want to go anywhere or have the lower
     /// number: a step aside.
-    fn make_way(&mut self, me: &Me, a: &Around<'_>, team: &Team) -> bool {
+    fn make_way(&mut self, me: &Me, a: &Around<'_>, team: &Team, scratch: &mut Scratch) -> bool {
         let now = a.round.now;
         if me.ladder.is_some() || matches!(self.job, Job::Defuse) {
             return false;
@@ -1400,11 +1467,44 @@ impl Mind {
                 && (stands || (self.legs.halted(now) && self.id < k.right))
         });
         let Some(k) = ask else { return false };
+        // Where only one fits there is no aside: back to where there is room.
+        if let Some((out, secs)) = self.way_out(me, k.pos, a) {
+            self.stand = false;
+            self.goal = Some(out);
+            if self.legs.plan(me, out, a, scratch) {
+                let until = now + (secs * 1.3 + 0.8).min(6.0);
+                self.pushed = (k.right, until);
+                self.astray = until;
+                return true;
+            }
+        }
         self.goal = self.legs.aside(me, a, k.pos, k.dir);
         self.stand = false;
         self.pushed = (k.right, now + 1.5);
         self.astray = now + if self.goal.is_some() { 1.3 } else { 0.0 };
         self.goal.is_some()
+    }
+}
+
+impl Mind {
+    /// From a place one body wide, with somebody at `from`: the next one with room on this side,
+    /// and the seconds to it.
+    fn way_out(&self, me: &Me, from: Vec3, a: &Around<'_>) -> Option<(Vec3, f32)> {
+        let here = self.cell.filter(|c| a.map.place(*c).tight())?;
+        let there = a.map.at(a.mesh, from - Vec3::Z * 28.0);
+        let free = |c: &Cell| {
+            let (secs, place) = (a.map.secs(here, *c), a.map.place(*c));
+            !place.tight()
+                && secs < 5.0
+                && match there {
+                    Some(t) if t != here => a.map.secs(t, *c) > secs,
+                    _ => (place.floor - me.pos).dot(from - me.pos) < 0.0,
+                }
+        };
+        let all = (0..a.map.len() as Cell).filter(free);
+        let secs = |c: &Cell| a.map.secs(here, *c);
+        let best = all.min_by(|x, y| secs(x).total_cmp(&secs(y)))?;
+        Some((a.map.place(best).floor, secs(&best)))
     }
 }
 

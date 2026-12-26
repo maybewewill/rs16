@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The most bytes of one file that are read at once.
 pub(crate) const MAX_READ: u64 = 4 << 20;
@@ -24,6 +24,8 @@ struct Limits {
     all: u64,
     /// Files and folders.
     entries: usize,
+    /// The folder is not counted again before this time is over: it takes long when it is full.
+    recount: Duration,
 }
 
 impl Default for Limits {
@@ -32,6 +34,7 @@ impl Default for Limits {
             file: MAX_READ,
             all: 64 << 20,
             entries: 1024,
+            recount: Duration::from_secs(1),
         }
     }
 }
@@ -47,13 +50,40 @@ struct Used {
     entries: usize,
 }
 
+/// What a plugin had when its folder was counted, with its changes since then.
+#[derive(Debug, Clone, Copy)]
+struct Known {
+    used: Used,
+    counted: Instant,
+    /// False after a change that went wrong: then these are the larger numbers.
+    sure: bool,
+}
+
+/// A file that comes in pieces, until the last one is there.
+#[derive(Debug)]
+struct Pending {
+    path: String,
+    bytes: Vec<u8>,
+}
+
+/// Where a piece of a file belongs.
+#[derive(Debug, Clone, Copy)]
+pub struct Piece {
+    /// The bytes that came before it.
+    pub from: u64,
+    /// Whether it is the last one.
+    pub last: bool,
+}
+
 /// The folders of all plugins.
 #[derive(Debug, Default)]
 pub struct PluginFiles {
     root: Option<PathBuf>,
     /// Counted at the first change of each plugin, and again when it seems too much: who runs the
     /// server may have taken files away.
-    used: HashMap<String, Used>,
+    used: HashMap<String, Known>,
+    /// At most one file of each plugin.
+    pending: HashMap<String, Pending>,
     limits: Limits,
 }
 
@@ -222,6 +252,7 @@ impl PluginFiles {
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = Some(root);
         self.used.clear();
+        self.pending.clear();
     }
 
     /// The folder of a plugin.
@@ -269,26 +300,45 @@ impl PluginFiles {
                 None
             }
         };
-        if let Some(used) = self.used.get(id).copied().map(sum)
-            && too_much(used).is_none()
-        {
-            return Ok(used);
-        }
-        let used = count(&self.home(id)?);
-        let after = sum(used);
+        let known = self.used.get(id).copied().filter(|known| {
+            let fits = known.sure && too_much(sum(known.used)).is_none();
+            fits || known.counted.elapsed() < self.limits.recount
+        });
+        let known = match known {
+            Some(known) => known,
+            None => {
+                let home = self.home(id)?;
+                // A server that went down in the middle of a write leaves this, and the plugin
+                // cannot delete it.
+                let _ = fs::remove_file(home.join(NEW));
+                let known = Known {
+                    used: count(&home),
+                    counted: Instant::now(),
+                    sure: true,
+                };
+                self.used.insert(id.to_string(), known);
+                known
+            }
+        };
+        let after = sum(known.used);
         match too_much(after) {
             Some(why) => Err(why),
             None => Ok(after),
         }
     }
 
-    /// Keeps the numbers after a change. When it went wrong nobody knows them, and the next change
-    /// counts.
+    /// Keeps the numbers after a change. When it went wrong nobody knows them: the larger ones
+    /// count until the folder is counted again.
     fn keep<T>(&mut self, id: &str, after: Used, done: io::Result<T>) -> io::Result<T> {
-        match done {
-            Ok(_) => self.used.insert(id.to_string(), after),
-            Err(_) => self.used.remove(id),
-        };
+        if let Some(known) = self.used.get_mut(id) {
+            if done.is_ok() {
+                known.used = after;
+            } else {
+                known.used.bytes = known.used.bytes.max(after.bytes);
+                known.used.entries = known.used.entries.max(after.entries);
+                known.sure = false;
+            }
+        }
         done
     }
 
@@ -359,21 +409,60 @@ impl PluginFiles {
             fs::create_dir_all(at.parent().unwrap_or(&home))?;
             if append {
                 let mut file = OpenOptions::new().create(true).append(true).open(&at)?;
-                return file.write_all(bytes);
+                // Nothing of it, or all.
+                return file.write_all(bytes).inspect_err(|_| {
+                    let _ = file.set_len(old);
+                });
             }
             // The old file stays whole until the new one is.
             let new = home.join(NEW);
             let _ = fs::remove_file(&new);
             let mut file = OpenOptions::new().create_new(true).write(true).open(&new)?;
-            file.write_all(bytes)?;
+            let written = file.write_all(bytes);
             drop(file);
-            fs::rename(&new, &at).inspect_err(|_| {
-                let _ = fs::remove_file(&new);
-            })
+            written
+                .and_then(|()| fs::rename(&new, &at))
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&new);
+                })
         };
         let done = write();
         self.keep(id, after, done)
             .map_err(|e| failed(path, "written", &e))
+    }
+
+    /// As [`write`](Self::write), for bytes that come in pieces. The file changes with the last
+    /// one, so it is never cut off in the middle.
+    pub fn write_piece(
+        &mut self,
+        id: &str,
+        path: &str,
+        bytes: &[u8],
+        append: bool,
+        piece: Piece,
+    ) -> Result<()> {
+        let mut all = match self.pending.remove(id) {
+            _ if piece.from == 0 => Vec::new(),
+            Some(p) if p.path == path && p.bytes.len() as u64 == piece.from => p.bytes,
+            _ => {
+                return Err(format!(
+                    "`{path}`: this piece does not follow the one before"
+                ));
+            }
+        };
+        if (all.len() + bytes.len()) as u64 > self.limits.file {
+            let most = self.limits.file >> 20;
+            return Err(format!("`{path}`: a file has at most {most} MB"));
+        }
+        all.extend_from_slice(bytes);
+        if piece.last {
+            return self.write(id, path, all, append);
+        }
+        self.find_file(id, path)?;
+        let path = path.to_string();
+        self.pending
+            .insert(id.to_string(), Pending { path, bytes: all });
+        Ok(())
     }
 
     /// Deletes a file or an empty folder. False if it was not there.
@@ -399,6 +488,13 @@ impl PluginFiles {
             return Ok(false);
         };
         let (new, old) = self.find_file(id, to)?;
+        // Windows finds `A.TXT` under the name `a.txt`: no file goes then, only the name changes.
+        let place = |at: &Path| fs::canonicalize(at).ok();
+        if old.is_some() && place(&at).is_some_and(|at| place(&new) == Some(at)) {
+            return fs::rename(&at, &new)
+                .map(|()| true)
+                .map_err(|e| failed(path, "renamed", &e));
+        }
         let entries = self.missing(id, to)?;
         let gone = old.as_ref().map_or(0, Metadata::len);
         let mut after = self.after(id, to, gone, 0, entries)?;
@@ -668,6 +764,7 @@ mod tests {
             file: 100,
             all: 250,
             entries: 5,
+            recount: Duration::ZERO,
         };
         let large = "x".repeat(100);
         files.write("me", "a.txt", &large, false).unwrap();
@@ -704,5 +801,113 @@ mod tests {
         assert!(files.write("many", "folder/0", "", false).is_err());
         files.delete("many", "1").unwrap();
         files.write("many", "folder/0", "", false).unwrap();
+    }
+
+    #[test]
+    fn a_file_renamed_onto_itself_still_counts() {
+        let (_folder, mut files) = Folder::new("itself");
+        files.limits = Limits {
+            file: 100,
+            all: 250,
+            entries: 3,
+            ..Limits::default()
+        };
+        let large = "x".repeat(80);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            files.write("me", name, &large, false).unwrap();
+            assert!(files.rename("me", name, name).unwrap());
+            if cfg!(windows) {
+                let other = name.to_ascii_uppercase();
+                assert!(files.rename("me", name, &other).unwrap());
+                assert!(files.list("me", "").unwrap().unwrap().contains(&other));
+                assert!(files.rename("me", &other, name).unwrap());
+            }
+        }
+        assert!(files.write("me", "d.txt", "", false).is_err());
+        assert!(files.write("me", "a.txt", &large, true).is_err());
+        assert_eq!(files.list("me", "").unwrap().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_full_folder_is_not_counted_for_each_refused_write() {
+        let (folder, mut files) = Folder::new("often");
+        files.limits.entries = 2;
+        files.write("me", "a", "", false).unwrap();
+        files.write("me", "b", "", false).unwrap();
+        let counted = files.used["me"].counted;
+        fs::remove_file(folder.0.join("plugins/me/b")).unwrap();
+        // The folder has room, which only counting tells.
+        assert!(files.write("me", "c", "", false).is_err());
+        assert!(files.write("me", "c", "", false).is_err());
+        assert_eq!(files.used["me"].counted, counted);
+        files.limits.recount = Duration::ZERO;
+        files.write("me", "c", "", false).unwrap();
+        // Neither for each change that goes wrong: `a` is no folder that is empty.
+        files.limits = Limits::default();
+        files.write("me", "dir/a", "x", false).unwrap();
+        let counted = files.used["me"].counted;
+        for _ in 0..3 {
+            assert!(files.delete("me", "dir").is_err());
+        }
+        assert_eq!(files.used["me"].counted, counted);
+        files.delete("me", "dir/a").unwrap();
+    }
+
+    #[test]
+    fn what_a_broken_write_left_goes() {
+        let (folder, mut files) = Folder::new("left");
+        let home = folder.0.join("plugins/me");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(NEW), "x".repeat(100)).unwrap();
+        files.write("me", "a.txt", "mine", true).unwrap();
+        assert!(!home.join(NEW).exists());
+        assert_eq!(
+            files.used["me"].used,
+            Used {
+                bytes: 4,
+                entries: 1
+            }
+        );
+        // Nor does a write leave one that goes wrong.
+        fs::create_dir_all(home.join(NEW)).unwrap();
+        assert!(files.write("me", "a.txt", "other", false).is_err());
+        assert_eq!(files.read("me", "a.txt", 0, None).unwrap().unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_file_in_pieces_is_there_with_the_last_one() {
+        let (_folder, mut files) = Folder::new("pieces");
+        files.limits.file = 10;
+        let mut put = |text: &str, append, from, last| {
+            let done = files.write_piece("me", "a", text.as_bytes(), append, Piece { from, last });
+            let now = files.read("me", "a", 0, None).unwrap();
+            (done.is_ok(), now.unwrap_or_default())
+        };
+        assert_eq!(put("old", false, 0, true), (true, "old".into()));
+        assert_eq!(put("new", false, 0, false), (true, "old".into()));
+        assert_eq!(put("er", false, 3, true), (true, "newer".into()));
+        assert_eq!(put("+", true, 0, false), (true, "newer".into()));
+        assert_eq!(put("+", true, 1, true), (true, "newer++".into()));
+        // Too much: the file stays as it is, and the rest has nothing to follow.
+        assert_eq!(put("123456", false, 0, false).1, "newer++");
+        assert_eq!(put("78901", false, 6, false), (false, "newer++".into()));
+        assert_eq!(put("x", false, 11, true), (false, "newer++".into()));
+        // A piece that is missing, too.
+        assert_eq!(put("123", false, 0, false).1, "newer++");
+        assert_eq!(put("5", false, 4, true), (false, "newer++".into()));
+        assert!(
+            files
+                .write_piece(
+                    "me",
+                    "../b",
+                    b"x",
+                    false,
+                    Piece {
+                        from: 0,
+                        last: false
+                    }
+                )
+                .is_err()
+        );
     }
 }

@@ -2,7 +2,12 @@
 
 use super::*;
 use crate::game_files;
-use crate::plugin_files::PluginFiles;
+use crate::plugin_files::{Piece, PluginFiles};
+
+/// What a call pays that only looks for a file, and one that changes something on the disk: as for
+/// so many KB.
+const LOOK: u64 = 16;
+const CHANGE: u64 = 128;
 
 pub(super) const FUNCTIONS: &[Function] = &[
     ("file_read", Permission::Files, Live, |c| c.file_read()),
@@ -10,7 +15,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("file_bytes", Permission::Files, Live, |c| {
         c.files(|c, id, files| {
             let (from, most) = (c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
-            bytes_or_none(files.read_raw(id, &c.text(0)?, from, most))
+            c.read_bytes(files.read_raw(id, &c.text(0)?, from, most))
         })
     }),
     ("file_put_bytes", Permission::Files, Live, |c| {
@@ -20,9 +25,11 @@ pub(super) const FUNCTIONS: &[Function] = &[
         c.file_put(bytes)
     }),
     ("file_delete", Permission::Files, Live, |c| {
+        c.worked(CHANGE);
         c.files(|c, id, files| done(files.delete(id, &c.text(0)?)))
     }),
     ("file_rename", Permission::Files, Live, |c| {
+        c.worked(CHANGE);
         c.files(|c, id, files| done(files.rename(id, &c.text(0)?, &c.text(1)?)))
     }),
     ("file_list", Permission::Files, Live, |c| c.file_list()),
@@ -31,19 +38,20 @@ pub(super) const FUNCTIONS: &[Function] = &[
         let (path, from, most) = (c.text(0)?, c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
         let dirs = c.game_dirs()?;
         // Room for any one letter.
-        text_or_none(game_files::read(&dirs, &path, from, most.map(|n| n.max(4))))
+        c.read_text(game_files::read(&dirs, &path, from, most.map(|n| n.max(4))))
     }),
     ("game_file_bytes", Permission::GameFiles, Live, |c| {
         let (path, from, most) = (c.text(0)?, c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
         let (dirs, limit) = (c.game_dirs()?, crate::plugin_files::MAX_READ);
-        bytes_or_none(game_files::read_raw(&dirs, &path, from, most, limit))
+        c.read_bytes(game_files::read_raw(&dirs, &path, from, most, limit))
     }),
     ("game_file_list", Permission::GameFiles, Live, |c| {
         let path = c.folder(0)?;
-        names_or_none(game_files::list(&c.game_dirs()?, &path))
+        c.read_names(game_files::list(&c.game_dirs()?, &path))
     }),
     ("game_file_info", Permission::GameFiles, Live, |c| {
         let path = c.text(0)?;
+        c.worked(LOOK);
         info_or_none(game_files::info(&c.game_dirs()?, &path))
     }),
     ("log_event", Permission::Files, Live, |c| {
@@ -57,22 +65,6 @@ fn done(result: Result<bool, String>) -> Answer {
     result.map(LiveValue::from).map_err(LiveError::value)
 }
 
-fn text_or_none(text: Result<Option<String>, String>) -> Answer {
-    let text = text.map_err(LiveError::value)?;
-    Ok(text.map_or(LiveValue::None, LiveValue::Text))
-}
-
-fn bytes_or_none(bytes: Result<Option<Vec<u8>>, String>) -> Answer {
-    let bytes = bytes.map_err(LiveError::value)?;
-    Ok(bytes.map_or(LiveValue::None, LiveValue::Bytes))
-}
-
-fn names_or_none(names: Result<Option<Vec<String>>, String>) -> Answer {
-    let list = |names: Vec<String>| names.into_iter().map(LiveValue::Text).collect();
-    let names = names.map_err(LiveError::value)?;
-    Ok(names.map_or(LiveValue::None, |names| LiveValue::List(list(names))))
-}
-
 fn info_or_none(info: Result<Option<(u64, i64)>, String>) -> Answer {
     let info = info.map_err(LiveError::value)?;
     Ok(info.map_or(LiveValue::None, |(bytes, at)| {
@@ -81,6 +73,35 @@ fn info_or_none(info: Result<Option<(u64, i64)>, String>) -> Answer {
 }
 
 impl Call<'_, '_> {
+    /// Work with files, as much as for so many KB.
+    fn worked(&self, kb: u64) {
+        self.work.set(self.work.get() + kb);
+    }
+
+    /// Bytes that were read, written or hashed.
+    pub(super) fn worked_on(&self, bytes: usize) {
+        self.worked(LOOK + bytes as u64 / 1024);
+    }
+
+    fn read_text(&self, text: Result<Option<String>, String>) -> Answer {
+        let text = text.map_err(LiveError::value)?;
+        self.worked_on(text.as_ref().map_or(0, String::len));
+        Ok(text.map_or(LiveValue::None, LiveValue::Text))
+    }
+
+    fn read_bytes(&self, bytes: Result<Option<Vec<u8>>, String>) -> Answer {
+        let bytes = bytes.map_err(LiveError::value)?;
+        self.worked_on(bytes.as_ref().map_or(0, Vec::len));
+        Ok(bytes.map_or(LiveValue::None, LiveValue::Bytes))
+    }
+
+    fn read_names(&self, names: Result<Option<Vec<String>>, String>) -> Answer {
+        let names = names.map_err(LiveError::value)?;
+        self.worked(LOOK + names.as_ref().map_or(0, Vec::len) as u64);
+        let list = |names: Vec<String>| names.into_iter().map(LiveValue::Text).collect();
+        Ok(names.map_or(LiveValue::None, |names| LiveValue::List(list(names))))
+    }
+
     /// The folders of the game, the first one first.
     pub(super) fn game_dirs(&self) -> Result<Vec<PathBuf>, LiveError> {
         let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,11 +140,13 @@ impl Call<'_, '_> {
         self.files(|c, id, files| {
             let (from, most) = (c.bytes(1)?.unwrap_or(0), c.bytes(2)?);
             // Room for any one letter.
-            text_or_none(files.read(id, &c.text(0)?, from, most.map(|n| n.max(4))))
+            c.read_text(files.read(id, &c.text(0)?, from, most.map(|n| n.max(4))))
         })
     }
 
-    /// `file_write(path, text, append)`.
+    /// `file_write(path, text, append, from, more)`. A module sends a long text in pieces: `from`
+    /// is what it has sent before, `more` that this is not the last one. The file changes with the
+    /// last one. Without `from` the text is all there is.
     fn file_write(&mut self) -> Answer {
         let LiveValue::Text(text) = self.arg(1) else {
             return Err(self.wrong(1, "a text"));
@@ -132,9 +155,16 @@ impl Call<'_, '_> {
     }
 
     fn file_put(&self, bytes: &[u8]) -> Answer {
-        let append = !matches!(self.arg(2), LiveValue::None | LiveValue::Int(0));
+        let yes = |at| !matches!(self.arg(at), LiveValue::None | LiveValue::Int(0));
+        let (append, last) = (yes(2), !yes(4));
+        let from = self.bytes(3)?.unwrap_or(0);
+        self.worked_on(bytes.len());
+        if last {
+            self.worked(CHANGE + from / 1024);
+        }
         self.files(|c, id, files| {
-            let written = files.write(id, &c.text(0)?, bytes, append);
+            let piece = Piece { from, last };
+            let written = files.write_piece(id, &c.text(0)?, bytes, append, piece);
             written.map_err(LiveError::value)?;
             Ok(LiveValue::None)
         })
@@ -142,11 +172,12 @@ impl Call<'_, '_> {
 
     /// `file_list(folder)`: without a folder the plugin's own.
     fn file_list(&mut self) -> Answer {
-        self.files(|c, id, files| names_or_none(files.list(id, &c.folder(0)?)))
+        self.files(|c, id, files| c.read_names(files.list(id, &c.folder(0)?)))
     }
 
     /// `file_info(path)`: its bytes, and when it was written.
     fn file_info(&mut self) -> Answer {
+        self.worked(LOOK);
         self.files(|c, id, files| info_or_none(files.info(id, &c.text(0)?)))
     }
 }

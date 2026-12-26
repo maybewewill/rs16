@@ -121,10 +121,10 @@ fn status_cleans_client_names() {
     let mut a = joined(&mut h, "Alice", &mut []);
     h.server
         .game_mut()
-        .act(|eng| eng.set_client_key(0, "name", "ev\x1b[2Jil\x07\n9 99 \"forged\""));
+        .act(|eng| eng.set_client_key(0, "name", "ev\x1b[2Jil\x07\n9 99 'forged'"));
     h.step(&mut [&mut a], 3);
     let text = out(&mut h, "status");
-    assert!(text.contains("\"ev?[2Jil??9 99 \"forged\"\""), "{text:?}");
+    assert!(text.contains("\"ev?[2Jil??9 99 'forged'\""), "{text:?}");
     assert_eq!(text.lines().count(), 9, "forged line: {text:?}");
     assert!(!text.contains('\x1b') && !text.contains('\x07'));
 }

@@ -1388,6 +1388,27 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// docs/MODDING-TOOLS.md shows the new weapon to the letter.
+    #[test]
+    fn the_guide_has_the_weapon_as_it_is_made() {
+        let guide = include_str!("../../docs/MODDING-TOOLS.md").replace("\r\n", "\n");
+        let (_, section) = guide.split_once("\n### A weapon of your own\n").unwrap();
+        let tmp = temp_test_dir("guide");
+        let (kind, id) = (find("weapon").unwrap(), "my_gun");
+        for (lang, file, word) in [
+            (ModLang::Python, "main.py", "python"),
+            (ModLang::Rust, "src/lib.rs", "rust"),
+        ] {
+            let (dir, title) = (tmp.join(lang.as_str()), title_case_id(id));
+            scaffold_kind(&dir, id, &title, lang, kind, &workspace_root()).unwrap();
+            let made = fs::read_to_string(dir.join(file)).unwrap();
+            let made = made.replace("\r\n", "\n");
+            let (_, shown) = section.split_once(&format!("```{word}\n")).unwrap();
+            assert_eq!(shown.split("```").next().unwrap(), made, "{file}");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn build_validates_python_and_packs_csmod_and_cpp_prebuilt_fallback() {
         let tmp = temp_test_dir("build");

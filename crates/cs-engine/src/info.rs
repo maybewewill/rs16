@@ -39,6 +39,25 @@ fn invalid(text: &str) -> bool {
     text.contains(['\\', '"'])
 }
 
+/// Keys and values of the original are shorter than this (`Info_SetValueForStarKey`, hw.dll
+/// `0x101d5671`).
+const MAX_PAIR: usize = 128;
+
+/// Whether a plugin may put this pair into an info string: what the original refuses, and what
+/// would break the lines and lists that others make of it.
+pub(crate) fn check_pair(key: &str, value: &str) -> Result<(), &'static str> {
+    let broken = |t: &str| invalid(t) || t.contains("..") || t.contains(char::is_control);
+    if key.starts_with('*') {
+        Err("a key with a * belongs to the server")
+    } else if key.is_empty() || key.len() >= MAX_PAIR || value.len() >= MAX_PAIR {
+        Err("a key has 1 to 127 bytes, a value at most 127")
+    } else if broken(key) || broken(value) {
+        Err("no key or value has a quote, a backslash, two dots in a row or a control character")
+    } else {
+        Ok(())
+    }
+}
+
 impl InfoSettings {
     /// `SV_Serverinfo_f` (hw.dll `0x1020e220`); the error is what the console says. An empty value
     /// takes the key out. Whether there is a cvar of this name, which is to change, too.
@@ -111,7 +130,10 @@ impl EngineApi<'_> {
         let Some(info) = &mut self.info else {
             return Ok(());
         };
-        if !fits(&info.server, key, value, MAX_SERVER_INFO) {
+        check_pair(key, value)?;
+        // `*gamedir` is in it, too, and a zero ends it.
+        let most = MAX_SERVER_INFO - "\\*gamedir\\".len() - info.game_dir.len() - 1;
+        if !fits(&info.server, key, value, most) {
             return Err("the server info is full");
         }
         if info.set_server(self.cvars, key, value)? {
@@ -132,9 +154,7 @@ impl EngineApi<'_> {
         let Some(info) = &mut self.info else {
             return Ok(());
         };
-        if key.is_empty() || invalid(key) || invalid(value) {
-            return Err("a key or a value with a quote or a backslash");
-        }
+        check_pair(key, value)?;
         if !fits(&info.local, key, value, MAX_LOCAL_INFO) {
             return Err("the local info is full");
         }

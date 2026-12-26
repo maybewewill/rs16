@@ -1,7 +1,6 @@
 //! Makes the navigation mesh of a new map beside the running game: the server does not wait for it.
 
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use cs_engine::WorldCollision;
@@ -110,13 +109,11 @@ impl NavWorld for StillWorld {
 }
 
 /// A mesh that is being made.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct NavJob {
     pub(super) map: String,
     done: Receiver<NavMesh>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl NavJob {
     /// `None`: it has to be made at once (no thread to be had, or no solid map).
     pub(super) fn start(eng: &EngineApi<'_>, map: &str, cfg: NavGenConfig) -> Option<Self> {

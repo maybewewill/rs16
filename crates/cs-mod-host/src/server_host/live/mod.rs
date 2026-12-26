@@ -1,7 +1,7 @@
 //! The functions behind the live calls of plugins, one file per topic. A new function is one line in
 //! `FUNCTIONS` of its topic and a method of [`Call`] beside it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -223,6 +223,7 @@ impl LiveHost for HostLive<'_, '_> {
             });
             (function, Arc::clone(&core.entities))
         };
+        let mut work = 0;
         let result = match function {
             None => Err(LiveError::value(format!("there is no function `{name}`"))),
             Some((f, false)) => Err(LiveError::Permission(f.1)),
@@ -241,8 +242,10 @@ impl LiveHost for HostLive<'_, '_> {
                             eng,
                             args,
                             touched: Touched::default(),
+                            work: Cell::new(0),
                         };
                         let result = (f.3)(&mut call);
+                        work = call.work.get();
                         (result, call.touched)
                     },
                 );
@@ -251,10 +254,16 @@ impl LiveHost for HostLive<'_, '_> {
             }
         };
         if new.is_empty() {
-            return (result, Refresh::default());
+            let refresh = Refresh {
+                work,
+                ..Refresh::default()
+            };
+            return (result, refresh);
         }
         touched.add(new.clone());
-        (result, read_touched(self.core, game.as_deref(), eng, new))
+        let mut refresh = read_touched(self.core, game.as_deref(), eng, new);
+        refresh.work = work;
+        (result, refresh)
     }
 }
 
@@ -268,6 +277,8 @@ struct Call<'a, 'e> {
     eng: &'a mut EngineApi<'e>,
     args: &'a [LiveValue],
     touched: Touched,
+    /// What it did with files, in KB: the plugin pays for it.
+    work: Cell<u64>,
 }
 
 fn entity_value(id: Option<EdictId>) -> LiveValue {

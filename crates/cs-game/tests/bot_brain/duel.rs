@@ -60,8 +60,8 @@ impl Duel {
     }
 }
 
-/// `rounds` times each place, for at most eight seconds.
-pub fn duel(brain: i32, level: i32, rounds: usize) -> Option<Duel> {
+/// `rounds` times each place, for at most eight seconds, `far` units from each other.
+pub fn duel(brain: i32, level: i32, far: f32, rounds: usize) -> Option<Duel> {
     let mut p = server_of("de_dust", &Nav::default(), [1, 1])?;
     let (bot, person) = (p.cts[0], p.ts[0]);
     for line in [
@@ -77,6 +77,7 @@ pub fn duel(brain: i32, level: i32, rounds: usize) -> Option<Duel> {
     let mut d = Duel::default();
     for n in 0..rounds * PLACES.len() {
         let (from, to) = PLACES[n % PLACES.len()];
+        let to = from.lerp(to, (far / from.distance(to)).min(1.0));
         p.bench.run(|g, eng| {
             g.restart_round_now(eng);
             g.end_freeze_period(eng);
@@ -140,15 +141,15 @@ pub fn duel(brain: i32, level: i32, rounds: usize) -> Option<Duel> {
 #[test]
 #[ignore = "takes a minute"]
 fn how_dangerous_each_level_is() {
-    for brain in 0..2 {
-        for level in 0..=4 {
-            let Some(d) = duel(brain, level, 6) else {
+    for (brain, level) in (0..2).flat_map(|b| (0..=4).map(move |l| (b, l))) {
+        for far in [150.0, 400.0, 800.0] {
+            let Some(d) = duel(brain, level, far, 6) else {
                 return;
             };
             let (wound, death) = d.middles();
             eprintln!(
-                "brain {brain} level {level}: first wound after {wound:.2} s, dead after {death:.2} s, \
-                 {} of {} died",
+                "brain {brain} level {level} at {far}: first wound after {wound:.2} s, dead after \
+                 {death:.2} s, {} of {} died",
                 d.death.len(),
                 d.all
             );

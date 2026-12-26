@@ -254,6 +254,12 @@ impl<'a, 'e> Plugins<'a, 'e> {
         self.eng.ent(id).is_some()
     }
 
+    pub fn telling_hit(&mut self, yes: bool) {
+        if let Some(g) = self.game.as_deref_mut() {
+            g.custom_weapons.telling_hit = yes;
+        }
+    }
+
     /// Nothing when the plugin is gone or its function has failed.
     /// `last`: the plugin will not be asked for this function again.
     pub fn call(

@@ -67,8 +67,11 @@ pub fn to_ladder(
             };
         }
         let to = out * 14.0 - off;
+        // In front of its middle before the first rung: the hole above may be one body wide.
         return if to.length() > 26.0 {
             to.normalize_or_zero()
+        } else if aside.abs() > 7.0 {
+            to.normalize_or_zero() * 0.5
         } else {
             -out
         };
@@ -86,7 +89,13 @@ pub fn to_ladder(
     }
     // In front of the ladder first, then over the edge, slowly: until a whole body is over it.
     if aside.abs() > 12.0 && before < 14.0 {
-        return (-out.perp() * aside - out * (before + 24.0)).normalize_or(out);
+        let go = (-out.perp() * aside - out * (before + 24.0)).normalize_or(out);
+        let free = |d: Vec2| {
+            let to = me.pos + (d * 20.0).extend(0.0);
+            world.trace_hull(me.pos, to, Hull::Standing).fraction >= 0.9
+        };
+        // Something stands behind the ladder: around to the side one climbs on.
+        return if !free(go) && free(out) { out } else { go };
     }
     (out * 30.0 - out.perp() * aside).normalize_or(out) * 0.5
 }

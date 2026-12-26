@@ -22,10 +22,39 @@ inline live::Answer read_file(StrView path, int64_t from = 0) {
     return {"file_read", live::Args().text(path).integer(from).integer(4000)};
 }
 
-/// Puts `text` in the place of what is in the file, or behind it. Path and text are at most 1000
-/// bytes together: append the rest.
+namespace live {
+
+/// What goes over at once. The file changes with the last piece.
+inline constexpr size_t kPiece = 700;
+
+inline Args piece_args(StrView path, bool append, size_t from, bool more, const Args &piece) {
+    const auto at = static_cast<int64_t>(from);
+    return Args().text(path).append(piece).integer(append).integer(at).integer(more);
+}
+
+} // namespace live
+
+/// Puts `text` in the place of what is in the file, or behind it.
 inline live::Answer write_file(StrView path, StrView text, bool append = false) {
-    return {"file_write", live::Args().text(path).text(text).integer(append)};
+    for (size_t from = 0;;) {
+        size_t end = from + live::kPiece;
+        if (end >= text.size()) {
+            end = text.size();
+        } else {
+            // Never half a letter.
+            while (end > from + 1 && (text.data()[end] & 0xC0) == 0x80) {
+                --end;
+            }
+        }
+        const bool more = end < text.size();
+        live::Args piece;
+        piece.text(StrView(text.data() + from, end - from));
+        live::Answer answer("file_write", live::piece_args(path, append, from, more, piece));
+        if (!answer.ok || !more) {
+            return answer;
+        }
+        from = end;
+    }
 }
 
 /// At most 4000 bytes of a file from the byte `from` on: `bytes(size)`. Behind the end there are
@@ -39,11 +68,20 @@ inline live::Answer read_game_bytes(StrView path, int64_t from = 0) {
     return {"game_file_bytes", live::Args().text(path).integer(from).integer(4000)};
 }
 
-/// Puts bytes in the place of what is in the file, or behind it. Path and bytes are at most 1000
-/// together: append the rest.
+/// Puts bytes in the place of what is in the file, or behind it.
 inline live::Answer write_bytes(StrView path, const uint8_t *bytes, uint32_t size,
                                 bool append = false) {
-    return {"file_put_bytes", live::Args().text(path).bytes(bytes, size).integer(append)};
+    for (uint32_t from = 0;;) {
+        const bool more = size - from > live::kPiece;
+        const uint32_t n = more ? static_cast<uint32_t>(live::kPiece) : size - from;
+        live::Args piece;
+        piece.bytes(bytes + from, n);
+        live::Answer answer("file_put_bytes", live::piece_args(path, append, from, more, piece));
+        if (!answer.ok || !more) {
+            return answer;
+        }
+        from += n;
+    }
 }
 
 /// Deletes a file or an empty folder: `integer()` is 1 if it was there.

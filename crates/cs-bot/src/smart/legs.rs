@@ -45,6 +45,8 @@ pub struct Legs {
     searched: f32,
     /// Whether the way has to do without ducking.
     upright: bool,
+    /// Whether the feet have to be on the goal itself.
+    exact: bool,
 }
 
 /// What the feet want.
@@ -176,6 +178,14 @@ impl Legs {
         self.stuck
     }
 
+    /// Where we would go if nobody were in the way.
+    pub fn heading(&self, me: &Me) -> Vec2 {
+        let to = self.path.get(self.at).map(|w| w.pos).or(self.goal);
+        to.map_or(Vec2::ZERO, |to| {
+            (to - me.pos).truncate().normalize_or_zero()
+        })
+    }
+
     /// Whether the feet get nowhere just now.
     pub fn halted(&self, now: f32) -> bool {
         self.goal.is_some() && now - self.mark_time > 0.3
@@ -243,6 +253,11 @@ impl Legs {
     /// The rest of the way.
     pub fn rest(&self) -> impl Iterator<Item = Vec3> + '_ {
         self.path.iter().skip(self.at).map(|w| w.pos)
+    }
+
+    /// Whether the feet have to be on the goal itself, as for something on the floor.
+    pub fn exact(&mut self, on: bool) {
+        self.exact = on;
     }
 
     /// Whether hostages come along, who only walk upright.
@@ -443,7 +458,8 @@ impl Legs {
             self.rest_here(me, now);
         }
         let feet = me.feet();
-        let there = (goal - feet).truncate().length() < 20.0 && (goal.z - feet.z).abs() < 60.0;
+        let near = if self.exact { 9.0 } else { 20.0 };
+        let there = (goal - feet).truncate().length() < near && (goal.z - feet.z).abs() < 60.0;
         if there && me.ladder.is_none() {
             self.rest_here(me, now);
             return Step {
@@ -806,8 +822,14 @@ impl Legs {
             ..Step::default()
         };
         let yaw = |d: Vec2| d.to_angle().to_degrees().rem_euclid(360.0);
-        let middle = (top.truncate() - me.pos.truncate()).dot(out.perp()) * 0.02;
-        let middle = out.perp() * middle.clamp(-0.3, 0.3);
+        let aside = (top.truncate() - me.pos.truncate()).dot(out.perp());
+        let middle = out.perp() * (aside * 0.02).clamp(-0.3, 0.3);
+        // Far from its middle: with a key to the side as well.
+        let across = if aside.abs() > 6.0 {
+            out.perp() * aside.signum() * 0.8
+        } else {
+            Vec2::ZERO
+        };
         let ladder = Ladder { top, bottom, out };
         let mount = || {
             let go = to_ladder(a.world, &walker(me), feet.z, &ladder, up, &walkers(a));
@@ -826,7 +848,7 @@ impl Legs {
                 step.ladder = false;
             } else if on {
                 step.look = Some((yaw(middle - out), -28.0));
-                step.go = -out;
+                step.go = (across - out).normalize_or_zero();
             } else {
                 step.go = mount();
                 step.look = Some((yaw(-out), -12.0));
@@ -834,7 +856,7 @@ impl Legs {
         } else if feet.z > bottom.z + 12.0 {
             if on {
                 // Down with the back to the wall: one sees where one gets to.
-                step.go = (out + middle).normalize_or_zero();
+                step.go = (out + middle + across).normalize_or_zero();
                 step.look = Some((yaw(out), 14.0));
             } else {
                 step.go = mount();

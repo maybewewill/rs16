@@ -30,6 +30,12 @@ const SHOWN_SECS: f64 = 1.0;
 const SHOW_EVERY: f64 = 12.0;
 /// A brain that looks around ten times in a second has noticed by then that an enemy is gone.
 const NOTICED_SECS: f64 = 0.5;
+/// How long the games of one row have to go on after something hidden became different, all
+/// together, to prove anything: bots do not look at everything in every frame. Slowest are the looks
+/// for weapons on the floor, 0.4 to 0.6 seconds apart in the new brain and 0.8 in the old one.
+const ENOUGH_SECS: f64 = 3.0;
+/// Two places nearer than this may look like one to a bot.
+const APART: f32 = 200.0;
 /// Nobody is hidden nearer to a bot than this, and who comes this near goes away.
 const HIDE_FAR: f32 = 500.0;
 const TOO_NEAR: f32 = 200.0;
@@ -166,7 +172,7 @@ struct State {
     /// What happened, for the report.
     events: Vec<(f64, &'static str)>,
     /// From here on the games may differ: something could be seen that should not have been.
-    over: Option<usize>,
+    over: Option<(usize, String)>,
 }
 
 #[derive(Clone)]
@@ -199,8 +205,6 @@ fn in_sight(eng: &EngineApi<'_>, eye: Vec3, at: Vec3) -> bool {
         (0.0, 17.0),
         (0.0, 19.0),
         (0.0, 9.0),
-        // A weapon that lies there.
-        (0.0, 6.0),
         (13.0, 9.0),
         (-13.0, 9.0),
         (0.0, -24.0),
@@ -220,6 +224,25 @@ fn in_full_sight(eng: &EngineApi<'_>, eye: Vec3, at: Vec3) -> bool {
         .all(|z| free(eng, eye, at + Vec3::Z * z))
 }
 
+/// Whether a bit of a thing that lies at `at` can be seen from `eye`. Bots look 6 above it.
+fn lies_in_sight(eng: &EngineApi<'_>, eye: Vec3, at: Vec3) -> bool {
+    let to = (at - eye).truncate().normalize_or_zero();
+    let side = Vec3::new(-to.y, to.x, 0.0);
+    [0.0, -16.0, 16.0].into_iter().any(|x| {
+        [0.0, 6.0, 12.0, 20.0]
+            .into_iter()
+            .any(|z| free(eng, eye, at + side * x + Vec3::Z * z))
+    })
+}
+
+/// From how many of some places of the map a thing can be seen that a standing player at `at`
+/// has dropped.
+fn seen_from(spots: &[Vec3], eng: &EngineApi<'_>, at: Vec3) -> usize {
+    let some = spots.iter().step_by(spots.len().div_ceil(40).max(1));
+    some.filter(|s| lies_in_sight(eng, **s + Vec3::Z * 17.0, at - Vec3::Z * 36.0))
+        .count()
+}
+
 fn eye(g: &GameState, eng: &EngineApi<'_>, slot: usize, team: Team) -> Option<Vec3> {
     let p = g.players.get(slot)?.as_ref()?;
     let v = eng.ent(eng.client_edict(slot as u8))?;
@@ -237,8 +260,8 @@ fn fits(eng: &EngineApi<'_>, at: Vec3) -> bool {
     !hit.trace.start_solid && !hit.trace.all_solid
 }
 
-/// A place no bot can see, at least `far` from all of them.
-fn hidden_spot(
+/// A place in the map no bot can see, at least `far` from all of them.
+fn inside_spot(
     spots: &[Vec3],
     dice: &mut Dice,
     g: &GameState,
@@ -251,11 +274,26 @@ fn hidden_spot(
         let from = |eye: &Vec3| eye.distance(at) > far && !in_sight(eng, *eye, at);
         eyes.iter().all(from)
     };
-    let inside = (0..200)
+    (0..200)
         .map(|_| spots[dice.next(spots.len())])
-        .find(|at| hidden(*at) && fits(eng, *at));
-    // In a small or an open map there may be none: then behind its outer walls.
-    inside.or_else(|| {
+        .find(|at| hidden(*at) && fits(eng, *at))
+}
+
+/// The same, or behind the outer walls: in a small or an open map there may be none.
+fn hidden_spot(
+    spots: &[Vec3],
+    dice: &mut Dice,
+    g: &GameState,
+    eng: &EngineApi<'_>,
+    bots: Team,
+    far: f32,
+) -> Option<Vec3> {
+    inside_spot(spots, dice, g, eng, bots, far).or_else(|| {
+        let eyes = eyes(g, eng, bots);
+        let hidden = |at: Vec3| {
+            let from = |eye: &Vec3| eye.distance(at) > far && !in_sight(eng, *eye, at);
+            eyes.iter().all(from)
+        };
         let low = spots.iter().copied().reduce(Vec3::min)?;
         let high = spots.iter().copied().reduce(Vec3::max)?;
         (0..100)
@@ -287,14 +325,19 @@ fn stand(eng: &mut EngineApi<'_>, slot: u8, at: Vec3, solid: bool) {
     eng.set_origin(id, at);
 }
 
+fn came(slot: u8, eye: Vec3, what: &str, at: Vec3) -> String {
+    let far = eye.distance(at);
+    format!("bot {slot} at {eye:.0} could see {what} at {at:.0}, {far:.0} away")
+}
+
 impl State {
     fn event(&mut self, eng: &EngineApi<'_>, what: &'static str) {
         self.events.push((eng.time(), what));
     }
 
-    fn end(&mut self) {
+    fn end(&mut self, why: String) {
         let len = self.log.len();
-        self.over.get_or_insert(len);
+        self.over.get_or_insert((len, why));
     }
 
     /// Gives the ghost `i` its things: those of a hidden one, or of one that is seen.
@@ -329,7 +372,7 @@ impl State {
             .find_map(|far| hidden_spot(&spots, &mut self.own[i], g, eng, self.bots, far));
         match at {
             Some(at) => stand(eng, self.ghosts[i].slot, at, false),
-            None => self.end(),
+            None => self.end("no hidden place was left".to_string()),
         }
     }
 
@@ -392,8 +435,28 @@ impl State {
                 let spots = self.spots.clone();
                 let mut dice = self.both.clone();
                 self.both.next(2);
-                let mut far = || hidden_spot(&spots, &mut dice, g, eng, self.bots, UNHEARD);
-                let (Some(p), Some(q)) = (far(), far()) else {
+                let falls = self.vary != Vary::Death;
+                let mut far = |not: Option<Vec3>| {
+                    if !falls {
+                        return hidden_spot(&spots, &mut dice, g, eng, self.bots, UNHEARD);
+                    }
+                    // The game ends for us when a bot comes to where it sees the thing on the
+                    // floor: take a remote place, and not the same one for both games. Outside
+                    // of the map it would fall for ever.
+                    let mut one = || {
+                        [UNHEARD, HIDE_FAR, TOO_NEAR + 50.0]
+                            .into_iter()
+                            .find_map(|far| inside_spot(&spots, &mut dice, g, eng, self.bots, far))
+                    };
+                    let some: Vec<Vec3> = (0..8).filter_map(|_| one()).collect();
+                    some.into_iter()
+                        .filter(|at| not.is_none_or(|not| at.distance(not) > APART))
+                        .min_by_key(|at| seen_from(&spots, eng, *at))
+                };
+                let Some(p) = far(None) else {
+                    return false;
+                };
+                let Some(q) = far(Some(p)) else {
                     return false;
                 };
                 let at = if self.second { q } else { p };
@@ -409,12 +472,16 @@ impl State {
                     let old = boxes(eng);
                     mod_hooks::drop_slot(g, eng, slot, if bomb { 5 } else { 1 });
                     self.loot = boxes(eng).into_iter().find(|id| !old.contains(id));
+                    // It falls down where it is and does not fly into sight.
+                    if let Some(v) = self.loot.and_then(|id| eng.ent_mut(id)) {
+                        v.velocity = Vec3::ZERO;
+                    }
                     // Only the weapon is what differs.
                     if let Some(before) = before {
                         stand(eng, slot, before, false);
                     }
                     if self.loot.is_none() {
-                        self.end();
+                        self.end("the enemy had nothing to drop".to_string());
                     }
                     self.event(
                         eng,
@@ -469,12 +536,12 @@ impl State {
         };
         // A door may have opened since this bot was looked at, before it thought.
         if alive && let Some(eye) = self.eyes[index] {
-            let mut hidden = hidden
-                .iter()
-                .map(|(_, at)| *at)
-                .chain(loot.map(|(_, at)| at));
-            if hidden.any(|at| in_sight(eng, eye, at)) {
-                self.end();
+            let enemy = hidden.iter().find(|(_, at)| in_sight(eng, eye, *at));
+            let thing = loot.filter(|(_, at)| lies_in_sight(eng, eye, *at));
+            if let Some((_, at)) = enemy {
+                self.end(came(slot, eye, "an enemy", *at));
+            } else if let Some((_, at)) = thing {
+                self.end(came(slot, eye, "the thing", at));
             }
         }
         self.log.push(Did {
@@ -499,9 +566,9 @@ impl State {
         // To take the weapon away now would come too late: bots may know for a moment longer where
         // things on the floor were.
         if let Some((_, at)) = loot
-            && in_sight(eng, eye, at)
+            && lies_in_sight(eng, eye, at)
         {
-            self.end();
+            self.end(came(slot, eye, "the thing", at));
         }
     }
 
@@ -654,10 +721,12 @@ pub struct Pair {
     pub secs: f64,
     /// How often in this time something hidden became different.
     pub times: usize,
+    /// Seconds of it after that had happened for the first time.
+    pub after: f64,
     /// What was different first.
     pub apart: Option<String>,
-    /// When something hidden came into sight after all. What came later was not compared.
-    pub seen: Option<f64>,
+    /// When and why the comparison ended early: something hidden came into sight after all.
+    pub seen: Option<(f64, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -769,22 +838,25 @@ fn compare(vary: Vary, seed: u32, a: &State, b: &State) -> Result<Pair, String> 
     if a.log.is_empty() || a.events.is_empty() {
         return Err("no bot did anything".to_string());
     }
-    let end = |s: &State| s.over.unwrap_or(s.log.len());
+    let end = |s: &State| s.over.as_ref().map_or(s.log.len(), |o| o.0);
     let until = end(a).min(end(b));
     let same = (a.log.iter().zip(&b.log))
         .take(until)
         .position(|(a, b)| !a.same(b));
     let last = same.unwrap_or(until).min(a.log.len() - 1);
+    let first = [a, b].into_iter().find(|s| end(s) == until);
+    let why = first.and_then(|s| Some(s.over.as_ref()?.1.clone()));
+    let changes = (a.events.iter())
+        .filter(|e| e.1 == vary.begins() && e.0 < a.log[last].time)
+        .map(|e| e.0);
     Ok(Pair {
         vary,
         seed,
         secs: a.log[last].time - a.log[0].time,
-        times: (a.events.iter())
-            .filter(|e| e.1 == vary.begins() && e.0 < a.log[last].time)
-            .count(),
+        times: changes.clone().count(),
+        after: (changes.clone().next()).map_or(0.0, |t| a.log[last].time - t),
         apart: same.map(|n| differs(&a.log[n], &b.log[n], &a.events)),
-        seen: (same.is_none() && (a.over.is_some() || b.over.is_some()))
-            .then(|| a.log[last].time - a.events[0].0),
+        seen: (why.filter(|_| same.is_none())).map(|why| (a.log[last].time - a.events[0].0, why)),
     })
 }
 
@@ -920,10 +992,17 @@ impl Honest {
         self.of(Vary::Sight).any(|p| p.apart.is_some())
     }
 
-    /// Whether every hidden thing that was played was different at least once.
+    /// Seconds that were compared after a hidden thing had become different, in all games.
+    fn after(&self, vary: Vary) -> f64 {
+        self.of(vary).map(|p| p.after).fold(0.0, |a, b| a + b)
+    }
+
+    /// Whether every hidden thing that was played was different for long enough.
     fn tried(&self) -> bool {
-        let happened = |p: &Pair| self.of(p.vary).any(|p| p.times > 0);
-        self.pairs.iter().all(happened)
+        let told = |p: &Pair| {
+            self.of(p.vary).any(|p| p.apart.is_some()) || self.after(p.vary) >= ENOUGH_SECS
+        };
+        self.pairs.iter().all(told)
     }
 
     pub fn passed(&self) -> bool {
@@ -957,8 +1036,13 @@ impl Honest {
                 (Vary::Silent, k @ 1..) => {
                     format!("they count the living themselves in {k} of {n} games (a note only)")
                 }
-                (_, 0) if times == 0 => format!("NEVER HAPPENED in {secs:.0} s: proves nothing"),
-                (_, 0) => format!("the same in all {n} games: {secs:.0} s, {times} times"),
+                (_, 0) if self.after(vary) < ENOUGH_SECS => {
+                    format!("ONLY {:.1} S AFTER IT: proves nothing", self.after(vary))
+                }
+                (_, 0) => format!(
+                    "the same in all {n} games: {secs:.0} s, {times} times, {:.0} s after it",
+                    self.after(vary)
+                ),
                 (_, k) => format!("BOTS KNEW in {k} of {n} games"),
             };
             let _ = writeln!(out, "  {name:<42} {says}");
@@ -966,12 +1050,9 @@ impl Honest {
                 for (seed, apart) in apart.iter().take(4) {
                     let _ = writeln!(out, "      game {}: {apart}", seed + 1);
                 }
-                for (p, secs) in self.of(vary).filter_map(|p| Some((p, p.seen?))) {
+                for (p, (secs, why)) in self.of(vary).filter_map(|p| Some((p, p.seen.as_ref()?))) {
                     let game = p.seed + 1;
-                    let _ = writeln!(
-                        out,
-                        "      game {game}: compared up to {secs:.2} s, then it came into sight"
-                    );
+                    let _ = writeln!(out, "      game {game}: compared up to {secs:.2} s: {why}");
                 }
             }
         }

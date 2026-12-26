@@ -381,6 +381,19 @@ fn every_new_python_plugin_passes_its_tests() {
     }
 }
 
+/// The author of a weapon changes its numbers, and its tests say so.
+#[test]
+fn the_tests_of_a_new_weapon_notice_another_damage() {
+    let kind = mod_kinds::find("weapon").unwrap();
+    for damage in ["damage=1.55", "damage=1.65"] {
+        let source = kind.python.replace("damage=1.6", damage);
+        assert_ne!(source, kind.python);
+        let files = new_plugin(kind, "changed", "main.py", source.as_bytes());
+        let (lines, done) = files.run("", &["--test", "a_hit"]);
+        assert_eq!(done.map(|(_, bad)| bad), Ok(1), "{damage}: {lines:#?}");
+    }
+}
+
 /// The same tests for the same plugins in Rust.
 #[test]
 fn every_new_rust_plugin_passes_its_tests() {

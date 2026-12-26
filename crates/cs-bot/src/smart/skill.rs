@@ -24,18 +24,19 @@ impl Default for Skill {
 impl Skill {
     /// The levels of `bot_difficulty`: easy, normal, hard, expert, elite. The best ones differ in
     /// what they know and do together, less in how they shoot. The hands are measured: somebody who
-    /// comes into sight 800 units away is dead after about 3, 2, 1.2 and 0.7 seconds.
+    /// comes into sight 800 units away is dead after about 2, 1.4, 1.3 and 0.7 seconds, the first
+    /// three like with the classic brain.
     pub fn level(level: i32) -> Self {
-        let (hand, head) = match level {
-            i32::MIN..=0 => (0.05, 0.05),
-            1 => (0.21, 0.35),
-            2 => (0.37, 0.65),
-            3 => (0.83, 0.85),
-            _ => (0.92, 1.0),
+        let (aim, reaction, head) = match level {
+            i32::MIN..=0 => (0.25, 0.55, 0.05),
+            1 => (0.32, 0.74, 0.35),
+            2 => (0.36, 0.8, 0.65),
+            3 => (0.83, 0.83, 0.85),
+            _ => (0.92, 0.92, 1.0),
         };
         Self {
-            aim: hand,
-            reaction: hand,
+            aim,
+            reaction,
             senses: head,
             teamwork: head,
             grenades: head,

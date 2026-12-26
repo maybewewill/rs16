@@ -193,3 +193,95 @@ fn the_same_in_rust_and_go() {
         assert_eq!(said.trim(), "Own game true rest back", "{id}");
     }
 }
+
+/// With the permission for admins, too.
+fn allowed(source: String) -> String {
+    source.replace("\"files\"]", "\"files\", \"admins\"]")
+}
+
+const PAIRS: &str = r#"
+WRONG = (("a\nb", "x"), ("a", "x\ny"), ("a", "x\x01"), ("a", "b..c"), ("a", "x" * 128), ("a" * 128, "x"),
+         ("", "x"), ("*bot", "1"), ("a", 'x"y'))
+
+@mod.console_command("pairs")
+def pairs(p, args):
+    for key, value in WRONG:
+        refused(lambda: mod.set_server_info(key, value), "")
+        refused(lambda: mod.set_local_info(key, value), "")
+        refused(lambda: p.set_info(key, value), "")
+    p.set_info("long", "x" * 40)
+    refused(lambda: p.set_info("other", "x" * 127), "is full")
+    note(len(p.info("long")), str(p.info("other")))
+    p.set_info("long", "short")
+    for n in range(3):
+        mod.set_server_info(f"n{n}", "x" * 127)
+    refused(lambda: mod.set_server_info("n3", "x" * 127), "is full")
+
+@mod.console_command("mine")
+def mine(p, args):
+    note(p.info("color"))
+"#;
+
+#[test]
+fn an_info_string_stays_one_that_the_original_reads() {
+    let mut host = ServerModHost::new();
+    attach_python_runtime(&mut host);
+    host.load_python_source("pairs", "pairs.py", &allowed(plugin("pairs", PAIRS)), None)
+        .unwrap();
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    let who = b.join("One", 1, false);
+    b.send(who, "pairs");
+    // Their own changes still have room.
+    b.send(who, "setinfo color blue");
+    b.send(who, "mine");
+    b.finish();
+    let said = b.server.game().host.stored("pairs").unwrap()["said"].clone();
+    assert_eq!(said.trim(), "40  blue");
+}
+
+#[test]
+fn who_is_taken_out_of_the_file_is_no_admin_any_more() {
+    let source = r#"
+@mod.console_command("add")
+def add(p, args):
+    mod.add_admin("Two", "t")
+
+@mod.console_command("flags")
+def flags(p, args):
+    note(",".join(f"{one.name} {one.has_flag('t')}" for one in mod.players()))
+"#;
+    let dir = std::env::temp_dir().join(format!("admins-file-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("configs")).unwrap();
+    let write = |names: &[&str]| {
+        let entry = |name: &&str| format!("[[admin]]\nauth = \"{name}\"\nflags = \"t\"\n");
+        let text: String = names.iter().map(entry).collect();
+        std::fs::write(dir.join("configs/admins.toml"), text).unwrap();
+    };
+    let mut host = ServerModHost::new();
+    attach_python_runtime(&mut host);
+    host.load_python_source(
+        "admins",
+        "admins.py",
+        &allowed(plugin("admins", source)),
+        None,
+    )
+    .unwrap();
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    let reload = |b: &mut Bench, names: &[&str]| {
+        write(names);
+        b.server.game_mut().host.load_configs_dir(&dir);
+        b.run(0.1);
+        b.send(0, "flags");
+    };
+    b.join("One", 1, false);
+    b.join("Two", 2, false);
+    b.join("Three", 2, false);
+    reload(&mut b, &["One"]);
+    b.send(0, "add");
+    reload(&mut b, &["Three"]);
+    b.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+    let said = b.server.game().host.stored("admins").unwrap()["said"].clone();
+    let expected = "One True,Two False,Three False One False,Two True,Three True";
+    assert_eq!(said.trim(), expected);
+}

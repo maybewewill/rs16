@@ -67,7 +67,7 @@ impl Mind {
             for (_, v, h) in found.iter().take(3) {
                 if let Some(p) = self.edge(me, *v, *h, a) {
                     self.look = Some(p);
-                    self.grip = if told || best > 0.0008 {
+                    self.grip = if told || best > 0.0008 || self.enters(a) {
                         Grip::Alert
                     } else {
                         Grip::Calm
@@ -78,6 +78,18 @@ impl Mind {
         }
         self.grip = Grip::Calm;
         self.look = self.open_view(me, a, heading);
+    }
+
+    /// On the last seconds of the way to a goal: somebody waits there, that is sure.
+    pub(super) fn enters(&self, a: &Around<'_>) -> bool {
+        let (Job::Attack { goal, go: true, .. } | Job::Rescue { goal } | Job::Plant { goal, .. }) =
+            self.job
+        else {
+            return false;
+        };
+        let goal = a.map.goals.get(usize::from(goal));
+        goal.zip(self.cell)
+            .is_some_and(|(g, here)| a.map.secs(here, g.cell) < 6.0)
     }
 
     /// How far one sees towards `to` in a moment, on the level and as the eyes go, up to 900.

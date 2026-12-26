@@ -43,7 +43,7 @@ const SMART: i32 = 1;
 
 /// The steps of the difficulty with what to expect.
 const STEPS: [(&str, &str); 5] = [
-    ("Easy", "Slow and poor shots. For your first rounds."),
+    ("Easy", "Slow to react, careless. For your first rounds."),
     ("Normal", "They miss often and leave you time."),
     ("Hard", "They hit well and punish mistakes."),
     ("Expert", "Fast, exact and seldom careless."),

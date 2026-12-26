@@ -433,13 +433,19 @@ fn format_clock(fmt: &str, t: i64, zone: i64) -> String {
     out
 }
 
-/// The last second of the year 9999. Later there is no date.
+/// The last second of the year 9999, in UTC and on the clock of the server. Later there is no date.
 const LAST: i64 = 253_402_300_799;
+
+/// What the clock of the server shows at a time that has a date.
+fn dated(t: i64) -> Option<i64> {
+    let shown = clock((0..=LAST).contains(&t).then_some(t)?);
+    (shown <= LAST).then_some(shown)
+}
 
 /// Year, month, day, hour, minute, second of the server's clock at a time, the day of the week with
 /// 0 for Sunday, and the day of the year from 1.
 pub fn local_time(t: i64) -> Option<[i64; 8]> {
-    let shown = clock((0..=LAST).contains(&t).then_some(t)?);
+    let shown = dated(t)?;
     let (y, mo, d, h, mi, s) = unix_to_datetime(shown);
     let days = shown.div_euclid(86_400);
     let [mo, d, h, mi, s] = [mo, d, h, mi, s].map(i64::from);
@@ -449,12 +455,12 @@ pub fn local_time(t: i64) -> Option<[i64; 8]> {
 
 /// `format_time`: C `strftime` of the server's clock at a time.
 pub fn format_time(fmt: &str, t: i64) -> Option<String> {
-    (0..=LAST).contains(&t).then(|| strftime(fmt, t))
+    dated(t).map(|_| strftime(fmt, t))
 }
 
 /// `parse_time`: the time that `text` says, read by `fmt`; what it does not say is as at `base`.
 pub fn parse_time(text: &str, fmt: &str, base: i64) -> Option<i64> {
-    let base = clock((0..=LAST).contains(&base).then_some(base)?);
+    let base = dated(base)?;
     let shown = strptime(text, fmt, base).filter(|t| (0..=LAST).contains(t))?;
     Some(from_clock(shown))
 }

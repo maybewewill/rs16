@@ -1059,6 +1059,8 @@ impl AdminEntry {
 #[derive(Debug, Clone)]
 pub struct AdminRegistry {
     entries: Vec<AdminEntry>,
+    /// Those of `entries` that came from the files.
+    from_files: Vec<AdminEntry>,
     default_flags: AdminFlags,
     slot_flags: [AdminFlags; 32],
 }
@@ -1073,6 +1075,7 @@ impl AdminRegistry {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            from_files: Vec::new(),
             default_flags: AdminFlags::USER,
             slot_flags: [AdminFlags::USER; 32],
         }
@@ -1088,13 +1091,33 @@ impl AdminRegistry {
 
     /// Adds `entry`; whoever is listed with the same name, id or address gets this one instead.
     pub fn set_entry(&mut self, entry: AdminEntry) {
-        self.entries
-            .retain(|e| e.auth_kind != entry.auth_kind || e.auth != entry.auth);
+        let other = |e: &AdminEntry| e.auth_kind != entry.auth_kind || e.auth != entry.auth;
+        self.entries.retain(other);
+        self.from_files.retain(other);
         self.entries.push(entry);
     }
 
     pub fn clear_entries(&mut self) {
         self.entries.clear();
+        self.from_files.clear();
+    }
+
+    /// Reads the files again with `load`: who is not in them any more goes, and those whom plugins
+    /// have added stay, in the place of an entry of the files for the same player. Gives what
+    /// `load` gives.
+    pub fn reload_files(&mut self, load: impl FnOnce(&mut Self) -> usize) -> usize {
+        let mut added = std::mem::take(&mut self.entries);
+        for old in std::mem::take(&mut self.from_files) {
+            if let Some(at) = added.iter().position(|e| *e == old) {
+                added.remove(at);
+            }
+        }
+        let loaded = load(self);
+        self.from_files = self.entries.clone();
+        for entry in added {
+            self.set_entry(entry);
+        }
+        loaded
     }
 
     pub fn set_default_flags(&mut self, flags: AdminFlags) {

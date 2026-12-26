@@ -26,6 +26,11 @@ def later():
             mod.now(wrong)
         except ValueError:
             note("refused")
+    # The last second of 9999 in UTC is in the next year east of there.
+    try:
+        note(mod.now(253402300799).year == 9999)
+    except ValueError:
+        note(True)
 "#;
 
 #[test]
@@ -34,7 +39,7 @@ fn a_plugin_knows_the_date() {
     let (now, rest) = times[0].split_once(' ').unwrap();
     let real = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     assert!(real.as_secs().abs_diff(now.parse().unwrap()) < 60, "{now}");
-    let expected = "2001 9 True True True True None True refused refused refused";
+    let expected = "2001 9 True True True True None True refused refused refused True";
     assert_eq!(rest, expected);
 }
 

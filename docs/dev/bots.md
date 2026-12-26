@@ -1,6 +1,6 @@
 # Bots
 
-Two brains play the bots. `bot_brain 0` is the classic one, after the bots of Condition Zero. `bot_brain 1` thinks with its team: it plans the round, learns during the match where the enemies come from, throws grenades with a purpose, shares money and weapons, brings hostages home and answers the radio. Each team can have its own: `bot_brain_t` and `bot_brain_ct` (-1 = like `bot_brain`). All settings work at once, for bots that already play as well, and belong to the settings of the server.
+Two brains play the bots. `bot_brain 0` is the classic one, after the bots of Condition Zero. `bot_brain 1`, the default, thinks with its team: it plans the round, learns during the match where the enemies come from, throws grenades with a purpose, shares money and weapons, brings hostages home and answers the radio. Each team can have its own: `bot_brain_t` and `bot_brain_ct` (-1 = like `bot_brain`). All settings work at once, for bots that already play as well, and belong to the settings of the server.
 
 ## Settings of the second brain
 
@@ -18,14 +18,22 @@ Two brains play the bots. `bot_brain 0` is the classic one, after the bots of Co
 
 -1 takes the value from the difficulty. Every skill has one for each team, with `_t` or `_ct` at the end.
 
-How hard a level is comes from the hand, not from the head: also the easiest bots find their way, plant, defuse and lead hostages. From the moment somebody who strafes 800 units away can be seen until they are dead takes one bot with a rifle this long (the middle of about 35 deaths):
+On easy, normal and hard the hands of both brains are about equally good, and what makes the second one win more rounds is how it plays; expert and elite also shoot better. Also the easiest bots find their way, plant, defuse and lead hostages. From the moment somebody who strafes can be seen until they are dead takes one bot with a rifle this long (150, 400 and 800 units away, the average of the three; for each the middle of 27 to 45 deaths, so a tenth of a second or two means nothing):
 
 | | easy | normal | hard | expert | elite |
 | --- | --- | --- | --- | --- | --- |
-| second brain | 3.1 s | 1.9 s | 1.3 s | 0.7 s | 0.7 s |
-| classic brain | 1.9 s | 1.3 s | 1.3 s | 1.1 s | 1.1 s |
+| second brain | 1.2 s | 0.9 s | 1.0 s | 0.7 s | 0.7 s |
+| classic brain | 1.2 s | 0.9 s | 0.8 s | 0.8 s | 0.8 s |
+
+The levels differ in the head as well: with the second brain on both sides, normal won 78 % of 400 rounds against easy, and hard 61 % against normal.
 
 The brain gets only what a player could perceive: enemies in sight that are not behind smoke, sounds within hearing, the radio and the display. A test (`crates/cs-game/tests/bot_brain/fair.rs`) plays the same game twice with a hidden enemy in another place and compares every command.
+
+The classic brain is like the original, also where that knows a little more than a player:
+
+- It goes on aiming at the real place of an enemy until its next look, up to 0.1 s after the enemy went behind a wall. The original does the same: `CCSBot::Upkeep` (mp.dll `0x1002bb10`) aims with every command at where the enemy is, and whether the enemy is in sight is found out ten times a second.
+- CTs know where their VIP is, as everybody on their radar does. Terrorists do not: like in the original (`IdleState::OnUpdate`, mp.dll `0x10015d90`) they go to one of the ways out, not all to the same one.
+- The original never picks up weapons from the floor. Ours does, on maps without a shop: those that belong to the map are known to everybody, one that somebody dropped has to be in sight first.
 
 ## Any map
 
@@ -35,9 +43,11 @@ Doors that only a button opens count as walls until they are open. When there is
 
 A way costs what one really walks: it is measured from where a bot enters each piece of floor, not from middle to middle. Whoever leads hostages takes a way without jumps, falls, ladders and low places, because hostages cannot follow there. When one does not get on, the others are brought home first and somebody comes back for it.
 
-Glass and other things that break are hit when they are in the way. What is still there after a few seconds, and a door that does not open, closes that piece of the way for a while, and the bot looks for another one. In a vent only one body wide one of two who meet goes back, and pushes back those behind.
+Glass and other things that break are hit when they are in the way. What is still there after a few seconds, and a door that does not open, closes that piece of the way for a while, and the bot looks for another one. In a vent only one body wide one of two who meet goes back, and pushes back those behind. Whoever still gets nowhere for eight seconds or more goes back the way they came for a while.
 
 When the time that is left is hardly enough to walk to the goal and do the work there, the side that would lose by time goes in, all together and by the shortest way.
+
+A group that waits at a corner before it goes in sends a flash around it first, if there is a throw that no mate would look into, and starts to run so that the flash goes off just before anybody of them can be seen.
 
 Bots pick up a better weapon that lies in their sight, and who has money for two rifles throws one to a mate without any, bot or person.
 

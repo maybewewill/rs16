@@ -13,6 +13,7 @@ use crate::nav_mesh::NavMesh;
 
 /// Where the eyes are above the floor: standing, and what a gun sees of a standing player.
 pub const EYES: f32 = 53.0;
+const DUCKED_EYES: f32 = 30.0;
 /// How fast players run.
 pub const RUN: f32 = 250.0;
 /// At most so many places on a map; they get larger until that is enough.
@@ -42,8 +43,15 @@ pub struct Place {
 }
 
 impl Place {
+    /// Only one body wide, a doorway or a steep stair: who waits here is in everybody's way.
+    pub fn tight(&self) -> bool {
+        let (a, b) = self.far.split_at(DIRS / 2);
+        a.iter().zip(b).any(|(a, b)| a + b < 70)
+    }
+
     pub fn eyes(&self) -> Vec3 {
-        self.floor + Vec3::Z * EYES
+        // Where one has to duck the eyes of somebody who stands are in the ceiling.
+        self.floor + Vec3::Z * if self.crouch { DUCKED_EYES } else { EYES }
     }
 }
 
@@ -184,6 +192,7 @@ impl Maker {
         if self.next < n {
             return None;
         }
+        self.map.leave_out_pits(world);
         self.map.know_the_ways();
         self.map.find_goals(world);
         Some(std::mem::take(&mut self.map))
@@ -520,6 +529,38 @@ impl MapSense {
         (secs, from)
     }
 
+    /// Takes out the ways into small places that nothing leads out of, such as a shaft: who falls
+    /// into one is out of the game. One with a goal of the map in it stays.
+    fn leave_out_pits(&mut self, world: &dyn NavWorld) {
+        const MOST: usize = 8;
+        if self.places.len() < MOST * 10 {
+            return;
+        }
+        let ends = |c: usize| {
+            let mut all = vec![c as Cell];
+            let mut i = 0;
+            while i < all.len() && all.len() <= MOST {
+                for (to, _) in self.links(all[i]) {
+                    if !all.contains(to) {
+                        all.push(*to);
+                    }
+                }
+                i += 1;
+            }
+            all.len() <= MOST
+        };
+        let mut pit: Vec<bool> = (0..self.places.len()).map(ends).collect();
+        for hint in world.zone_hints() {
+            let near = |p: &Place| p.floor.distance(hint.origin) < 300.0;
+            for (pit, _) in pit.iter_mut().zip(&self.places).filter(|(_, p)| near(p)) {
+                *pit = false;
+            }
+        }
+        for (place, _) in self.places.iter_mut().zip(&pit).filter(|(_, pit)| !**pit) {
+            place.links.retain(|(to, _)| !pit[usize::from(*to)]);
+        }
+    }
+
     fn know_the_ways(&mut self) {
         let n = self.places.len();
         let mut times = Vec::with_capacity(n * n);
@@ -602,14 +643,29 @@ impl MapSense {
     }
 
     fn nearest_to(&self, pos: Vec3) -> Option<Cell> {
-        let far = |c: &usize| {
-            let d = self.places[*c].floor - pos;
+        self.nearest_of(pos, |_| true)
+    }
+
+    fn nearest_of(&self, pos: Vec3, good: impl Fn(Cell) -> bool) -> Option<Cell> {
+        let far = |c: &Cell| {
+            let d = self.place(*c).floor - pos;
             // A floor above or below is another place.
             d.truncate().length_squared() + d.z * d.z * 4.0
         };
-        let all = 0..self.places.len();
+        let all = (0..self.places.len() as Cell).filter(|c| good(*c));
         all.min_by(|a, b| far(a).total_cmp(&far(b)))
-            .map(|c| c as Cell)
+    }
+
+    /// The place of a goal: the nearest one to its middle that one gets to. The very nearest can be
+    /// on top of a box that stands there.
+    fn goal_cell(&self, kind: GoalKind, pos: Vec3) -> Option<Cell> {
+        let who = self.spawn[usize::from(kind != GoalKind::Bomb)];
+        let near = |c: Cell| {
+            let d = self.place(c).floor - pos;
+            d.truncate().length() < 250.0 && d.z.abs() < 90.0
+        };
+        let good = |c: Cell| near(c) && who.is_some_and(|s| self.secs(s, c).is_finite());
+        self.nearest_of(pos, good).or_else(|| self.nearest_to(pos))
     }
 
     fn find_goals(&mut self, world: &dyn NavWorld) {
@@ -641,7 +697,7 @@ impl MapSense {
                             *a = (a.0.min(b.0), a.1.max(b.1));
                         }
                     }
-                    None => goals.extend(self.nearest_to(hint.origin).map(|cell| Goal {
+                    None => goals.extend(self.goal_cell(goal, hint.origin).map(|cell| Goal {
                         kind: goal,
                         pos: hint.origin,
                         cell,
@@ -681,6 +737,11 @@ impl MapSense {
             let Some(from) = from else { break };
             goal.routes = self.routes(from, goal.cell);
             goal.posts = self.posts(goal, home);
+            let posts = std::mem::take(&mut goal.posts);
+            for route in &mut goal.routes {
+                route.gather = self.out_of_sight(route, &posts);
+            }
+            goal.posts = posts;
         }
         self.goals = goals;
         self.meetings = self.find_meetings();
@@ -694,7 +755,10 @@ impl MapSense {
                 let near = |c: &Cell| self.secs(*c, to) < 1.2;
                 let inside: Vec<Cell> = cells.iter().copied().filter(near).collect();
                 let hidden = |c: &Cell| inside.iter().all(|i| !self.sees(*c, *i));
-                let gather = cells.iter().rposition(hidden).unwrap_or(0);
+                let room = |c: &Cell| hidden(c) && !self.place(*c).tight();
+                let gather = cells.iter().rposition(room);
+                let gather = gather.or_else(|| cells.iter().rposition(hidden));
+                let gather = gather.unwrap_or(0);
                 let secs = cells.windows(2).map(|w| self.secs(w[0], w[1])).sum();
                 Route {
                     cells,
@@ -703,6 +767,31 @@ impl MapSense {
                 }
             })
             .collect()
+    }
+
+    /// The place to gather on `route` that fewest of the `posts` look at: whoever goes past them
+    /// alone, to wait behind them, does not get there. Not far back, though.
+    fn out_of_sight(&self, route: &Route, posts: &[Post]) -> usize {
+        let mut best = (f32::MAX, route.gather);
+        let mut back = 0.0;
+        for i in (0..=route.gather).rev() {
+            let c = route.cells[i];
+            if i < route.gather {
+                back += self.secs(c, route.cells[i + 1]);
+            }
+            if back > 10.0 {
+                break;
+            }
+            if self.place(c).tight() && i != route.gather {
+                continue;
+            }
+            let seen = posts.iter().filter(|p| self.sees(p.cell, c)).count();
+            let score = seen as f32 + back * 0.15;
+            if score < best.0 {
+                best = (score, i);
+            }
+        }
+        best.1
     }
 
     /// Where to wait for those who come on the routes of `goal`, seen from people who start at
@@ -715,7 +804,7 @@ impl MapSense {
             let mut best: Vec<Post> = Vec::new();
             for c in 0..self.places.len() as u16 {
                 let near = self.secs(c, goal.cell);
-                if near > 4.5 || self.place(c).crouch {
+                if near > 4.5 || self.place(c).crouch || self.place(c).tight() {
                     continue;
                 }
                 // In time, before the first of them can be there.
@@ -790,6 +879,9 @@ impl MapSense {
 mod tests {
     use super::*;
     use cs_assets::nav::{NAV_VERSION, NavArea, NavFile};
+    use cs_pm::collision::{CONTENTS_EMPTY, Hull, TraceResult};
+
+    use crate::nav_gen::NavZoneHint;
 
     /// A floor of small squares, `wide` times `long`, each beside the next.
     fn floor(areas: &mut Vec<NavArea>, at: Vec3, wide: u32, long: u32) {
@@ -870,5 +962,75 @@ mod tests {
             "the large piece is on it"
         );
         assert!(many.on_area.iter().any(|c| c.is_empty()));
+    }
+
+    /// Nothing to see, and these goals.
+    struct Bare(Vec<(NavZoneKind, Vec3)>);
+
+    impl NavWorld for Bare {
+        fn trace_hull(&self, _: Vec3, end: Vec3, _: Hull) -> TraceResult {
+            TraceResult::clear(end)
+        }
+        fn point_contents(&self, _: Vec3, _: Hull) -> i32 {
+            CONTENTS_EMPTY
+        }
+        fn seed_points(&self) -> Vec<Vec3> {
+            Vec::new()
+        }
+        fn zone_hints(&self) -> Vec<NavZoneHint> {
+            let hint = |&(kind, origin)| NavZoneHint {
+                kind,
+                origin,
+                mins: None,
+                maxs: None,
+                label: None,
+            };
+            self.0.iter().map(hint).collect()
+        }
+    }
+
+    fn picture(areas: Vec<NavArea>, goals: &[(NavZoneKind, Vec3)]) -> MapSense {
+        let mut maker = Maker::new(&mesh(areas));
+        let world = Bare(goals.to_vec());
+        std::iter::repeat_with(|| maker.work(&world, 100_000))
+            .find_map(|m| m)
+            .unwrap()
+    }
+
+    const START: (NavZoneKind, Vec3) = (NavZoneKind::TSpawn, Vec3::new(60.0, 60.0, 0.0));
+
+    /// The bomb place of de_piranesi has a box in its middle that nobody can climb.
+    #[test]
+    fn a_goal_is_where_one_gets_to() {
+        let mut areas = Vec::new();
+        floor(&mut areas, Vec3::ZERO, 60, 30);
+        floor(&mut areas, Vec3::new(1000.0, 300.0, 70.0), 4, 4);
+        let site = Vec3::new(1050.0, 350.0, 80.0);
+        let map = picture(areas, &[START, (NavZoneKind::BombSite, site)]);
+        let goal = &map.goals[0];
+        assert_eq!(map.place(goal.cell).floor.z, 0.0);
+        assert!(!goal.routes.is_empty());
+    }
+
+    /// Down into a shaft and never out again: no way leads there, unless a goal is in it.
+    #[test]
+    fn a_shaft_without_a_way_out_is_left_out() {
+        let shaft = Vec3::new(2250.0, 100.0, -150.0);
+        let areas = || {
+            let mut areas = Vec::new();
+            floor(&mut areas, Vec3::ZERO, 90, 60);
+            floor(&mut areas, shaft, 2, 2);
+            let below = areas.len() as u32 - 3;
+            areas[4 * 90 + 89].connections[NavDir::East.as_index()] = vec![below];
+            areas
+        };
+        let secs = |map: &MapSense| {
+            let at = |p: Vec3| map.nearest_to(p).unwrap();
+            map.secs(at(START.1), at(shaft + Vec3::new(25.0, 25.0, 0.0)))
+        };
+        let far = (NavZoneKind::BombSite, Vec3::new(100.0, 1200.0, 0.0));
+        assert!(secs(&picture(areas(), &[START, far])).is_infinite());
+        let there = (NavZoneKind::BombSite, shaft);
+        assert!(secs(&picture(areas(), &[START, there])).is_finite());
     }
 }

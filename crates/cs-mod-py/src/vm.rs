@@ -223,18 +223,33 @@ impl<'a> HostBridge<'a> {
 
     /// Asks the engine something that it answers at once, after what was asked for before.
     pub fn live(&mut self, name: &str, args: &[LiveValue]) -> Result<LiveValue, LiveError> {
+        self.live_at_a_price(name, args).0
+    }
+
+    /// As [`live`](Self::live), and the fuel for the work that it was.
+    pub fn live_at_a_price(
+        &mut self,
+        name: &str,
+        args: &[LiveValue],
+    ) -> (Result<LiveValue, LiveError>, u64) {
         let Some(live) = self.live else {
-            let needed = at_load(name).ok_or_else(|| LiveError::nowhere(name))?;
-            if !self.has_perm(needed) {
-                return Err(LiveError::Permission(needed));
-            }
-            let (name, args) = (name.to_string(), args.to_vec());
-            self.ops.push(EngineOp::Live { name, args });
-            return Ok(LiveValue::None);
+            return (self.live_later(name, args), 0);
         };
         let (result, refresh) = live.call(std::mem::take(&mut self.ops), name, args);
+        let fuel = refresh.fuel();
         self.snapshot.refresh(refresh);
-        result
+        (result, fuel)
+    }
+
+    /// Keeps a call until the map starts, if it is one for that.
+    fn live_later(&mut self, name: &str, args: &[LiveValue]) -> Result<LiveValue, LiveError> {
+        let needed = at_load(name).ok_or_else(|| LiveError::nowhere(name))?;
+        if !self.has_perm(needed) {
+            return Err(LiveError::Permission(needed));
+        }
+        let (name, args) = (name.to_string(), args.to_vec());
+        self.ops.push(EngineOp::Live { name, args });
+        Ok(LiveValue::None)
     }
 
     pub fn storage_get(&self, key: &str) -> Option<String> {

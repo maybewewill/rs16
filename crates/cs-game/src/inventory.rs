@@ -1462,6 +1462,8 @@ pub(crate) fn drop_shield(
     let drop_origin = origin + forward * 10.0;
     let vel = forward * 400.0;
     if let Some(sv) = eng.ent_mut(shield_ent) {
+        // `Create(..., edict())` (`mp.dll 0x10096057`): the shield flies through who drops it.
+        sv.owner = Some(ent);
         sv.origin = drop_origin;
         sv.angles = angles_flat;
         sv.velocity = vel;

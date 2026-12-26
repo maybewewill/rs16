@@ -35,6 +35,7 @@ mod physics_move;
 mod physics_water;
 pub mod pm;
 pub mod precache;
+mod resfile;
 mod rng;
 pub mod server;
 mod signon;

@@ -47,6 +47,8 @@ impl Call<'_, '_> {
             let why = format!("there is no hash `{name}`, but {}", HASHES.join(", "));
             return Err(LiveError::value(why));
         }
+        // It is read and hashed.
+        self.worked_on(2 * bytes.map_or(0, <[u8]>::len));
         let text = bytes.and_then(|bytes| hash_by_name(&name, bytes));
         Ok(text.map_or(LiveValue::None, LiveValue::Text))
     }
