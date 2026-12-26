@@ -333,7 +333,8 @@ impl Bench {
         let seen = &self.players[who].seen;
         assert!(
             seen.iter().any(|l| l.starts_with(kind) && l.contains(text)),
-            "after `{after}` no {kind} with {text:?}: {seen:#?}"
+            "after `{after}` no {kind} with {text:?}: {seen:#?}, faults: {:#?}",
+            self.server.game().host.list_faults()
         );
     }
 

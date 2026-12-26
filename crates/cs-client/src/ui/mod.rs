@@ -1,5 +1,6 @@
 //! VGUI2 UI orchestrator plus the in-game HUD, the scoreboard, the server menus, the crosshair and `net_graph`.
 
+pub mod bot_page;
 pub mod chat;
 pub mod console;
 pub mod custom_crosshair;

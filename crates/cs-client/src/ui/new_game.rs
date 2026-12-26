@@ -1,6 +1,6 @@
 //! "New game" (`CCreateMultiplayerGameDialog` of GameUI.dll, 0x1001e9b0): the page "Server", the
-//! page "Game" with `settings.scr`, and the page of the bots, which the original has in
-//! Condition Zero only.
+//! page "Game" with `settings.scr`, and our two pages of the bots. The check box "Enable Steam
+//! Networking" is left out: our server has nothing to do with Steam.
 //!
 //! The controls write into a [`CVarRegistry`] of the dialog; the game gets it with "Start"
 //! (0x1001f090).
@@ -15,22 +15,24 @@ use cs_cvar::{CVarFlags, CVarRegistry, EngineAction};
 use cs_vfs::Vfs;
 use egui::{Rect, Sense, Vec2};
 
+use super::bot_page::{self, BotPage, Column};
 use super::draft::Draft;
 use super::main_menu::MainMenuRenderCtx;
+use super::options::canvas;
 use super::screens::menu_windows::{MenuWindow, has_keys};
 use super::script_list::{ScriptList, write_numbers};
 use super::vgui2::{
     ComboRows, PROPERTY_BUTTONS, PropertyPlaces, TAB_WIDTH, TrackerCtx, TrackerForm, VguiRuntime,
-    WindowFocus, draw_property_sheet, draw_tracker_button_rect, draw_tracker_check_button_rect,
-    draw_tracker_combo_box_rect, draw_tracker_radio_button_rect, draw_tracker_text_entry_rect,
-    draw_tracker_window, localized, moved_window, paint_tracker_label_rect,
+    WindowFocus, draw_property_sheet, draw_tracker_button_rect, draw_tracker_window, localized,
+    moved_window,
 };
 use crate::ui::SizedArea;
 
 const SERVER_PAGE: &str = "resource/CreateMultiplayerGameServerPage.res";
 const GAME_PAGE: &str = "resource/CreateMultiplayerGameGameplayPage.res";
-const STEAM_NETWORKING: &str = "sv_use_steam_networking";
 const MAX_PLAYERS: &str = "maxplayers";
+/// Where the column of the bots begins on its page.
+const BOTS_X: f32 = 28.0;
 /// The rows of the list of maps that are seen at once.
 const MAP_ROWS: usize = 12;
 
@@ -40,104 +42,14 @@ enum Tab {
     Server,
     Game,
     Bots,
+    Skill,
 }
 
-const TABS: [(Tab, &str, &str); 3] = [
+const TABS: [(Tab, &str, &str); 4] = [
     (Tab::Server, "#GameUI_Server", "Server"),
     (Tab::Game, "#GameUI_Game", "Game"),
-    (Tab::Bots, "#Cstrike_Bot_Options", "CPU Player Options"),
-];
-
-const DIFFICULTIES: [&str; 4] = ["Easy", "Normal", "Hard", "Expert"];
-const TEAMS: [(&str, &str); 3] = [
-    ("any", "Any"),
-    ("ct", "Counter-Terrorists"),
-    ("t", "Terrorists"),
-];
-const CHATTER: [(&str, &str); 4] = [
-    ("normal", "Normal"),
-    ("minimal", "Minimal"),
-    ("radio", "Radio"),
-    ("off", "Off"),
-];
-
-/// The check boxes of the bots: cvar, token, text and place.
-const BOT_CHECKS: [(&str, &str, &str, [f32; 4]); 11] = [
-    (
-        "bot_allow_rogues",
-        "#CStrike_Bot_GoRogue",
-        "Bots can go rogue",
-        [21.0, 120.0, 340.0, 22.0],
-    ),
-    (
-        "bot_allow_pistols",
-        "#CStrike_Bot_UsePistols",
-        "Pistols",
-        [21.0, 166.0, 200.0, 20.0],
-    ),
-    (
-        "bot_allow_shotguns",
-        "#CStrike_Bot_UseShotguns",
-        "Shotguns",
-        [230.0, 166.0, 200.0, 20.0],
-    ),
-    (
-        "bot_allow_sub_machine_guns",
-        "#CStrike_Bot_UseSub",
-        "Submachine guns",
-        [21.0, 186.0, 200.0, 20.0],
-    ),
-    (
-        "bot_allow_rifles",
-        "#CStrike_Bot_UseRifles",
-        "Rifles",
-        [230.0, 186.0, 200.0, 20.0],
-    ),
-    (
-        "bot_allow_machine_guns",
-        "#CStrike_Bot_UseMachineGuns",
-        "Machine guns",
-        [21.0, 206.0, 200.0, 20.0],
-    ),
-    (
-        "bot_allow_grenades",
-        "#CStrike_Bot_UseGrenades",
-        "Grenades",
-        [230.0, 206.0, 200.0, 20.0],
-    ),
-    (
-        "bot_allow_snipers",
-        "#CStrike_Bot_UseSniper",
-        "Sniper Rifles",
-        [21.0, 226.0, 200.0, 20.0],
-    ),
-    (
-        "bot_allow_shield",
-        "#CStrike_Bot_UseShield",
-        "Shields",
-        [230.0, 226.0, 200.0, 20.0],
-    ),
-    (
-        "bot_join_after_player",
-        "#CStrike_Bot_JoinAfterPlayer",
-        "Bots join after a player joins",
-        [21.0, 250.0, 340.0, 22.0],
-    ),
-    (
-        "bot_defer_to_human",
-        "#Cstrike_Bot_Defer",
-        "Bots defer goals to humans",
-        [21.0, 272.0, 340.0, 22.0],
-    ),
-];
-
-/// The other settings of the page of the bots.
-const BOT_VALUES: [&str; 5] = [
-    "bot_quota",
-    "bot_difficulty",
-    "bot_join_team",
-    "bot_chatter",
-    "bot_prefix",
+    (Tab::Bots, "Bots", "Bots"),
+    (Tab::Skill, "Bot skill", "Bot skill"),
 ];
 
 /// What "Game" lists in a game folder without `settings.scr`.
@@ -165,11 +77,6 @@ pub fn pick_random_classic_map(available_maps: &[String], seed: u64) -> String {
         return available_maps[(seed as usize) % available_maps.len()].clone();
     }
     "de_dust2".to_string()
-}
-
-/// A cvar that is on unless it says otherwise.
-fn is_on(cvars: &CVarRegistry, name: &str) -> bool {
-    cvars.get(name).is_none_or(|v| v.as_bool())
 }
 
 /// The maps to choose from (0x100210a0): those of the game's own folder and what it has downloaded,
@@ -231,8 +138,7 @@ struct Open {
     maps: Vec<String>,
     /// The number of the chosen map; the first is "< Random Map >".
     map: usize,
-    with_bots: bool,
-    quota: String,
+    bots: BotPage,
 }
 
 impl Open {
@@ -254,11 +160,8 @@ impl Open {
             },
             |script| script.options.clone(),
         );
-        let quota = game.get_i32("bot_quota").clamp(0, 31);
-        let names = (options.iter().map(|option| option.cvar.as_str()))
-            .chain([STEAM_NETWORKING])
-            .chain(BOT_CHECKS.map(|(cvar, ..)| cvar))
-            .chain(BOT_VALUES);
+        let names = options.iter().map(|option| option.cvar.as_str());
+        let names = names.chain(bot_page::cvars());
         let mut draft = Draft::new(game, names);
         for option in script.map_or(&[][..], |script| &script.options) {
             let value = first_value(option, last, game.get_str("name"));
@@ -275,24 +178,12 @@ impl Open {
             list: ScriptList::default(),
             maps,
             map: 0,
-            with_bots: quota > 0,
-            quota: if quota > 0 { quota } else { 9 }.to_string(),
+            bots: BotPage::default(),
         }
-    }
-
-    fn set_quota(&mut self) {
-        let typed = self.quota.trim().parse::<i32>().unwrap_or(9);
-        let quota = if self.with_bots {
-            typed.clamp(1, 31)
-        } else {
-            0
-        };
-        self.draft.cvars.set("bot_quota", quota.to_string());
     }
 
     /// The game gets what has changed.
     fn give(&mut self, game: &mut CVarRegistry) {
-        self.set_quota();
         write_numbers(&self.options, &mut self.draft.cvars);
         self.draft.give(game, |_| true);
         // This one is a command of the game.
@@ -321,116 +212,18 @@ impl Open {
         let rows = ComboRows::new(&items, MAP_ROWS);
         let at = [66.0, 28.0, 174.0, 24.0];
         form.combo(ui, rt, "MapList", at, &rows, &mut self.map);
-        form.divider(ui, rt, "Divider1", [28.0, 70.0, 280.0, 2.0]);
-
-        let mut on = is_on(&self.draft.cvars, STEAM_NETWORKING);
-        let token = "#Valve_Enable_SteamNetworking";
-        let at = [21.0, 83.0, 320.0, 24.0];
-        if form.check(
-            ui,
-            rt,
-            "EnableSteamNetworkingCheck",
-            token,
-            at,
-            &mut on,
-            true,
-        ) {
-            let value = if on { "1" } else { "0" };
-            self.draft.cvars.set(STEAM_NETWORKING, value);
-        }
     }
 
-    /// Our page of the bots, laid out like that of Condition Zero.
-    fn show_bots(&mut self, ui: &mut egui::Ui, rt: &mut VguiRuntime, form: &TrackerForm<'_>) {
-        let (tc, loc) = (&form.tc, form.loc);
-        let text = |token: &str, or: &str| localized(loc, token, or);
-        let place = form.at([21.0, 10.0, 360.0, 24.0]);
-        let label = text(
-            "#Cstrike_Bot_IncludeBots",
-            "Include CPU players (Bots) in this game",
-        );
-        let id = "ng_bot_enable";
-        draw_tracker_check_button_rect(ui, rt, tc, id, place, &mut self.with_bots, &label, true);
-        let on = self.with_bots;
-        let say = |ui: &egui::Ui, rt: &mut VguiRuntime, at, text: &str, bold: bool| {
-            let (font, color) = match (bold, on) {
-                (true, true) => ("DefaultBold", tc.palette.bright_control_text),
-                (true, false) => ("DefaultBold", tc.palette.dim_text),
-                (false, true) => ("Default", tc.palette.base_text),
-                (false, false) => ("Default", tc.palette.dim_text),
-            };
-            let (p, west) = (ui.painter(), TextAlignment::West);
-            paint_tracker_label_rect(p, rt, tc, form.at(at), text, font, west, color, false, true);
-        };
-
-        let label = text("#Cstrike_Bot_NumberOfBots", "Number of CPU players");
-        say(ui, rt, [28.0, 36.0, 180.0, 24.0], &label, false);
-        let place = form.at([220.0, 36.0, 64.0, 24.0]);
-        let quota = &mut self.quota;
-        draw_tracker_text_entry_rect(ui, rt, tc, "ng_bot_quota", place, quota, false, true, on);
-
-        let label = text("#Cstrike_Bot_Difficulty", "Difficulty");
-        say(ui, rt, [28.0, 62.0, 160.0, 22.0], &label, true);
-        let difficulty = self.draft.cvars.get_i32("bot_difficulty").clamp(0, 3) as usize;
-        for (i, name) in DIFFICULTIES.into_iter().enumerate() {
-            let label = text(&format!("#Cstrike_Bot_Difficulty{i}"), name);
-            let place = form.at([21.0 + i as f32 * 100.0, 86.0, 98.0, 22.0]);
-            let id = format!("ng_bot_diff_{i}");
-            let chosen = difficulty == i;
-            if draw_tracker_radio_button_rect(ui, rt, tc, &id, place, chosen, &label, on) {
-                self.draft.cvars.set("bot_difficulty", i.to_string());
-            }
-        }
-        form.divider(ui, rt, "Divider", [28.0, 114.0, 380.0, 2.0]);
-
-        for (i, (cvar, token, name, place)) in BOT_CHECKS.into_iter().enumerate() {
-            if i == 1 {
-                let label = text("#CStrike_Bot_AllowWeapon", "Bots can use");
-                say(ui, rt, [28.0, 146.0, 200.0, 18.0], &label, true);
-            }
-            let mut set = is_on(&self.draft.cvars, cvar);
-            let (id, place, label) = (format!("ng_{cvar}"), form.at(place), text(token, name));
-            if draw_tracker_check_button_rect(ui, rt, tc, &id, place, &mut set, &label, on) {
-                self.draft.cvars.set(cvar, if set { "1" } else { "0" });
-            }
-        }
-
-        let lists = [
-            (
-                "bot_join_team",
-                "#CStrike_Bot_JoinTeam",
-                "Bots Join Team",
-                &TEAMS[..],
-                296.0,
-            ),
-            (
-                "bot_chatter",
-                "#Cstrike_Bot_Chatter",
-                "Bot Radio Chatter",
-                &CHATTER[..],
-                320.0,
-            ),
-        ];
-        for (cvar, token, name, choices, y) in lists {
-            say(ui, rt, [28.0, y, 170.0, 24.0], &text(token, name), false);
-            let items: Vec<String> = choices.iter().map(|(_, name)| (*name).into()).collect();
-            let value = self.draft.cvars.get_str(cvar);
-            let is = |(own, _): &(&str, &str)| own.eq_ignore_ascii_case(value);
-            let mut chosen = choices.iter().position(is).unwrap_or(0);
-            let (id, place) = (format!("ng_{cvar}"), form.at([220.0, y, 176.0, 24.0]));
-            if draw_tracker_combo_box_rect(ui, rt, tc, &id, place, &items, &mut chosen, on) {
-                self.draft.cvars.set(cvar, choices[chosen].0);
-            }
-        }
-
-        let label = text("#CStrike_Bot_NamePrefix", "Bot Name Prefix");
-        say(ui, rt, [28.0, 344.0, 170.0, 22.0], &label, false);
-        let mut prefix = self.draft.cvars.get_str("bot_prefix").to_string();
-        let place = form.at([220.0, 344.0, 176.0, 22.0]);
-        let (id, typed) = ("ng_bot_prefix", &mut prefix);
-        if draw_tracker_text_entry_rect(ui, rt, tc, id, place, typed, false, false, on) {
-            self.draft.cvars.set("bot_prefix", prefix.trim_start());
-        }
+    fn show_bots(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        form: &TrackerForm<'_>,
+        column: Column,
+    ) {
+        let (on, cvars) = (&mut canvas(ui, rt, form), &mut self.draft.cvars);
+        let says = "Computer players join your game.";
+        self.bots.show(on, cvars, &[(column, BOTS_X)], says);
     }
 }
 
@@ -451,6 +244,10 @@ pub struct NewGameUi {
 impl NewGameUi {
     pub fn show_bots_tab(&mut self) {
         self.tab = Tab::Bots;
+    }
+
+    pub fn show_bot_skill_tab(&mut self) {
+        self.tab = Tab::Skill;
     }
 
     /// Gives the map to begin with once "Start" was pressed.
@@ -535,9 +332,15 @@ impl NewGameUi {
                         let (cvars, options) = (&mut now.draft.cvars, &now.options);
                         now.list.show(ui, rt, &tc, cvars, options, place, loc);
                     }
-                    Tab::Bots => {
+                    Tab::Bots | Tab::Skill => {
                         let form = TrackerForm::new(rt, &tc, loc, "", page);
-                        now.show_bots(ui, rt, &form);
+                        let skill = self.tab == Tab::Skill;
+                        let column = if skill {
+                            Column::Skill
+                        } else {
+                            Column::Players
+                        };
+                        now.show_bots(ui, rt, &form, column);
                     }
                 }
                 if let Some(at) = sheet.turned {
@@ -754,33 +557,6 @@ mod tests {
         assert_eq!(shown(&again), ["Zo's Server", "7", "20.5", "2"]);
     }
 
-    /// The file calls the check box the default, too, but it leaves the black frame at "Start"
-    /// while it has the focus. SPACE and ENTER are its own keys.
-    #[test]
-    fn the_check_box_of_the_server_leaves_the_frame_at_start() {
-        let page = r#""page.res"
-{
-    "EnableSteamNetworkingCheck" { "ControlName" "CheckButton" "fieldName" "EnableSteamNetworkingCheck" "xpos" "28" "ypos" "83" "wide" "320" "tall" "24" "visible" "1" "enabled" "1" "tabPosition" "2" "Default" "1" }
-    "MapList" { "ControlName" "ComboBox" "fieldName" "MapList" "xpos" "66" "ypos" "28" "wide" "174" "tall" "24" "visible" "1" "enabled" "1" "tabPosition" "1" }
-}"#;
-        let mut dialog = Dialog::open(Tab::Server, CVarRegistry::new_with_defaults());
-        dialog.rt.insert_res(SERVER_PAGE, page);
-        dialog.frame(Vec::new());
-        let seen = |dialog: &Dialog| {
-            let now = dialog.ui.now.as_ref().unwrap();
-            let frame = now.focus.default_button().map(str::to_string);
-            (frame, is_on(&now.draft.cvars, STEAM_NETWORKING))
-        };
-        dialog.key(Key::Tab);
-        assert!(dialog.has("EnableSteamNetworkingCheck"));
-        let (frame, on) = seen(&dialog);
-        assert_eq!(frame.as_deref(), Some("OK"));
-        dialog.key(Key::Enter);
-        dialog.frame(Vec::new());
-        assert_eq!(seen(&dialog), (frame, !on));
-        assert_eq!(dialog.started, None);
-    }
-
     #[test]
     fn a_random_map_is_a_classic_one_of_the_folder() {
         let maps = ["fy_pool_day", "de_inferno", "cs_office", "de_dust2"].map(String::from);
@@ -796,8 +572,6 @@ mod tests {
     fn the_keys_choose_a_map_and_start_the_game() {
         let mut dialog = Dialog::open(Tab::Server, CVarRegistry::new_with_defaults());
         assert!(dialog.has("MapList"));
-        dialog.key(Key::Tab);
-        assert!(dialog.has("EnableSteamNetworkingCheck"));
         for id in ["OK", "Cancel"] {
             dialog.key(Key::Tab);
             assert!(dialog.has(id), "{id}");
@@ -830,69 +604,55 @@ mod tests {
         assert!(["cs_office", "de_dust2"].contains(&map.as_str()));
     }
 
-    /// `CreateMultiplayerGameServerPage.res` keeps EnableBotsCheck, BotQuotaCombo and SkillLevel*
-    /// at `visible 0`: clicks where they would be change nothing.
+    /// The page has the list of the maps and nothing else: no bots, which its file hides
+    /// (`visible 0`), and no "Enable Steam Networking".
     #[test]
-    fn gap_167_server_tab_shows_no_hidden_bot_widgets() {
+    fn the_server_page_has_only_the_maps() {
+        const STEAM: &str = "sv_use_steam_networking";
         let mut dialog = Dialog::open(Tab::Server, with_bots());
-        for y in (112..240).step_by(8) {
+        for y in (72..240).step_by(8) {
             for x in [30.0, 130.0, 230.0, 330.0] {
                 dialog.click(x, y as f32);
             }
         }
         let now = dialog.ui.now.as_ref().unwrap();
-        assert!(now.with_bots);
-        let kept = (BOT_CHECKS.map(|(cvar, ..)| cvar).into_iter())
-            .chain(BOT_VALUES)
-            .chain([STEAM_NETWORKING]);
-        for name in kept {
+        for name in bot_page::cvars().chain([STEAM]) {
             assert_eq!(now.draft.cvars.get_str(name), dialog.game.get_str(name));
         }
         assert_eq!(dialog.ui.tab, Tab::Server);
+        // Files of older versions still have the setting, and nobody complains.
+        let lines = dialog.game.log_lines().len();
+        let _ = dialog
+            .game
+            .execute_file("config.cfg", "sv_use_steam_networking \"0\"\n");
+        assert_eq!(dialog.game.get_str(STEAM), "0");
+        assert_eq!(dialog.game.log_lines().len(), lines);
     }
 
+    /// The bots of the dialog are those of the game after "Start", and not before.
     #[test]
-    fn gap_167_server_tab_steam_networking_check_sits_at_the_retail_position() {
-        let mut dialog = Dialog::open(Tab::Server, CVarRegistry::new_with_defaults());
-        // `EnableSteamNetworkingCheck` is at (21, 83) 320x24 in the file.
-        dialog.click(30.0, 95.0);
-        dialog.start();
-        assert_eq!(dialog.game.get_str(STEAM_NETWORKING), "0");
-    }
-
-    #[test]
-    fn gap_167_bots_tab_weapon_and_rogue_checks_write_their_cvars() {
-        let mut game = with_bots();
-        game.set("bot_defer_to_human", "1");
-        let mut dialog = Dialog::open(Tab::Bots, game);
-        let turned = [
-            ("bot_allow_snipers", 236.0),
-            ("bot_allow_machine_guns", 216.0),
-            ("bot_allow_rogues", 130.0),
-            ("bot_defer_to_human", 282.0),
-            ("bot_join_after_player", 260.0),
-        ];
-        for (_, y) in turned {
-            dialog.click(30.0, y);
+    fn the_bots_go_into_the_game_at_start() {
+        let mut dialog = Dialog::open(Tab::Bots, with_bots());
+        // "Shotguns", and "Allow loners".
+        dialog.click(BOTS_X + 240.0, 209.0);
+        dialog.click(BOTS_X + 10.0, 338.0);
+        for name in ["bot_allow_shotguns", "bot_allow_rogues"] {
+            assert_eq!(dialog.game.get_str(name), "1", "{name}");
         }
-        // Expert.
-        dialog.click(330.0, 97.0);
-        assert_eq!(dialog.game.get_str("bot_allow_snipers"), "1");
         dialog.start();
-        for (name, _) in turned {
+        for name in ["bot_allow_shotguns", "bot_allow_rogues"] {
             assert_eq!(dialog.game.get_str(name), "0", "{name}");
         }
         assert_eq!(dialog.game.get_str("bot_allow_pistols"), "1");
-        assert_eq!(dialog.game.get_i32("bot_difficulty"), 3);
         assert_eq!(dialog.game.get_i32("bot_quota"), 9);
     }
 
     #[test]
-    fn gap_167_bot_page_state_round_trips_through_the_cvars() {
+    fn a_game_without_bots_keeps_their_settings() {
         let mut game = with_bots();
         let kept = [
             ("bot_quota", "11"),
-            ("bot_difficulty", "2"),
+            ("bot_difficulty", "4"),
             ("bot_prefix", "[BOT]"),
             ("bot_join_team", "ct"),
             ("bot_chatter", "radio"),
@@ -902,26 +662,26 @@ mod tests {
         for (name, value) in kept {
             game.set(name, value);
         }
-        let mut dialog = Dialog::open(Tab::Bots, game);
+        let mut dialog = Dialog::open(Tab::Skill, game);
         dialog.start();
         for (name, value) in kept {
             assert_eq!(dialog.game.get_str(name), value, "{name}");
         }
 
-        // Without the bots the page is off, and there are none in the game.
         let mut dialog = Dialog::open(Tab::Bots, dialog.game);
-        dialog.click(30.0, 22.0);
-        dialog.click(30.0, 236.0);
+        dialog.click(BOTS_X + 10.0, 18.0);
         dialog.start();
         assert_eq!(dialog.game.get_i32("bot_quota"), 0);
-        assert_eq!(dialog.game.get_str("bot_allow_snipers"), "1");
+        for (name, value) in &kept[1..] {
+            assert_eq!(dialog.game.get_str(name), *value, "{name}");
+        }
     }
 
     #[test]
     fn cancel_leaves_the_settings_of_the_game() {
         let mut dialog = Dialog::open(Tab::Bots, with_bots());
-        dialog.click(30.0, 130.0);
-        dialog.click(30.0, 22.0);
+        dialog.click(BOTS_X + 10.0, 338.0);
+        dialog.click(BOTS_X + 10.0, 18.0);
         dialog.click_at(dialog.ui.places[2].center());
         assert!(!dialog.open && dialog.started.is_none());
         assert_eq!(dialog.game.get_str("bot_allow_rogues"), "1");
@@ -930,6 +690,8 @@ mod tests {
         dialog.open = true;
         dialog.frame(Vec::new());
         let now = dialog.ui.now.as_ref().unwrap();
-        assert!(now.with_bots && is_on(&now.draft.cvars, "bot_allow_rogues"));
+        for (name, value) in [("bot_allow_rogues", "1"), ("bot_quota", "9")] {
+            assert_eq!(now.draft.cvars.get_str(name), value, "{name}");
+        }
     }
 }

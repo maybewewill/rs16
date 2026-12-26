@@ -783,6 +783,37 @@ pub(crate) fn handle_menu_choose_appearance(
     }
 }
 
+/// Adds a player without a brain to a team: it spawns with the next round and dies like anybody,
+/// but it thinks of nothing and nothing moves it. Tests put it where they want.
+pub fn add_idle_player(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    name: &str,
+    team: Team,
+) -> Option<u8> {
+    let choice = match team {
+        Team::Terrorist => MENU_SLOT_TEAM_TERRORIST,
+        Team::Ct => MENU_SLOT_TEAM_CT,
+        _ => return None,
+    };
+    let slot = eng.create_fake_client(name)?;
+    crate::player::put_in_server(g, eng, slot);
+    let waits = |g: &mut GameState, joining| {
+        if let Some(p) = g.players[usize::from(slot)].as_mut() {
+            p.joining = joining;
+        }
+    };
+    waits(g, JoinState::PickingTeam);
+    if !handle_menu_choose_team(g, eng, slot, choice) {
+        eng.kick(slot, "Could not join team");
+        return None;
+    }
+    handle_menu_choose_appearance(g, eng, slot, 1);
+    // Its own commands would take it into the game, and it sends none.
+    waits(g, JoinState::Joined);
+    Some(slot)
+}
+
 /// The `jointeam` command: join the team of `argv[1]` (1 terrorists, 2 counter-terrorists, 5 a
 /// team picked for the player, 6 the spectators).
 pub(crate) fn join_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, argv: &[String]) {

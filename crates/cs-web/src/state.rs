@@ -585,6 +585,7 @@ impl Default for WebClientState {
 impl WebClientState {
     pub fn new(storage: Box<dyn ConfigStorage>) -> Self {
         let mut cvars = CVarRegistry::new_with_defaults();
+        cs_client::ui::bot_page::remember(&mut cvars);
         if cvars.get("v_idlescale").is_none() {
             cvars.register(
                 "v_idlescale",
@@ -1209,11 +1210,9 @@ impl WebClientState {
 
     fn local_options(&self, bots: u32, max_clients: u8) -> LocalOptions {
         let name = self.cvars.get_str("name").to_string();
+        // The game gets the number of the bots with `bots`.
+        let of_bots = cs_client::ui::bot_page::cvars().filter(|name| *name != "bot_quota");
         let initial_cvars: Vec<(String, String)> = [
-            "bot_difficulty",
-            "bot_join_team",
-            "bot_chatter",
-            "bot_join_after_player",
             "mp_startmoney",
             "mp_freezetime",
             "mp_roundtime",
@@ -1222,8 +1221,9 @@ impl WebClientState {
             "violence_hblood",
             "violence_ablood",
         ]
-        .iter()
-        .filter_map(|&k| {
+        .into_iter()
+        .chain(of_bots)
+        .filter_map(|k| {
             let v = self.cvars.get_str(k);
             (!v.is_empty()).then(|| (k.to_string(), v.to_string()))
         })

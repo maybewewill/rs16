@@ -40,8 +40,12 @@ fn a_match_is_played_counted_and_the_same_again() {
         let decided = h.rounds.iter().filter(|r| r.winner.is_some()).count() as u32;
         assert_eq!(h.side(0).rounds_won() + h.side(1).rounds_won(), decided);
         // Every kill is somebody's death.
-        assert!(h.teams[0].kills <= h.teams[1].deaths);
-        assert!(h.teams[1].kills <= h.teams[0].deaths);
+        for (team, other) in [(0, 1), (1, 0)] {
+            assert!(h.teams[team].kills + h.teams[other].accidents <= h.teams[other].deaths);
+        }
+        for t in &h.teams {
+            assert_eq!(t.by.iter().sum::<u32>(), t.rounds_won(), "{h:?}");
+        }
         assert!(h.teams.iter().all(|t| t.alive_secs > 5.0), "{h:?}");
     }
     let shots: u32 = map.halves.iter().map(|h| h.teams[0].shots).sum();

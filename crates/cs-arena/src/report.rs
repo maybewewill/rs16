@@ -63,26 +63,33 @@ fn total(maps: &[MapReport], side: usize) -> SideStats {
     sum
 }
 
-const HEAD: &str = "      won  as T as CT  kills deaths  head  plant  defus  explo  hosta  trades  \
-                    HE dmg   stuck  unseen  at wall";
+const HEAD: &str = "      won  as T as CT  goal  dead  time   kills deaths accid  head  plant  defus  explo  \
+                    hosta  VIP  trades  HE dmg   stuck  things  unseen  at wall";
 
 fn row(name: &str, s: &SideStats) -> String {
     format!(
-        "  {name} {:>5} {:>6} {:>5} {:>6} {:>6} {:>4.0}% {:>6} {:>6} {:>6} {:>6} {:>7} {:>7.0} \
-         {:>6.2}% {:>6.1}% {:>7.2}%",
+        "  {name} {:>5} {:>6} {:>5} {:>5} {:>5} {:>5}  {:>6} {:>6} {:>5} {:>4.0}% {:>6} {:>6} {:>6} \
+         {:>6} {:>4} {:>7} {:>7.0} \
+         {:>6.2}% {:>6.1}% {:>6.1}% {:>7.2}%",
         s.rounds_won(),
         s.won[0],
         s.won[1],
+        s.by[0],
+        s.by[1],
+        s.by[2],
         s.kills,
         s.deaths,
+        s.accidents,
         percent(s.headshots.into(), s.kills.into()),
         s.planted,
         s.defused,
         s.exploded,
         s.hostages,
+        s.vip,
         s.trades,
         s.grenade_damage,
         percent(s.stuck_secs, s.alive_secs),
+        percent(s.at_things.into(), s.shots.into()),
         percent(s.unseen.into(), s.shots.into()),
         percent(s.unseen_at_enemy.into(), s.shots.into()),
     )
@@ -141,11 +148,12 @@ pub fn map_table(map: &MapReport, places: usize) -> String {
         let _ = writeln!(out, "{}", row(name, &total(one, side)));
     }
     for (s, place) in stuck_places(&map.halves).iter().take(places) {
-        let by = (s.by.iter().max_by_key(|(_, n)| **n))
-            .map_or(String::new(), |(by, _)| format!(", mostly at {by}"));
+        let mut by: Vec<(&String, &u32)> = s.by.iter().collect();
+        by.sort_by(|a, b| b.1.cmp(a.1));
+        let by: Vec<String> = (by.iter().take(3).map(|(by, n)| format!("{by} {n}"))).collect();
         let _ = writeln!(
             out,
-            "  stuck: {} {} times, {:.0} s, longest {:.0} s at {:.0} {:.0} {:.0} {place}{by}",
+            "  stuck: {} {} times, {:.0} s, longest {:.0} s at {:.0} {:.0} {:.0} {place} ({})",
             ["T", "CT"][s.team],
             s.times,
             s.secs,
@@ -153,6 +161,7 @@ pub fn map_table(map: &MapReport, places: usize) -> String {
             s.pos.x,
             s.pos.y,
             s.pos.z,
+            by.join(", "),
         );
     }
     for e in &map.errors {
@@ -196,7 +205,8 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> u8 {
             println!("{USAGE}");
             return 0;
         }
-        Ok(Command::Run(o)) => o,
+        Ok(Command::Run(o)) if o.honest => return crate::honest::main(&o),
+        Ok(Command::Run(o)) => *o,
         Err(e) => {
             eprintln!("error: {e}\n{USAGE}");
             return 2;

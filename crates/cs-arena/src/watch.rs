@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cs_engine::collision::Hull;
+use cs_engine::consts::SOLID_NOT;
 use cs_engine::{EdictId, EngineApi, FMOVE_IGNORE_GLASS, MoveFilter};
 use cs_game::mod_hooks::CsHookSink;
 use cs_game::player::{MAX_PLAYERS, Team, dmg};
@@ -29,6 +30,11 @@ const STUCK_WAY: f32 = 16.0;
 /// and so is walking most of this time without getting further than [`DITHER_WAY`].
 const DITHER_SECS: f64 = 10.0;
 const DITHER_WAY: f32 = 48.0;
+/// Bots stand still while they buy, with the keys of the walk they will begin. So nobody is looked
+/// at before it goes from its place, or this long after the freeze time.
+const BUY_SECS: f64 = 5.0;
+/// Bots shoot at what blocks their way from this far at most.
+const THING_FAR: f32 = 200.0;
 /// Only who gets on for this long is free again.
 const LOOSE_SECS: f64 = 1.0;
 /// Edge of the cubes that places where bots were stuck are gathered in.
@@ -44,7 +50,7 @@ pub struct Stuck {
     pub times: u32,
     pub secs: f64,
     pub longest: f64,
-    /// What stood in the way, by class name, and how often.
+    /// What stood in the way, by class name, or what the bot did when nothing did, and how often.
     pub by: BTreeMap<String, u32>,
 }
 
@@ -67,8 +73,14 @@ struct Look {
 struct Bot {
     health: f32,
     clip: Option<(cs_game::weapons::WeaponId, i32)>,
+    /// The last shot at an enemy, or at something in the way that broke or will.
     last_shot: f64,
+    /// When an enemy was in a free line last, and when to look again.
     last_sight: f64,
+    next_sight: f64,
+    /// Where it was at the end of the freeze time of this round, until it goes from there.
+    start: Option<Vec3>,
+    went: bool,
     last_look: f64,
     looks: VecDeque<Look>,
     /// Since when it is stuck, where, and its team.
@@ -190,12 +202,23 @@ impl State {
         }
     }
 
-    /// Gives whether the bot has just been found stuck.
-    fn look(&mut self, slot: usize, team: usize, look: Look) -> bool {
+    /// Whether a bot has begun with the round: it has gone from its place, or had time to.
+    fn went(&mut self, slot: usize, pos: Vec3, now: f64) -> bool {
+        let Some(go) = self.go else {
+            return false;
+        };
+        let bot = &mut self.bots[slot];
+        let start = *bot.start.get_or_insert(pos);
+        bot.went |= pos.distance(start) > 8.0 || now - go > BUY_SECS;
+        bot.went
+    }
+
+    /// When the bot has just been found stuck, gives whether it walks to and fro.
+    fn look(&mut self, slot: usize, team: usize, look: Look) -> Option<bool> {
         let last = self.bots[slot].last_look;
         let gone = look.time - last;
         if gone < LOOK_SECS - 0.005 {
-            return false;
+            return None;
         }
         // A pause (dead, frozen) starts anew.
         if gone > 5.0 * LOOK_SECS {
@@ -243,16 +266,16 @@ impl State {
         if let Some(first) = long.or(short) {
             bot.loose = None;
             if bot.stuck.is_some() {
-                return false;
+                return None;
             }
             bot.stuck = Some((first.time.max(bot.freed), first.pos, team));
-            return true;
+            return Some(short.is_none());
         }
         let since = *bot.loose.get_or_insert(look.time);
         if look.time - since >= LOOSE_SECS {
             self.free(slot, since);
         }
-        false
+        None
     }
 }
 
@@ -274,6 +297,43 @@ fn in_the_way(eng: &EngineApi<'_>, id: EdictId, buttons: i32) -> Option<String> 
     let hit = eng.trace_hull_ents(v.origin, to, hull, MoveFilter::Normal, Some(id));
     let by = eng.ent(hit.ent?)?;
     Some(by.classname.to_string())
+}
+
+/// Whether a line of this length from `eye` goes through a box.
+fn goes_through(eye: Vec3, way: Vec3, min: Vec3, max: Vec3) -> bool {
+    let (mut near, mut far) = (0.0_f32, 1.0_f32);
+    for i in 0..3 {
+        if way[i].abs() < 1e-6 {
+            if eye[i] < min[i] || eye[i] > max[i] {
+                return false;
+            }
+        } else {
+            let (a, b) = ((min[i] - eye[i]) / way[i], (max[i] - eye[i]) / way[i]);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+    }
+    near <= far
+}
+
+/// Whether a shot goes at something near that can break, like a pane or a vent, and whether it is
+/// the first thing the shot hits.
+fn thing(eng: &EngineApi<'_>, shooter: EdictId, eye: Vec3, forward: Vec3) -> Option<bool> {
+    let way = forward * THING_FAR;
+    let hit = eng.trace_line(eye, eye + way, MoveFilter::Normal, Some(shooter));
+    let mut at = None;
+    let mut meant = None;
+    while let Some(id) = eng.find_by_classname(at, "func_breakable") {
+        if let (Some(v), Some(e)) = (eng.ent(id), eng.private::<Box<dyn GameEntity>>(id))
+            && v.solid != SOLID_NOT
+            && e.takes_damage()
+            && goes_through(eye, way, v.absmin, v.absmax)
+        {
+            meant = Some(meant == Some(true) || hit.ent == Some(id));
+        }
+        at = Some(id);
+    }
+    meant
 }
 
 /// Whether the shooter could see a body at `origin`, and the angle of the shot to it.
@@ -344,6 +404,9 @@ impl CsHookSink for Watch {
             }
             s.go = None;
             s.kills.clear();
+            for bot in &mut s.bots {
+                (bot.start, bot.went) = (None, false);
+            }
         }
         HookAction::Continue
     }
@@ -377,6 +440,10 @@ impl CsHookSink for Watch {
             };
             if let Some(w) = winner {
                 s.seen.teams[w].won[w] += 1;
+                if let Some(way) = End::from_reason(ctx.reason).way() {
+                    s.seen.teams[w].by[way] += 1;
+                }
+                s.seen.teams[1].vip += u32::from(ctx.reason == 2);
                 for (side, team) in s.seen.teams.iter_mut().enumerate() {
                     team.played[side] += 1;
                 }
@@ -441,6 +508,7 @@ impl CsHookSink for Watch {
             .and_then(|k| Some((k, side_of(g, k)?)))
             .filter(|&(_, team)| team != victim_team)
         else {
+            s.seen.teams[victim_team].accidents += u32::from(!ctx.team_kill);
             return HookAction::Continue;
         };
         let side = &mut s.seen.teams[team];
@@ -498,12 +566,14 @@ impl CsHookSink for Watch {
             _ => 0,
         };
         s.bots[slot].clip = clip;
-        if shots > 0 {
-            let shots = shots.unsigned_abs();
-            let eye = v.origin + v.view_ofs;
-            let (forward, _, _) = angle_vectors(v.v_angle + v.punchangle);
+        let shots = shots.max(0).unsigned_abs();
+        let eye = v.origin + v.view_ofs;
+        let (forward, _, _) = angle_vectors(v.v_angle + v.punchangle);
+        // Between the shots, too: an enemy who was in sight until a moment ago is fair game.
+        let mut at_hidden = false;
+        if shots > 0 || now >= s.bots[slot].next_sight {
             let smokes = smokes(eng);
-            let (mut seen, mut at_hidden) = (false, false);
+            let mut seen = false;
             for other in 0..MAX_PLAYERS {
                 let Some(o) = g.players[other].as_ref() else {
                     continue;
@@ -523,28 +593,43 @@ impl CsHookSink for Watch {
                 }
             }
             let bot = &mut s.bots[slot];
-            bot.last_shot = now;
+            bot.next_sight = now + LOOK_SECS;
             if seen {
                 bot.last_sight = now;
             }
+        }
+        if shots > 0 {
+            let bot = &mut s.bots[slot];
             let unseen = now - bot.last_sight > 1.0;
+            let thing = unseen.then(|| thing(eng, id, eye, forward)).flatten();
+            if !unseen || thing == Some(true) {
+                bot.last_shot = now;
+            }
             let side = &mut s.seen.teams[team];
             side.shots += shots;
-            if unseen {
+            if thing.is_some() {
+                side.at_things += shots;
+            } else if unseen {
                 side.unseen += shots;
                 side.unseen_at_enemy += if at_hidden { shots } else { 0 };
             }
         }
 
-        if s.go.is_some() && !g.rules.is_freeze_period() {
+        if !g.rules.is_freeze_period() && s.went(slot, v.origin, now) {
             let keys = IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
             let look = Look {
                 time: now,
                 pos: v.origin,
                 walking: v.button & keys != 0,
             };
-            if s.look(slot, team, look) {
-                s.bots[slot].by = in_the_way(eng, id, v.button);
+            if let Some(to_and_fro) = s.look(slot, team, look) {
+                let free = if to_and_fro {
+                    "goes to and fro"
+                } else {
+                    "nothing in the way"
+                };
+                let by = in_the_way(eng, id, v.button).unwrap_or_else(|| free.to_string());
+                s.bots[slot].by = Some(by);
             }
         }
         HookAction::Continue
@@ -671,6 +756,32 @@ mod tests {
             let places: f64 = s.stuck.values().map(|p| p.secs).sum();
             assert!((places - t.stuck_secs).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn a_line_through_a_box() {
+        let (min, max) = (Vec3::new(10.0, -5.0, -5.0), Vec3::new(20.0, 5.0, 5.0));
+        let hits = |eye, way| goes_through(eye, way, min, max);
+        assert!(hits(Vec3::ZERO, Vec3::X * 30.0));
+        assert!(!hits(Vec3::ZERO, Vec3::X * 9.0));
+        assert!(!hits(Vec3::ZERO, Vec3::X * -30.0));
+        assert!(!hits(Vec3::Y * 6.0, Vec3::X * 30.0));
+        assert!(hits(Vec3::Y * 6.0, Vec3::new(30.0, -6.0, 0.0)));
+        assert!(hits(Vec3::X * 15.0, Vec3::Z));
+    }
+
+    /// The keys a bot holds while it buys are no walk.
+    #[test]
+    fn who_buys_first_is_not_stuck() {
+        let w = Watch::default();
+        let mut s = w.state();
+        s.go = Some(100.0);
+        assert!(!s.went(3, Vec3::ZERO, 100.0));
+        assert!(!s.went(3, Vec3::X, 104.0));
+        assert!(s.went(3, Vec3::X, 105.5));
+        assert!(!s.went(4, Vec3::ZERO, 100.0));
+        assert!(s.went(4, Vec3::X * 9.0, 100.5));
+        assert!(s.went(4, Vec3::ZERO, 100.6));
     }
 
     /// Who dies while it is stuck is not stuck until the next round.

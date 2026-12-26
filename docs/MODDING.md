@@ -841,7 +841,7 @@ def slay(admin, args):
 ```python
 from cs16 import mod, Weapon, WeaponId
 
-mod.info(id="thunder", permissions=["entities"])
+mod.info(id="thunder", permissions=["entities", "messages"])
 
 thunder = Weapon.custom("thunder", WeaponId.DEAGLE, "Thunder",
                         damage=1.6, fire_rate=0.6, clip=4, reserve=20, price=2000,

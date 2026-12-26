@@ -20,9 +20,11 @@ use cs_cvar::CVarRegistry;
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Sense, TextureHandle, Vec2};
 
-use pages::canvas;
+pub(super) use own_pages::Canvas;
+pub(super) use pages::canvas;
 
 use crate::ui::SizedArea;
+use crate::ui::bot_page::{self, BotPage, COLUMN_WIDTH, Column};
 use crate::ui::draft::Draft;
 use crate::ui::screens::menu_windows::{MenuWindow, has_keys};
 pub use crate::ui::script_list::{render_scr_options, render_scr_options_tracker};
@@ -475,10 +477,11 @@ pub enum OptionsTab {
     Video,
     Voice,
     Lock,
-    /// These three are not in the original.
+    /// These four are not in the original.
     Crosshair,
     Radar,
     Hud,
+    Bots,
 }
 
 impl OptionsTab {
@@ -494,13 +497,14 @@ impl OptionsTab {
             "crosshair" | "extras" => Some(Self::Crosshair),
             "radar" => Some(Self::Radar),
             "hud" => Some(Self::Hud),
+            "bots" => Some(Self::Bots),
             _ => None,
         }
     }
 }
 
 /// The pages with the names of their tabs, in this order.
-const PAGES: [(OptionsTab, &str, &str); 10] = [
+const PAGES: [(OptionsTab, &str, &str); 11] = [
     (
         OptionsTab::Multiplayer,
         "#GameUI_Multiplayer",
@@ -515,6 +519,7 @@ const PAGES: [(OptionsTab, &str, &str); 10] = [
     (OptionsTab::Crosshair, "Crosshair", "Crosshair"),
     (OptionsTab::Radar, "Radar", "Radar"),
     (OptionsTab::Hud, "HUD", "HUD"),
+    (OptionsTab::Bots, "Bots", "Bots"),
 ];
 
 /// The size of the window at 720 lines. It is wider where the names of the tabs need it.
@@ -571,6 +576,7 @@ pub struct OptionsUi {
     was_open: bool,
     draft: Option<Draft>,
     own: own_pages::OwnPages,
+    bots: BotPage,
     /// The page of the last picture.
     shown: Option<OptionsTab>,
     features: pages::Features,
@@ -789,6 +795,7 @@ impl OptionsUi {
     fn new_draft(&self, cvars: &CVarRegistry) -> Draft {
         let mut names: Vec<&str> = MANAGED_OPTION_CVARS.to_vec();
         names.extend(own_pages::cvars());
+        names.extend(bot_page::cvars());
         if let Some(ref scr) = self.user_script {
             for opt in &scr.options {
                 names.push(opt.cvar.as_str());
@@ -1053,6 +1060,13 @@ impl OptionsUi {
                     OptionsTab::Hud => {
                         let touch = self.features.browser;
                         self.own.show_hud(&mut canvas(ui, rt, form), cvars, touch);
+                    }
+                    OptionsTab::Bots => {
+                        let right = 790.0 - 16.0 - COLUMN_WIDTH;
+                        let columns = [(Column::Players, 16.0), (Column::Skill, right)];
+                        let says = "Your own games, now and later.";
+                        let on = &mut canvas(ui, rt, form);
+                        self.bots.show(on, cvars, &columns, says);
                     }
                 }
                 if let Some(at) = sheet.turned {
@@ -1811,6 +1825,24 @@ mod tests {
         dialog.opts.close_front(&mut dialog.cvars);
         assert!(!dialog.opts.open);
         assert!(!dialog.cvars.get_bool("voice_loopback"));
+    }
+
+    /// The server of a running game gets what is dirty, so the bots change with Apply.
+    #[test]
+    fn a_running_game_hears_of_the_bots_with_apply() {
+        let mut dialog = Dialog::new(OptionsTab::Bots);
+        assert_eq!(dialog.cvars.get_i32("bot_quota"), 0);
+        dialog.cvars.take_dirty_server();
+        dialog.click_page(30.0, 18.0);
+        let wanted = dialog.opts.draft_mut().unwrap().get_i32("bot_quota");
+        assert!(wanted > 0);
+        assert_eq!(dialog.cvars.take_dirty_server(), []);
+        dialog.opts.apply_changes(&mut dialog.cvars);
+        let sent = dialog.cvars.take_dirty_server();
+        assert!(
+            sent.contains(&("bot_quota".into(), wanted.to_string())),
+            "{sent:?}"
+        );
     }
 
     #[test]

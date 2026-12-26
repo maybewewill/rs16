@@ -32,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **The game can go back in time:** the class `Rewind` for plugins keeps the last seconds of the server, up to 60. `back(6)` lets everybody see them run backwards, and the game goes on from there; `watch(...)` shows one player the last seconds through the eyes of another. Both work with the original client.
 - **Bots against bots without a window:** `cargo xtask bots arena --map de_dust2 --a "..." --b "..."` lets two settings of the bots play each other and counts rounds, kills, trades, grenades, shots at nothing and where bots got stuck, with the margin of error. See [docs/dev/bot-arena.md](docs/dev/bot-arena.md).
 - **A second brain for bots**, `bot_brain 1`: bots that plan the round with their team, learn during the match where the enemies come from, look where somebody can come from, throw grenades with a purpose, share money, bring hostages home and answer the radio. They get nothing a player could not see or hear. `bot_brain 0`, the brain so far, stays the default. Levels go from 0 to 4, the lowest two for people who seldom play; aim, reaction, senses, teamwork, grenades and tactics can be set one by one, for both teams or each, while playing. See [docs/dev/bots.md](docs/dev/bots.md).
+- **Settings of the bots in `New Game` and in `Options`:** how many, in which team, which of the two brains, their difficulty in five steps, for both teams or each, and what they may buy. Aim, reaction, senses, teamwork, grenades and tactics follow the difficulty unless you move their sliders; aggression has its own. A button puts everything back. The page `Bots` in `Options` changes them in a running game of your own. The box `Enable Steam Networking` is gone from `New Game`, because nothing here goes over Steam.
 - **Bots of both brains find more ways:** vents and stairs one body wide, long slopes, ladders behind a crate, doors that a plate on the floor opens; and they no longer plan ways through clip brushes and rails. The navigation meshes on disk are made anew once.
 - **Orders for bots from plugins** in Python, Rust, Go and C++: `bot_go`, `bot_hold`, `bot_attack`, `bot_follow`, `bot_free` and `bot_buy`, and `bot_task`, which says what a bot is doing.
 - **Buttons and sight for plugins** in Python, Rust, Go and C++: `take_buttons` keeps buttons from the game and `taken_buttons` tells the plugin about them, `set_sees` hides an entity from one player, with its sounds, shots and texts, and `observe` lets a player look on from any place. See section 4 of [the modding guide](docs/MODDING.md).
@@ -66,6 +67,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Reloading a Python plugin checked its text three times; it now takes about a third of the time.
+- The guide's example of a weapon of your own lacked the permission `messages` and ended with an error.
+- A plugin that only runs on the server no longer asks players of our client to allow a download: its models and sounds come with the downloads of the game, as for the original client. Only plugins with a part that runs in the client ask.
 - **Every rcon command is answered, also one that prints nothing**, so tools no longer wait for it in vain. As in the original a packet is one command: what stands behind a `;` belongs to it. `rcon` without a password is told `Bad rcon_password.`, and long answers break between two lines.
 - A server built without Python started not at all with a plugin folder that has a Python package in it. It leaves those plugins out and says so.
 - Timers of a plugin that is loaded, reloaded or started again in the middle of a map count from then. All of them were due in the next frame: "in 60 seconds" happened at once.
@@ -73,6 +77,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A timer of a plugin that comes again and again goes on after a change of the map. Before, it was silent until the new map was as old as the old one had been.
 - A function that a Python plugin offers to others gets every argument of the call, not only the first number and the first text.
 - Players collide with the hitboxes of a `SOLID_BBOX` entity whose model has the flag 512 (`STUDIO_TRACE_HITBOX`) in its header, turned as the entity is, on the server and in the client, as in the original. They collided with the box around it. A bullet meets such a thing turned, too, when it is no monster; the original takes a yaw of 0 for it.
+
+### Removed
+
+- **What only works with Steam:** the server browser has no page `Friends` any more, which was always empty, and no filter for servers with a valid Steam account. Files of the original with these settings are read as before.
 
 ## [2.0.0] - 2026-12-25
 

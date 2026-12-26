@@ -147,7 +147,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_motd_html_parses_tag
 [[item]]
 id = "ui_screen_server_browser_full"
 status = "tested"
-evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_server_browser_full_filters_favorites_history_lan; crates/cs-client/src/ui/screens/server_browser.rs::tests::default_size_is_640x384_scaled_and_clamped_and_persists_custom, filters_handle_game_ping_3_state_secure_and_steam_account, bots_column_toggleable_ip_col_favorites_and_game_info_auto_retry_render"
+evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_server_browser_full_filters_favorites_history_lan; crates/cs-client/src/ui/screens/server_browser.rs::tests::default_size_is_640x384_scaled_and_clamped_and_persists_custom, filters_handle_game_ping_and_3_state_secure, a_file_of_the_original_with_things_of_steam_shows_all_servers, bots_column_toggleable_ip_col_favorites_and_game_info_auto_retry_render; the page Friends and the filter for valid Steam accounts are left out on purpose, they need Steam"
 
 [[item]]
 id = "ui_screen_spectator_and_bottom_bar"

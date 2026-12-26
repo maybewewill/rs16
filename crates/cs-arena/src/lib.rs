@@ -7,6 +7,7 @@
 //! random numbers, so halves run side by side, and a run gives the same table again with the
 //! same seed, whatever the number of jobs.
 
+pub mod honest;
 pub mod options;
 pub mod play;
 pub mod report;

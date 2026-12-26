@@ -154,6 +154,11 @@ pub struct Session {
     mirrored: Option<(u64, u64)>,
 }
 
+/// The console line that gives a cvar this value, in quotes so that all its words arrive.
+pub fn cvar_line(name: &str, value: &str) -> String {
+    format!("{name} \"{}\"", value.replace('"', ""))
+}
+
 impl Session {
     pub fn none() -> Self {
         let mut view = ViewBuilder::new();
@@ -914,7 +919,7 @@ impl Session {
         let dirty_server = cvars.take_dirty_server();
         if self.is_local() {
             for (k, v) in dirty_server {
-                let _ = self.server_console(&format!("{k} {v}"));
+                let _ = self.server_console(&cvar_line(&k, &v));
             }
         }
         let theirs = with_conn!(self, c => Some(c.cvars().version()), else None);

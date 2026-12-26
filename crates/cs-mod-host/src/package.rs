@@ -47,20 +47,17 @@ pub struct LoadedPackage {
 }
 
 impl LoadedPackage {
-    /// Builds `client_bundle` + SHA-256 digest when client-side WASM or assets exist.
+    /// Builds `client_bundle` + SHA-256 digest of a mod with a client part. Without one there is nothing
+    /// to ask the player for: its assets reach every client with the downloads of the game.
     pub fn build_client_bundle(&mut self) -> Result<(), PackageError> {
-        if self.client_wasm.is_none() && self.assets.is_empty() {
+        if self.client_wasm.is_none() {
             self.client_bundle = None;
             return Ok(());
         }
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         let mut client_manifest = self.manifest.clone();
         client_manifest.entry_server = None;
-        if self.client_wasm.is_some() {
-            client_manifest.entry_client = Some("client.wasm".to_string());
-        } else {
-            client_manifest.entry_client = None;
-        }
+        client_manifest.entry_client = Some("client.wasm".to_string());
         let toml_text = client_manifest.to_toml();
         entries.push(("mod.toml".to_string(), toml_text.into_bytes()));
         if let Some(ref wasm) = self.client_wasm {

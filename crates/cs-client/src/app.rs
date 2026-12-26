@@ -39,7 +39,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::audio::{AudioEngine, ListenerState, VoiceGain};
-use crate::session::{LocalAddress, Session};
+use crate::session::{LocalAddress, Session, cvar_line};
 use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
 use cs_client::cvar_watch::CvarWatch;
@@ -518,6 +518,7 @@ struct PendingRcon {
 impl Cs16App {
     pub fn new(launch: LaunchConfig) -> Self {
         let mut cvars = CVarRegistry::new_with_defaults();
+        cs_client::ui::bot_page::remember(&mut cvars);
         crate::steam_language::use_as_default(&mut cvars);
         let config_path = PathBuf::from("config.cfg");
         // `+cl_language NAME` has to be known before the files of the language are mounted.
@@ -1562,11 +1563,6 @@ impl Cs16App {
             return;
         };
         const LOCAL_SERVER_CVARS: &[&str] = &[
-            "bot_quota",
-            "bot_difficulty",
-            "bot_join_team",
-            "bot_chatter",
-            "bot_join_after_player",
             "bot_stop",
             "mp_roundtime",
             "mp_freezetime",
@@ -1596,9 +1592,9 @@ impl Cs16App {
             "sv_damage_print",
             "mp_knife_round",
         ];
-        let initial_cvars: Vec<(String, String)> = LOCAL_SERVER_CVARS
-            .iter()
-            .filter_map(|&name| {
+        let given = || cs_client::ui::bot_page::cvars().chain(LOCAL_SERVER_CVARS.iter().copied());
+        let initial_cvars: Vec<(String, String)> = given()
+            .filter_map(|name| {
                 let val = self.cvars.get_str(name);
                 (!val.is_empty()).then(|| (name.to_string(), val.to_string()))
             })
@@ -1619,10 +1615,10 @@ impl Cs16App {
         match Session::start_local(&vfs, map_name, &opts) {
             Ok(session) => {
                 self.session = session;
-                for &name in LOCAL_SERVER_CVARS {
+                for name in given() {
                     let val = self.cvars.get_str(name);
                     if !val.is_empty() {
-                        let _ = self.session.server_console(&format!("{name} {val}"));
+                        let _ = self.session.server_console(&cvar_line(name, val));
                     }
                 }
                 let lserver_cfg = self.cvars.get_str("lservercfgfile").trim().to_string();

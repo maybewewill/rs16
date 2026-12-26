@@ -1,4 +1,4 @@
-//! The server browser of CS 1.6 (`ServerBrowser.dll`): the lists of its six pages with their
+//! The server browser of CS 1.6 (`ServerBrowser.dll`): the lists of its pages with their
 //! filters, their files and the queries that fill them. Its windows are in the modules below.
 
 mod add_server;
@@ -53,17 +53,16 @@ pub enum ServerBrowserTab {
     History,
     Spectate,
     Lan,
-    Friends,
 }
 
 impl ServerBrowserTab {
-    pub const ALL: [(Self, &'static str); 6] = [
+    /// "Friends" of the original is not here: only Steam knows them.
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::Internet, "Internet"),
         (Self::Favorites, "Favorites"),
         (Self::History, "History"),
         (Self::Spectate, "Spectate"),
         (Self::Lan, "LAN"),
-        (Self::Friends, "Friends"),
     ];
 }
 
@@ -97,12 +96,11 @@ pub struct ServerFilter {
     pub no_password: bool,
     pub secure_only: bool,
     pub secure_filter: SecureFilter,
-    pub valid_steam_account: bool,
 }
 
 impl ServerFilter {
     pub fn matches(&self, srv: &ServerBrowserEntry) -> bool {
-        self.matches_with(srv, 0, srv.vac)
+        self.matches_with(srv, 0)
     }
 
     /// The anti-cheat filter. The older switch counts while the box has no choice.
@@ -113,14 +111,9 @@ impl ServerFilter {
         }
     }
 
-    /// Whether a server with so many bots is shown (0x10002e70). `has_steam_account` tells whether
-    /// it belongs to an account of Steam.
-    pub fn matches_with(
-        &self,
-        srv: &ServerBrowserEntry,
-        bots: u8,
-        has_steam_account: bool,
-    ) -> bool {
+    /// Whether a server with so many bots is shown (0x10002e70), but without the filter for
+    /// servers with an account of Steam.
+    pub fn matches_with(&self, srv: &ServerBrowserEntry, bots: u8) -> bool {
         let g = self.game.trim();
         if !g.is_empty() && !g.eq_ignore_ascii_case("<All>") && !srv.game.eq_ignore_ascii_case(g) {
             return false;
@@ -143,12 +136,11 @@ impl ServerFilter {
         if self.no_password && srv.password {
             return false;
         }
-        let secure = match self.secure() {
+        match self.secure() {
             SecureFilter::All => true,
             SecureFilter::SecureOnly => srv.vac,
             SecureFilter::InsecureOnly => !srv.vac,
-        };
-        secure && (has_steam_account || !self.valid_steam_account)
+        }
     }
 }
 
@@ -442,7 +434,6 @@ pub enum RefreshTarget {
     Spectate,
     Favorites,
     History,
-    Friends,
 }
 
 /// A row (or the end of the run) a background refresh worker reports.
@@ -451,7 +442,6 @@ pub enum RefreshMsg {
     Server {
         entry: ServerBrowserEntry,
         bots: u8,
-        steam_account: bool,
     },
     /// The server at this address does not answer.
     Silent(String),
@@ -472,7 +462,7 @@ pub struct ServerBrowserUi {
     pub filter: ServerFilter,
     pub show_filters: bool,
     /// The columns the player has taken away on each page. The addresses are not shown at first.
-    pub hidden_columns: [[bool; COLUMNS]; 6],
+    pub hidden_columns: [[bool; COLUMNS]; 5],
     pub add_server: Option<AddServerUi>,
     pub current_server: Option<ServerBrowserEntry>,
     pub game_info: Option<GameInfoDialogState>,
@@ -481,16 +471,14 @@ pub struct ServerBrowserUi {
     pub history: Vec<ServerBrowserEntry>,
     pub spectate: Vec<ServerBrowserEntry>,
     pub lan: Vec<ServerBrowserEntry>,
-    pub friends: Vec<ServerBrowserEntry>,
     pub master_addr: String,
     /// The rows of the open page.
     pub rows: Vec<Vec<String>>,
     /// The address of the selected server on each page.
-    selected: [Option<String>; 6],
+    selected: [Option<String>; 5],
     /// The text of each page without servers.
-    empty_text: [&'static str; 6],
+    empty_text: [&'static str; 5],
     bots_by_addr: HashMap<String, u8>,
-    steam_account_by_addr: HashMap<String, bool>,
     drag_offset: Vec2,
     custom_size: Option<Vec2>,
     /// The window and the pointer when it has taken one of the edges.
@@ -518,7 +506,7 @@ pub struct ServerBrowserUi {
     /// The retail `ServerBrowser.vdf` tree (`gamelist` + per-page `Filters`).
     config: Kv,
     config_tab: ServerBrowserTab,
-    config_snapshot: (u32, bool, bool, bool, bool, SecureFilter, bool),
+    config_snapshot: (u32, bool, bool, bool, SecureFilter, bool),
     config_dirty: bool,
 }
 
@@ -531,7 +519,7 @@ impl Default for ServerBrowserUi {
             tab: ServerBrowserTab::Internet,
             filter: ServerFilter::default(),
             show_filters: false,
-            hidden_columns: [hidden; 6],
+            hidden_columns: [hidden; 5],
             add_server: None,
             current_server: None,
             game_info: None,
@@ -540,7 +528,6 @@ impl Default for ServerBrowserUi {
             history: Vec::new(),
             spectate: Vec::new(),
             lan: Vec::new(),
-            friends: Vec::new(),
             master_addr: "127.0.0.1:27010".to_string(),
             rows: Vec::new(),
             selected: Default::default(),
@@ -550,10 +537,8 @@ impl Default for ServerBrowserUi {
                 "#ServerBrowser_NoServersPlayed",
                 "",
                 "#ServerBrowser_NoLanServers",
-                "#ServerBrowser_NoFriendsServers",
             ],
             bots_by_addr: HashMap::new(),
-            steam_account_by_addr: HashMap::new(),
             drag_offset: Vec2::ZERO,
             custom_size: None,
             size_from: (Rect::ZERO, Pos2::ZERO),
@@ -570,7 +555,7 @@ impl Default for ServerBrowserUi {
             last_played: HashMap::new(),
             config: default_server_browser_config(),
             config_tab: ServerBrowserTab::Internet,
-            config_snapshot: (0, false, false, false, false, SecureFilter::All, false),
+            config_snapshot: (0, false, false, false, SecureFilter::All, false),
             config_dirty: false,
         }
     }
@@ -590,11 +575,10 @@ fn unix_now() -> u64 {
     }
 }
 
-/// A `ServerQueryInfo` as a list row plus its `(bots, steam account)` side data.
+/// A `ServerQueryInfo` as a list row and how many of its players are bots.
 #[cfg(not(target_arch = "wasm32"))]
-fn entry_from_query(q: ServerQueryInfo, spectate: bool) -> (ServerBrowserEntry, u8, bool) {
+fn entry_from_query(q: ServerQueryInfo, spectate: bool) -> (ServerBrowserEntry, u8) {
     let bots = q.bots;
-    let steam = q.protocol >= 48 || q.vac_secure;
     let entry = ServerBrowserEntry {
         addr: q.addr,
         name: q.name,
@@ -611,7 +595,7 @@ fn entry_from_query(q: ServerQueryInfo, spectate: bool) -> (ServerBrowserEntry, 
         vac: q.vac_secure,
         spectate_port: spectate || q.server_type == b'p',
     };
-    (entry, bots, steam)
+    (entry, bots)
 }
 
 impl ServerBrowserUi {
@@ -621,17 +605,6 @@ impl ServerBrowserUi {
 
     pub fn server_bots(&self, addr: &str) -> u8 {
         self.bots_by_addr.get(addr).copied().unwrap_or(0)
-    }
-
-    pub fn set_server_steam_account(&mut self, addr: impl Into<String>, valid: bool) {
-        self.steam_account_by_addr.insert(addr.into(), valid);
-    }
-
-    pub fn server_has_steam_account(&self, srv: &ServerBrowserEntry) -> bool {
-        self.steam_account_by_addr
-            .get(&srv.addr)
-            .copied()
-            .unwrap_or(srv.vac)
     }
 
     /// The server the player is on, for "Add current server".
@@ -746,7 +719,6 @@ impl ServerBrowserUi {
             ServerBrowserTab::History => 2,
             ServerBrowserTab::Spectate => 3,
             ServerBrowserTab::Lan => 4,
-            ServerBrowserTab::Friends => 5,
         };
         FILTER_PAGES[idx]
     }
@@ -759,13 +731,13 @@ impl ServerBrowserUi {
             (SecureFilter::InsecureOnly, _) => 2,
             _ => 0,
         };
+        // "ValidSteamAccount" stays as the file has it: we have no such filter.
         let vals = [
-            f.max_ping.to_string(),
-            u8::from(f.not_full).to_string(),
-            u8::from(f.has_users).to_string(),
-            u8::from(f.no_password).to_string(),
-            u8::from(f.valid_steam_account).to_string(),
-            secure.to_string(),
+            ("ping", f.max_ping.to_string()),
+            ("NoFull", u8::from(f.not_full).to_string()),
+            ("NoEmpty", u8::from(f.has_users).to_string()),
+            ("NoPassword", u8::from(f.no_password).to_string()),
+            ("secure", secure.to_string()),
         ];
         let Some(filters) = self
             .config
@@ -778,10 +750,11 @@ impl ServerBrowserUi {
             return;
         };
         if !blocks.iter().any(|b| b.key == block_name) {
-            blocks.push(Kv::block(block_name, Vec::new()));
+            let keys = FILTER_KEYS.iter().map(|k| Kv::string(k, "0"));
+            blocks.push(Kv::block(block_name, keys.collect()));
         }
         if let Some(page) = blocks.iter_mut().find(|b| b.key == block_name) {
-            for (k, v) in FILTER_KEYS.iter().zip(vals.iter()) {
+            for (k, v) in &vals {
                 page.set_str(k, v);
             }
         }
@@ -801,19 +774,17 @@ impl ServerBrowserUi {
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(0)
         };
-        let (ping, nofull, noempty, nopw, steam, secure) = (
+        let (ping, nofull, noempty, nopw, secure) = (
             num("ping"),
             num("NoFull") != 0,
             num("NoEmpty") != 0,
             num("NoPassword") != 0,
-            num("ValidSteamAccount") != 0,
             num("secure"),
         );
         self.filter.max_ping = ping;
         self.filter.not_full = nofull;
         self.filter.has_users = noempty;
         self.filter.no_password = nopw;
-        self.filter.valid_steam_account = steam;
         self.filter.secure_only = false;
         self.filter.secure_filter = match secure {
             1 => SecureFilter::SecureOnly,
@@ -843,9 +814,10 @@ impl ServerBrowserUi {
             .get_str("gamelist")
             .unwrap_or("internet")
             .to_ascii_lowercase();
-        if let Some(i) = FILTER_PAGES.iter().position(|(k, _)| *k == key) {
-            self.tab = ServerBrowserTab::ALL[i].0;
-        }
+        // The file of the original may name "friends".
+        let page = FILTER_PAGES.iter().position(|(k, _)| *k == key);
+        let tab = page.and_then(|i| ServerBrowserTab::ALL.get(i));
+        self.tab = tab.map_or(ServerBrowserTab::Internet, |(tab, _)| *tab);
         self.config_tab = self.tab;
         let tab = self.tab;
         self.read_filter_block(tab);
@@ -854,14 +826,13 @@ impl ServerBrowserUi {
         self.sync_rows();
     }
 
-    fn filter_snapshot(&self) -> (u32, bool, bool, bool, bool, SecureFilter, bool) {
+    fn filter_snapshot(&self) -> (u32, bool, bool, bool, SecureFilter, bool) {
         let f = &self.filter;
         (
             f.max_ping,
             f.not_full,
             f.has_users,
             f.no_password,
-            f.valid_steam_account,
             f.secure_filter,
             f.secure_only,
         )
@@ -928,17 +899,13 @@ impl ServerBrowserUi {
             ServerBrowserTab::History => &self.history,
             ServerBrowserTab::Spectate => &self.spectate,
             ServerBrowserTab::Lan => &self.lan,
-            ServerBrowserTab::Friends => &self.friends,
         }
     }
 
     pub fn active_entries(&self) -> Vec<&ServerBrowserEntry> {
         self.raw_tab_entries()
             .iter()
-            .filter(|s| {
-                let (bots, steam) = (self.server_bots(&s.addr), self.server_has_steam_account(s));
-                self.filter.matches_with(s, bots, steam)
-            })
+            .filter(|s| self.filter.matches_with(s, self.server_bots(&s.addr)))
             .collect()
     }
 
@@ -973,7 +940,6 @@ impl ServerBrowserUi {
             RefreshTarget::Spectate => &mut self.spectate,
             RefreshTarget::Favorites => &mut self.favorites,
             RefreshTarget::History => &mut self.history,
-            RefreshTarget::Friends => &mut self.friends,
         }
     }
 
@@ -1040,20 +1006,11 @@ impl ServerBrowserUi {
         };
         let changed = !found.is_empty();
         // These keep the servers that the player has chosen.
-        let kept = matches!(
-            target,
-            RefreshTarget::Favorites | RefreshTarget::History | RefreshTarget::Friends
-        );
+        let kept = matches!(target, RefreshTarget::Favorites | RefreshTarget::History);
         for msg in found {
             match msg {
-                RefreshMsg::Server {
-                    entry,
-                    bots,
-                    steam_account,
-                } => {
+                RefreshMsg::Server { entry, bots } => {
                     self.bots_by_addr.insert(entry.addr.clone(), bots);
-                    self.steam_account_by_addr
-                        .insert(entry.addr.clone(), steam_account);
                     let list = self.list_mut(target);
                     if let Some(slot) = list.iter_mut().find(|e| e.addr == entry.addr) {
                         *slot = entry;
@@ -1098,12 +1055,8 @@ impl ServerBrowserUi {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let (entry, bots, steam_account) = entry_from_query(q, false);
-                let _ = tx.send(RefreshMsg::Server {
-                    entry,
-                    bots,
-                    steam_account,
-                });
+                let (entry, bots) = entry_from_query(q, false);
+                let _ = tx.send(RefreshMsg::Server { entry, bots });
             }
         });
         #[cfg(target_arch = "wasm32")]
@@ -1173,7 +1126,6 @@ impl ServerBrowserUi {
                 ServerBrowserTab::History => RefreshTarget::History,
                 ServerBrowserTab::Spectate => RefreshTarget::Spectate,
                 ServerBrowserTab::Lan => RefreshTarget::Lan,
-                ServerBrowserTab::Friends => RefreshTarget::Friends,
             };
             let places: Vec<String> = servers.into_iter().map(|s| s.addr).collect();
             let spectate = target == RefreshTarget::Spectate;
@@ -1215,14 +1167,13 @@ fn ask_servers(places: &[String], spectate: bool, tx: &mpsc::Sender<RefreshMsg>)
         let answer = addr.and_then(|addr| query_server_info(addr, wait).ok());
         let message = match answer {
             Some(answer) => {
-                let (entry, bots, steam_account) = entry_from_query(answer, spectate);
+                let (entry, bots) = entry_from_query(answer, spectate);
                 RefreshMsg::Server {
                     entry: ServerBrowserEntry {
                         addr: place.clone(),
                         ..entry
                     },
                     bots,
-                    steam_account,
                 }
             }
             None => RefreshMsg::Silent(place.clone()),
@@ -1340,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_handle_game_ping_3_state_secure_and_steam_account() {
+    fn filters_handle_game_ping_and_3_state_secure() {
         let mut sb = ServerBrowserUi::default();
         let s_cs_vac_low = sample_entry("10.0.0.1:27015", "Counter-Strike", "de_dust2", 42, true);
         let s_cs_insec_mid =
@@ -1351,9 +1302,6 @@ mod tests {
             s_cs_insec_mid.clone(),
             s_hl_vac_hi.clone(),
         ];
-        sb.set_server_steam_account("10.0.0.1:27015", true);
-        sb.set_server_steam_account("10.0.0.2:27015", false);
-        sb.set_server_steam_account("10.0.0.3:27015", true);
 
         sb.filter.game = "Counter-Strike".into();
         assert_eq!(sb.active_entries().len(), 2);
@@ -1372,15 +1320,13 @@ mod tests {
         assert_eq!(sb.active_entries()[0].addr, "10.0.0.1:27015");
 
         sb.filter.secure_filter = SecureFilter::All;
-        sb.filter.valid_steam_account = true;
-        assert_eq!(sb.active_entries().len(), 1);
-        assert_eq!(sb.active_entries()[0].addr, "10.0.0.1:27015");
+        assert_eq!(sb.active_entries().len(), 2);
     }
 
     #[test]
     fn the_filters_follow_the_rules_of_the_original() {
         let server = sample_entry("10.0.0.1:27015", "Counter-Strike", "de_dust2", 50, true);
-        let passes = |filter: ServerFilter, bots| filter.matches_with(&server, bots, true);
+        let passes = |filter: ServerFilter, bots| filter.matches_with(&server, bots);
         let map = |map: &str| ServerFilter {
             map: map.into(),
             ..Default::default()
@@ -1482,7 +1428,6 @@ mod tests {
                         false,
                     ),
                     bots: i,
-                    steam_account: true,
                 });
             }
         });
@@ -1527,7 +1472,6 @@ mod tests {
                         false,
                     ),
                     bots: 0,
-                    steam_account: false,
                 });
                 i = i.wrapping_add(1);
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1729,6 +1673,26 @@ mod tests {
         loaded.tab = ServerBrowserTab::Lan;
         loaded.take_config_dirty();
         assert_eq!(loaded.filter.max_ping, 100);
+    }
+
+    /// Only Steam knows friends and accounts, so the page and the filter are not here.
+    #[test]
+    fn a_file_of_the_original_with_things_of_steam_shows_all_servers() {
+        let mut file = ServerBrowserUi::default()
+            .config_vdf()
+            .replace("internet", "friends");
+        file = file.replace(
+            "\"ValidSteamAccount\"\t\t\"0\"",
+            "\"ValidSteamAccount\"\t\t\"1\"",
+        );
+        assert_eq!(file.matches("\"ValidSteamAccount\"\t\t\"1\"").count(), 6);
+        let mut sb = ServerBrowserUi::default();
+        sb.load_config_vdf(&file);
+        assert_eq!(sb.tab, ServerBrowserTab::Internet);
+        sb.internet = vec![sample_entry("10.0.0.1:27015", "cs", "de_nuke", 9, false)];
+        assert_eq!(sb.active_entries().len(), 1);
+        // The original finds its own settings again.
+        assert_eq!(sb.config_vdf(), file.replace("friends", "internet"));
     }
 
     #[test]

@@ -33,13 +33,12 @@ const WINDOW: [f32; 2] = [640.0, 384.0];
 const PAGE: [f32; 2] = [624.0, 278.0];
 const TAB_WIDTH: f32 = 72.0;
 
-const TABS: [(&str, &str); 6] = [
+const TABS: [(&str, &str); 5] = [
     ("#ServerBrowser_InternetTab", "Internet"),
     ("#ServerBrowser_FavoritesTab", "Favorites"),
     ("#ServerBrowser_HistoryTab", "History"),
     ("#ServerBrowser_SpectateTab", "Spectate"),
     ("#ServerBrowser_LanTab", "Lan"),
-    ("#ServerBrowser_FriendsTab", "Friends"),
 ];
 
 const PASSWORD: &[&str] = &["servers/icon_password"];
@@ -455,11 +454,6 @@ impl ServerBrowserUi {
                 "#ServerBrowser_FilterDescNoPassword",
                 "has no password",
             ),
-            (
-                f.valid_steam_account,
-                "#ServerBrowser_FilterDescValidSteamAccount",
-                "valid Steam account",
-            ),
         ];
         for (_, token, name) in flags.into_iter().filter(|(on, ..)| *on) {
             parts.push(part(token, name));
@@ -669,12 +663,6 @@ impl ServerBrowserUi {
                 "#ServerBrowser_IsNotPasswordProtected",
                 [436.0, 194.0, 250.0],
                 &mut f.no_password,
-            ),
-            (
-                "ValidSteamAccountFilterCheck",
-                "#ServerBrowser_ValidSteamAccount",
-                [436.0, 218.0, 285.0],
-                &mut f.valid_steam_account,
             ),
         ] {
             form.check(ui, rt, field, token, [x, y, w, 24.0], on, true);

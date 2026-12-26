@@ -18,6 +18,7 @@ ab_glyph.workspace = true
 bytemuck.workspace = true
 crc32fast.workspace = true
 cs-assets.workspace = true
+cs-bot.workspace = true
 cs-cvar.workspace = true
 cs-clientcore.workspace = true
 cs-local.workspace = true
@@ -69,7 +70,6 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 
 [dev-dependencies]
 cs-assets = { workspace = true, features = ["test-fixtures"] }
-cs-bot.workspace = true
 cs-engine.workspace = true
 cs-game.workspace = true
 cs-probe.workspace = true

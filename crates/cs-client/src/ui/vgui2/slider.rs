@@ -85,6 +85,39 @@ pub fn draw_tracker_slider_rect(
     left_text: &str,
     right_text: &str,
 ) -> bool {
+    let texts = [left_text, right_text];
+    slider(ui, rt, tc, id_salt, rect, value, [min, max], texts, true)
+}
+
+/// A slider without texts that is dark and cannot be moved unless it is `enabled`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tracker_slider_if(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    enabled: bool,
+) -> bool {
+    let texts = [""; 2];
+    slider(ui, rt, tc, id_salt, rect, value, [min, max], texts, enabled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    value: &mut f32,
+    [min, max]: [f32; 2],
+    texts: [&str; 2],
+    enabled: bool,
+) -> bool {
     let r = whole(rect);
     let count = |v: f32| (f64::from(v) * STEPS + 1e-4).trunc() as i32;
     let track = Track {
@@ -97,15 +130,20 @@ pub fn draw_tracker_slider_rect(
     let mut now = before;
 
     let id = ui.make_persistent_id(id_salt);
-    let response = ui.interact(r, id, Sense::CLICK | Sense::DRAG);
-    let has_focus = tc.keyboard(id_salt, false, true).has;
+    let sense = if enabled {
+        Sense::CLICK | Sense::DRAG
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(r, id, sense);
+    let has_focus = tc.keyboard(id_salt, false, enabled).has;
     let (pressed, pointer) = tc.ctx.input(|i| {
         let down = i.pointer.primary_down();
         let at = i.pointer.interact_pos().filter(|_| down);
         (i.pointer.primary_pressed(), at)
     });
     let (start, end) = track.knob_at(now);
-    if let Some(pointer) = pointer
+    if let Some(pointer) = pointer.filter(|_| enabled)
         && response.is_pointer_button_down_on()
     {
         let x = pointer.x - r.left();
@@ -142,7 +180,7 @@ pub fn draw_tracker_slider_rect(
         take_key(tc.ctx, Key::Enter);
     }
 
-    paint_slider(ui, rt, tc, r, &track, now, [left_text, right_text]);
+    paint_slider(ui, rt, tc, r, &track, now, texts, enabled);
     if now != before {
         *value = (f64::from(now) / STEPS) as f32;
         tc.ctx.request_repaint();
@@ -150,6 +188,7 @@ pub fn draw_tracker_slider_rect(
     now != before
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_slider(
     ui: &egui::Ui,
     rt: &mut VguiRuntime,
@@ -158,6 +197,7 @@ fn paint_slider(
     track: &Track,
     value: i32,
     texts: [&str; 2],
+    enabled: bool,
 ) {
     let p = ui.painter();
     let top = r.top() + tc.t(8.0);
@@ -206,7 +246,11 @@ fn paint_slider(
         Pos2::new(r.left() + x0, middle - half),
         Pos2::new(r.left() + x1, middle + half),
     );
-    let color = tracker_color(rt, "Slider/SliderFgColor", tc.palette.control_bg);
+    let color = if enabled {
+        tracker_color(rt, "Slider/SliderFgColor", tc.palette.control_bg)
+    } else {
+        ground
+    };
     p.rect_filled(knob, 0.0, color);
     paint_tracker_border(p, rt, tc, TrackerBorder::Button, knob, None);
 }

@@ -7,13 +7,20 @@ pub struct SideStats {
     pub won: [u32; 2],
     /// Decided rounds played as terrorists and as counter-terrorists.
     pub played: [u32; 2],
+    /// Rounds won by reaching the goal of the map, by killing the other team, by time.
+    pub by: [u32; 3],
     pub kills: u32,
     pub deaths: u32,
+    /// Those of [`deaths`](Self::deaths) without an enemy's hand: falls, water, the own grenade,
+    /// the bomb.
+    pub accidents: u32,
     pub headshots: u32,
     pub planted: u32,
     pub defused: u32,
     pub exploded: u32,
     pub hostages: u32,
+    /// Times the VIP got away.
+    pub vip: u32,
     /// Kills of somebody who had killed a team mate at most [`TRADE_SECS`] before.
     ///
     /// [`TRADE_SECS`]: crate::watch::TRADE_SECS
@@ -24,6 +31,9 @@ pub struct SideStats {
     /// Shots while no living enemy was in a free line (world, doors, smoke), nor had been at a
     /// shot in the second before.
     pub unseen: u32,
+    /// Shots like these at something that can break and is near: meant for it, so they are not in
+    /// [`unseen`](Self::unseen), whatever they hit before it.
+    pub at_things: u32,
     /// Those of [`unseen`](Self::unseen) that went right at an enemy behind the wall.
     pub unseen_at_enemy: u32,
     /// Seconds the bots were alive and free to move, and of these stuck.
@@ -37,6 +47,11 @@ impl SideStats {
             self.won[i] += o.won[i];
             self.played[i] += o.played[i];
         }
+        for i in 0..3 {
+            self.by[i] += o.by[i];
+        }
+        self.accidents += o.accidents;
+        self.vip += o.vip;
         self.kills += o.kills;
         self.deaths += o.deaths;
         self.headshots += o.headshots;
@@ -48,6 +63,7 @@ impl SideStats {
         self.grenade_damage += o.grenade_damage;
         self.shots += o.shots;
         self.unseen += o.unseen;
+        self.at_things += o.at_things;
         self.unseen_at_enemy += o.unseen_at_enemy;
         self.alive_secs += o.alive_secs;
         self.stuck_secs += o.stuck_secs;
@@ -65,18 +81,20 @@ pub enum End {
     Bomb,
     Defused,
     Hostages,
-    Vip,
+    VipAway,
+    VipDead,
     Time,
     Other,
 }
 
 impl End {
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 8] = [
         (Self::Killed, "a team dead"),
         (Self::Bomb, "bomb"),
         (Self::Defused, "defused"),
         (Self::Hostages, "hostages"),
-        (Self::Vip, "VIP"),
+        (Self::VipAway, "VIP away"),
+        (Self::VipDead, "VIP dead"),
         (Self::Time, "time"),
         (Self::Other, "other"),
     ];
@@ -85,12 +103,23 @@ impl End {
     pub fn from_reason(reason: u8) -> Self {
         match reason {
             1 => Self::Bomb,
-            2 | 3 => Self::Vip,
+            2 => Self::VipAway,
+            3 => Self::VipDead,
             7 => Self::Defused,
             8 | 9 => Self::Killed,
             11 => Self::Hostages,
             12..=15 => Self::Time,
             _ => Self::Other,
+        }
+    }
+
+    /// The place in [`SideStats::by`].
+    pub fn way(self) -> Option<usize> {
+        match self {
+            Self::Bomb | Self::Defused | Self::Hostages | Self::VipAway | Self::VipDead => Some(0),
+            Self::Killed => Some(1),
+            Self::Time => Some(2),
+            Self::Other => None,
         }
     }
 }

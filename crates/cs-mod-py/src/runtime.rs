@@ -2,6 +2,7 @@
 //! syntax checker (`PySourceSyntaxCheck`), and standalone `.py` manifest synthesizer.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -82,6 +83,18 @@ pub struct PySyntaxReport {
     pub timer_count: usize,
 }
 
+/// A text that was checked and not loaded yet.
+struct Checked {
+    source: String,
+    program: Program,
+    report: PySyntaxReport,
+}
+
+thread_local! {
+    /// A reload checks a text for its report and for its manifest before it loads it.
+    static CHECKED: RefCell<Option<Checked>> = const { RefCell::new(None) };
+}
+
 /// Static + dry-load syntax validator for Python plugins (used by `xtask mod build` & `/admin`).
 pub struct PySourceSyntaxCheck;
 
@@ -89,17 +102,31 @@ impl PySourceSyntaxCheck {
     /// Parses `source` and executes top-level declarations inside a bounded dry-run VM to verify
     /// syntax, decorator arguments, and `@mod.info(...)` metadata without touching any live server.
     pub fn check(file_name: &str, source: &str) -> Result<PySyntaxReport, PyError> {
+        let known = CHECKED.with_borrow(|last| {
+            let last = last.as_ref()?;
+            let same = last.source == source && last.report.file_name == file_name;
+            same.then(|| last.report.clone())
+        });
+        if let Some(report) = known {
+            return Ok(report);
+        }
         let program = parse_source(file_name, source)?;
         let mut vm = PyVm::new("syntax_check", file_name, DEFAULT_MEMORY_BYTES)?;
         vm.exec_program(&program, DEFAULT_FUEL_PER_FRAME, None)?;
-        Ok(PySyntaxReport {
+        let report = PySyntaxReport {
             file_name: file_name.to_string(),
             meta: vm.meta,
             hook_count: vm.hooks.len(),
             chat_command_count: vm.chat_commands.len(),
             console_command_count: vm.console_commands.len(),
             timer_count: vm.startup_timers.len(),
-        })
+        };
+        CHECKED.set(Some(Checked {
+            source: source.to_string(),
+            program,
+            report: report.clone(),
+        }));
+        Ok(report)
     }
 
     /// Parse-only syntax check (faster, executes zero user code).
@@ -269,7 +296,10 @@ impl PyModInstance {
         permissions: Permissions,
         max_memory_bytes: usize,
     ) -> Result<Self, PyError> {
-        let program = parse_source(file_name, source)?;
+        let program = match CHECKED.take().filter(|last| last.source == source) {
+            Some(checked) => checked.program,
+            None => parse_source(file_name, source)?,
+        };
         let mut vm = PyVm::new(mod_id, file_name, max_memory_bytes)?;
         vm.exec_program(&program, DEFAULT_FUEL_PER_FRAME, None)?;
         tell_of_yields(mod_id, file_name, &program);

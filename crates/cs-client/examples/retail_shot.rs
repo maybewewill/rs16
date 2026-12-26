@@ -7,7 +7,8 @@
 //! retail_shot MAP X Y Z PITCH YAW [--ref shot.bmp] [--out ours.bmp] [--search] [--vm models/v_usp.mdl SEQ FRAME_SEC]
 //!             [--gamma 2.5] [--brightness 1] [--ansio 16] [--size 1280x800] [--fov 90]
 //!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
-//!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec|grid-ct|grid-t]
+//!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec|grid-ct|grid-t
+//!                       |server|bots|skill|options-bots]
 //!             [--cvars "NAME=VALUE;NAME=VALUE"]
 //!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,X,Y,Z...]] [--frames COUNT]
 //!             [--entities]
@@ -545,6 +546,9 @@ fn spawn_hud(
     let chat = chat_lines(&loc, &titles);
     let mut chosen = cs_cvar::CVarRegistry::new_with_defaults();
     for (name, value) in cvars.split(';').filter_map(|pair| pair.split_once('=')) {
+        if chosen.get(name).is_none() {
+            chosen.register(name, "-1", cs_cvar::CVarFlags::NONE, "");
+        }
         chosen.set(name, value);
     }
     let mut extras = HudExtrasContext {
@@ -568,10 +572,12 @@ fn spawn_hud(
     let (passes, step) = match dialog {
         Some("scores3") => (12, 0.2),
         Some("menu") => (3, 1.0),
+        Some("server" | "bots" | "skill" | "options-bots") => (4, 0.1),
         _ => (2, 0.0),
     };
     let mut game_menu = cs_client::ui::main_menu::MainMenuUi::default();
     game_menu.load_resources(vfs, &language);
+    let mut options = cs_client::ui::options::OptionsUi::default();
     let mut menu = cs_client::ui::screens::buy_team_class::BuyClassTeamMenuUi::default();
     for pass in 0..passes {
         let input = egui::RawInput {
@@ -583,11 +589,19 @@ fn spawn_hud(
             ..egui::RawInput::default()
         };
         ctx.begin_pass(input);
-        if dialog == Some("menu") {
+        if let Some(window @ ("menu" | "server" | "bots" | "skill" | "options-bots")) = dialog {
             use cs_client::ui::main_menu::MainMenuRenderCtx;
             // The captures have the fonts of a russian Steam and english texts.
             let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, "english");
-            let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
+            let palette = cs_client::ui::vgui_theme::VguiPalette::from(
+                cs_assets::scheme::VguiColors::load(vfs),
+            );
+            match window {
+                "server" => game_menu.new_game_open = true,
+                "bots" => game_menu.open_new_game_bots_tab(),
+                "skill" => game_menu.open_new_game_bot_skill_tab(),
+                _ => {}
+            }
             let menu_ctx = MainMenuRenderCtx {
                 loading: false,
                 vfs: Some(vfs),
@@ -596,12 +610,22 @@ fn spawn_hud(
                 in_game: true,
                 background: None,
                 steam_icon: None,
-                palette: cs_client::ui::vgui_theme::VguiPalette::from(
-                    cs_assets::scheme::VguiColors::load(vfs),
-                ),
+                palette,
                 has_keys: true,
             };
-            game_menu.show(&ctx, &mut runtime, &mut cvars, &menu_ctx);
+            if window == "options-bots" {
+                use cs_client::ui::options::{OptionsRenderCtx, OptionsTab};
+                (options.open, options.tab) = (true, OptionsTab::Bots);
+                let options_ctx = OptionsRenderCtx {
+                    vfs: Some(vfs),
+                    loc: Some(&loc),
+                    palette,
+                    steam_icon: None,
+                };
+                options.show(&ctx, &mut runtime, &mut chosen, &options_ctx);
+            } else {
+                game_menu.show(&ctx, &mut runtime, &mut chosen, &menu_ctx);
+            }
             let full = ctx.end_pass();
             out.0.append(full.textures_delta);
             out.1 = ctx.tessellate(full.shapes, 1.0);

@@ -57,4 +57,4 @@ pub use runtime::{
 pub use scroll_bar::{
     ScrollRange, WHEEL_ROWS, draw_tracker_scroll_bar, draw_tracker_scroll_bar_by, wheel_notches,
 };
-pub use slider::draw_tracker_slider_rect;
+pub use slider::{draw_tracker_slider_if, draw_tracker_slider_rect};

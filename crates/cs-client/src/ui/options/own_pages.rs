@@ -125,21 +125,38 @@ pub(super) struct OwnPages {
 }
 
 /// Where a page is drawn.
-pub(super) struct Canvas<'a, 'b> {
-    pub(super) ui: &'a mut egui::Ui,
-    pub(super) rt: &'a mut VguiRuntime,
-    pub(super) tc: &'a TrackerCtx<'b>,
-    pub(super) origin: Pos2,
+pub(in crate::ui) struct Canvas<'a, 'b> {
+    pub(in crate::ui) ui: &'a mut egui::Ui,
+    pub(in crate::ui) rt: &'a mut VguiRuntime,
+    pub(in crate::ui) tc: &'a TrackerCtx<'b>,
+    pub(in crate::ui) origin: Pos2,
 }
 
 impl Canvas<'_, '_> {
-    fn at(&self, place: Place) -> Rect {
+    pub(in crate::ui) fn at(&self, place: Place) -> Rect {
         dlg_subrect(self.origin, self.tc, place)
     }
 
     pub(super) fn label(&mut self, place: Place, text: &str) {
         let (at, color) = (self.at(place), self.tc.palette.base_text);
         self.text(at, text, TextAlignment::West, color);
+    }
+
+    /// One line, bright or dim.
+    pub(in crate::ui) fn say(&mut self, place: Place, text: &str, bright: bool) {
+        let palette = &self.tc.palette;
+        let color = if bright {
+            palette.base_text
+        } else {
+            palette.dim_text
+        };
+        let at = self.at(place);
+        self.text(at, text, TextAlignment::West, color);
+    }
+
+    /// A line across the page: `x y width`.
+    pub(in crate::ui) fn line(&self, place: [f32; 3]) {
+        paint_etched_divider(self.ui.painter(), self.origin, self.tc, place);
     }
 
     /// A sentence, in as many lines as it needs. One line stands in the middle of its place.
@@ -169,7 +186,7 @@ impl Canvas<'_, '_> {
     }
 
     /// Gives whether another line was chosen.
-    pub(super) fn list(
+    pub(in crate::ui) fn list(
         &mut self,
         id: &str,
         [label, list]: [Place; 2],
@@ -178,7 +195,7 @@ impl Canvas<'_, '_> {
         chosen: &mut usize,
         enabled: bool,
     ) -> bool {
-        self.label(label, text);
+        self.say(label, text, enabled);
         let at = self.at(list);
         let (ui, rt) = (&mut *self.ui, &mut *self.rt);
         draw_tracker_combo_box_rect(ui, rt, self.tc, id, at, names, chosen, enabled)

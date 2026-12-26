@@ -738,6 +738,36 @@ fn client_wasm_mod_draws_hud_and_handles_custom_usermsg_and_input() {
 }
 
 #[test]
+fn a_mod_without_a_client_part_asks_no_player_for_a_download() {
+    let wat = "(module (func (export \"cs_mod_init\") (result i32) (i32.const 0)))";
+    let mut host = ServerModHost::new();
+    for (id, toml, client) in [
+        ("crates", "side = \"server\"\n", None),
+        (
+            "panel",
+            "side = \"both\"\nentry_client = \"client.wat\"\n",
+            Some(wat),
+        ),
+    ] {
+        let mut pkg = make_pkg(id, toml, Some(wat), client);
+        pkg.assets
+            .insert(format!("models/{id}.mdl"), b"IDST".to_vec());
+        pkg.build_client_bundle().unwrap();
+        host.load_package(pkg).unwrap();
+    }
+
+    let asked: Vec<String> = host.client_catalog().into_iter().map(|m| m.0.id).collect();
+    assert_eq!(asked, ["panel"]);
+    // The files of both are on the server, where the downloads of the game find them.
+    let files: Vec<String> = host
+        .loaded_mod_assets()
+        .into_iter()
+        .flat_map(|(_, files)| files.into_iter().map(|f| f.0))
+        .collect();
+    assert_eq!(files, ["models/crates.mdl", "models/panel.mdl"]);
+}
+
+#[test]
 fn auto_download_verifies_sha256_enforces_prompt_and_skips_original_clients() {
     let client_wat = r#"
         (module

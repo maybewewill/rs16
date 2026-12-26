@@ -9,10 +9,12 @@ use cs_assets::bsp::BspMap;
 use cs_cvar::CVarRegistry;
 use cs_engine::{Server, ServerAssets, ServerConfig, ServerMap};
 use cs_game::CsGame;
+use cs_game::mod_hooks::CsHookSink;
 use cs_platform::{ConfigStorage, MemoryStorage};
 use cs_proto48::delta::DeltaRegistry;
 use cs_transport::LoopbackHub;
 use cs_vfs::Vfs;
+use glam::Vec3;
 
 use crate::options::{Options, Settings};
 use crate::stats::{Round, SideStats};
@@ -88,11 +90,44 @@ impl ConfigStorage for Nav {
     }
 }
 
-struct Map {
-    name: String,
+pub(crate) struct Map {
+    pub(crate) name: String,
     raw: Vec<u8>,
     bsp: Arc<BspMap>,
     nav: Nav,
+    /// Where a player can stand: the middles of the areas of the mesh.
+    pub(crate) spots: Arc<Vec<Vec3>>,
+}
+
+/// The maps of a run. Each is read by the first who asks for it.
+pub(crate) struct Maps<'a> {
+    vfs: &'a Vfs,
+    names: &'a [String],
+    maps: Vec<OnceLock<Result<Map, String>>>,
+}
+
+impl<'a> Maps<'a> {
+    pub(crate) fn new(vfs: &'a Vfs, names: &'a [String]) -> Self {
+        let maps = names.iter().map(|_| OnceLock::new()).collect();
+        Self { vfs, names, maps }
+    }
+
+    pub(crate) fn get(&self, m: usize) -> Result<&Map, String> {
+        self.maps[m]
+            .get_or_init(|| Map::load(self.vfs, &self.names[m]))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+/// A crash of one server is an error of that server only.
+pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("the server crashed".to_string()))
+}
+
+pub(crate) fn big_thread() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(STACK)
 }
 
 impl Map {
@@ -109,38 +144,41 @@ impl Map {
         for t in &mut bsp.textures {
             t.rgba = Vec::new();
         }
-        let map = Self {
+        let mut map = Self {
             name: name.to_string(),
             raw,
             bsp: Arc::new(bsp),
             nav: Nav::default(),
+            spots: Arc::default(),
         };
         // The first bot makes the mesh, which goes into `nav`.
         let mut table = Table::new(&map, vfs, &[], 1, 1, None)?;
         table.server.console_command("bot_add_t");
         table.step(5);
-        if !table.server.game().bot_nav_built() {
-            return Err("no navigation mesh".to_string());
-        }
+        let mesh = table.server.game().bot_nav_mesh();
+        let areas = mesh.ok_or("no navigation mesh")?.areas();
+        // The middle of a standing player is 36 above its feet.
+        let spots = areas.iter().map(|a| a.center() + Vec3::Z * 37.0).collect();
+        map.spots = Arc::new(spots);
         Ok(map)
     }
 }
 
 /// A server and its clock.
-struct Table {
-    server: Box<Server<CsGame>>,
+pub(crate) struct Table {
+    pub(crate) server: Box<Server<CsGame>>,
     hub: LoopbackHub,
     frames: u32,
 }
 
 impl Table {
-    fn new(
+    pub(crate) fn new(
         map: &Map,
         vfs: &Vfs,
         cvars: &[(String, String)],
         slots: u8,
         seed: u32,
-        watch: Option<&Watch>,
+        watch: Option<Box<dyn CsHookSink>>,
     ) -> Result<Self, String> {
         let mut registry = CVarRegistry::new_with_defaults();
         for (name, value) in SERVER {
@@ -159,7 +197,7 @@ impl Table {
         // have this name.
         cs_game::bots::set_nav_cache_dir(game.state_mut(), Some("\0".into()));
         if let Some(watch) = watch {
-            game.set_hook_sink(Box::new(watch.clone()));
+            game.set_hook_sink(watch);
         }
         let models = vfs.clone();
         let server = Server::new_with_assets_boxed(
@@ -185,7 +223,7 @@ impl Table {
         })
     }
 
-    fn step(&mut self, frames: u32) {
+    pub(crate) fn step(&mut self, frames: u32) {
         for _ in 0..frames {
             self.frames += 1;
             self.server
@@ -239,7 +277,7 @@ pub fn side_cvars(
     Ok(out)
 }
 
-fn check(o: &Options) -> Result<(), String> {
+pub(crate) fn check(o: &Options) -> Result<(), String> {
     let registry = CVarRegistry::new_with_defaults();
     side_cvars(&registry, &o.a, &o.b, true)?;
     match o.set.iter().find(|(n, _)| registry.get(n).is_none()) {
@@ -254,7 +292,8 @@ fn plan(o: &Options) -> (u32, u32) {
     (o.rounds.div_ceil(halves), halves)
 }
 
-fn seed_of(o: &Options, map: &str, half: u32) -> u32 {
+/// What the random numbers of a half (or another part of the run) start from.
+pub(crate) fn seed_of(o: &Options, map: &str, half: u32) -> u32 {
     // FNV-1a over what makes this half another one.
     let mut h = 0x811c_9dc5_u32;
     for b in o
@@ -282,7 +321,7 @@ fn play_half(map: &Map, vfs: &Vfs, o: &Options, half: u32, rounds: u32) -> Resul
     let watch = Watch::default();
     let slots = 2 * o.players;
     let seed = seed_of(o, &map.name, half);
-    let mut t = Table::new(map, vfs, &cvars, slots, seed, Some(&watch))?;
+    let mut t = Table::new(map, vfs, &cvars, slots, seed, Some(Box::new(watch.clone())))?;
     t.step(10);
     for _ in 0..o.players {
         for add in ["bot_add_t", "bot_add_ct"] {
@@ -345,12 +384,12 @@ pub fn run_on(
 ) -> Result<Vec<MapReport>, String> {
     check(o)?;
     let (rounds, halves) = plan(o);
-    let maps: Vec<OnceLock<Result<Map, String>>> = o.maps.iter().map(|_| OnceLock::new()).collect();
+    let maps = Maps::new(vfs, &o.maps);
     let jobs: Mutex<VecDeque<(usize, u32)>> = Mutex::new(
         // Every map once before any map again: its first half also makes the mesh, and the others
         // would only wait for it.
         (0..halves)
-            .flat_map(|h| (0..maps.len()).map(move |m| (m, h)))
+            .flat_map(|h| (0..o.maps.len()).map(move |m| (m, h)))
             .collect(),
     );
     let next = || {
@@ -360,14 +399,7 @@ pub fn run_on(
     };
     let work = |tx: mpsc::Sender<(usize, u32, Result<Half, String>)>| {
         while let Some((m, h)) = next() {
-            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let map = maps[m]
-                    .get_or_init(|| Map::load(vfs, &o.maps[m]))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                play_half(map, vfs, o, h, rounds)
-            }))
-            .unwrap_or_else(|_| Err("the server crashed".to_string()));
+            let result = guarded(|| play_half(maps.get(m)?, vfs, o, h, rounds));
             if tx.send((m, h, result)).is_err() {
                 return;
             }
@@ -376,16 +408,15 @@ pub fn run_on(
     let mut reports: Vec<MapReport> = Vec::new();
     std::thread::scope(|scope| -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
-        for _ in 0..o.jobs.clamp(1, maps.len() * halves as usize) {
+        for _ in 0..o.jobs.clamp(1, (o.maps.len() * halves as usize).max(1)) {
             let tx = tx.clone();
-            std::thread::Builder::new()
-                .stack_size(STACK)
+            big_thread()
                 .spawn_scoped(scope, || work(tx))
                 .map_err(|e| format!("no thread: {e}"))?;
         }
         drop(tx);
         type Slots = Vec<Option<Result<Half, String>>>;
-        let mut slots: Vec<Slots> = maps.iter().map(|_| vec![None; halves as usize]).collect();
+        let mut slots: Vec<Slots> = o.maps.iter().map(|_| vec![None; halves as usize]).collect();
         for (m, h, result) in rx {
             slots[m][h as usize] = Some(result);
             while let Some(row) = slots

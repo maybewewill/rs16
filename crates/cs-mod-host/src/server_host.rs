@@ -2191,7 +2191,7 @@ impl ServerModHost {
         core.custom_usermsgs.iter().cloned().collect()
     }
 
-    /// Ordered client-downloadable mod packages (having client WASM and/or assets).
+    /// Ordered client-downloadable mod packages (those with client WASM).
     pub fn client_catalog(&self) -> Vec<(ClientModEntry, Vec<u8>)> {
         let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();

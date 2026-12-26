@@ -123,7 +123,7 @@ fn has_backend(name: &str, features: Features) -> bool {
     }
 }
 
-pub(super) fn canvas<'a, 'b>(
+pub(in crate::ui) fn canvas<'a, 'b>(
     ui: &'a mut egui::Ui,
     rt: &'a mut VguiRuntime,
     form: &'a TrackerForm<'b>,

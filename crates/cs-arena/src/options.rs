@@ -2,8 +2,11 @@
 
 use std::path::PathBuf;
 
+use crate::honest::Vary;
+
 pub const USAGE: &str = "\
 usage: cargo xtask bots arena [options]
+       cargo xtask bots arena --honest [options]
   --map NAME           a map; may be given more than once (de_dust2)
   --maps all|A,B,C     all 25 original maps, or a list
   --rounds N           rounds on each map, shared by the halves (60)
@@ -17,7 +20,13 @@ usage: cargo xtask bots arena [options]
   --stuck N            places shown for each map where bots were stuck (3)
   --need-b PCT         exit code 1 unless B surely won more than PCT percent of the rounds
   --gamedir DIR        the game folder (else CS16_GAMEDIR, else the installed game)
-exit code: 0 played, or no game files; 1 --need-b not met, or a half broke off; 2 wrong options";
+  --honest             instead of a match: do bots react to what they cannot see or hear? Every
+                       game is played twice, with something else hidden (uses --map, --set,
+                       --players, --seed, --jobs, --gamedir)
+  --games N            pairs of games for each hidden thing and map, with --honest (4)
+  --secs N             seconds of each of these games (120)
+exit code: 0 played, or no game files; 1 --need-b not met, bots that knew too much, or a half
+that broke off; 2 wrong options";
 
 /// The maps the game came with.
 pub const ORIGINAL_MAPS: [&str; 25] = [
@@ -64,6 +73,13 @@ pub struct Options {
     pub stuck: usize,
     pub need_b: Option<f64>,
     pub gamedir: Option<PathBuf>,
+    /// Look for bots that know what is hidden, instead of a match.
+    pub honest: bool,
+    pub kinds: Vec<Vary>,
+    pub games: u32,
+    pub secs: u32,
+    /// The bots of [`honest`](crate::honest) are made to cheat, to see that it is found out.
+    pub cheat: bool,
 }
 
 impl Default for Options {
@@ -81,6 +97,11 @@ impl Default for Options {
             stuck: 3,
             need_b: None,
             gamedir: None,
+            honest: false,
+            kinds: Vary::ALL.map(|(vary, _)| vary).to_vec(),
+            games: 4,
+            secs: 120,
+            cheat: false,
         }
     }
 }
@@ -88,7 +109,7 @@ impl Default for Options {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Help,
-    Run(Options),
+    Run(Box<Options>),
 }
 
 fn number<T: std::str::FromStr + PartialOrd>(
@@ -126,6 +147,10 @@ impl Command {
             if matches!(arg.as_str(), "--help" | "-h") {
                 return Ok(Self::Help);
             }
+            if arg == "--honest" {
+                o.honest = true;
+                continue;
+            }
             let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
             match arg.as_str() {
                 "--map" | "--maps" => match value()?.as_str() {
@@ -146,6 +171,8 @@ impl Command {
                 "--jobs" => o.jobs = number(&arg, &value()?, 1, 256)?,
                 "--stuck" => o.stuck = number(&arg, &value()?, 0, 1000)?,
                 "--need-b" => o.need_b = Some(number(&arg, &value()?, 0.0, 100.0)?),
+                "--games" => o.games = number(&arg, &value()?, 1, 1000)?,
+                "--secs" => o.secs = number(&arg, &value()?, 10, 3600)?,
                 "--gamedir" => o.gamedir = Some(value()?.into()),
                 other => return Err(format!("unknown option `{other}`")),
             }
@@ -155,7 +182,7 @@ impl Command {
             maps.retain(|m| seen.insert(m.clone()));
             o.maps = maps;
         }
-        Ok(Self::Run(o))
+        Ok(Self::Run(Box::new(o)))
     }
 }
 
@@ -201,6 +228,15 @@ mod tests {
             panic!()
         };
         assert_eq!(o.maps, ["de_dust", "cs_italy"]);
+    }
+
+    #[test]
+    fn a_look_for_cheats_needs_no_value() {
+        let Ok(Command::Run(o)) = parse(&["--honest", "--games", "2", "--secs", "60"]) else {
+            panic!()
+        };
+        assert!(o.honest && !o.cheat);
+        assert_eq!((o.games, o.secs), (2, 60));
     }
 
     #[test]
