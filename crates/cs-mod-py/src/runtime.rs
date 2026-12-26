@@ -432,6 +432,7 @@ fn finish_outcome(
         override_str: bridge.override_str,
         rpc_return_str: bridge.rpc_return_str,
         answer: LiveValue::None,
+        failed: false,
         wasi_logs,
         fuel_used,
     };

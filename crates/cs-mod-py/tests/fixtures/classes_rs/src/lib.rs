@@ -2,7 +2,7 @@
 //! does the same.
 
 use cs_mod_sdk::live::Answer;
-use cs_mod_sdk::{HostBridge, Hud, Player, PlayerData, Scheduler, Skin, Skins, Zone};
+use cs_mod_sdk::{Camera, Currency, Entity, GameMode, HostBridge, Hud, Item, Player, PlayerClass, PlayerData, Prop, Scheduler, Shop, Side, Skin, Skins, Zone};
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
 
@@ -160,6 +160,144 @@ fn ring(host: &mut impl HostBridge) -> Answer<()> {
     Ok(())
 }
 
+const C4: Prop = Prop {
+    name: "c4",
+    size: [40.0; 3],
+    ..Prop::of("models/w_c4.mdl")
+};
+
+fn props(host: &mut impl HostBridge) -> Answer<()> {
+    C4.open(host)?;
+    C4.on_touch(host, |host, _, entity| {
+        note(host, "props", "touch");
+        let done = entity.remove(host);
+        told(host, "props", done);
+        let all = C4.all(host).map_or(9, |all| all.len());
+        note(host, "props", if all == 0 { "gone" } else { "there" });
+    })?;
+    C4.on_arrive(host, |host, _| note(host, "props", "arrived"))?;
+    Scheduler::after(1.0).run(host, |host| {
+        let done = fly(host);
+        told(host, "props", done);
+    })?;
+    Ok(())
+}
+
+fn fly(host: &mut impl HostBridge) -> Answer<()> {
+    let entity = C4.add(host, [0.0, 9000.0, 0.0], 0.0)?.unwrap_or(Entity(0));
+    C4.go(host, entity, &[[0.0, 8000.0, 0.0]], 0.5, false)?;
+    let all = C4.all(host)?;
+    note(host, "props", if all == [entity] { "one" } else { "none" });
+    Scheduler::after(1.0).run(host, move |host| {
+        let there = Entity(1).get::<[f32; 3]>(host, "origin");
+        let done = there.and_then(|at| entity.set(host, "origin", at));
+        told(host, "props", done);
+    })?;
+    Ok(())
+}
+
+const TANK: PlayerClass = PlayerClass {
+    health: Some(500.0),
+    armor: Some(100.0),
+    weapons: Some("m249 deagle"),
+    glow: Some([0, 0, 255]),
+    menu: "/class",
+    ..PlayerClass::named("Tank")
+};
+const SHOP: Shop = Shop("/shop");
+const CLASSES: Shop = Shop("/classes");
+
+fn shops(host: &mut impl HostBridge) -> Answer<()> {
+    TANK.open(host)?;
+    TANK.on_begin(host, |host, player| player.say(host, "a tank"))?;
+    TANK.ability(host, "Boom", "use", 60.0, |host, player| {
+        player.say(host, "boom");
+    })?;
+    SHOP.open(host, "Shop", None, true)?;
+    let for_tanks = Item {
+        class: "Tank",
+        ..Item::new("For tanks", 0)
+    };
+    SHOP.item(host, for_tanks, |_, _| ())?;
+    SHOP.item(host, Item::new("Tank", 0), |host, player| {
+        let done = TANK.give(host, player);
+        done.is_ok() && TANK.has(host, player) == Ok(true)
+    })?;
+    let points = Currency {
+        data: "",
+        field: "points",
+    };
+    CLASSES.open(host, "Classes", Some(points), true)?;
+    CLASSES.item(host, Item::new("Free", 0), |_, _| ())?;
+    CLASSES.item(host, Item::new("Reason", 0), |_, _| "not today")
+}
+
+const MODE: GameMode = GameMode {
+    countdown: 1.0,
+    infect: true,
+    auto: true,
+    ..GameMode::named("Tanks")
+};
+
+fn modes(host: &mut impl HostBridge) -> Answer<()> {
+    MODE.open(host)?;
+    MODE.side(
+        host,
+        Side {
+            team: "ct",
+            ..Side::named("others")
+        },
+    )?;
+    MODE.side(
+        host,
+        Side {
+            class: "Tank",
+            team: "t",
+            first: 0.75,
+            ..Side::named("tanks")
+        },
+    )?;
+    MODE.on_round(host, |host| note(host, "modes", "round"))?;
+    MODE.on_countdown(host, |host, left| note(host, "modes", &format!("left{left}")))?;
+    MODE.on_begin(host, |host| {
+        note(host, "modes", "begin");
+        let done = bite(host);
+        told(host, "modes", done);
+    })?;
+    MODE.on_infect(host, |host, _, _| note(host, "modes", "infect"))?;
+    MODE.on_end(host, |host, side| {
+        note(host, "modes", &format!("end-{}", side.unwrap_or_default()));
+        let done = MODE.stop(host);
+        told(host, "modes", done);
+    })
+}
+
+/// The one who is left joins the others.
+fn bite(host: &mut impl HostBridge) -> Answer<()> {
+    let one = MODE.players(host, "others")?[0];
+    let by = MODE.players(host, "tanks")?[0];
+    if MODE.running(host)? && MODE.side_of(host, one)?.as_deref() == Some("others") {
+        one.damage(host, Some(by), 9000.0, 0);
+    }
+    Ok(())
+}
+
+const CAMERA: Camera = Camera("eye");
+
+fn camera(host: &mut impl HostBridge) -> Answer<()> {
+    CAMERA.open(host)?;
+    CAMERA.on_end(host, |host, _| note(host, "camera", "end"))?;
+    Scheduler::after(1.0).run(host, |host| {
+        let (p, way) = (Player::new(0), [[0.0, 0.0, 500.0], [9.0, 0.0, 500.0]]);
+        let look = Some([0.0_f32; 3].into());
+        let there = CAMERA.fly(host, p, &way, 0.5, look, false);
+        let there = there == Ok(true) && CAMERA.stop(host, p) == Ok(true);
+        let again = CAMERA.fly(host, p, &way, 0.5, None, false);
+        note(host, "camera", &format!("{}", there && again == Ok(true)));
+    })?;
+    Ok(())
+}
+
 fn init(host: &mut impl HostBridge) -> i32 {
     let done = tasks(host);
     told(host, "tasks", done);
@@ -169,6 +307,14 @@ fn init(host: &mut impl HostBridge) -> i32 {
     told(host, "skins", done);
     let done = zones(host);
     told(host, "zones", done);
+    let done = props(host);
+    told(host, "props", done);
+    let done = shops(host);
+    told(host, "shops", done);
+    let done = modes(host);
+    told(host, "modes", done);
+    let done = camera(host);
+    told(host, "camera", done);
     0
 }
 

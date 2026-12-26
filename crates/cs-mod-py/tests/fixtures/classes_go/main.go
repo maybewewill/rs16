@@ -145,12 +145,114 @@ func zones() {
 	told("zones", err)
 }
 
+func props() {
+	c4 := sdk.Prop{Model: "models/w_c4.mdl", Name: "c4", Size: sdk.Vec3{X: 40, Y: 40, Z: 40}}
+	told("props", c4.Open())
+	told("props", c4.OnTouch(func(_ sdk.Player, e sdk.Entity) {
+		note("props", "touch")
+		told("props", e.Remove())
+		if all, err := c4.All(); err == nil && len(all) == 0 {
+			note("props", "gone")
+		}
+	}))
+	told("props", c4.OnArrive(func(sdk.Entity) { note("props", "arrived") }))
+	_, err := sdk.Scheduler{}.After(1, func() {
+		e, err := c4.Add(sdk.Vec3{Y: 9000}, 0)
+		told("props", err)
+		told("props", c4.Move(e, []sdk.Vec3{{Y: 8000}}, 0.5, false))
+		if all, err := c4.All(); err == nil && len(all) == 1 && all[0] == e {
+			note("props", "one")
+		}
+		_, err = sdk.Scheduler{}.After(1, func() {
+			at, err := sdk.Entity(1).Get("origin")
+			told("props", err)
+			told("props", e.Set("origin", at))
+		})
+		told("props", err)
+	})
+	told("props", err)
+}
+
+func shops() {
+	tank := sdk.PlayerClass{Name: "Tank", Health: 500, Armor: 100, Glow: [3]uint8{0, 0, 255},
+		Weapons: []string{"m249", "deagle"}, Menu: "/class"}
+	told("shops", tank.Open())
+	told("shops", tank.OnBegin(func(p sdk.Player) { p.Say("a tank") }))
+	told("shops", tank.Ability("Boom", "use", 60, func(p sdk.Player) sdk.Reply {
+		p.Say("boom")
+		return nil
+	}))
+	free := func(sdk.Player) sdk.Reply { return nil }
+	shop := sdk.Shop{Command: "/shop", Title: "Shop", Dead: true}
+	told("shops", shop.Open())
+	told("shops", shop.Item(sdk.Item{Name: "For tanks", Class: "Tank"}, free))
+	told("shops", shop.Item(sdk.Item{Name: "Tank"}, func(p sdk.Player) sdk.Reply {
+		told("shops", tank.Give(p))
+		has, _ := tank.Has(p)
+		return has
+	}))
+	classes := sdk.Shop{Command: "/classes", Title: "Classes", Field: "points", Dead: true}
+	told("shops", classes.Open())
+	told("shops", classes.Item(sdk.Item{Name: "Free"}, free))
+	told("shops", classes.Item(sdk.Item{Name: "Reason"}, func(sdk.Player) sdk.Reply { return "not today" }))
+}
+
+func modes() {
+	mode := sdk.GameMode{Name: "Tanks", Countdown: 1, Infect: true, Auto: true}
+	told("modes", mode.Open())
+	told("modes", mode.Side(sdk.Side{Name: "others", Team: "ct"}))
+	told("modes", mode.Side(sdk.Side{Name: "tanks", Class: "Tank", Team: "t", First: 0.75}))
+	told("modes", mode.OnRound(func() { note("modes", "round") }))
+	told("modes", mode.OnCountdown(func(left int) { note("modes", fmt.Sprint("left", left)) }))
+	told("modes", mode.OnBegin(func() {
+		note("modes", "begin")
+		var one, by int32
+		for slot := int32(0); slot < 4; slot++ {
+			switch side, _ := mode.SideOf(sdk.NewPlayer(slot)); side {
+			case "others":
+				one = slot
+			case "tanks":
+				by = slot
+			}
+		}
+		sdk.NewPlayer(one).Damage(by, 9000, 0)
+	}))
+	told("modes", mode.OnInfect(func(_, _ sdk.Player) { note("modes", "infect") }))
+	told("modes", mode.OnEnd(func(side string) {
+		note("modes", "end-"+side)
+		_, err := mode.Stop()
+		told("modes", err)
+	}))
+}
+
+func camera() {
+	eye := sdk.Camera{Name: "eye"}
+	told("camera", eye.Open())
+	told("camera", eye.OnEnd(func(sdk.Player) { note("camera", "end") }))
+	_, err := sdk.Scheduler{}.After(1, func() {
+		p := sdk.NewPlayer(0)
+		way := []sdk.Vec3{{Z: 500}, {X: 9, Z: 500}}
+		there, err := eye.Fly(p, way, 0.5, sdk.Vec3{}, false)
+		told("camera", err)
+		stopped, err := eye.Stop(p)
+		told("camera", err)
+		again, err := eye.Fly(p, way, 0.5, nil, false)
+		told("camera", err)
+		note("camera", yes(there && stopped && again, nil))
+	})
+	told("camera", err)
+}
+
 func init() {
 	sdk.OnInit(func() int32 {
 		tasks()
 		data()
 		openSkins()
 		zones()
+		props()
+		shops()
+		modes()
+		camera()
 		return 0
 	})
 }

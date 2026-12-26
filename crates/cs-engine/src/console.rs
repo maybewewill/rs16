@@ -100,7 +100,7 @@ pub enum ConsoleOutcome {
 }
 
 /// Replaces control characters (U+0000 to U+001F, U+007F) with `?`.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c < ' ' || c == '\u{7F}' { '?' } else { c })
         .collect()
@@ -405,6 +405,8 @@ impl<G: GameDll> Server<G> {
     pub fn operator_command(&mut self, line: &str, from: Operator) -> ConsoleOutcome {
         match self.with_game(|game, eng| game.operator_line(eng, line, from)) {
             Some(text) => output(clean_multiline(&text)),
+            // `SV_Rcon` hands the text to `Cmd_ExecuteString`: one command, whatever `;` it has.
+            None if from == Operator::Rcon => self.console_command_single(clip_line(line)),
             None => self.console_command(line),
         }
     }
@@ -763,11 +765,13 @@ impl<G: GameDll> Server<G> {
     }
 
     /// `Host_Say` typed at the console (hw.dll `0x101cf1b0`): `<hostname> text` goes to
-    /// everybody as chat.
+    /// everybody as chat. What comes by rcon has the line feed of its packet in it, in the chat
+    /// and in the log (swds.dll `0x101cce30`).
     fn console_say(&mut self, raw: &str) -> ConsoleOutcome {
         if raw.is_empty() {
             return output("");
         }
+        let raw = format!("{raw}{}", if self.rcon_line_end { "\n" } else { "" });
         // A quote in front takes the last character with it.
         let said = match raw.strip_prefix('"') {
             Some(rest) => {
@@ -775,13 +779,13 @@ impl<G: GameDll> Server<G> {
                 chars.next_back();
                 chars.as_str()
             }
-            None => raw,
+            None => &raw,
         };
         // Byte 1 makes it the player colour.
         let prefix = format!("\u{1}<{}> ", clean(&self.hostname()));
-        let said = clean(cut(said, 126usize.saturating_sub(prefix.len()).min(63)));
+        let said = clean_multiline(cut(said, 126usize.saturating_sub(prefix.len()).min(63)));
         let line = format!("{prefix}{said}\n");
-        self.log_line(&format!("Server say \"{said}\""));
+        self.log_clean_line(&format!("Server say \"{said}\""));
         let slots: Vec<u8> = (0..self.clients.len())
             .filter(|&i| self.clients[i].state == ClientState::Active && !self.clients[i].fake)
             .map(|i| i as u8)

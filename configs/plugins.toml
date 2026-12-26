@@ -139,6 +139,36 @@ path = "../mods/tools/edit.py"
 enabled = false
 runtime = "python"
 
+[[plugins]]
+path = "../mods/examples/prop.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/examples/shop.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/examples/zombie_class.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/examples/gamemode.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/gamemodes/zombies.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/examples/camera.py"
+enabled = false
+runtime = "python"
+
 # --- Legacy AMX Mod X (.amxx) Plugins ---
 # Drop compiled third-party .amxx plugins into `plugins/` or migrate with:
 #   cs-server --import-amxx <path/to/cstrike>

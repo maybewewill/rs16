@@ -131,21 +131,29 @@ impl<G: GameDll> Server<G> {
             .clamped();
             let pw = self.cvars.get_str("rcon_password").to_string();
             let was_rcon_banned = self.rcon.is_ip_banned(&from, self.real_time);
+            // `SV_Rcon` runs the packet as it came, so the line feed that most tools send at its
+            // end is a part of what is said and logged. A typed line has none.
+            let text = data.split(|&b| b == 0).next().unwrap_or_default();
+            let line_end = text.ends_with(b"\n");
             // The original writes the packet as it is, with the password: nobody may read that.
             let typed = match &dgram {
                 crate::rcon::RconDatagram::Command {
                     challenge, command, ..
                 } if self.logger.wanted() => {
-                    Some(format!("rcon {challenge} \"***\" {}", command.trim_end()))
+                    let command = crate::console::clean(command.trim_end());
+                    let end = if line_end { "\n" } else { "" };
+                    Some(format!("rcon {challenge} \"***\" {command}{end}"))
+                }
+                crate::rcon::RconDatagram::NoPassword if self.logger.wanted() => {
+                    // Whatever stands there may be the password.
+                    Some(format!("rcon ***{}", if line_end { "\n" } else { "" }))
                 }
                 _ => None,
             };
             match self.rcon.evaluate(from, self.real_time, dgram, &pw, policy) {
                 crate::rcon::RconDecision::Reply(pkts) => {
                     if let Some(typed) = typed {
-                        // Right, but with no command: no answer.
-                        let bad = if pkts.is_empty() { "" } else { "Bad " };
-                        self.log_line(&format!("{bad}Rcon: \"{typed}\" from \"{from}\""));
+                        self.log_clean_line(&format!("Bad Rcon: \"{typed}\" from \"{from}\""));
                     }
                     for pkt in pkts {
                         // SEC-11: charge unauthenticated RCON replies to the global OOB budget.
@@ -174,13 +182,17 @@ impl<G: GameDll> Server<G> {
                 }
                 crate::rcon::RconDecision::Execute(cmd) => {
                     if let Some(typed) = typed {
-                        self.log_line(&format!("Rcon: \"{typed}\" from \"{from}\""));
+                        self.log_clean_line(&format!("Rcon: \"{typed}\" from \"{from}\""));
                     }
-                    let reply_text = match self.operator_command(&cmd, Operator::Rcon) {
+                    self.rcon_line_end = line_end;
+                    let done = self.operator_command(&cmd, Operator::Rcon);
+                    self.rcon_line_end = false;
+                    let reply_text = match done {
                         crate::console::ConsoleOutcome::Output(text) => text,
                         crate::console::ConsoleOutcome::ChangeLevel(map) => {
-                            self.outbox.change_level = Some(map.clone());
-                            format!("changing level to {map}\n")
+                            let text = self.level_change_text(&cmd, &map);
+                            self.outbox.change_level = Some(map);
+                            text
                         }
                         crate::console::ConsoleOutcome::Quit => {
                             self.shutdown(net, "Server shutting down");
@@ -441,12 +453,9 @@ impl<G: GameDll> Server<G> {
         };
         self.clients[index] = Client::connected(from, self.outbox.next_userid, self.real_time);
         let name = self.views[index].userinfo.get("name").unwrap_or("");
-        let connected = format!(
-            "\"{name}<{}><{auth_id}><>\" connected, address \"{from}\"",
-            self.outbox.next_userid
-        );
+        let who = format!("\"{name}<{}><{auth_id}><>\"", self.outbox.next_userid);
         self.clients[index].auth_id = auth_id;
-        self.log_line(&connected);
+        self.log_line(&format!("{who} connected, address \"{from}\""));
 
         let result = self.call_game(|game, eng| game.client_connect(eng, slot));
         // A kick of the connecting client is answered with the reject, not `svc_disconnect`.
@@ -474,6 +483,9 @@ impl<G: GameDll> Server<G> {
         self.outbox.next_userid += 1;
         // Farewells built from the address's previous netchan would reach the new one.
         self.farewells.retain(|(addr, _)| *addr != from);
+        // The original waits for Steam's answer here (swds.dll `0x10215c70`) and writes nothing
+        // about an id that is banned, taken or refused.
+        self.log_line(&format!("{who} STEAM USERID validated"));
         encode_s2c_connection(userid, &from.to_string(), false, self.cfg.build)
     }
 

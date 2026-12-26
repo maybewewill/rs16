@@ -8,7 +8,6 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 
-use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::handshake::{encode_a2a_print, encode_s2c_challenge_rcon};
 use cs_transport::PeerAddr;
 
@@ -20,7 +19,8 @@ pub const MAX_RCON_FAILURE_ENTRIES: usize = 32;
 pub const MAX_RCON_BODY_BYTES: usize = 512;
 /// Maximum RCON command length in characters (`swds.dll:FUN_10204010`).
 pub const MAX_RCON_COMMAND_CHARS: usize = 1023;
-/// Maximum text bytes carried per `0xFFFF_FFFF 'l'` UDP response datagram.
+/// Maximum text bytes carried per `0xFFFF_FFFF 'l'` UDP response datagram. The original collects
+/// up to 1399 (`Con_Printf`, swds.dll `0x101bc310`) and then has to split the datagram.
 pub const MAX_RCON_REPLY_CHUNK: usize = 1200;
 
 #[derive(Debug, Clone)]
@@ -89,6 +89,8 @@ impl RconPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RconDatagram {
     ChallengeRequest,
+    /// `rcon` with less behind it than a challenge and a password.
+    NoPassword,
     Command {
         challenge: u32,
         password: String,
@@ -115,11 +117,15 @@ pub fn parse_rcon_datagram(raw: &[u8]) -> Option<RconDatagram> {
     }
     let after_rcon = text
         .strip_prefix("rcon")
-        .filter(|s| s.starts_with(char::is_whitespace))?
+        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))?
         .trim_start();
-    let idx = after_rcon.find(char::is_whitespace)?;
+    let Some(idx) = after_rcon.find(char::is_whitespace) else {
+        // `SV_Rcon` wants anything at all behind the word, if only the end of the line.
+        return (body[..end].len() > "rcon".len()).then_some(RconDatagram::NoPassword);
+    };
     let (ch_str, rest) = (&after_rcon[..idx], after_rcon[idx..].trim_start());
-    let challenge = ch_str.parse::<u32>().ok()?;
+    // `Q_atoi`: a word is challenge 0.
+    let challenge = ch_str.parse::<u32>().unwrap_or(0);
     let (password, command) = if let Some(after_q) = rest.strip_prefix('"') {
         let close = after_q.find('"')?;
         let pw = &after_q[..close];
@@ -349,6 +355,14 @@ impl RconState {
                 let ch = self.issue_challenge(from, now);
                 RconDecision::Reply(vec![encode_s2c_challenge_rcon(ch)])
             }
+            // No try to guess anything, so it does not count as one.
+            RconDatagram::NoPassword => {
+                RconDecision::Reply(vec![encode_a2a_print(if rcon_password.is_empty() {
+                    "Bad rcon_password.\nNo password set for this server.\n"
+                } else {
+                    "Bad rcon_password.\n"
+                })])
+            }
             RconDatagram::Command {
                 challenge,
                 password,
@@ -378,12 +392,6 @@ impl RconState {
                     };
                     return RconDecision::Reply(vec![encode_a2a_print(msg)]);
                 }
-                let trimmed = command.trim();
-                if trimmed.is_empty() {
-                    // Retail `swds.dll:0x1020b1da..0x1020b1fb` (`SV_Rcon`): empty command logs
-                    // locally ("Empty rcon\n") and sends no OOB reply packet.
-                    return RconDecision::Reply(Vec::new());
-                }
                 let capped: String = command.chars().take(MAX_RCON_COMMAND_CHARS).collect();
                 RconDecision::Execute(capped)
             }
@@ -391,31 +399,24 @@ impl RconState {
     }
 }
 
-/// Splits RCON console output into `0xFFFF_FFFF 'l' <chunk>\0` datagrams (`SV_FlushRedirect`).
-/// Returns no packets when `text` is empty (matching retail `swds.dll` `SV_FlushRedirect`).
+/// Splits RCON console output into `0xFFFF_FFFF 'l' <chunk>\0\0` datagrams (`SV_FlushRedirect`,
+/// swds.dll `0x10208a50`), where it can between two lines. A command that prints nothing has an
+/// answer, too: tools wait for it.
 pub fn encode_rcon_reply(text: &str) -> Vec<Vec<u8>> {
-    if text.is_empty() {
-        return Vec::new();
-    }
     let mut packets = Vec::new();
-    let mut start = 0;
-    while start < text.len() {
-        let mut end = (start + MAX_RCON_REPLY_CHUNK).min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    let mut rest = text;
+    loop {
+        let mut end = rest.floor_char_boundary(MAX_RCON_REPLY_CHUNK);
+        if end < rest.len() {
+            end = rest[..end].rfind('\n').map_or(end, |line| line + 1);
         }
-        if end == start {
-            break;
+        let (chunk, later) = rest.split_at(end);
+        packets.push(encode_a2a_print(chunk));
+        rest = later;
+        if rest.is_empty() {
+            return packets;
         }
-        let chunk = &text[start..end];
-        let mut w = MsgWriter::with_capacity(chunk.len() + 8);
-        w.write_i32(-1);
-        w.write_u8(b'l');
-        w.write_str(chunk);
-        packets.push(w.into_bytes());
-        start = end;
     }
-    packets
 }
 
 #[cfg(test)]

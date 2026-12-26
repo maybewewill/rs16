@@ -12,6 +12,7 @@ use crate::value::{HeapObj, NativeObjKind, PyVal};
 use crate::vm::{HostBridge, PyVm};
 
 mod bots;
+mod camera;
 mod clients;
 mod control;
 pub(crate) mod cvars;
@@ -24,9 +25,13 @@ mod looking;
 mod made;
 pub(crate) mod map;
 mod messages;
+mod modes;
 mod past;
 mod places;
+mod player_class;
+mod props;
 pub(crate) mod round;
+mod shop;
 mod skins;
 mod tasks;
 mod testing;
@@ -42,6 +47,7 @@ pub(crate) use made::{
 
 const TOPICS: &[&Topic] = &[
     &bots::TOPIC,
+    &camera::TOPIC,
     &clients::TOPIC,
     &control::TOPIC,
     &cvars::TOPIC,
@@ -53,9 +59,13 @@ const TOPICS: &[&Topic] = &[
     &huds::TOPIC,
     &looking::TOPIC,
     &messages::TOPIC,
+    &modes::TOPIC,
     &past::TOPIC,
+    &player_class::TOPIC,
+    &props::TOPIC,
     &places::TOPIC,
     &round::TOPIC,
+    &shop::TOPIC,
     &skins::TOPIC,
     &tasks::TOPIC,
     &testing::TOPIC,

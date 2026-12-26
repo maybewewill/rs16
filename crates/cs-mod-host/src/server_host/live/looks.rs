@@ -2,7 +2,7 @@
 //! what it has put on itself, so another plugin can set a model, too.
 
 use super::super::*;
-use super::skins;
+use super::{player_class, skins};
 use cs_game::weapons::WeaponId;
 
 /// The usual models for the weapon in the hands.
@@ -77,7 +77,10 @@ fn put_on(core: &mut ServerModHostCore, g: &mut GameState, eng: &mut EngineApi<'
 
 /// The model of the player themselves.
 fn dress(core: &mut ServerModHostCore, g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    let wanted = skins::model_of(core, g, eng, slot);
+    // The class of the player goes before what they chose.
+    let class = core.classes.player_classes.model_of(slot);
+    let class = class.filter(|m| skins::there(eng, &skins::player_file(m)).is_some());
+    let wanted = class.or_else(|| skins::model_of(core, g, eng, slot));
     let models = &mut core.classes.looks.models;
     let old = models.get(&slot);
     if old == wanted.as_ref() {
@@ -118,10 +121,14 @@ fn hold(core: &mut ServerModHostCore, g: &GameState, eng: &mut EngineApi<'_>, sl
     if view == 0 && hand == 0 {
         return;
     }
-    let wanted = match skins::weapon_name(id) {
+    let mut wanted = match skins::weapon_name(id) {
         Some(name) => skins::weapon_of(core, g, eng, slot, name),
         None => NOTHING,
     };
+    if id == WeaponId::Knife {
+        let knife = core.classes.player_classes.knife_of(slot);
+        wanted.0 = skins::there(eng, knife).or(wanted.0);
+    }
     let held = &mut core.classes.looks.held;
     let weapon = id as i32 as u8;
     let usual = held.get(&slot).filter(|h| h.weapon == weapon);
@@ -143,9 +150,10 @@ pub(in crate::server_host) fn spawned(
     eng: &mut EngineApi<'_>,
     slot: u8,
 ) {
+    player_class::spawned(core_arc, g, eng, slot);
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
     core.classes.huds.spawned(slot, eng.clock());
-    if core.classes.skins.in_use() {
+    if core.classes.has_looks() {
         put_on(&mut core, g, eng, slot);
     }
 }
@@ -158,7 +166,7 @@ pub(in crate::server_host) fn deployed(
     slot: u8,
 ) {
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-    if core.classes.skins.in_use() {
+    if core.classes.has_looks() {
         core.classes.looks.held.remove(&slot);
         hold(&mut core, g, eng, slot);
     }

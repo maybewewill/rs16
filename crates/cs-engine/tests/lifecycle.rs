@@ -654,7 +654,47 @@ fn probe_survives_changelevel() {
     assert!(info.map_path.contains("second"), "{}", info.map_path);
     assert_eq!(info.spawn_count, spawn_count + 1);
     assert_eq!(h.server.client_state(slot), ClientState::Active);
-    assert_eq!(h.server.game().client_disconnect_calls, 0);
+    // It left the old map and asked for the new one.
+    let game = h.server.game();
+    assert_eq!(
+        (game.client_disconnect_calls, game.client_connect_calls),
+        (1, 2)
+    );
+    assert_eq!(h.server.client_count(), 1);
+}
+
+#[test]
+fn a_game_may_refuse_a_player_on_the_next_map() {
+    let mut h = Harness::new(4);
+    let mut a = joined(&mut h, "A", &mut []);
+    h.server.change_map(ServerMap::stub("second"));
+    h.server.game_mut().refuse = Some("not here".to_string());
+    h.step(&mut [&mut a], 100);
+    let ProbeState::Disconnected(reason) = a.state() else {
+        panic!("{:?}", a.state());
+    };
+    assert_eq!(reason, "Server refused connection because:  not here");
+    let game = h.server.game();
+    assert_eq!(
+        (
+            game.client_disconnect_calls,
+            game.client_put_in_server_calls
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn the_only_slot_is_not_told_to_leave() {
+    let mut h = Harness::new(1);
+    let mut a = joined(&mut h, "A", &mut []);
+    h.server.change_map(ServerMap::stub("second"));
+    rejoined(&mut h, &mut [&mut a], "second");
+    let game = h.server.game();
+    assert_eq!(
+        (game.client_disconnect_calls, game.client_connect_calls),
+        (0, 1)
+    );
 }
 
 #[test]
@@ -726,7 +766,7 @@ fn two_clients_survive_changelevel() {
     );
     assert_eq!(game.server_activate_calls, 2);
     assert_eq!(game.server_deactivate_calls, 1);
-    assert_eq!(game.client_disconnect_calls, 0);
+    assert_eq!(game.client_disconnect_calls, 2);
     assert_eq!(game.client_put_in_server_calls, 4);
 }
 
@@ -959,8 +999,8 @@ fn client_stalled_after_changelevel_is_dropped() {
     );
     h.step(&mut [], 10);
     assert_eq!(h.server.client_state(0), ClientState::Free);
-    // It was not in the server on the new map.
-    assert_eq!(h.server.game().client_disconnect_calls, 0);
+    // It was not in the server on the new map: only the old one was left.
+    assert_eq!(h.server.game().client_disconnect_calls, 1);
 }
 
 #[test]

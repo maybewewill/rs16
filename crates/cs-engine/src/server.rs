@@ -191,6 +191,8 @@ pub struct Server<G: GameDll> {
     pub(crate) peer_ip_order: BTreeMap<u64, PeerAddr>,
     pub(crate) peer_ip_seq: u64,
     pub(crate) logger: crate::logging::ServerLogger,
+    /// The rcon packet whose command runs now ends with a line feed.
+    pub(crate) rcon_line_end: bool,
     pub(crate) paused: bool,
     pub(crate) packed_files: crate::downloads::PackedFiles,
     pub(crate) masters: crate::master::MasterRegistration,
@@ -512,6 +514,7 @@ impl<G: GameDll> Server<G> {
             peer_ip_order: BTreeMap::new(),
             peer_ip_seq: 0,
             logger: crate::logging::ServerLogger::default(),
+            rcon_line_end: false,
             paused: false,
             packed_files: crate::downloads::PackedFiles::default(),
             masters: crate::master::MasterRegistration::default(),
@@ -705,10 +708,15 @@ impl<G: GameDll> Server<G> {
 
     /// `Log_Printf`: a line of the engine, after those the game wrote before it.
     pub(crate) fn log_line(&mut self, text: &str) {
+        self.log_clean_line(&crate::console::clean(text));
+    }
+
+    /// [`log_line`](Self::log_line) for a text whose line feeds belong into it.
+    pub(crate) fn log_clean_line(&mut self, text: &str) {
         self.flush_log_lines();
         if self.logger.wanted() {
             self.logger.read_cvars(&self.cvars, self.cfg.max_clients);
-            self.logger.log(self.real_time, text);
+            self.logger.log_clean(self.real_time, text);
         }
     }
 
@@ -719,7 +727,7 @@ impl<G: GameDll> Server<G> {
         self.logger.close_log_file(self.real_time);
     }
 
-    fn flush_log_lines(&mut self) {
+    pub(crate) fn flush_log_lines(&mut self) {
         if self.outbox.log_lines.is_empty() {
             return;
         }
@@ -2188,7 +2196,24 @@ impl<G: GameDll> Server<G> {
             self.world.forget(u16::from(slot) + 1);
             self.outbox.client_left(slot);
             self.clients[index].put_in_server = false;
+            self.clients[index].left_game = true;
             self.views[index].active = false;
+        }
+        // `SV_New_f` (swds.dll `0x1020aa00`) asks the game at every `new`; here the first time
+        // was at the connect.
+        if std::mem::take(&mut self.clients[index].left_game) {
+            let result = self.call_game(|game, eng| game.client_connect(eng, slot));
+            self.drain_outbox();
+            if self.clients[index].is_free() {
+                return;
+            }
+            if let Err(reason) = result {
+                self.kick(
+                    slot,
+                    &format!("Server refused connection because:  {reason}"),
+                );
+                return;
+            }
         }
         self.clients[index].reset_frames();
         let info = ServerInfoMsg {

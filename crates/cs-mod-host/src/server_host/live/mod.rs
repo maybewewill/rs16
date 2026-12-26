@@ -15,6 +15,7 @@ use crate::natives::entity_handle;
 
 mod asks;
 mod bots;
+mod camera;
 mod classes;
 mod clients;
 mod control;
@@ -29,9 +30,13 @@ mod looks;
 pub(super) mod map;
 mod menus;
 pub(super) mod messages;
+mod modes;
 mod past;
 mod places;
+mod player_class;
+mod props;
 mod round;
+mod shop;
 mod skins;
 mod sounds;
 mod tasks;
@@ -47,6 +52,7 @@ const TOPICS: &[&[Function]] = &[
     asks::FUNCTIONS,
     bots::FUNCTIONS,
     clients::READS,
+    camera::FUNCTIONS,
     clients::FUNCTIONS,
     control::FUNCTIONS,
     cvars::FUNCTIONS,
@@ -58,9 +64,13 @@ const TOPICS: &[&[Function]] = &[
     huds::FUNCTIONS,
     looking::FUNCTIONS,
     messages::FUNCTIONS,
+    modes::FUNCTIONS,
     past::FUNCTIONS,
     places::FUNCTIONS,
+    player_class::FUNCTIONS,
+    props::FUNCTIONS,
     round::FUNCTIONS,
+    shop::FUNCTIONS,
     skins::FUNCTIONS,
     sounds::FUNCTIONS,
     tasks::FUNCTIONS,
@@ -88,12 +98,14 @@ enum When {
 }
 use When::{Live, Load};
 
-pub(super) use classes::{Classes, tick as tick_classes};
+pub(super) use classes::{Classes, round_starts, tick as tick_classes};
 pub(super) use data::joined as player_joined;
 pub(super) use huds::other_text;
 pub(super) use looking::{CallWatch, tick_watch};
 pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as player_spawned};
 pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
+pub(super) use modes::{holds_round, infected, is_peace, stops_end};
+pub(super) use player_class::{knife_damage, may_have};
 pub(super) use zones::{after_move, before_move};
 
 type Answer = Result<LiveValue, LiveError>;

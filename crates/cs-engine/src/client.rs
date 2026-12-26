@@ -63,6 +63,9 @@ pub(crate) struct Client {
     pub(crate) signon_since: f64,
     /// `GameDll::client_put_in_server` was called for this connection.
     pub(crate) put_in_server: bool,
+    /// The game heard that this client left, but it is still connected: it asks the game again
+    /// at its next `new`.
+    pub(crate) left_game: bool,
     /// Unreliable bytes for the next datagram.
     pub(crate) unreliable: Vec<u8>,
     /// Real time the client may still spend on user commands.
@@ -172,6 +175,7 @@ impl Client {
             connected_at: 0.0,
             signon_since: 0.0,
             put_in_server: false,
+            left_game: false,
             unreliable: Vec::new(),
             budget: MsecBudget::new(),
             timebase: 0.0,

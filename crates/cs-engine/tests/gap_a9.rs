@@ -803,7 +803,8 @@ fn gap_254_rcon_base_ip_bounded_failures_filterban_and_empty_reply_ignored() {
         "RCON failure table must stay bounded to 32 base IP entries"
     );
 
-    // Authenticated empty RCON command & empty reply emit 0 packets (`swds.dll:0x1020b1da`).
+    // Nothing to run is answered with nothing, but answered (`SV_FlushRedirect`, swds.dll
+    // `0x10208a50`; asked of hlds 10210).
     let admin = udp([198, 51, 100, 200], 27005);
     let RconDecision::Reply(ch_pkts) = rcon.evaluate(
         admin,
@@ -824,13 +825,20 @@ fn gap_254_rcon_base_ip_bounded_failures_filterban_and_empty_reply_ignored() {
     };
     assert_eq!(
         rcon.evaluate(admin, 100.1, empty_cmd, "secret", policy),
-        RconDecision::Reply(Vec::new()),
-        "empty authenticated RCON command must send 0 packets"
+        RconDecision::Execute(String::new())
     );
+    assert_eq!(encode_rcon_reply(""), [b"\xFF\xFF\xFF\xFFl\0\0".to_vec()]);
+    // Long answers break between two lines.
+    let lines = "a line of twenty ch.\n".repeat(120);
+    let packets = encode_rcon_reply(&lines);
+    assert!(packets.len() > 1);
+    let text = |p: &Vec<u8>| String::from_utf8(p[5..p.len() - 2].to_vec()).unwrap();
     assert!(
-        encode_rcon_reply("").is_empty(),
-        "encode_rcon_reply(\"\") must return 0 packets"
+        packets
+            .iter()
+            .all(|p| text(p).ends_with(".\n") && p.len() < 1400)
     );
+    assert_eq!(packets.iter().map(text).collect::<String>(), lines);
 
     // Live server: 3 bad RCON passwords from rotating ports ban the IP in `self.bans` too, so
     // `SV_FilterPacket` blocks non-RCON traffic (`getchallenge`) from that IP immediately.

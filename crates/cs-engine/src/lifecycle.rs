@@ -129,8 +129,9 @@ impl<G: GameDll> Server<G> {
     /// old id can match), the area tree and the precache tables are rebuilt for `map` and the
     /// game activates it; then every connected client restarts its sign-on, its old reliable
     /// data discarded and `reconnect` sent through the reliable stream. The init buffer and the light styles of
-    /// the old map are cleared (the new map's activation refills them). Clients are not reported
-    /// to the game as disconnected: its `server_deactivate` owns that state. Call it between
+    /// the old map are cleared (the new map's activation refills them). With more than one slot
+    /// the game hears `client_disconnect` for everybody who was in the server, before it
+    /// deactivates the map, and `client_connect` when they ask for the new one. Call it between
     /// [`frame`] calls.
     ///
     /// A map change the game asked for before the switch, or while it deactivated the old map or
@@ -143,12 +144,27 @@ impl<G: GameDll> Server<G> {
         // `maps/<old>_unload.cfg` runs while the old map is still current (`sub_1020C5F0`).
         let _ = self.exec_map_unload_config();
         self.inactivate_fake_clients();
-        self.with_game(|game, eng| game.server_deactivate(eng));
-        for (client, view) in self.clients.iter_mut().zip(&mut self.views) {
-            client.put_in_server = false;
+        // From here on nobody is sent anything.
+        let mut inside = Vec::new();
+        for (slot, (client, view)) in (0u8..).zip(self.clients.iter_mut().zip(&mut self.views)) {
+            if std::mem::take(&mut client.put_in_server) && self.cfg.max_clients > 1 {
+                client.left_game = true;
+                inside.push(slot);
+            }
             view.active = false;
             view.view_entity = None;
         }
+        // `SV_SpawnServer` (swds.dll `0x1020cba0`) does this right after the game deactivated the
+        // old map; the game here clears its players there, so it hears of them first.
+        self.outbox.changing_map = true;
+        for slot in inside {
+            self.call_game(|game, eng| game.client_disconnect(eng, slot));
+        }
+        self.outbox.changing_map = false;
+        self.drain_outbox();
+        // These lines still belong into the log file of the old map.
+        self.flush_log_lines();
+        self.with_game(|game, eng| game.server_deactivate(eng));
         self.spawn_count += 1;
         // `SV_SpawnServer` (`g_psv.paused = FALSE`, hw.dll `0x1020EC81`): a new map starts
         // running; clients get no `svc_setpause` and reconnect.

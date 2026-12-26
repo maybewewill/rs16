@@ -120,7 +120,7 @@ cargo xtask mod new my_go_mod --lang go
 (cd mods/my_go_mod && GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o server.wasm .)
 ```
 
-`fuel_per_frame` in `mod.toml` (500000 unless set, 10000000 at most) is what one call of a hook, timer or command may use. A call that needs more ends there with an error. Test with a full server: what loops over players or entities needs more there. A Go module may do four times as much for the same number, because its code is longer; give it the most all the same, because its garbage collector can run inside any call.
+`fuel_per_frame` in `mod.toml` (500000 unless set, 10000000 at most) is what one call of a hook, timer or command may use. A call that needs more ends there with an error; while it loads, a WASM module always has the most. Test with a full server: what loops over players or entities needs more there. A Go module may do four times as much for the same number, because its code is longer; give it the most all the same, because its garbage collector can run inside any call.
 
 Fuel counts steps, not time. A few functions take much longer than they cost: `json.dumps` of a very long list, `mod.save_places()`, `in` on a long text. The server stands still while a call runs. When one takes more than 100 milliseconds, the log says so, once a minute for each plugin: `[shop] timer pay took 312 ms; the server stands still for so long`. Do such work seldom and in parts, a part in each frame.
 
@@ -131,7 +131,7 @@ Fuel counts steps, not time. A few functions take much longer than they cost: `j
 | Primitive | Summary |
 |---|---|
 | `vfx_*` | Protocol 48 `SVC_TEMPENTITY` helpers (`laser_beam`, `shockwave_ring`, `explosion`, `aura_light`, `screen_fade`, etc.) |
-| Places (`traces`) | `stand_spot` (where a standing player dropped from a point fits, on a floor, out of walls, water, sky and `trigger_hurt`) and `walk_area` (the spots that can be walked to from a box, with walking distance); `ent_get_bounds` and `ent_set_angles` under `entities` |
+| Places (`traces`) | `stand_spot` (where a standing player dropped from a point fits, on a floor, out of walls, water, sky and `trigger_hurt`) and `walk_area` (the spots that can be walked to from a box, with walking distance; in Python `spacing=160` gives fewer, over the whole map); `ent_get_bounds` and `ent_set_angles` under `entities` |
 | `CustomWeaponSpec` | Declarative custom `v_`/`p_`/`w_` models, sound, damage, clip, recoil, knockback, and cost |
 | `i18n` | `configs/lang/*.toml`, `lang.toml` beside the `mod.toml` of a plugin, AMXX `data/lang/*.txt`; players switch via `/lang en` or `/lang ru` |
 | RBAC Admins | `configs/admins.toml` + `users.ini` (`a..z` flags by SteamID, IP, or Name + `_pw`) |
@@ -228,7 +228,7 @@ def on_think(ev):
 - These calls are answered at once, in the middle of the callback, and everything the callback asked for before them is done first. Without them the changes of a callback (`player.slay()`, `player.armor = 50`) are done when it returns. What was written is what a read gives, in both cases; what the game works out itself (dead after `slay`) shows after the next call of this kind. What such a call has done stays done if the callback fails later.
 - While the plugin is loaded there is no map yet. `create_entity` then waits for the start of the map and gives no entity; other calls of this kind are an error that says so. Set things up in the hook `server_activate`.
 - An entity that is gone stays gone: `valid` is false and a write is a `ValueError`, also when a new entity has its place. Of a gone entity `origin`, `velocity`, `health`, `flags` and `classname` are empty; to read another field is an error. What would end the game of a player is refused with the reason: a model that was not precached, `solid 4` without a brush model, a `movetype` that does not exist.
-- What a plugin causes calls the hooks of all plugins, wherever it was caused. The plugin itself hears of it (`post` phase) when its callback is over, never in the middle of it. Hooks go four deep at most and 256 calls for one event; what comes after that happens without hooks, and the log names the plugin.
+- What a plugin causes calls the hooks of all plugins, wherever it was caused. The plugin itself hears of it (`post` phase) when its callback is over, never in the middle of it. So its own `pre` hook cannot forbid what one of its callbacks causes before a later call of this kind: do such a thing (`player.damage()` in a mode with its own `round_end_check`) last in the callback, and the `pre` hook is asked as well. Hooks go four deep at most and 256 calls for one event; what comes after that happens without hooks, and the log names the plugin.
 - Plugins get an event in the order of `priority`, then as they were loaded, AMX Mod X plugins last. Each sees what the one before it changed.
 
 ### The map and its light
@@ -356,6 +356,7 @@ for number, a, b in heal.places(): ...          # the corners, or the middle and
 - A zone may have many places. Who goes from one into another of the same zone neither leaves nor enters.
 - The server follows the way of each player, not only where they are: nobody is too fast for a thin place, on a map to surf as well. `heal.time()` is the time of `mod.time` in seconds, exact to a thousandth, so the difference of two is the time for a run. Who is put elsewhere (a teleport, a new life) was not in the places between.
 - In a box a part of the player is enough, in a round place it is their middle. Who dies or goes away leaves.
+- Boxes that `configs/places/<map>.toml` has under the name of the zone belong to it on that map, without a line of code (see [tools for plugin authors](MODDING-TOOLS.md#named-places-of-a-map)). They have numbers below 0, and `remove` and `resize` do not change them.
 - Places are there until the map ends, 512 for each plugin. Make them in the hook `server_activate` or when they are needed.
 - The client can draw 128 beams at once. `show` takes the 96 nearest edges within 1500 units; call it again before the time is over.
 - Rust: `Zone("heal")`, Go: `Zone{Name: "heal"}`, C++: `Zone{"heal"}`, with the same names (`OnEnter` and so on in Go).
@@ -378,6 +379,119 @@ score.clear(player)                             # None: all players
 - After a spawn, when the client empties its screen, the server sends them again. They end with the map and the plugin.
 - Rust: `Hud { y: 0.1, ..Hud::named("score") }`, Go: `NewHud("score")`, C++: `Hud{.name = "score", .y = 0.1f}`; there `ShowAll` and `show_all` are for all players.
 
+**`Prop`** (permission `entities`): things in the world that players touch and use, and that move.
+
+```python
+from cs16 import Prop
+crate = Prop("models/w_c4.mdl", solid=True, size=(32, 32, 32))   # a kind of thing
+
+@crate.on_use                                   # the key E; and @crate.on_touch
+def opened(player, box):
+    player.add_money(1000)
+    box.remove()
+
+box = crate.add((100, 0, 64), yaw=90)           # one of them, in a callback: an entity
+crate.move(box, [(200, 0, 64), (300, 100, 0)], seconds=4)   # a curve through these places
+
+@crate.on_arrive
+def landed(box): ...
+
+crate.animate(box, "open")                      # an animation of the model by its name or number
+crate.stop(box); crate.all(); crate.clear()
+```
+
+- The kind is made while the plugin is loaded, because the clients must know the model before the map starts. `add` then puts one into the world, as often as you like (512 for each plugin).
+- More for a kind: `falls=True` (it drops to the ground), `animation=`, `keep=True` (it stays when a round starts; the others go), and `name=` when two kinds have the same model. All go with the map and the plugin.
+- `move` has `loop=True` for a closed way without an end, and `turn=False` for a thing that does not look where it goes. 1 to 64 places.
+- `on_touch` is called once when a player comes, and again when they have been away. A solid thing stops players, but they go through it while `move` moves it and while they are in it, so that nobody is ever stuck in one.
+- Rust: `Prop { solid: true, ..Prop::of("models/w_c4.mdl") }` with `go` for `move`; Go: `Prop{Model: ...}`, C++: `Prop{.model = "models/w_c4.mdl"}`.
+
+**`Camera`** (permission `entities`): a player sees the map from a place that flies along a curve.
+
+```python
+from cs16 import Camera
+camera = Camera()                               # with a name when a plugin has more than one
+
+way = [(0, 0, 500), (800, 0, 400), (900, 600, 300)]
+camera.fly(player, way, seconds=8, look_at=(400, 0, 0))   # or an entity; without it: ahead
+camera.stop(player)
+
+@camera.on_end                                  # the way is over, they have their own eyes again
+def end(player): ...
+```
+
+- With one place in the list the camera stays there; `loop=True` flies until `stop`. 1 to 64 places.
+- The player is still in the game and can be hurt. A round, a new life or a death does not end the flight; the map and the end of the plugin do.
+- Rust: `Camera("intro")`, Go: `Camera{Name: "intro"}`, C++: `Camera{"intro"}`, each with `open` while the plugin is loaded.
+
+**`Shop`** (permission `menus`): a menu of things with prices.
+
+```python
+from cs16 import Shop
+shop = Shop("Shop", command="/shop")            # the title, and what players write in the chat
+
+@shop.item("100 health", 1500, per_round=1)     # the function gives what was paid for
+def health(player):
+    if player.health >= 100:
+        return "You are healthy"                # a text or False: they keep the money
+    player.health = 100
+
+points = Shop("Points", command="/points", currency=(data, "points"))   # a number in PlayerData
+shop.show(player)
+shop.buy(player, "100 health")                  # as if they had chosen it
+```
+
+- More for an item: `per_map=`, `team="ct"`, `access="t"` (letters of admin flags), `player_class=zombie` (a `PlayerClass` of this plugin). The menu shows the price, what the player has, and why something is closed.
+- The price is taken before the function runs. A `False`, a text or an error in the function gives it back. A purchase that was given back does not count for the limits.
+- Only the living buy, unless the shop has `dead=True`. Without `currency` it is the money of the game.
+- Rust: `Shop("/shop")` with `open(host, title, currency, dead)`, `item(host, Item::new("100 health", 1500), |host, player| ...)`. Go: `Shop{Command: "/shop", Title: "Shop"}`. C++: `Shop{"/shop"}`, `shop.item({.name = "100 health", .price = 1500}, fn)`.
+
+**`PlayerClass`** (permission `entities`): what a player can take and do. A zombie in a few lines:
+
+```python
+from cs16 import PlayerClass
+zombie = PlayerClass("Zombie", health=1500, speed=290, gravity=0.7, model="guerilla",
+                     glow=(0, 255, 0), knife_damage=60, weapons=[])
+
+@zombie.ability("Leap", key="use", cooldown=5)
+def leap(player):
+    return player.leap(600, up=300)             # False in the air: then there is no need to wait
+
+zombie.give(player)                             # at once, and in each new life
+zombie.take(player)                             # as in the game again; False: was no zombie
+zombie.has(player), zombie.players()
+```
+
+- What is left out is as in the game. `weapons=["scout", "deagle"]` are all the weapons they can have besides the knife; others cannot be picked up or bought, and are gone when the class begins. Who has nothing but the knife when the class ends gets what a new life begins with, the pistol of the team for instance.
+- More to choose: `armor=`, `knife="models/v_claws.mdl"` (the knife as the player sees it), `keep=False` (only for this life), `team=`, `access=`, and `menu="/class"`: a menu of all classes with this command, where players choose for their next life; the chat tells them what they chose.
+- `key` is `use`, `reload`, `attack2` or `duck`. `@zombie.on_begin`, `@zombie.on_spawn` and `@zombie.on_end` get the player.
+- **Zombie models.** `model` is a folder in `models/player`. It must be made for players of Counter-Strike, with their 111 sequences in the same order; the zombies of Half-Life have others and would stand and slide. A normal model with a green `glow` always works. If the server does not have the file, the log says so when the map starts, and the players wear their usual model: no client is asked for a file that is not there.
+- A class with a model goes before the skin that the player has chosen. A player has one class at a time.
+- Rust: `PlayerClass { health: Some(1500.0), ..PlayerClass::named("Zombie") }` with `open`; there `weapons: Some("ak47 deagle")` is a text. Go: `PlayerClass{Name: "Zombie", Health: 1500, Weapons: []string{}}`. C++: `PlayerClass{.name = "Zombie", .health = 1500, .only_knife = true}`; `leap(player, 600, 300)` is a function of its own there.
+
+**`GameMode`** (permission `entities`): who plays on which side, when it begins, who wins, and what happens to the dead. An infection:
+
+```python
+from cs16 import GameMode
+mode = GameMode("Infection", countdown=15, infect=True, time_wins="humans")
+mode.side("humans", team="ct", text="The humans live!")
+mode.side("zombies", zombie, team="t", first=1, text="No human is left!", sound="zombie/zo_alert10.wav")
+
+mode.start()                                    # with a new round; auto=True: with every map
+mode.stop()                                     # the game has its rounds back; False: it did not run
+```
+
+- `first` is how many players begin on a side, or below 1 which part of them (`0.125` is one in eight, at least one). All others begin on the first side without it. The server chooses them when the `countdown` after the freeze time is over; until then players cannot hurt each other.
+- `infect=True`: whom a side with `first` would kill joins it instead. `respawn=5` brings the dead back after so many seconds, `respawn_as="zombies"` on this side.
+- A side wins when nobody else lives (`last_side_wins=False` turns that off), or when the time of the round is over and it is `time_wins`. `mode.win("humans", text=, sound=)` ends the round for a reason of your own, `mode.win()` with a draw.
+- While a mode runs, the bomb, hostages and the death of a team do not end the round; `round_ends=True` leaves that as it is. When the mode stops, its plugin goes or the map changes, everything is as in the game again.
+- `@mode.on_round`, `@mode.on_countdown` (gets the seconds that are left; without it the server shows them), `@mode.on_begin`, `@mode.on_infect` (the player, and by whom), `@mode.on_end` (the side that won, or `None`).
+- `mode.put(player, "zombies")` changes the side, `mode.side_of(player)`, `mode.players("zombies")` are the living ones, `mode.running()`.
+- One mode runs at a time; to start a second one is an error that names the first.
+- Rust: `GameMode { infect: true, ..GameMode::named("Infection") }` and `Side { first: 1.0, ..Side::named("zombies") }`. Go: `GameMode{Name: ...}` with `OnBegin` and so on, where `Always: true` is `last_side_wins=False`. C++: `GameMode{.name = "Infection", .infect = true}`, `mode.side({.name = "zombies", .player_class = "Zombie"})`; `auto` is a word of that language, so it is `.autostart` there.
+
+A whole mode with a shop, points and skins in 150 lines: [`mods/gamemodes/zombies.py`](../mods/gamemodes/zombies.py).
+
 **`Rewind`** (permission `entities`): the last seconds of the game, to go back to and to see again. [`mods/show/rewind.py`](SHOWPIECES.md#rewind) is a whole plugin made with it.
 
 ```python
@@ -394,7 +508,7 @@ past.watching(dead); past.unwatch(dead)
 - On the way back all of them look through their own eyes: players walk backwards and get up, grenades fly back, and the money, the score and the round clock run back too. Then the game goes on from there with everything as it was. It works with the original client.
 - A point to go on from is kept every half a second, so `back` goes up to half a second further than asked and answers how far. A new round and a new map are walls: `kept()` starts from 0.
 - Who joined since then stays as they are, and who left does not come back. The votes and the chat stay, too.
-- What plugins know is their own: variables, `PlayerData` and entities that a plugin made do not go back; the hook `rewound` says when to put them right. `mod.time` is the time of the game and does; the tasks of `Scheduler` and `@mod.timer` have their own clock, which never does.
+- What plugins know is their own: variables, `PlayerData` and entities that a plugin made do not go back, nor do classes of players and the sides of a `GameMode`: who became a zombie since then is one still; the hook `rewound` says when to put them right. `mod.time` is the time of the game and does; the tasks of `Scheduler` and `@mod.timer` have their own clock, which never does.
 - On the way back the game stands still: no hook of the game comes, and what players type, apart from chat, is dropped.
 - `watch` is for the dead and for spectators. Attack, jump and a respawn end it.
 - Rust: `Rewind::keep(host, 30.0)` while the module is loaded, then `Rewind::back(host, 6.0, 2.0)` and the other names. Go: `Rewind{}.Keep(30)`, `Rewind{}.Back(6, 2)`. C++: `Rewind::keep(30.0f)`, `Rewind::back(6.0f, 2.0f)`.
@@ -523,7 +637,7 @@ def who(player, args):
 | `info(key)`, `set_info(key, value)` | a key of its userinfo. `_pw` and `password` need the permission `admins`, `*` keys cannot be set | `player.info("lang")` |
 | `set_flags(f)`, `add_flags(f)`, `remove_flags(f)` | admin flags as letters or bits (permission `admins`); AMX Mod X plugins see the same | `player.add_flags("b")` |
 
-The hook `client_connect` has `address` (`ip:port`) beside `name`. In Rust the same are methods of `Player` (`player.godmode(host)?`), in Go too (`player.Godmode()`), in C++ `cs16::PlayerState(player).godmode()`.
+The hook `client_connect` has `address` (`ip:port`) beside `name`. When the map changes, `client_disconnect` comes for every player before the map ends, and `client_connect` again when the player asks for the new map; the `userid` stays. In Rust the same are methods of `Player` (`player.godmode(host)?`), in Go too (`player.Godmode()`), in C++ `cs16::PlayerState(player).godmode()`.
 
 ---
 

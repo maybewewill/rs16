@@ -12,6 +12,7 @@ use crate::player::Player;
 
 pub mod bots;
 pub mod call;
+pub mod camera;
 pub mod clients;
 pub mod control;
 pub mod cvars;
@@ -24,9 +25,13 @@ pub mod huds;
 pub mod looking;
 pub mod map;
 pub mod messages;
+pub mod modes;
 pub mod past;
 pub mod places;
+pub mod player_class;
+pub mod props;
 pub mod round;
+pub mod shop;
 pub mod skins;
 pub mod sounds;
 pub mod tasks;
@@ -36,17 +41,22 @@ pub mod weapons;
 pub mod zones;
 
 pub use call::Reply;
+pub use camera::Camera;
 pub use cvars::{Cvar, CvarInfo};
 pub use data::PlayerData;
 pub use entities::{Entity, Ignore, Trace, set_entities, trace_hull, trace_line, trace_lines};
 pub use huds::Hud;
 pub use looking::{CallTime, call_times, trace_texture};
 pub use messages::Message;
+pub use modes::{GameMode, Side};
 pub use past::Rewind;
 pub use places::{
     Place, Spot, add_place, change_place, note_place, place, place_in_view, places, places_near,
     places_revision, remove_place, save_places, unsaved_places,
 };
+pub use player_class::PlayerClass;
+pub use props::Prop;
+pub use shop::{Currency, Item, Shop};
 pub use skins::{Skin, Skins};
 pub use sounds::Sound;
 pub use tasks::{Plan, Scheduler, Task};

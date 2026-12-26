@@ -2519,7 +2519,10 @@ fn callback_failed(
             core.messages.forget_mod(mod_id);
         }
     }
-    done.map(|done| *done)
+    done.map(|mut done| {
+        done.failed = true;
+        *done
+    })
 }
 
 /// Names the errors the log left out, once their place is quiet.
@@ -5625,6 +5628,17 @@ impl CsHookSink for ServerModHostSink {
         phase: HookPhase,
         ctx: &mut PlayerTakeDamageCtx,
     ) -> HookAction {
+        if phase == HookPhase::Pre
+            && let Some(damage) = live::knife_damage(&self.core, ctx)
+        {
+            ctx.damage = damage;
+        }
+        if phase == HookPhase::Pre
+            && ctx.attacker.is_some_and(|a| a != ctx.victim)
+            && live::is_peace(&self.core)
+        {
+            return HookAction::Supercede;
+        }
         let ev = ActiveEvent {
             i32_args: [
                 i32::from(ctx.victim),
@@ -5730,7 +5744,10 @@ impl CsHookSink for ServerModHostSink {
             ..Default::default()
         };
         let res = dispatch_hook_core(&self.core, Some(g), eng, HookId::PlayerKilled, phase, &ev);
-        if phase == HookPhase::Pre && res.action == HookAction::Supercede {
+        if phase == HookPhase::Pre
+            && (res.action == HookAction::Supercede
+                || live::infected(&self.core, g, eng, ctx.victim, ctx.killer))
+        {
             return HookAction::Supercede;
         }
         if phase == HookPhase::Post {
@@ -5904,6 +5921,9 @@ impl CsHookSink for ServerModHostSink {
         phase: HookPhase,
         ctx: &mut CanBuyItemCtx,
     ) -> HookAction {
+        if phase == HookPhase::Pre && !live::may_have(&self.core, ctx.slot, ctx.item_id) {
+            return HookAction::Supercede;
+        }
         let ev = ActiveEvent {
             i32_args: [
                 i32::from(ctx.slot),
@@ -5971,6 +5991,9 @@ impl CsHookSink for ServerModHostSink {
         phase: HookPhase,
         ctx: &mut CanHavePlayerItemCtx,
     ) -> HookAction {
+        if phase == HookPhase::Pre && !live::may_have(&self.core, ctx.slot, ctx.weapon_id) {
+            return HookAction::Supercede;
+        }
         let ev = ActiveEvent {
             i32_args: [i32::from(ctx.slot), i32::from(ctx.weapon_id), 0, 0, 0, 0],
             ..Default::default()
@@ -6196,6 +6219,9 @@ impl CsHookSink for ServerModHostSink {
             i32_args: [ctx.round_num as i32, 0, 0, 0, 0, 0],
             ..Default::default()
         };
+        if phase == HookPhase::Pre {
+            live::round_starts(&self.core, g, eng);
+        }
         dispatch_hook_core(&self.core, Some(g), eng, HookId::RoundStart, phase, &ev).action
     }
 
@@ -6206,6 +6232,9 @@ impl CsHookSink for ServerModHostSink {
         phase: HookPhase,
         ctx: &mut RoundEndCtx,
     ) -> HookAction {
+        if phase == HookPhase::Pre && live::stops_end(&self.core, g) {
+            return HookAction::Supercede;
+        }
         let ev = ActiveEvent {
             i32_args: [
                 i32::from(ctx.winner),
@@ -6425,6 +6454,9 @@ impl CsHookSink for ServerModHostSink {
     }
 
     fn on_round_end_check(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>) -> HookAction {
+        if live::holds_round(&self.core, g) {
+            return HookAction::Supercede;
+        }
         match self.tell_stops(g, eng, HookId::RoundEndCheck, HookPhase::Pre, [0; 4]) {
             true => HookAction::Supercede,
             false => HookAction::Continue,
@@ -7205,7 +7237,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         );
         let memory = Arc::clone(&core_arc.lock().unwrap_or_else(|e| e.into_inner()).entities);
         cs_amxx::entities::forget(&memory);
-        // Players may leave while the next map loads, without a `client_disconnect`.
+        // Players may leave while the next map loads, without another `client_disconnect`.
         core_arc.lock().unwrap_or_else(|e| e.into_inner()).screens = Screens::default();
         self.host.services().lock().menus.close_all();
         self.host.flush_persistent_services();
@@ -7410,7 +7442,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         let _ = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
             amxx.on_client_put_in_server(eng, hooks, slot);
         });
-        // After a change of the map a client is put in without connecting again.
+        // Whoever connected has been told already; a bot is put in without connecting.
         tell_authorized(&core_arc, self.cs_state_mut(), eng, slot);
         let _ = dispatch_hook_core(
             &core_arc,
@@ -7428,13 +7460,16 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
     }
 
     fn client_disconnect(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        // At a change of the map the player is still connected and comes back: what belongs to
+        // the connection stays, and what belongs to the map goes with `server_deactivate`.
+        let stays = eng.changing_map();
         self.pending_catalog_slots.remove(&slot);
         self.host.core().authorized.remove(&slot);
         let core_arc = self.host.core_arc();
         let _ = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
             amxx.on_client_disconnect(eng, hooks, slot);
         });
-        {
+        if !stays {
             let services = self.host.services();
             let mut svc = services.lock();
             svc.menus.clear_slot(slot);
@@ -7474,7 +7509,9 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             .clear_slot(slot);
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
         core.tracks.gone(slot);
-        core.classes.client_left(slot);
+        if !stays {
+            core.classes.client_left(slot);
+        }
         core.cameras.drop_camera(eng, slot);
         drop(core);
         cache_snapshot_core(&core_arc, self.cs_state_mut().map(|g| &*g), eng);

@@ -123,8 +123,20 @@ impl EngineSnapshot {
 
     /// `walk_area`: see [`PlaceWorld::walk_area`].
     pub fn walk_area(&self, mins: [f32; 3], maxs: [f32; 3], max_distance: f32) -> Vec<WalkSpot> {
+        self.walk_area_apart(mins, maxs, max_distance, 0.0)
+    }
+
+    /// See [`PlaceWorld::walk_area_apart`].
+    pub fn walk_area_apart(
+        &self,
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        max_distance: f32,
+        spacing: f32,
+    ) -> Vec<WalkSpot> {
+        let [mins, maxs] = [mins, maxs].map(Vec3::from_array);
         self.place_world().map_or_else(Vec::new, |w| {
-            w.walk_area(Vec3::from_array(mins), Vec3::from_array(maxs), max_distance)
+            w.walk_area_apart(mins, maxs, max_distance, spacing)
         })
     }
 }

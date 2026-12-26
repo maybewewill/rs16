@@ -782,11 +782,18 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
     }),
     ("remove_quotes", |_, vm, p| {
         let s = vm.param_bytes(p, 1)?;
-        let quoted = s.len() >= 2 && s.starts_with(b"\"") && s.ends_with(b"\"");
-        if quoted {
-            write_back(vm, p, 1, &s[1..s.len() - 1], s.len())?;
+        let Some(rest) = s.strip_prefix(b"\"") else {
+            return Ok(0);
+        };
+        // The end of a line of a file with CR LF goes, too, quote or not.
+        let line = rest.strip_suffix(b"\r").unwrap_or(rest);
+        let inner = line.strip_suffix(b"\"");
+        if let Some(inner) = inner {
+            write_back(vm, p, 1, inner, s.len())?;
+        } else if line.len() < rest.len() {
+            write_back(vm, p, 1, &s[..s.len() - 1], s.len())?;
         }
-        Ok(i32::from(quoted))
+        Ok(i32::from(inner.is_some()))
     }),
     ("strtolower", |_, vm, p| {
         map_ascii(vm, p, u8::to_ascii_lowercase)

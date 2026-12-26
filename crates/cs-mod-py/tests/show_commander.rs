@@ -57,6 +57,9 @@ def where(name):
 def put(name, x, y, z):
     named(name).set_origin((float(x), float(y), float(z)))
 
+def die(name):
+    named(name).slay()
+
 def spots(count):
     """Places the first bot can walk to, all over the map."""
     x, y, z = [p for p in mod.players() if p.is_bot][0].origin
@@ -72,7 +75,7 @@ def aim(name, x, y, z):
     a, b, c = [float(n) - m for n, m in zip((x, y, z), named(name).origin)]
     return f"{-math.degrees(math.atan2(c, math.hypot(a, b)))} {math.degrees(math.atan2(b, a))}"
 
-WORDS = {"bots": bots, "tasks": tasks, "ask": ask, "buttons": buttons, "where": where, "put": put, "spots": spots, "nearest": nearest, "aim": aim}
+WORDS = {"bots": bots, "tasks": tasks, "ask": ask, "buttons": buttons, "where": where, "put": put, "die": die, "spots": spots, "nearest": nearest, "aim": aim}
 
 @mod.console_command("see")
 def run(player, words):
@@ -89,7 +92,7 @@ fn field() -> ServerMap {
         }
     };
     let mut all = vec![entity(&[("classname", "worldspawn")])];
-    for y in [0, 90, 180, 270] {
+    for y in [-180, -90, 0, 90, 180, 270] {
         for (class, x) in [("info_player_start", -900), ("info_player_deathmatch", 600)] {
             let origin = format!("{x} {y} 37");
             all.push(entity(&[("classname", class), ("origin", &origin)]));
@@ -143,7 +146,9 @@ fn real_maps() -> Vec<(ServerMap, CsGame)> {
 
 /// A server with this many bots of the terrorists, and Ann, who leads them.
 fn server(bots: usize) -> (Bench, usize) {
-    server_on(field(), CsGame::new(), bots)
+    let (mut b, ann) = server_on(field(), CsGame::new(), bots);
+    assert_eq!(told(&mut b, "bots").split(' ').count(), bots);
+    (b, ann)
 }
 
 fn server_on(map: ServerMap, game: CsGame, bots: usize) -> (Bench, usize) {
@@ -166,7 +171,6 @@ fn server_on(map: ServerMap, game: CsGame, bots: usize) -> (Bench, usize) {
         let _ = b.server.console_command("bot_add_t");
     }
     b.run(5.0);
-    assert_eq!(told(&mut b, "bots").split(' ').count(), bots);
     (b, ann)
 }
 
@@ -203,10 +207,19 @@ fn rings(b: &mut Bench, who: usize, seconds: f64) -> Vec<u8> {
     of
 }
 
+/// Whether the client of `who` is told of this player.
+fn sees(b: &Bench, who: usize, player: u16) -> bool {
+    b.players[who].probe.entities().contains_key(&player)
+}
+
 #[test]
 fn a_commander_leads_the_bots_from_above() {
     let (mut b, ann) = server(2);
     b.expect(ann, "say /commander", "menu", "Buy rifles and armor");
+    let middle = |line: &&str| line.starts_with("text 4") || line.starts_with("center");
+    let last = seen(&b, ann, "").into_iter().rfind(middle);
+    let own = last.is_some_and(|text| text.contains("Left button picks"));
+    assert!(own, "in place of Free Look: {last:?}");
     assert_eq!(told(&mut b, "ask Ann alive"), "False");
     assert_eq!(told(&mut b, "ask Ann team"), "1");
     assert!(place(&mut b, "Ann").z > 600.0);
@@ -254,7 +267,7 @@ fn enemies_are_there_when_the_team_sees_them() {
     let _ = b.server.console_command("bot_zombie 1");
     b.run(6.0);
     let number = u16::from(b.players[eve].probe.player_slot().unwrap()) + 1;
-    let there = |b: &Bench| b.players[ann].probe.entities().contains_key(&number);
+    let there = |b: &Bench| sees(b, ann, number);
     b.send(ann, "say /commander");
     b.run(1.0);
     assert!(!there(&b), "there is a wall between them");
@@ -277,6 +290,65 @@ fn enemies_are_there_when_the_team_sees_them() {
     let at = place(&mut b, "Eve");
     click(&mut b, ann, ATTACK2, at);
     assert_eq!(told(&mut b, "tasks"), "attack");
+    b.finish();
+}
+
+#[test]
+fn a_bot_may_leave_before_it_hears_the_order() {
+    let (mut b, ann) = server(4);
+    b.send(ann, "say /commander");
+    b.send(ann, "menuselect 1");
+    let to = Vec3::new(-700.0, -500.0, 0.0);
+    let aim = told(&mut b, &format!("aim Ann {} {} {}", to.x, to.y, to.z));
+    let angles: Vec<f32> = aim.split(' ').map(|n| n.parse().unwrap()).collect();
+    b.players[ann].angles = [angles[0], angles[1], 0.0];
+    b.run(0.2);
+    b.players[ann].buttons = ATTACK2;
+    while !told(&mut b, "tasks").contains("go") {
+        b.run(0.01);
+    }
+    let last = told(&mut b, "bots").rsplit(' ').next().unwrap().to_string();
+    let _ = b.server.console_command(&format!("bot_kick {last}"));
+    b.run(1.0);
+    assert_eq!(told(&mut b, "tasks"), "go go go");
+    b.finish();
+}
+
+#[test]
+fn a_round_and_a_map_end_with_a_commander_in_the_air() {
+    let (mut b, ann) = server(1);
+    let eve = b.join("Eve", 2, false);
+    let _ = b.server.console_command("bot_zombie 1");
+    b.run(6.0);
+    let number = u16::from(b.players[eve].probe.player_slot().unwrap()) + 1;
+    b.send(ann, "say /commander");
+    b.run(1.0);
+    assert!(!sees(&b, ann, number), "there is a wall between them");
+    // The last one of the team dies: the round is lost, and the next one begins.
+    let bot = told(&mut b, "bots");
+    told(&mut b, &format!("die {bot}"));
+    b.run(1.0);
+    assert_eq!(told(&mut b, &format!("ask {bot} alive")), "False");
+    b.run(8.0);
+    assert_eq!(told(&mut b, &format!("ask {bot} alive")), "True");
+    assert_eq!(told(&mut b, "ask Ann alive"), "False");
+    assert!(place(&mut b, "Ann").z > 600.0);
+    assert!(!sees(&b, ann, number), "nobody has seen her yet");
+    let at = place(&mut b, &bot);
+    click(&mut b, ann, ATTACK, at);
+    assert_eq!(rings(&mut b, ann, 1.0).len(), 1);
+    // On the next map nobody is above, and nobody is hidden.
+    b.server.change_map(field());
+    b.run(4.0);
+    for (who, team) in [(ann, 1), (eve, 2)] {
+        b.send(who, &format!("jointeam {team}"));
+        b.send(who, "joinclass 1");
+    }
+    b.run(4.0);
+    assert_eq!(told(&mut b, "ask Ann alive"), "True");
+    assert_eq!(told(&mut b, "ask Eve alive"), "True");
+    assert!(sees(&b, ann, number));
+    assert_eq!(rings(&mut b, ann, 1.0), [0u8; 0]);
     b.finish();
 }
 
@@ -357,9 +429,12 @@ fn who_may_be_a_commander() {
 fn on_real_maps() {
     for (map, game) in real_maps() {
         let name = map.name.clone();
-        let (mut b, ann) = server_on(map, game, 3);
+        let (mut b, ann) = server_on(map, game, 12);
         let _ = b.server.console_command("mp_roundtime 9");
         b.send(ann, "say /commander");
+        b.run(0.5);
+        let rows = |line: &&str| line.matches("  100  ").count();
+        let list = seen(&b, ann, "hud").iter().map(rows).max();
         let words = told(&mut b, "spots 12");
         let n: Vec<f32> = words.split(' ').map(|n| n.parse().unwrap()).collect();
         let (mut came, mut refused, mut all) = (0, 0, 0);
@@ -388,7 +463,9 @@ fn on_real_maps() {
                 told(&mut b, &near).parse::<f32>().unwrap() < 120.0
             }));
         }
-        println!("{name}: {all} clicks, a bot came {came} times, refused {refused}");
+        println!(
+            "{name}: {list:?} in the list, {all} clicks, a bot came {came} times, refused {refused}"
+        );
         // Many of these clicks are made outside of the map, where a line ends at once.
         assert!(refused * 2 < all, "{name}");
         b.finish();

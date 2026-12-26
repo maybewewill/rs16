@@ -400,7 +400,8 @@ fn level_change_drops_fake_clients_as_rehlds() {
     assert!(disconnect < deactivate, "{order:?}");
     assert_eq!(h.server.client_state(bot), ClientState::Free);
     assert_eq!(h.server.fake_client_count(), 0);
-    assert_eq!(h.server.game().client_disconnect_calls, 1);
+    // The bot and Alice.
+    assert_eq!(h.server.game().client_disconnect_calls, 2);
     assert_eq!(h.server.game().server_deactivate_calls, deactivated + 1);
     assert_ne!(
         h.server.client_state(a.player_slot().unwrap()),

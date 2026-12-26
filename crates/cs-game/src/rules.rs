@@ -872,6 +872,38 @@ fn terminate_round_with(
     });
 }
 
+/// See [`crate::mod_hooks::end_round`].
+pub(crate) fn end_round(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    winner: Option<Team>,
+    text: &str,
+    delay: f64,
+) -> bool {
+    if g.rules.round_win_status != WinStatus::None {
+        return false;
+    }
+    // The log has the words of the game, which programs that read it know.
+    let (status, event) = match winner {
+        Some(Team::Terrorist) => {
+            g.num_terrorist_wins += 1;
+            (WinStatus::Terrorists, "Terrorists_Win")
+        }
+        Some(Team::Ct) => {
+            g.num_ct_wins += 1;
+            (WinStatus::Cts, "CTs_Win")
+        }
+        _ => (WinStatus::Draw, "Round_Draw"),
+    };
+    update_team_scores(g, eng);
+    if !text.is_empty() {
+        menus::print_center_all(eng, text);
+    }
+    log::round_end(g, eng, winner, event);
+    terminate_round_with(g, eng, delay, status, text, 0);
+    true
+}
+
 fn terminate_round(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64, status: WinStatus) {
     let sentence = match status {
         WinStatus::Cts => "#CTs_Win",

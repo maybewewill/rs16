@@ -140,7 +140,7 @@ pub(super) fn model_of(
 }
 
 /// The number of a model on this map. The empty name would be number 0.
-fn there(eng: &EngineApi<'_>, model: &str) -> Option<u16> {
+pub(super) fn there(eng: &EngineApi<'_>, model: &str) -> Option<u16> {
     eng.model_index(model).filter(|i| *i != 0)
 }
 
@@ -174,6 +174,15 @@ pub(super) fn dropped_of(
 /// The name of a weapon without `weapon_`.
 pub(super) fn weapon_name(id: WeaponId) -> Option<&'static str> {
     item_info(id)?.name.strip_prefix("weapon_")
+}
+
+/// The number of the weapon with this name, with or without `weapon_`.
+pub(super) fn weapon_id(name: &str) -> Option<u8> {
+    let name = name.to_lowercase();
+    let name = name.strip_prefix("weapon_").unwrap_or(&name);
+    let mut all = (1..=30).filter_map(WeaponId::from_i32);
+    let id = all.find(|id| weapon_name(*id) == Some(name))?;
+    Some(id as i32 as u8)
 }
 
 /// Shows the menu: of one kind, or the list of kinds when there are several.
@@ -323,8 +332,7 @@ impl Call<'_, '_> {
         }
         let name = self.text(at)?.to_lowercase();
         let name = name.strip_prefix("weapon_").unwrap_or(&name);
-        let all = (1..=30).filter_map(WeaponId::from_i32);
-        match name == PLAYER || all.filter_map(weapon_name).any(|w| w == name) {
+        match name == PLAYER || weapon_id(name).is_some() {
             true => Ok(name.to_string()),
             false => Err(self.wrong(at, "a weapon, like \"ak47\"")),
         }

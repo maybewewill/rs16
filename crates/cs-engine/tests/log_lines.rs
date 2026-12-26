@@ -61,7 +61,7 @@ fn cvars_talk_and_kicks_are_written_like_the_original() {
         }
     }
     let joined = lines(&mut h);
-    assert_eq!(joined.len(), 1, "{joined:#?}");
+    assert_eq!(joined.len(), 2, "{joined:#?}");
     let (who, address) = joined[0].split_once(" connected, address ").unwrap();
     assert!(
         who.starts_with(r#""a<1><"#) && who.ends_with(r#"><>""#),
@@ -71,6 +71,7 @@ fn cvars_talk_and_kicks_are_written_like_the_original() {
         address.starts_with('"') && address.ends_with('"'),
         "{address}"
     );
+    assert_eq!(joined[1], format!("{who} STEAM USERID validated"));
     say(&mut h, "kick a");
     let kicked = lines(&mut h);
     assert_eq!(kicked, [format!(r#"Kick: {who} was kicked by "Console""#)]);
@@ -156,7 +157,9 @@ fn an_address_hears_the_lines_without_a_log_and_no_rcon_password() {
             }
         }
     }
-    let rcon = format!(r#"Rcon: "rcon {challenge} "***" mp_c4timer 21" from "198.51.100.1:27500""#);
+    // The line feed at the end of the packet is a part of it.
+    let rcon =
+        format!("Rcon: \"rcon {challenge} \"***\" mp_c4timer 21\n\" from \"198.51.100.1:27500\"");
     assert!(heard.contains(&format!(": {rcon}\n")), "{heard}");
     assert!(
         heard.contains(r#"Server cvar "mp_c4timer" = "21""#),
@@ -166,6 +169,102 @@ fn an_address_hears_the_lines_without_a_log_and_no_rcon_password() {
     for password in ["topsecret", "wrongsecret"] {
         assert!(!heard.contains(password), "{heard}");
     }
+}
+
+#[test]
+fn what_rcon_says_has_the_line_end_of_its_packet() {
+    let (mut h, mut net) = (Harness::new(4), Net::default());
+    for line in ["mp_logfile 0", "rcon_password pw", "log on"] {
+        say(&mut h, line);
+    }
+    net.inbound.push((at(1), encode_challenge_rcon()));
+    let reply = net.frame(&mut h);
+    let OobPacket::S2cChallengeRcon(challenge) = parse_oob_packet(&reply[0].1).unwrap() else {
+        panic!("no challenge");
+    };
+    lines(&mut h);
+    let long = "x".repeat(70);
+    let mut said = |text: &str, end: bool| {
+        let mut packet = encode_rcon(challenge, "pw", &format!("say {text}"));
+        if !end {
+            packet.truncate(packet.iter().rposition(|&b| b == b'\n').unwrap());
+        }
+        net.inbound.push((at(1), packet));
+        net.frame(&mut h);
+        let all = lines(&mut h);
+        all.into_iter()
+            .find(|l| l.starts_with("Server say"))
+            .unwrap()
+    };
+    assert_eq!(said("from afar", true), "Server say \"from afar\n\"");
+    assert_eq!(said("from afar", false), "Server say \"from afar\"");
+    assert_eq!(said("\"in quotes\"", true), "Server say \"in quotes\"\"");
+    let cut = format!("Server say \"{}\"", &long[..63]);
+    assert_eq!(said(&long, true), cut);
+    // A line that is typed has none.
+    say(&mut h, "say typed here");
+    assert_eq!(lines(&mut h), ["Server say \"typed here\""]);
+}
+
+/// As hlds 10210 answered on 2026-12-26.
+#[test]
+fn every_rcon_packet_is_answered_and_is_one_command() {
+    let (mut h, mut net) = (Harness::new(4), Net::default());
+    say(&mut h, "rcon_password pw");
+    net.inbound.push((at(1), encode_challenge_rcon()));
+    let reply = net.frame(&mut h);
+    let OobPacket::S2cChallengeRcon(challenge) = parse_oob_packet(&reply[0].1).unwrap() else {
+        panic!("no challenge");
+    };
+    let old = h.server.map_name().to_string();
+    let mut ask = |packet: Vec<u8>| {
+        net.inbound.push((at(1), packet));
+        let sent = net.frame(&mut h);
+        let [(_, answer)] = &sent[..] else {
+            panic!("{} answers", sent.len());
+        };
+        let text = answer.strip_prefix(b"\xff\xff\xff\xffl").unwrap();
+        String::from_utf8(text.strip_suffix(b"\0\0").unwrap().to_vec()).unwrap()
+    };
+    for (command, answer) in [
+        ("mp_c4timer 44", ""),
+        ("nosuchcommand", ""),
+        ("", ""),
+        ("echo a; echo b", "a; echo b \n"),
+        ("mp_c4timer", "\"mp_c4timer\" is \"44\"\n"),
+        (
+            "changelevel de_dust2",
+            &format!("couldn't exec maps/{old}_unload.cfg\ncouldn't exec maps/de_dust2_load.cfg\n"),
+        ),
+    ] {
+        assert_eq!(
+            ask(encode_rcon(challenge, "pw", command)),
+            answer,
+            "{command}"
+        );
+    }
+    for short in ["rcon\n".to_string(), format!("rcon {challenge}\n")] {
+        let packet = [b"\xff\xff\xff\xff", short.as_bytes()].concat();
+        assert_eq!(ask(packet), "Bad rcon_password.\n", "{short}");
+    }
+}
+
+#[test]
+fn a_refused_player_has_no_validated_id() {
+    let mut h = Harness::new(4);
+    for line in ["mp_logfile 0", "log on"] {
+        say(&mut h, line);
+    }
+    lines(&mut h);
+    h.server.game_mut().refuse = Some("no".to_string());
+    let mut a = h.add_probe("a");
+    h.step(&mut [&mut a], 60);
+    let told = lines(&mut h);
+    assert!(
+        told.iter().any(|l| l.contains(" connected, address ")),
+        "{told:#?}"
+    );
+    assert!(told.iter().all(|l| !l.contains("validated")), "{told:#?}");
 }
 
 /// The lines about cvars in the console of `p`, and none of them twice.

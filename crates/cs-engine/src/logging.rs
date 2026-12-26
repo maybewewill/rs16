@@ -340,14 +340,16 @@ impl ServerLogger {
     /// `Log_Printf` (`swds.dll:0x10202420`): the addresses hear every line, the console and the
     /// file only those written while the log is on.
     pub fn log(&mut self, secs: f64, body: &str) {
+        self.log_clean(secs, &crate::console::clean(body));
+    }
+
+    /// [`log`](Self::log) for a text without control characters, but for the line feeds that
+    /// belong into it.
+    pub(crate) fn log_clean(&mut self, secs: f64, body: &str) {
         if !self.wanted() {
             return;
         }
-        let clean_body: String = body
-            .chars()
-            .map(|c| if c < ' ' || c == '\u{7F}' { '?' } else { c })
-            .collect();
-        let mut line = Self::format_hl_line(self.local_secs(secs), &clean_body);
+        let mut line = Self::format_hl_line(self.local_secs(secs), body);
         line.truncate(line.floor_char_boundary(MAX_LOG_LINE));
         if self.address.is_some() || !self.addresses.is_empty() {
             self.pending_udp.push(Pending {

@@ -468,6 +468,21 @@ what the bot thinks itself, and reaches its legs and where it looks, not its aim
 9. `zone.show(player, seconds, color)` draws the nearest edges with beams for one player.
 10. A server without a zone does nothing for this.
 
+### Prop (permission `entities`)
+
+1. `Prop("models/w_c4.mdl", solid=True)` is a kind, made while the plugin is loaded: models must be precached before the map starts.
+2. `prop.add(place, yaw)` puts one into the world and gives the entity; 512 for each plugin.
+3. `on_touch(player, entity)` once for each visit, `on_use(player, entity)` with the key E, `on_arrive(entity)`.
+4. `prop.move(entity, points, seconds, loop, turn)`: a curve through all points at the same speed. Players go through a solid thing while it moves and as long as they are in it: it is solid again when nobody is inside.
+5. `prop.animate(entity, name, speed)`, `prop.stop(entity)`, `prop.all()`, `prop.clear()`.
+6. They go when a round starts (`keep=True` stays), with the map and with the plugin.
+
+### Camera (permission `entities`)
+
+1. `camera.fly(player, points, seconds, look_at, loop)`: the curve of `Prop.move`; `look_at` is a place, an entity or nothing (ahead).
+2. `camera.stop(player)`, `on_end(player)` when the way is over.
+3. The view goes back to the player at the end, at `stop` and with the plugin, and is set again after a new life.
+
 ### Shop (permission `menus`)
 
 1. `Shop("Shop", command="/shop")`, then `@shop.item("100 HP", 1000)` over a function that gets the buyer.
@@ -476,7 +491,7 @@ what the bot thinks itself, and reaches its legs and where it looks, not its aim
 4. `currency=(data, "points")` takes the money from a field of PlayerData; without it from the game.
 5. The menu shows prices and why an item is closed (too expensive, limit, team).
 6. Only living players buy, unless `dead=True`.
-7. `shop.open(player)`, `shop.buy(player, "100 HP")`.
+7. `shop.show(player)`, `shop.buy(player, "100 HP")`.
 8. Several plugins may have shops with their own commands; a command that is taken is an error.
 
 ### Skins (permission `entities`)
@@ -491,10 +506,10 @@ what the bot thinks itself, and reaches its legs and where it looks, not its aim
 8. `skins.set(player, name)`, `skins.get(player)`.
 9. A class with its own model goes before the skin.
 
-### PlayerClass (permission `weapons`)
+### PlayerClass (permission `entities`)
 
-1. `PlayerClass("Zombie", health=1500, speed=280, gravity=0.7, model="arctic", glow=(0, 200, 0), knife_damage=60, weapons=["knife"])`.
-2. `zombie.set(player)`, `zombie.has(player)`, `zombie.players()`, `zombie.remove(player)`.
+1. `PlayerClass("Zombie", health=1500, speed=280, gravity=0.7, model="arctic", glow=(0, 200, 0), knife_damage=60, weapons=[])`; the knife is always allowed.
+2. `zombie.give(player)`, `zombie.take(player)`, `zombie.has(player)`, `zombie.players()`.
 3. Everything comes back at every spawn; `keep=False` ends the class with the life.
 4. Weapons that are not allowed cannot be picked up or bought, and are taken away when the class begins.
 5. `@zombie.on_begin`, `@zombie.on_end`, `@zombie.on_spawn`.
@@ -506,15 +521,14 @@ what the bot thinks itself, and reaches its legs and where it looks, not its aim
 ### GameMode (permission `entities`)
 
 1. `GameMode("Infection", countdown=10)`, `mode.start()`, `mode.stop()`, `auto=True` starts with the map.
-2. While it runs the game's own round ends are off (`round_ends=True` leaves them on); they come back at its end, whatever ended it.
-3. `@mode.on_round`, `@mode.on_countdown(left)`, `@mode.on_begin`, `@mode.on_end(winner)`.
-4. `mode.win("zombies", text, sound)` ends the round with a text and a sound for all.
-5. `mode.side("zombies", zombie, team="t")`: a side is a class and a team; `mode.put(player, "zombies")` converts.
-6. `last_side_wins=True`: the round is won when only one side has living players.
-7. `respawn=3` brings the dead back after 3 s; `respawn_as="zombies"` on that side.
-8. `infect=True`: who is killed by the first side joins it.
-9. `time_wins="humans"`: who wins when the round time is over.
-10. One mode runs at a time; a second `start` is an error that names the first.
+2. `mode.side("zombies", zombie, team="t", first=1, text=, sound=)`: a side is a class and a team; `first` players begin on it, chosen by the server after the countdown.
+3. While it runs the game's own round ends are off (`round_ends=True` leaves them on); they come back at its end, whatever ended it. It does this with the hooks 65 and `round_end`, not with a flag in the rules.
+4. The time of the round is the mode's, too: it ends the round a quarter of a second before the game would.
+5. `on_round`, `on_countdown(left)`, `on_begin`, `on_infect(player, by)`, `on_end(winner)`.
+6. `mode.win("zombies", text, sound)` ends the round; `mode.put(player, "zombies")` converts.
+7. `last_side_wins`, `time_wins="humans"`, `respawn=3`, `respawn_as="zombies"`, `infect=True`.
+8. Before each round both teams get as many players, because one team alone has too few places to start from.
+9. One mode runs at a time; a second `start` is an error that names the first.
 
 ### Hud (permission `messages`)
 

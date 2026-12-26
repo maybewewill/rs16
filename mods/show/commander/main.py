@@ -30,7 +30,7 @@ HEIGHT = 700             # so far above the team the commander begins
 GREEN, RED = (60, 255, 90, 200), (255, 60, 40, 200)
 RIFLE = {Team.T: "ak47", Team.CT: "m4a1"}
 
-team = Hud("commander_team", x=0.02, y=0.3, color=(160, 220, 255), priority=8)
+team = Hud("commander_team", x=0.8, y=0.33, color=(160, 220, 255), priority=8)
 
 commanders = {}          # slot: Commander
 
@@ -41,11 +41,16 @@ class Commander:
         self.chosen = []         # the slots of the bots that listen
         self.known = {}          # slot of an enemy: until when it is seen
         self.turn = 0
+        self.orders = []         # who is told in the next moments where to go
         friends = [p.origin for p in mod.players() if p.team == self.team and p.alive] or [player.origin]
         x, y, z = [sum(axis) / len(friends) for axis in zip(*friends)]
         self.place, self.view = (x - HEIGHT / 2, y, z + HEIGHT), (60.0, 0.0, 0.0)
         player.take_buttons(KEYS)
-        player.observe(self.place, self.view)
+        self.go_up()
+
+    def go_up(self):
+        self.player.observe(self.place, self.view)
+        self.player.center_print("Left button picks, right button sends")   # in place of "Free Look"
 
     def bots(self):
         return [p for p in mod.players() if p.is_bot and p.alive and p.team == self.team]
@@ -69,7 +74,7 @@ class Commander:
 
     def think(self):
         if self.player.alive:                    # a new round has begun
-            self.player.observe(self.place, self.view)
+            self.go_up()
         self.place, self.view = self.player.origin, self.player.entity.v_angle
         view = forward(self.view)
         held, pressed = self.player.taken_buttons()
@@ -81,7 +86,10 @@ class Commander:
                 self.choose(self.chosen + [bot.slot])
         if pressed & Button.ATTACK2:
             self.send(view)
+        if self.orders:
+            self.tell()
         if pressed & Button.USE:
+            self.orders = []
             for bot in self.picked():
                 bot.bot_hold()
         if pressed & Button.RELOAD:
@@ -89,20 +97,26 @@ class Commander:
 
     def send(self, view):
         foe = under_the_crosshair(self.place, view, [p for p in self.foes() if self.sees(p)])
+        self.orders = []
         if foe:
             for bot in self.picked():
                 if bot.bot_attack(foe):
                     line(self.player, bot, foe.origin, RED)
             return
+        bots = self.picked()
         for place in places(self.place, view):
-            going = [bot for i, bot in enumerate(self.picked()) if go(bot, i, place)]
-            for bot in going:
-                line(self.player, bot, place, GREEN)
-            if going:
-                break
-        else:
-            return self.player.center_print("Nobody can go there.")
-        vfx.shockwave_ring(place, 90.0, GREEN, slot=self.player)
+            if any(go(bot, 0, place) for bot in bots[:3]):
+                self.orders = [(bot.slot, number, place) for number, bot in enumerate(bots)]
+                return vfx.shockwave_ring(place, 90.0, GREEN, slot=self.player)
+        self.player.center_print("Nobody can go there.")
+
+    def tell(self):
+        """Three at a time: to find a way takes the server a while."""
+        now, self.orders = self.orders[:3], self.orders[3:]
+        for bot in self.bots():
+            for slot, number, place in now:
+                if slot == bot.slot and go(bot, number, place):
+                    line(self.player, bot, place, GREEN)
 
     def sees(self, foe):
         return not fog.bool or mod.time < self.known.get(foe.slot, 0)
@@ -132,7 +146,7 @@ class Commander:
                 ring(self.player, foe.slot, FOE)
 
     def show(self):
-        rows = [f"{'>' if bot.slot in self.chosen else '  '} {bot.name}  {bot.health:.0f}  {bot.bot_task}"
+        rows = [f"{'>' if bot.slot in self.chosen else '  '} {bot.name[:14]}  {bot.health:.0f}  {bot.bot_task}"
                 for bot in self.bots()]
         team.show(self.player, "\n".join(rows[:12]) or "nobody is left")
 
@@ -195,6 +209,7 @@ def on_menu(player, item, info):
     if info == "all":
         c.choose([bot.slot for bot in c.bots()])
     elif info == "free":
+        c.orders = []
         for bot in c.picked():
             bot.bot_free()
     elif info:

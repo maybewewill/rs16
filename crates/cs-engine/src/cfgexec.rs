@@ -159,6 +159,32 @@ impl<G: GameDll> Server<G> {
         printed
     }
 
+    /// What the original prints while it changes the level to `map`, for who asked by rcon with
+    /// the line `asked`. Here the answer goes out before the change.
+    pub(crate) fn level_change_text(&self, asked: &str, map: &str) -> String {
+        let files = [
+            format!("maps/{}_unload.cfg", self.map_name()),
+            format!("maps/{map}_load.cfg"),
+        ];
+        let mut text = String::new();
+        let new_server = asked
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("map"));
+        if new_server {
+            text.push_str("Server IP address loopback\n");
+        }
+        for file in files {
+            let found = self
+                .file_provider()
+                .is_some_and(|p| p.read_file(&file).is_some());
+            if !found {
+                text.push_str(&format!("couldn't exec {file}\n"));
+            }
+        }
+        text
+    }
+
     /// `maps/<map>_unload.cfg` of the map being left.
     pub fn exec_map_unload_config(&mut self) -> String {
         let map = self.map_name().to_string();

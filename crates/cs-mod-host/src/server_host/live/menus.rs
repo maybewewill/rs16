@@ -2,7 +2,7 @@
 //! players choose waits for the next frame, when no plugin is in the middle of something.
 
 use super::super::*;
-use super::skins;
+use super::{player_class, shop, skins};
 use cs_mod_api::{AdminFlags, MenuCreateSpec, MenuItemSpec};
 
 /// Lines on one page of a menu.
@@ -12,12 +12,16 @@ const PER_PAGE: usize = 7;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Skins,
+    Shop,
+    Class,
 }
 
 /// Something that waits for the next frame.
 pub(super) enum Event {
     /// `/skins` in the chat.
     Said { slot: u8, command: String },
+    /// A plugin calls `Shop.buy`.
+    Buy(shop::Order),
     /// `what` is the `info` of the chosen line; `None` when the menu was closed.
     Chose { slot: u8, what: Option<String> },
 }
@@ -77,6 +81,7 @@ impl Event {
     fn slot(&self) -> u8 {
         match self {
             Self::Said { slot, .. } | Self::Chose { slot, .. } => *slot,
+            Self::Buy(order) => order.slot,
         }
     }
 }
@@ -180,10 +185,24 @@ pub(in crate::server_host) fn chose(
     }
 }
 
+/// A line in the chat of `slot`.
+pub(super) fn tell(eng: &mut EngineApi<'_>, slot: u8, text: &str) {
+    let mut text = format!("\x01{text}");
+    text.truncate(text.floor_char_boundary(MAX_SAY_BYTES));
+    let msg = CsUserMsg::SayText {
+        sender_id: slot + 1,
+        text,
+        params: Vec::new(),
+    };
+    if !eng.is_fake_client(slot) {
+        let _ = eng.send_usermsg(MsgDest::One(slot), &msg);
+    }
+}
+
 /// Does what was said and chosen since the last frame.
 pub(super) fn tick(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
-    game: Option<&GameState>,
+    mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
     let waiting = {
@@ -202,25 +221,51 @@ pub(super) fn tick(
         if !eng.is_client_active(event.slot()) {
             continue;
         }
-        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let core = &mut *core;
-        match event {
-            Event::Said { slot, command } => skins::open(core, game, eng, slot, &command, None),
-            Event::Chose { slot, what } => {
-                let menus = &mut core.classes.menus;
-                let Some(open) = menus.open.get(&slot) else {
-                    continue;
-                };
-                let (kind, of, menu) = (open.kind, open.of.clone(), open.menu);
-                let Some(what) = what else {
-                    menus.open.remove(&slot);
-                    core.services.lock().menus.destroy_menu(menu);
-                    continue;
-                };
-                match kind {
-                    Kind::Skins => skins::chose(core, game, eng, slot, &of, &what),
-                }
-            }
+        let order = {
+            let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+            answer(&mut core, game.as_deref(), eng, event)
+        };
+        // It calls the plugin, so nothing may be locked.
+        if let Some(order) = order {
+            shop::buy(core_arc, game.as_deref_mut(), eng, &order);
         }
     }
+}
+
+/// Opens menus and does what was chosen in them. What somebody wants to buy comes back.
+fn answer(
+    core: &mut ServerModHostCore,
+    game: Option<&GameState>,
+    eng: &mut EngineApi<'_>,
+    event: Event,
+) -> Option<shop::Order> {
+    let (slot, what) = match event {
+        Event::Buy(order) => return Some(order),
+        Event::Said { slot, command } => {
+            let classes = &core.classes;
+            if classes.skins.owner_of(&command).is_some() {
+                skins::open(core, game, eng, slot, &command, None);
+            } else if classes.shops.owner_of(&command).is_some() {
+                shop::open(core, game, eng, slot, &command);
+            } else {
+                player_class::open(core, game, eng, slot, &command);
+            }
+            return None;
+        }
+        Event::Chose { slot, what } => (slot, what),
+    };
+    let menus = &mut core.classes.menus;
+    let open = menus.open.get(&slot)?;
+    let (kind, of, menu) = (open.kind, open.of.clone(), open.menu);
+    if what.is_none() || kind == Kind::Shop {
+        menus.open.remove(&slot);
+        core.services.lock().menus.destroy_menu(menu);
+    }
+    let what = what?;
+    match kind {
+        Kind::Skins => skins::chose(core, game, eng, slot, &of, &what),
+        Kind::Class => player_class::chose(core, game, eng, slot, &of, &what),
+        Kind::Shop => return Some(shop::Order::from_menu(&of, slot, &what)),
+    }
+    None
 }

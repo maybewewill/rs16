@@ -268,6 +268,11 @@ fn say_is_sanitized_and_bounded() {
         heard(&mut b, 1, "\"hi there\"").as_deref(),
         Some("hi there\n")
     );
+    // With CR LF after it the last character is another one, and the quote stays.
+    assert_eq!(
+        heard(&mut b, 1, "\"hi there\"\r").as_deref(),
+        Some("hi there\"\n")
+    );
     // Nothing to say: nothing is sent.
     for text in ["", " ", "\u{1}\u{2}", "\t\n", "\"", "\u{200b}"] {
         assert_eq!(heard(&mut b, 1, text), None, "{text:?}");

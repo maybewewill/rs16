@@ -633,6 +633,227 @@ class _ModWeapons:
         ...
 
 
+class Prop:
+    """A kind of thing in the world. While the plugin is loaded."""
+
+    def __init__(
+        self,
+        model: str,
+        solid: bool = False,
+        falls: bool = False,
+        size: Optional[Sequence[float]] = None,
+        animation: Union[str, int, None] = None,
+        keep: bool = False,
+        name: Optional[str] = None,
+    ) -> None:
+        """``falls``: it drops to the ground. ``keep``: it stays when a round starts."""
+        ...
+    def on_touch(self, func: _F) -> _F:
+        """Decorator: the function gets the player and the entity."""
+        ...
+    def on_use(self, func: _F) -> _F:
+        """The key E: the function gets the player and the entity."""
+        ...
+    def on_arrive(self, func: _F) -> _F:
+        """At the end of ``move``: the function gets the entity."""
+        ...
+    def add(self, at: Sequence[float], yaw: float = 0.0) -> "Entity":
+        """Puts one into the world."""
+        ...
+    def all(self) -> list["Entity"]: ...
+    def clear(self) -> None: ...
+    def animate(
+        self, entity: "Entity", animation: Union[str, int], speed: float = 1.0
+    ) -> None: ...
+    def move(
+        self,
+        entity: "Entity",
+        points: Sequence[Sequence[float]],
+        seconds: float,
+        loop: bool = False,
+        turn: bool = True,
+    ) -> None:
+        """Along a curve from where it is through these places. ``loop``: again and again.
+        ``turn``: it looks where it goes."""
+        ...
+    def stop(self, entity: "Entity") -> bool:
+        """False when it did not move."""
+        ...
+
+
+class Shop:
+    """A menu of things with prices, which ``command`` opens."""
+
+    def __init__(
+        self,
+        title: str = "Shop",
+        command: str = "/shop",
+        currency: Optional[Tuple[PlayerData, str]] = None,
+        dead: bool = False,
+    ) -> None:
+        """``currency``: a whole number in PlayerData instead of the money of the game.
+        ``dead``: the dead may buy, too."""
+        ...
+    def item(
+        self,
+        name: str,
+        price: int,
+        func: Optional[Callable[["Player"], Any]] = None,
+        per_round: int = 0,
+        per_map: int = 0,
+        team: Optional[str] = None,
+        access: Optional[str] = None,
+        player_class: Optional["PlayerClass"] = None,
+    ) -> Any:
+        """Decorator: the function hands it out. ``False`` or a text for the player gives the
+        price back."""
+        ...
+    def show(self, player: Union["Player", int]) -> None: ...
+    def buy(self, player: Union["Player", int], name: str) -> None:
+        """As if the player had chosen it in the menu, with the next frame."""
+        ...
+
+
+class PlayerClass:
+    """What a player can take and do. What is left out is as in the game."""
+
+    def __init__(
+        self,
+        name: str,
+        health: Optional[float] = None,
+        armor: Optional[int] = None,
+        speed: Optional[float] = None,
+        gravity: Optional[float] = None,
+        model: Optional[str] = None,
+        glow: Optional[Rgb] = None,
+        knife_damage: Optional[float] = None,
+        weapons: Optional[Sequence[str]] = None,
+        keep: bool = True,
+        menu: Optional[str] = None,
+        team: Optional[str] = None,
+        access: Optional[str] = None,
+        knife: Optional[str] = None,
+    ) -> None:
+        """``model``: a folder in models/player. ``weapons``: those they may have besides the
+        knife, like ``["ak47"]``. ``keep``: it is still theirs in the next life. ``menu``: a
+        command for the chat. ``knife``: the file of the knife as the player sees it."""
+        ...
+    def on_begin(self, func: _F) -> _F:
+        """Decorator: a player becomes one of them."""
+        ...
+    def on_end(self, func: _F) -> _F: ...
+    def on_spawn(self, func: _F) -> _F: ...
+    def ability(
+        self,
+        name: str,
+        func: Optional[Callable[["Player"], Any]] = None,
+        key: str = "use",
+        cooldown: float = 0.0,
+    ) -> Any:
+        """Decorator: what they can do with a key: ``"use"``, ``"reload"``, ``"attack2"`` or
+        ``"duck"``. When it gives back ``False``, there is no need to wait for the next time."""
+        ...
+    def give(self, player: Union["Player", int]) -> None:
+        """Makes the player one of them, at once."""
+        ...
+    def take(self, player: Union["Player", int]) -> bool:
+        """As in the game again. False when they were not one of them."""
+        ...
+    def has(self, player: Union["Player", int]) -> bool: ...
+    def players(self) -> list["Player"]: ...
+    def show(self, player: Union["Player", int]) -> None:
+        """Opens the menu that the class is in."""
+        ...
+
+
+class GameMode:
+    """Sides, a countdown, who wins and what happens to the dead. One mode runs at a time."""
+
+    def __init__(
+        self,
+        name: str,
+        countdown: float = 10.0,
+        time_wins: Optional[str] = None,
+        respawn: float = 0.0,
+        respawn_as: Optional[str] = None,
+        infect: bool = False,
+        last_side_wins: bool = True,
+        auto: bool = False,
+        round_ends: bool = False,
+    ) -> None:
+        """``time_wins``: the side that wins when the time is over. ``respawn``: seconds until the
+        dead come back. ``infect``: whom a side with ``first`` would kill joins it. ``auto``: it
+        starts with every map. ``round_ends``: the game ends rounds as usual, too."""
+        ...
+    def side(
+        self,
+        name: str,
+        player_class: Optional[PlayerClass] = None,
+        team: Optional[str] = None,
+        first: float = 0,
+        text: Optional[str] = None,
+        sound: Optional[str] = None,
+    ) -> None:
+        """While the plugin is loaded. ``first``: how many begin on it, or which part below 1.
+        ``text`` and ``sound``: when it wins."""
+        ...
+    def on_round(self, func: _F) -> _F: ...
+    def on_countdown(self, func: _F) -> _F:
+        """The function gets the seconds that are left."""
+        ...
+    def on_begin(self, func: _F) -> _F:
+        """The sides are made."""
+        ...
+    def on_infect(self, func: _F) -> _F:
+        """The function gets the player and who did it."""
+        ...
+    def on_end(self, func: _F) -> _F:
+        """The function gets the side that has won, or None."""
+        ...
+    def start(self) -> None:
+        """With a new round. An error when another mode runs."""
+        ...
+    def stop(self) -> bool:
+        """The game has its rounds back. False when the mode did not run."""
+        ...
+    def running(self) -> bool: ...
+    def win(
+        self,
+        side: Optional[str] = None,
+        text: Optional[str] = None,
+        sound: Optional[str] = None,
+    ) -> bool:
+        """Ends the round; without a side it is a draw. False when it is over already."""
+        ...
+    def put(self, player: Union["Player", int], side: str) -> None: ...
+    def side_of(self, player: Union["Player", int]) -> Optional[str]: ...
+    def players(self, side: Optional[str] = None) -> list["Player"]:
+        """The living ones."""
+        ...
+
+
+class Camera:
+    """A player sees the map from a place that flies along a curve."""
+
+    def __init__(self, name: str = "camera") -> None: ...
+    def on_end(self, func: _F) -> _F:
+        """Decorator: the way is over; the function gets the player."""
+        ...
+    def fly(
+        self,
+        player: Union["Player", int],
+        points: Sequence[Sequence[float]],
+        seconds: float,
+        look_at: Union[Sequence[float], "Entity", None] = None,
+        loop: bool = False,
+    ) -> bool:
+        """With one place it stays there. Without ``look_at`` it looks where it flies."""
+        ...
+    def stop(self, player: Union["Player", int]) -> bool:
+        """They have their own view again. False when this camera did not fly."""
+        ...
+
+
 class _PlayerEntities:
     entity: "Entity"
     """The entity of the player, with all its fields."""
@@ -1178,6 +1399,9 @@ class Player(
     def reset_model(self) -> None: ...
     def set_origin(self, origin: Vec3) -> None: ...
     def set_velocity(self, velocity: Vec3) -> None: ...
+    def leap(self, speed: float = 600.0, up: float = 300.0) -> bool:
+        """Jumps where the player looks. False in the air."""
+        ...
     def set_angles(self, angles: Vec3) -> None: ...
 
     def chat(self, text: str) -> None: ...
@@ -1693,9 +1917,12 @@ class Mod(
         it does not fit there (in a wall, water, sky or ``trigger_hurt``). Without collision
         data the point itself."""
         ...
-    def walk_area(self, mins: Vec3, maxs: Vec3, max_distance: float) -> list[dict[str, Any]]:
+    def walk_area(
+        self, mins: Vec3, maxs: Vec3, max_distance: float, spacing: float = 0
+    ) -> list[dict[str, Any]]:
         """Spots a standing player can walk to from inside the box, nearest first:
-        ``{"origin", "distance", "parent"}``."""
+        ``{"origin", "distance", "parent"}``. They are 32 units apart, and 6144 at most; with a
+        ``spacing`` only those that are so far from each other, over a whole large map."""
         ...
     def log(self, *args: Any) -> None: ...
 

@@ -60,6 +60,65 @@ void zones() {
     }
 }
 
+const Prop crate{.model = "models/w_c4.mdl", .solid = true, .animation = "idle"};
+
+void props() {
+    crate.open();
+    crate.on_touch([](Player player, Entity entity) { hello.show(player, "touch"); entity.remove(); });
+    crate.on_use([](Player, Entity entity) { crate.animate(entity, "open"); });
+    crate.on_arrive([](Entity entity) { crate.stop(entity); });
+    Entity one = crate.add({0, 0, 64}, 90.0f);
+    crate.move(one, {{100, 0, 64}, {100, 100, 64}}, 5.0f, true);
+    crate.all([](Entity entity) { entity.valid(); });
+    crate.clear();
+}
+
+const PlayerClass zombie{.name = "Zombie", .health = 1500, .glow = {0, 255, 0}, .only_knife = true};
+const Shop shop{"/shop"};
+const Shop dear{"/dear"};
+
+void shops() {
+    zombie.open();
+    zombie.on_begin([](Player player) { hello.show(player, "brains"); });
+    zombie.ability("Leap", "use", 5.0f, [](Player player) { return Reply(leap(player)); });
+    shop.open("Shop");
+    shop.item({.name = "Zombie", .price = 100, .per_round = 1}, [](Player player) {
+        return Reply(!zombie.has(player) && zombie.give(player));
+    });
+    dear.open("Dear", "", "points", true);
+    dear.item({.name = "Cure", .player_class = "Zombie"}, [](Player player) {
+        return zombie.take(player) ? Reply() : Reply("you are fine");
+    });
+    dear.show(Player(0));
+    dear.buy(Player(0), "Cure");
+}
+
+const GameMode mode{.name = "Infection", .time_wins = "humans", .respawn = 3, .infect = true};
+
+void modes() {
+    mode.open();
+    mode.side({.name = "humans", .team = "ct"});
+    mode.side({.name = "zombies", .player_class = "Zombie", .team = "t", .first = 1});
+    mode.on_round([] { hello.show_all("a new round"); });
+    mode.on_countdown([](int32_t left) { runs = left; });
+    mode.on_begin([] { mode.put(Player(0), "zombies"); });
+    mode.on_infect([](Player, Player by) { hello.show(by, "more"); });
+    mode.on_end([](StrView side) { mode.win(side.empty() ? StrView("humans") : side); });
+    if (mode.start() && mode.running() && mode.side_of(Player(0)).text().empty()) {
+        mode.stop();
+    }
+}
+
+const Camera eye{"eye"};
+
+void camera() {
+    eye.open();
+    eye.on_end([](Player player) { eye.fly(player, {{0, 0, 9}, {9, 0, 9}}, 5.0f, true); });
+    if (!eye.stop(Player(0))) {
+        eye.fly(Player(0), {{0, 0, 9}}, 5.0f, Vec3{1, 2, 3});
+    }
+}
+
 } // namespace
 
 CS16_ON_HOOK(HookId::RoundStart, HookPhase::Post, on_round) {
@@ -68,6 +127,10 @@ CS16_ON_HOOK(HookId::RoundStart, HookPhase::Post, on_round) {
     tasks();
     open_skins();
     zones();
+    props();
+    shops();
+    modes();
+    camera();
     return HookAction::Continue;
 }
 

@@ -11,7 +11,7 @@ use cs_cvar::CVarRegistry;
 use cs_engine::{Server, ServerConfig, ServerMap};
 use cs_game::CsGame;
 use cs_mod_api::services::SharedPlatformServices;
-use cs_mod_api::{HookId, HookPhase};
+use cs_mod_api::{HookId, HookPhase, WalkSpot};
 use cs_mod_host::natives::{ActiveEvent, ClientSnap, EngineOp, EngineSnapshot, EntitySnap};
 use cs_mod_host::places::{BrushKind, PlaceWorld};
 use cs_mod_host::runtime::{ModExecContext, ModRuntime, WasmiRuntime};
@@ -306,6 +306,24 @@ fn walk_area_goes_through_the_doorways_and_round_the_crate() {
         assert!(spot.parent < i as i32);
         assert!(!(-32.0..32.0).contains(&spot.origin[1]) || spot.origin[0].abs() > 650.0);
     }
+
+    // Fewer of them, all over the same area.
+    let far = |a: &WalkSpot, b: &WalkSpot| {
+        Vec3::from_array(a.origin).distance(Vec3::from_array(b.origin))
+    };
+    let few = world.walk_area_apart(
+        Vec3::new(600.0, 600.0, 0.0),
+        Vec3::new(900.0, 900.0, 96.0),
+        3000.0,
+        160.0,
+    );
+    assert!(few.len() * 10 < spots.len());
+    for (i, spot) in few.iter().enumerate() {
+        assert!(few[..i].iter().all(|other| far(other, spot) >= 160.0));
+        assert!(spot.parent < i as i32 && (spot.parent >= 0) == (i > 0 && spot.distance > 0.0));
+    }
+    let covered = |spot: &WalkSpot| few.iter().any(|other| far(other, spot) < 160.0);
+    assert!(spots.iter().all(covered));
 }
 
 #[test]

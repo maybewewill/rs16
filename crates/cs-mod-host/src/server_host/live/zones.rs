@@ -8,6 +8,7 @@ use cs_mod_api::VfxOp;
 use super::classes::{Plugins, player_value};
 use super::entities::vec3;
 use super::*;
+use crate::map_places::MapPlaces;
 
 pub(super) const FUNCTIONS: &[Function] = &[
     ("zone_open", Entities, Load, |c| c.zone_open()),
@@ -52,7 +53,7 @@ struct Zone {
 }
 
 /// The two corners of the box of a player.
-type Body = (Vec3, Vec3);
+pub(super) type Body = (Vec3, Vec3);
 
 /// The way of a player in one of their commands, without what has put them elsewhere before or
 /// after it.
@@ -113,6 +114,7 @@ enum Shape {
 }
 
 struct Place {
+    /// Below 0 for a box that the file of the map has under the name of the zone.
     id: i64,
     shape: Shape,
 }
@@ -120,6 +122,8 @@ struct Place {
 #[derive(Default)]
 pub(in crate::server_host) struct Zones {
     all: Vec<Zone>,
+    /// Which state of the file of the map, and how many zones, the named boxes are from.
+    named_from: (u64, usize),
     last_id: i64,
     next_look: f64,
     /// Since the last look.
@@ -133,6 +137,7 @@ pub(in crate::server_host) struct Zones {
 impl Zones {
     pub fn forget_mod(&mut self, mod_id: &str) {
         self.all.retain(|z| z.mod_id != mod_id);
+        self.named_from.1 = 0;
     }
 
     /// Who is still inside is told to have left with the next look, which finds no places.
@@ -141,6 +146,25 @@ impl Zones {
         self.ways.clear();
         self.last.clear();
         self.next_look = 0.0;
+        self.named_from.1 = 0;
+    }
+
+    /// Gives each zone the boxes that the map has under its name, anew when somebody has changed
+    /// them.
+    fn read_named(&mut self, map: &MapPlaces) {
+        let from = (map.revision(), self.all.len());
+        if self.named_from == from {
+            return;
+        }
+        self.named_from = from;
+        for zone in &mut self.all {
+            zone.places.retain(|p| p.id > 0);
+            let named = (1..).zip(map.boxes(&zone.name));
+            zone.places.extend(named.map(|(n, (min, max))| Place {
+                id: -n,
+                shape: Shape::Box(min.into(), max.into()),
+            }));
+        }
     }
 
     /// What comes again and again must not wait until the time is where it was.
@@ -407,7 +431,7 @@ fn box_edges(mins: Vec3, maxs: Vec3) -> impl Iterator<Item = (Vec3, Vec3)> {
 }
 
 /// The box of a living player.
-fn body(eng: &EngineApi<'_>, slot: u8) -> Option<Body> {
+pub(super) fn body(eng: &EngineApi<'_>, slot: u8) -> Option<Body> {
     let v = eng.ent(eng.client_edict(slot))?;
     let alive = eng.is_client_active(slot) && v.deadflag == 0 && v.health > 0.0;
     alive.then(|| (v.origin + v.mins, v.origin + v.maxs))
@@ -464,12 +488,14 @@ pub(super) fn tick(
     let now = eng.time();
     let found = {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let core = &mut *core;
         let zones = &mut core.classes.zones;
         let rests = zones.ways.is_empty() && now < zones.next_look;
         if zones.all.is_empty() || rests {
             return;
         }
         zones.next_look = now + LOOK_EVERY;
+        zones.read_named(&core.places);
         let bodies: Vec<_> = (0..eng.max_clients()).map(|slot| body(eng, slot)).collect();
         zones.look(&bodies, now)
     };
@@ -527,6 +553,14 @@ impl Call<'_, '_> {
     }
 
     /// `name`
+    /// The zones, with the boxes that the map has now.
+    fn zones<R>(&self, f: impl FnOnce(&mut Zones) -> R) -> R {
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let core = &mut *core;
+        core.classes.zones.read_named(&core.places);
+        f(&mut core.classes.zones)
+    }
+
     fn zone_open(&mut self) -> Answer {
         self.zone(|_| LiveValue::None)
     }
@@ -562,8 +596,8 @@ impl Call<'_, '_> {
         let (name, slot, now) = (self.zone_name()?, self.player(1)?, self.eng.time());
         let body = body(self.eng, slot);
         let has = |body| {
-            self.classes(|c| {
-                let zone = c.zones.zone((self.mod_id, &name));
+            self.zones(|zones| {
+                let zone = zones.zone((self.mod_id, &name));
                 zone.is_some_and(|z| z.holds(body, now))
             })
         };
@@ -574,8 +608,8 @@ impl Call<'_, '_> {
         let (name, now) = (self.zone_name()?, self.eng.time());
         let bodies = (0..self.eng.max_clients()).filter_map(|s| Some((s, body(self.eng, s)?)));
         let bodies: Vec<_> = bodies.collect();
-        let held = self.classes(|c| {
-            let zone = c.zones.zone((self.mod_id, &name));
+        let held = self.zones(|zones| {
+            let zone = zones.zone((self.mod_id, &name));
             let is_in = |body| zone.is_some_and(|z| z.holds(body, now));
             let held = bodies.iter().filter(|(_, body)| is_in(*body));
             held.map(|(slot, _)| player_value(*slot)).collect()
@@ -595,15 +629,15 @@ impl Call<'_, '_> {
             };
             LiveValue::List(vec![place.id.into(), vec3(a), b])
         };
-        let of = |c: &mut Classes| c.zones.places((self.mod_id, &name)).map(line).collect();
-        Ok(LiveValue::List(self.classes(of)))
+        let of = |zones: &mut Zones| zones.places((self.mod_id, &name)).map(line).collect();
+        Ok(LiveValue::List(self.zones(of)))
     }
 
     /// Keeps a place until the map or the plugin ends, and gives its number.
     fn new_place(&self, shape: Shape) -> Answer {
         let id = self.classes(|c| {
             let own = c.zones.all.iter().filter(|z| z.mod_id == self.mod_id);
-            if own.map(|z| z.places.len()).sum::<usize>() >= MAX_PLACES {
+            if own.flat_map(|z| &z.places).filter(|p| p.id > 0).count() >= MAX_PLACES {
                 return Err(LiveError::value(format!(
                     "this plugin has {MAX_PLACES} places already"
                 )));
@@ -677,12 +711,12 @@ impl Call<'_, '_> {
         Ok(moved.is_some().into())
     }
 
-    /// `name, place`: false when there is none with this number.
+    /// `name, place`: false when the plugin has made none with this number.
     fn zone_remove(&mut self) -> Answer {
         let id = self.int(1)?;
         self.zone(|zone| {
             let before = zone.places.len();
-            zone.places.retain(|p| p.id != id);
+            zone.places.retain(|p| p.id != id || id < 0);
             (zone.places.len() < before).into()
         })
     }
@@ -707,8 +741,8 @@ impl Call<'_, '_> {
         let now = self.eng.time();
         let v = self.eng.ent(self.eng.client_edict(slot));
         let feet = v.map_or(Vec3::ZERO, |v| v.origin + v.mins * Vec3::Z);
-        let mut lines: Vec<(Vec3, Vec3)> = self.classes(|c| {
-            let places = c.zones.places((self.mod_id, &name));
+        let mut lines: Vec<(Vec3, Vec3)> = self.zones(|zones| {
+            let places = zones.places((self.mod_id, &name));
             places.flat_map(|p| p.shape.edges(feet, now)).collect()
         });
         let far = |line: &(Vec3, Vec3)| {

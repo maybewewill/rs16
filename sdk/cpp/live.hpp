@@ -42,6 +42,7 @@ public:
     Args &entity(int64_t handle) {
         return handle == 0 ? none() : tag(6).raw(&handle, sizeof handle);
     }
+
     /// The next `n` values are one list.
     Args &list(uint32_t n) { return tag(5).raw(&n, sizeof n); }
 
@@ -196,6 +197,7 @@ private:
 
 #include "live/bots.hpp"
 #include "live/call.hpp"
+#include "live/camera.hpp"
 #include "live/clients.hpp"
 #include "live/control.hpp"
 #include "live/cvars.hpp"
@@ -209,9 +211,13 @@ private:
 #include "live/huds.hpp"
 #include "live/looking.hpp"
 #include "live/messages.hpp"
+#include "live/player_class.hpp"
+#include "live/modes.hpp"
+#include "live/props.hpp"
 #include "live/places.hpp"
 #include "live/round.hpp"
 #include "live/past.hpp"
+#include "live/shop.hpp"
 #include "live/sounds.hpp"
 #include "live/tasks.hpp"
 #include "live/view.hpp"

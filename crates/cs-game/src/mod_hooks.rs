@@ -1325,6 +1325,33 @@ pub fn set_player_score(
     true
 }
 
+/// Ends the round for a plugin: with a winner and a point for them, or as a draw. The next round
+/// starts after `delay` seconds. False when the round is over already.
+pub fn end_round(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    winner: Option<Team>,
+    text: &str,
+    delay: f64,
+) -> bool {
+    crate::rules::end_round(g, eng, winner, text, delay)
+}
+
+/// `killer` has made one of theirs of `victim` instead of killing them: the kill feed and a frag.
+pub fn count_infection(g: &mut GameState, eng: &mut EngineApi<'_>, killer: u8, victim: u8) {
+    messages::death_msg(
+        eng,
+        u16::from(killer) + 1,
+        u16::from(victim) + 1,
+        false,
+        "knife",
+    );
+    let player = g.players.get(usize::from(killer)).and_then(Option::as_ref);
+    if let Some((frags, deaths)) = player.map(|p| (p.frags, p.deaths)) {
+        set_player_score(g, eng, killer, frags + 1, deaths);
+    }
+}
+
 pub fn set_player_team(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -1653,6 +1680,11 @@ pub fn give_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, item: &st
         ammo if ammo.starts_with("ammo_") => crate::items::give_ammo_item(g, eng, slot, ammo),
         other => inventory::give_named_item(g, eng, slot, other),
     }
+}
+
+/// What a player has who comes back to life after a death, by the entities of the map or by the team.
+pub fn give_spawn_items(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    inventory::on_spawn_equip(g, eng, slot, true);
 }
 
 pub fn strip_user_weapons(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {

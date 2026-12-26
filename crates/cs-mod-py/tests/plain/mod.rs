@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use cs_assets::bsp::Entity;
 use cs_cvar::CVarRegistry;
 use cs_engine::game::MOD_CAPABILITY_KEY;
+use cs_engine::walk_game::buttons::IN_USE;
 use cs_engine::{Server, ServerAssets, ServerConfig, ServerMap};
 use cs_game::CsGame;
 use cs_mod_api::CMD_MOD_REQUEST;
@@ -304,6 +305,21 @@ impl Bench {
     pub fn send(&mut self, who: usize, command: &str) {
         self.players[who].probe.send_stringcmd(command);
         self.run(0.4);
+    }
+
+    /// Holds these keys for a moment.
+    pub fn press(&mut self, who: usize, buttons: u16) {
+        for buttons in [buttons, 0] {
+            self.players[who].buttons = buttons;
+            self.run(0.1);
+        }
+    }
+
+    /// Looks a little down and presses the key to use things.
+    pub fn use_key(&mut self, who: usize) {
+        let angles = std::mem::replace(&mut self.players[who].angles, [40.0, 0.0, 0.0]);
+        self.press(who, IN_USE);
+        self.players[who].angles = angles;
     }
 
     /// Sends the command and expects a line that starts with `kind` and has `text` in it.

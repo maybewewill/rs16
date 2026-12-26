@@ -1089,7 +1089,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     );
     reg.register(
         "allow_spectators",
-        "1.0",
+        "1",
         srv,
         "Players may join the spectators (0 or 1)",
     );

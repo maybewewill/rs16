@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use cs_mod_api::{MAX_WALK_SPOTS, WalkSpot};
 use cs_pm::collision::{CONTENTS_EMPTY, Hull, TraceResult, WorldCollision, in_world};
-use glam::Vec3;
+use glam::{IVec3, Vec3};
 
 const CONTENTS_SKY: i32 = -6;
 /// The highest step a walking player climbs (`sv_stepsize`).
@@ -239,6 +239,49 @@ impl<'a> PlaceWorld<'a> {
     /// Only the largest connected area is listed, so a sealed room that reaches into the box
     /// is left out.
     pub fn walk_area(&self, mins: Vec3, maxs: Vec3, max_distance: f32) -> Vec<WalkSpot> {
+        self.walk_up_to(MAX_WALK_SPOTS, mins, maxs, max_distance)
+    }
+
+    /// [`walk_area`](Self::walk_area) of a much larger area, but only spots that are at least
+    /// `spacing` from each other. The parent of a spot is the next of these on the way back.
+    pub fn walk_area_apart(
+        &self,
+        mins: Vec3,
+        maxs: Vec3,
+        max_distance: f32,
+        spacing: f32,
+    ) -> Vec<WalkSpot> {
+        if spacing.is_nan() || spacing < GRID {
+            return self.walk_area(mins, maxs, max_distance);
+        }
+        let all = self.walk_up_to(8 * MAX_WALK_SPOTS, mins, maxs, max_distance);
+        let mut cells: HashMap<IVec3, Vec<(Vec3, i32)>> = HashMap::new();
+        let mut moved: Vec<i32> = Vec::with_capacity(all.len());
+        let mut kept: Vec<WalkSpot> = Vec::new();
+        for spot in all {
+            let at = Vec3::from_array(spot.origin);
+            let cell = (at / spacing).floor().as_ivec3();
+            let near = |n: i32| {
+                let next = cell + IVec3::new(n % 3, n / 3 % 3, n / 9) - IVec3::ONE;
+                let there = cells.get(&next).map_or(&[][..], Vec::as_slice);
+                let other = there.iter().find(|(place, _)| place.distance(at) < spacing);
+                other.map(|(_, number)| *number)
+            };
+            let parent = usize::try_from(spot.parent).map_or(-1, |p| moved[p]);
+            let near = (0..27).find_map(near);
+            if near.is_some() || kept.len() >= MAX_WALK_SPOTS {
+                moved.push(near.filter(|_| parent < 0).unwrap_or(parent));
+                continue;
+            }
+            let number = kept.len() as i32;
+            moved.push(number);
+            cells.entry(cell).or_default().push((at, number));
+            kept.push(WalkSpot { parent, ..spot });
+        }
+        kept
+    }
+
+    fn walk_up_to(&self, most: usize, mins: Vec3, maxs: Vec3, max_distance: f32) -> Vec<WalkSpot> {
         if !in_world(mins) || !in_world(maxs) || !max_distance.is_finite() {
             return Vec::new();
         }
@@ -337,7 +380,7 @@ impl<'a> PlaceWorld<'a> {
                     distance: dist,
                     parent: back,
                 });
-                if spots.len() >= MAX_WALK_SPOTS {
+                if spots.len() >= most {
                     break;
                 }
             }
@@ -356,7 +399,7 @@ impl<'a> PlaceWorld<'a> {
                 let x = middle.x + ni as f32 * GRID;
                 let y = middle.y + nj as f32 * GRID;
                 let next = dist + (x - pos.x).hypot(y - pos.y);
-                if next > max_distance || nodes.len() >= 2 * MAX_WALK_SPOTS {
+                if next > max_distance || nodes.len() >= 2 * most {
                     continue;
                 }
                 // Already as near on the same floor: no need to trace.

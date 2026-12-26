@@ -42,7 +42,7 @@ How it works:
 
 1. `player.observe(place, angles)` lets the player out of the body. The flight is the free flight of spectators, which the own client works out itself, so it is smooth with any ping.
 2. **Roofs.** The game draws a wall only from the side it was made for. From outside of the map no ceiling is in the way, and one looks into the rooms as into a doll's house. Under the open sky houses have real roofs: a click on one goes through it to the floor of the room below, and one can fly in.
-3. `player.take_buttons(...)` keeps attack, use and reload from the game, and `player.taken_buttons()` says which are down. `mod.trace_line` from the eyes along the view finds the place under the crosshair.
+3. `player.take_buttons(...)` keeps attack, use and reload from the game, and `player.taken_buttons()` says which are down. `mod.trace_lines` finds the floors under the crosshair, with many lines that begin along the view, because one that begins in a wall or outside of the map ends there.
 4. The rings are a sprite that the client itself keeps on a player (the message `temp_entity`), so they do not lag behind either. Only the commander is told of them.
 5. `bot.bot_go`, `bot_attack`, `bot_hold`, `bot_buy` and `bot_free` are the orders; the bots still shoot at whom they see.
-6. Four times a second `mod.trace_lines` looks who of the team sees which enemy, a few of them in each frame, and `player.set_sees` keeps the others from the commander: they are not even sent, so no cheat could show them.
+6. Three times a second `mod.trace_lines` looks who of the team sees which enemy, a few of them in each frame, and `player.set_sees` keeps the others from the commander: they are not even sent, so no cheat could show them.

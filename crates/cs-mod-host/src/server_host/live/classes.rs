@@ -2,7 +2,10 @@
 //! plugins they call back, and when a map, a player or a plugin goes.
 
 use super::super::*;
-use super::{Call, control, data, huds, looks, menus, past, skins, tasks, zones};
+use super::{
+    Call, camera, control, data, huds, looks, menus, modes, past, player_class, props, shop, skins,
+    tasks, zones,
+};
 use crate::live::{LiveError, LiveValue};
 use crate::runtime::{CALL_DROP, CALL_LAST};
 use cs_mod_api::AdminFlags;
@@ -16,6 +19,11 @@ pub(in crate::server_host) struct Classes {
     pub huds: huds::Huds,
     pub looks: looks::Looks,
     pub menus: menus::Menus,
+    pub modes: modes::Modes,
+    pub player_classes: player_class::PlayerClasses,
+    pub cameras: camera::Cameras,
+    pub props: props::Props,
+    pub shops: shop::Shops,
     pub skins: skins::Skins,
     pub tasks: tasks::Tasks,
     pub zones: zones::Zones,
@@ -36,6 +44,11 @@ impl Classes {
         self.huds.forget_mod(mod_id);
         self.skins.forget_mod(mod_id);
         self.looks.all_changed();
+        self.modes.forget_mod(mod_id);
+        self.player_classes.forget_mod(mod_id);
+        self.cameras.forget_mod(mod_id);
+        self.props.forget_mod(mod_id);
+        self.shops.forget_mod(mod_id);
         self.tasks.forget_mod(mod_id);
         self.zones.forget_mod(mod_id);
         self.unused.retain(|(owner, _)| owner != mod_id);
@@ -48,7 +61,11 @@ impl Classes {
         self.unused.extend(asked);
         self.huds.client_left(slot);
         self.looks.client_left(slot);
+        self.cameras.client_left(slot);
         self.menus.client_left(slot);
+        self.modes.client_left(slot);
+        self.player_classes.client_left(slot);
+        self.shops.client_left(slot);
         let ended = self.tasks.client_left(slot);
         self.unused.extend(ended);
     }
@@ -59,6 +76,11 @@ impl Classes {
         self.looks.map_end();
         self.menus.map_end();
         self.zones.map_end();
+        self.modes.map_end();
+        self.player_classes.map_end();
+        self.cameras.map_end();
+        self.props.map_end();
+        self.shops.map_end();
         let ended = self.tasks.map_end(now);
         self.unused.extend(ended);
     }
@@ -67,15 +89,26 @@ impl Classes {
     pub fn went_back(&mut self, now: f64) {
         self.looks.all_changed();
         self.zones.went_back(now);
+        self.player_classes.went_back();
+        self.modes.went_back();
     }
 
     pub fn map_start(&mut self, now: f64) {
+        self.modes.map_start();
         self.tasks.map_start(now);
+    }
+
+    /// Whether a plugin changes what players look like.
+    pub fn has_looks(&self) -> bool {
+        self.skins.in_use() || self.player_classes.in_use()
     }
 
     /// The plugin that has this command for the chat.
     pub fn command_owner(&self, command: &str) -> Option<&str> {
-        self.skins.owner_of(command)
+        let skins = self.skins.owner_of(command);
+        let shops = || self.shops.owner_of(command);
+        let classes = || self.player_classes.owner_of(command);
+        skins.or_else(shops).or_else(classes)
     }
 
     pub fn free_command(&self, command: &str) -> Result<(), LiveError> {
@@ -102,6 +135,17 @@ impl Classes {
     }
 }
 
+/// Before the plugins hear of a new round.
+pub(in crate::server_host) fn round_starts(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+) {
+    modes::round_starts(core_arc, g, eng);
+    props::round_starts(core_arc, g, eng);
+    lock(core_arc).classes.shops.round_start();
+}
+
 /// Once per frame.
 pub(in crate::server_host) fn tick(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
@@ -110,10 +154,14 @@ pub(in crate::server_host) fn tick(
 ) {
     control::tick(core_arc, eng);
     past::tick(core_arc, eng);
-    menus::tick(core_arc, game.as_deref(), eng);
+    menus::tick(core_arc, game.as_deref_mut(), eng);
     tasks::tick(core_arc, game.as_deref_mut(), eng);
     super::asks::tick(core_arc, game.as_deref_mut(), eng);
+    modes::tick(core_arc, game.as_deref_mut(), eng);
+    player_class::tick(core_arc, game.as_deref_mut(), eng);
     looks::tick(core_arc, game.as_deref_mut(), eng);
+    props::tick(core_arc, game.as_deref_mut(), eng);
+    camera::tick(core_arc, game.as_deref_mut(), eng);
     zones::tick(core_arc, game.as_deref_mut(), eng);
     huds::tick(core_arc, game.as_deref_mut(), eng);
     let unused = {
@@ -127,6 +175,12 @@ pub(in crate::server_host) fn tick(
     for (mod_id, cb) in unused {
         plugins.call_with(&mod_id, cb, CALL_DROP, &[]);
     }
+}
+
+pub(super) fn lock(
+    core: &Arc<Mutex<ServerModHostCore>>,
+) -> std::sync::MutexGuard<'_, ServerModHostCore> {
+    core.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Calls functions that plugins gave to live calls.
@@ -156,6 +210,11 @@ impl<'a, 'e> Plugins<'a, 'e> {
         }
     }
 
+    pub fn has_entity(&self, id: EdictId) -> bool {
+        self.eng.ent(id).is_some()
+    }
+
+    /// Nothing when the plugin is gone or its function has failed.
     /// `last`: the plugin will not be asked for this function again.
     pub fn call(
         &mut self,
@@ -186,7 +245,7 @@ impl<'a, 'e> Plugins<'a, 'e> {
             &event,
             |i, ctx| i.call_back(cb_id, flags, ctx),
         );
-        done.map(|done| done.answer)
+        done.filter(|done| !done.failed).map(|done| done.answer)
     }
 }
 

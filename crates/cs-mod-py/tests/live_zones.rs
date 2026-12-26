@@ -76,6 +76,41 @@ def kill():
     assert_eq!(told, expected.trim_end());
 }
 
+/// Boxes of `configs/places/<map>.toml` belong to the zone with their name.
+#[test]
+fn a_zone_has_the_boxes_of_the_map() {
+    let body = r#"
+@mod.timer(2.0, repeat=False)
+def start():
+    global box
+    go(5000)
+    zone.add_round((9000, 0, 0), 50)
+    mod.add_place("point", "heal", (1050, 0, 0))
+    mod.add_place("box", "other", (1000, -100, -4000), (1100, 100, 4000))
+    box = mod.add_place("box", "heal", (3000, -100, -4000), (3100, 100, 4000))
+    note(f"{[n for n, a, b in zone.places()]} {zone.remove(-1)}")
+
+@mod.timer(2.2, repeat=False)
+def other():
+    go(1050)
+
+@mod.timer(2.4, repeat=False)
+def in_it():
+    go(3050)
+    note(f"{zone.has(mod.players()[0])}")
+
+@mod.timer(2.6, repeat=False)
+def gone():
+    mod.remove_place(box)
+"#;
+    let source = plugin("zone", &once(body)).replace("\"sound\"]", "\"sound\", \"files\"]");
+    let mut b = Bench::with_host(host_with(&[("zone", &source)]));
+    b.add_bots(1);
+    b.run(3.0);
+    let told = b.stored("zone", "said").unwrap();
+    assert_eq!(told, "[1, -1] False True enter in leave ");
+}
+
 #[test]
 fn a_round_place_shrinks() {
     let body = r#"

@@ -565,13 +565,14 @@ fn a_model_of_a_plugin_comes_with_its_parts() {
 const LISTENER: &str = r#"
 from cs16 import mod, HookAction
 
-@mod.info(id="listener", version="1.0.0", permissions=["entities", "messages"])
+@mod.info(id="listener", version="1.0.0", permissions=["entities", "messages", "storage"])
 def _meta():
     pass
 
 @mod.hook("client_authorized", 1)
 def known(e):
     mod.print_all(f"known {e.slot} {len(e.authid) > 0}")
+    mod.storage["known"] = mod.storage.get("known", "") + f"{e.slot} "
 
 @mod.hook("buy_attempt", 0)
 def ask(e):
@@ -598,13 +599,93 @@ fn a_plugin_hears_what_a_client_asks_and_answers() {
     assert!(b.server.query_client_cvar2(0, 7, "rate"));
     b.run(0.4);
     b.expect_seen(first, "the question", "console", "has 7 rate ");
-    // On the next map they are known again, without a new connection.
-    b.players[first].seen.clear();
+    // On the next map they are known again, before they are in it.
     b.server.change_map(map("de_dust2"));
     b.run(5.0);
-    let known = seen(&b, first, "console");
-    let known = known.iter().filter(|l| l.contains("known 0 True"));
-    assert_eq!(known.count(), 1, "{:#?}", b.players[first].seen);
+    let known = b.server.game().host.stored("listener").unwrap()["known"].clone();
+    assert_eq!(known, "0 1 0 1 ");
+    b.finish();
+    std::fs::remove_file(path).unwrap();
+}
+
+const COMES_AND_GOES: &str = r#"
+from cs16 import mod, Player, PlayerData
+
+@mod.info(id="ways", version="1.0.0", permissions=["storage"])
+def _meta():
+    pass
+
+points = PlayerData(points=0)
+
+def note(word):
+    mod.storage["said"] = mod.storage.get("said", "") + word + " "
+
+@mod.hook("client_connect", phase="pre")
+def comes(e):
+    note(f"connect:{Player(e.slot).userid}")
+
+@mod.hook("client_put_in_server", phase="post")
+def inside(e):
+    p = Player(e.slot)
+    points[p].points += 1
+    note(f"in:{p.userid}:{points[p].points}")
+
+@mod.hook("client_disconnect", phase="pre")
+def goes(e):
+    note(f"out:{Player(e.slot).name}")
+
+@mod.hook("server_deactivate", phase="pre")
+def ends(e):
+    note("end")
+"#;
+
+/// The lines of the log since the last call, each player as `<team>`.
+fn log_lines(b: &mut Bench) -> Vec<String> {
+    let all = b.server.logger_mut().history.drain(..);
+    all.map(|l| {
+        let line = l.split_once(": ").expect("a time").1.trim_end().to_string();
+        match line.strip_prefix('"').and_then(|l| l.split_once("><")) {
+            Some((_, rest)) => rest.split_once("><").map_or("", |(_, r)| r).to_string(),
+            None => line,
+        }
+    })
+    .filter(|l| !l.starts_with("Server cvar"))
+    .collect()
+}
+
+#[test]
+fn a_new_map_is_left_and_entered_like_in_the_original() {
+    let path = plugin("ways.py", COMES_AND_GOES);
+    let mut b = Bench::new(&[path.to_str().unwrap()]);
+    for line in ["mp_logfile 0", "log on"] {
+        let _ = b.server.console_command(line);
+    }
+    b.join("Tester", 1, false);
+    b.run(1.0);
+    log_lines(&mut b);
+    b.server.change_map(map("de_aztec"));
+    let ending = log_lines(&mut b);
+    let loading = ending.iter().position(|l| l.starts_with("Loading map"));
+    assert_eq!(
+        ending[..loading.expect("a new map")],
+        [
+            r#"TERRORIST>" disconnected"#,
+            r#"World triggered "Round_Draw" (CT "0") (T "0")"#,
+            r#"World triggered "Round_End""#,
+        ],
+        "{ending:#?}"
+    );
+    b.run(5.0);
+    let after = log_lines(&mut b);
+    assert!(
+        after.iter().any(|l| l == r#">" entered the game"#),
+        "{after:#?}"
+    );
+    let said = b.server.game().host.stored("ways").unwrap()["said"].clone();
+    let id = b.server.client_userid(0).unwrap();
+    // The one who has no Steam id keeps the values as long as the connection lasts.
+    let ways = format!("connect:{id} in:{id}:1 out:Tester end connect:{id} in:{id}:2 ");
+    assert_eq!(said, ways);
     b.finish();
     std::fs::remove_file(path).unwrap();
 }
@@ -621,8 +702,47 @@ fn an_amxx_plugin_reads_the_quotes_of_a_command() {
     assert_eq!(read(&b), "'John Smith' hi='John Smith' hi");
     b.send(who, r#"say "hi there""#);
     assert_eq!(read(&b), "'hi there'=hi there");
+    // From a file with CR LF.
+    b.send(who, "say \"hi there\"\r");
+    assert_eq!(read(&b).split_once('=').unwrap().1, "hi there");
     b.send(who, "words");
     assert_eq!(read(&b), "=");
     let _ = b.server.console_command(r#"words 5 "a  b""#);
     assert_eq!(read(&b), "5 'a  b'=5 'a  b'");
+}
+
+const DASH: &str = r#"
+from cs16 import mod, HookAction
+
+@mod.info(id="dash", version="1.0.0", permissions=["commands", "storage"])
+def _meta():
+    pass
+
+@mod.chat_command("/dash")
+def dash(player, args):
+    mod.storage.set("said", mod.storage.get("said", "") + args + ";")
+    return HookAction.CONTINUE
+"#;
+
+/// Bound to a key in a file with CR LF line ends, a command has a character after its last quote.
+#[test]
+fn a_chat_command_from_a_file_of_windows_works_and_the_chat_is_as_ever() {
+    let mut host = cs_mod_host::ServerModHost::new();
+    cs_mod_py::attach_python_runtime(&mut host);
+    host.load_python_source("dash", "dash.py", DASH, None)
+        .unwrap();
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    let who = b.join("One", 1, false);
+    for (typed, shown) in [
+        ("say \"/dash 1 2\"", "/dash 1 2"),
+        ("say \"/dash 1 2\"\r", "/dash 1 2\\\""),
+        ("say /dash 1 2", "/dash 1 2"),
+        ("say_team \"/dash 1 2\"\r", "/dash 1 2\\\""),
+    ] {
+        b.run(1.0);
+        b.expect(who, typed, "chat", &format!("\"{shown}\\n\""));
+    }
+    let said = b.server.game().host.stored("dash").unwrap()["said"].clone();
+    assert_eq!(said, "1 2;".repeat(4));
+    b.finish();
 }

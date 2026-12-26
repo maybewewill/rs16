@@ -423,11 +423,11 @@ pub(crate) fn host_say(
     let joined = eng.command_args(argv);
     let mut text = truncate_bytes(&joined, SAY_BUFFER - 1);
     // Remove the quotes (a leading one, and then the last character, whatever it is).
+    let mut quote_stays = false;
     if let Some(rest) = text.strip_prefix('"') {
-        text = match rest.char_indices().next_back() {
-            Some((i, _)) => &rest[..i],
-            None => rest,
-        };
+        let mut chars = rest.chars();
+        quote_stays = chars.next_back().is_some_and(|c| c != '"');
+        text = chars.as_str();
     }
     if text.is_empty() {
         return;
@@ -438,17 +438,22 @@ pub(crate) fn host_say(
         return;
     }
 
-    if crate::rules::handle_knife_round_chat(g, eng, slot, &text) {
+    // A line of a file with CR LF has its closing quote still. The chat of the original shows it,
+    // but it is no part of a command.
+    let command = text.strip_suffix('"').filter(|_| quote_stays);
+    let command = command.unwrap_or(&text);
+
+    if crate::rules::handle_knife_round_chat(g, eng, slot, command) {
         return;
     }
-    if crate::kz::handle_command(g, eng, slot, &text, true) {
+    if crate::kz::handle_command(g, eng, slot, command, true) {
         return;
     }
 
     let mut say_ctx = cs_mod_api::PlayerSayCtx {
         slot,
         team_only,
-        message: text,
+        message: command.to_string(),
     };
     if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_player_say(g, eng, cs_mod_api::HookPhase::Pre, &mut say_ctx)
@@ -456,7 +461,11 @@ pub(crate) fn host_say(
     {
         return;
     }
-    let text = say_ctx.message.clone();
+    let text = if say_ctx.message == command {
+        text
+    } else {
+        say_ctx.message.clone()
+    };
     if text.is_empty() {
         return;
     }

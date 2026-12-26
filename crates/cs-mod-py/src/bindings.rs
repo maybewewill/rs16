@@ -2194,10 +2194,16 @@ fn call_mod_method(
                 .and_then(PyVal::as_float)
                 .ok_or_else(|| vm.runtime_err("TypeError", "walk_area needs max_distance"))?
                 as f32;
+            let spacing = args.get(3).or_else(|| kwargs.get("spacing"));
+            let spacing = spacing.map_or(Some(0.0), PyVal::as_float);
+            let spacing =
+                spacing.ok_or_else(|| vm.runtime_err("TypeError", "spacing has to be a number"))?;
             let spots = match host {
                 Some(h) => {
                     require_perm(vm, h, Permission::Traces)?;
-                    h.snapshot.walk_area(mins, maxs, max_distance)
+                    let spacing = spacing as f32;
+                    h.snapshot
+                        .walk_area_apart(mins, maxs, max_distance, spacing)
                 }
                 None => Vec::new(),
             };

@@ -127,6 +127,8 @@ pub(crate) struct Outbox {
     pub(crate) stat_events: Vec<GameStatEvent>,
     /// Lines for the log written while the game ran, its own and the engine's, in their order.
     pub(crate) log_lines: Vec<String>,
+    /// See `EngineApi::changing_map`.
+    pub(crate) changing_map: bool,
     /// Whether the server's log has a reader (`ServerLogger::wanted`), as of the last game call.
     pub(crate) log_wanted: bool,
     /// A copy of the log lines for a plugin host, once it asked for it
@@ -187,6 +189,7 @@ impl Outbox {
             fake_moves_dropped: 0,
             stat_events: Vec::new(),
             log_lines: Vec::new(),
+            changing_map: false,
             log_wanted: false,
             log_copies: [None, None],
             server_commands: Vec::new(),
@@ -389,6 +392,12 @@ impl EngineApi<'_> {
     /// Returns true if the client in `slot` advertised mod capability (`_cs16rs_mods 1`).
     pub fn client_supports_mods(&self, slot: u8) -> bool {
         self.client_key(slot, MOD_CAPABILITY_KEY) == Some("1")
+    }
+
+    /// Whether `client_disconnect` is about a player who stays connected and only leaves the
+    /// map that ends. Such a player asks to connect again (`client_connect`) on the next one.
+    pub fn changing_map(&self) -> bool {
+        self.outbox.changing_map
     }
 
     /// Whether anybody reads the lines of [`log_print`](Self::log_print): the log is on, an
@@ -875,7 +884,8 @@ pub trait GameDll {
     /// A client asks to connect; `Err(text)` refuses it with `text`. A client that never
     /// finishes sign-on gets no `client_disconnect` afterwards (that is only called for clients
     /// that were put in the server), so a game must not allocate per-client state here; do it
-    /// in `client_put_in_server`.
+    /// in `client_put_in_server`. Who was in the server when the map changed asks again on the
+    /// new map, with the same `userid`.
     fn client_connect(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> Result<(), String>;
     fn client_put_in_server(&mut self, eng: &mut EngineApi<'_>, slot: u8);
     fn client_disconnect(&mut self, eng: &mut EngineApi<'_>, slot: u8);

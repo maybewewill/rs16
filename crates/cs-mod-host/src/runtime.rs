@@ -11,9 +11,10 @@ use cs_mod_api::services::{
 };
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, DhudMessageSpec, HOST_MODULE, HookAction, HookId, HookPhase,
-    HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
-    Permission, Permissions, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec,
-    ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp, WALK_SPOT_BYTES,
+    HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, MAX_FUEL_PER_FRAME, MenuCreateSpec,
+    MenuDisplaySpec, MenuItemSpec, Permission, Permissions, PlainHudSpec, RpcEmitEventSpec,
+    RpcValue, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp,
+    WALK_SPOT_BYTES,
 };
 use thiserror::Error;
 use tracing::{info, warn};
@@ -72,6 +73,8 @@ pub struct ModCallOutcome {
     pub rpc_return_str: Option<String>,
     /// What a function of [`ModInstance::call_back`] gave back: nothing, yes or no, or a text.
     pub answer: LiveValue,
+    /// It ended with an error; what it had done until then is here.
+    pub failed: bool,
     pub wasi_logs: Vec<String>,
     pub fuel_used: u64,
 }
@@ -97,6 +100,7 @@ impl Default for ModCallOutcome {
             override_str: None,
             rpc_return_str: None,
             answer: LiveValue::None,
+            failed: false,
             wasi_logs: Vec::new(),
             fuel_used: 0,
         }
@@ -504,6 +508,7 @@ impl WasmiInstance {
             override_str: s.override_str.take(),
             rpc_return_str: s.rpc_return_str.take(),
             answer: LiveValue::None,
+            failed: false,
             wasi_logs: std::mem::take(&mut s.wasi_logs),
             fuel_used,
         }
@@ -531,6 +536,12 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
+        // Once and not in a frame: here it may ask for many things.
+        let fuel = MAX_FUEL_PER_FRAME;
+        let instructions = fuel * self.store.data().instructions_per_fuel;
+        self.store
+            .set_fuel(instructions)
+            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
         let called = self.run(func, (), ctx);
         // A module often gives up over a refused call, and this is the reason then.
         self.tell_refused();
@@ -540,7 +551,7 @@ impl ModInstance for WasmiInstance {
                 "cs_mod_init returned error {rc}"
             )));
         }
-        Ok(self.finish_call(ctx.fuel_budget, HookAction::Continue))
+        Ok(self.finish_call(fuel, HookAction::Continue))
     }
 
     fn call_hook(
