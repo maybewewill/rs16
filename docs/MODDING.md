@@ -4,6 +4,8 @@ Online portals: [Docs & API (`/docs/`)](https://maybewewill.github.io/cs16-rs/do
 
 `cs16-rs` runs **Python 3**, **Rust**, **C++20**, **Go/WASI**, and legacy **AMX Mod X (`.amxx`)** plugins side-by-side on `cs-server`, `cs-local`, and `cs-web`. Each plugin is sandboxed with fuel and memory caps (`.amxx`: fuel, and the limits of section 6); a fault isolates only that plugin and writes a replayable dump to `logs/mod_faults/`.
 
+Do you come from AMX Mod X? Leaving out other games, its include files offer 1405 functions, events and helpers. 1173 of them are here for Python, Rust, C++ and Go, under other names or as part of the language, 115 are done in another way or have no use here, and 117 are missing, 67 of those for databases, sockets and countries. [The comparison](dev/plugin-core.md) names what to use instead of each.
+
 Tools for writing plugins, such as Python on the server console: [MODDING-TOOLS.md](MODDING-TOOLS.md).
 
 ---
@@ -1018,7 +1020,7 @@ def pm(player, args):
         player.chat(f"to {m[1]}: {m[2]}")
 ```
 
-Python plugins have `re`: `compile`, `search`, `match`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`, `escape`, the flags `I`, `M`, `S`, `X`, and `re.error`; a match has `group`, `groups`, `groupdict`, `start`, `end`, `span` and `m[1]`. The patterns are PCRE, as in the `regex` natives of AMX Mod X: the same syntax for nearly everything. Texts up to 64 KiB, patterns up to 8 KiB, and up to 4096 matches in one call: more is an `re.error`, never a shorter answer. Fuel pays for searching and for what a pattern compiles to; compiled patterns and kept matches count against the plugin's memory.
+Python plugins have `re`: `compile`, `search`, `match`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`, `escape`, the flags `I`, `M`, `S`, `X`, and `re.error`; a match has `group`, `groups`, `groupdict`, `start`, `end`, `span` and `m[1]`. The patterns are PCRE, as in the `regex` natives of AMX Mod X: the same syntax for nearly everything. Texts up to 64 KiB, patterns up to 8 KiB, and up to 4096 matches in one call: more is an `re.error`, never a shorter answer. Fuel pays for searching and for what a pattern compiles to; compiled patterns and kept matches count against the plugin's memory. Values have limits too: tuples may be nested 100 deep, and one comparison goes at most 100 levels deep and through at most 1,000,000 values; more is a `ValueError`.
 
 ## 5. Players With the Original Client
 
@@ -1070,7 +1072,7 @@ A folder that holds only `.amxx` files also works: all of them are loaded, in th
 
 All 929 natives of the modules above are there. One of them can only say no: `GameConfGetAddress` always tells that nothing was found, because a signature is a place in the code of the original game. The offsets and keys of the same files (`data/gamedata`) are read, those for Windows.
 
-What a plugin sets for a player ends with the connection (`set_speak`, `set_user_hitzones` of the attacker). A part that is closed with `set_user_hitzones` lets shots and knives through; the shield stops them only while all parts are open.
+What a plugin sets for a player ends with the connection (`set_speak`, `set_user_hitzones` of the attacker and of the target). A part that is closed with `set_user_hitzones` lets shots and knives through; the shield stops them only while all parts are open.
 
 `ExecuteHam` and `ExecuteHamB` give the hooks every type of parameter and result. When the game itself calls a function, it goes on with what the hooks before it leave in the parameters:
 

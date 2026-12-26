@@ -122,8 +122,11 @@ enum Pass {
 const SHOWN_ERROR: f32 = 0.5;
 /// `CL_UPDATE_MASK`: the commands that may be unanswered.
 const UPDATE_MASK: u32 = 63;
-/// Seconds the downloads of one sign-on may take in all, however many bytes keep coming.
+/// Seconds the downloads of one sign-on may take beyond the time their bytes give them, see
+/// [`SLOWEST_DOWNLOAD`]. The original waits for ever; this only ends what a server draws out.
 pub const DOWNLOAD_TIMEOUT: f64 = 300.0;
+/// Bytes of files per second at which a download may go on without end, whatever its length.
+pub const SLOWEST_DOWNLOAD: f64 = 1000.0;
 /// A connectionless handshake packet is resent when no answer arrived within this time
 /// ([`Asking::Always`]).
 const HANDSHAKE_RESEND: f64 = 1.0;
@@ -389,7 +392,8 @@ pub struct Connection<T: PacketTransport> {
     view_entity: Option<u16>,
     /// When the sign-on last advanced; `None` until the next pump stamps it.
     signon_progress: Option<f64>,
-    /// When the downloads of this sign-on started waiting; `None` when none wait.
+    /// When the downloads of this sign-on started waiting, moved on by what has arrived since;
+    /// `None` when none wait.
     download_started: Option<f64>,
     /// Bytes the netchan had buffered of unfinished fragment streams at the last packet.
     buffered_fragments: usize,
@@ -825,7 +829,7 @@ impl<T: PacketTransport> Connection<T> {
                         .is_some_and(|t| self.awaiting_resources && now - t > DOWNLOAD_TIMEOUT)
                     {
                         self.disconnect_with(format!(
-                            "downloads did not finish within {DOWNLOAD_TIMEOUT} seconds"
+                            "downloads did not finish: next to nothing came for {DOWNLOAD_TIMEOUT} seconds"
                         ));
                         return;
                     }
@@ -1992,6 +1996,14 @@ impl<T: PacketTransport> Connection<T> {
         Ok(())
     }
 
+    /// The map of the server (`maps/NAME.bsp`), once every file that had to be fetched for it is
+    /// here: the map itself may be among them, or a wad with its textures. The original loads it
+    /// at that point too (`CL_PrecacheResources`, hw.dll `0x101a44c0`).
+    pub fn map_to_load(&self) -> Option<&str> {
+        let waits = self.awaiting_resources && self.state == ConnState::Signon;
+        self.precache.world_model().filter(|_| !waits)
+    }
+
     /// Returns `(pending_downloads, active_filename)` for `scr_downloading` overlays.
     pub fn download_progress(&self) -> (usize, Option<String>) {
         self.resources.download_summary()
@@ -2293,7 +2305,9 @@ impl<T: PacketTransport> Connection<T> {
                 if !matches!(self.server, PeerAddr::Loopback(_)) {
                     self.print(format!("Connection accepted by {}", self.server));
                 }
-                self.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
+                let mut chan = NetChan::new(FRAGMENT_C2S_SIZE);
+                chan.set_max_incoming_file(crate::resources::MAX_FILE_STREAM);
+                self.chan = Some(chan);
                 self.last_received = self.now;
                 self.net_graph = NetGraphTelemetry::default();
                 self.next_send_at = f64::NEG_INFINITY;
@@ -2358,6 +2372,10 @@ impl<T: PacketTransport> Connection<T> {
             .map_or(0, |c| c.incoming_buffered_bytes());
         if self.resources.pending_downloads() > 0 && buffered > self.buffered_fragments {
             self.signon_progress = Some(now);
+            let bytes = (buffered - self.buffered_fragments) as f64;
+            self.download_started = self
+                .download_started
+                .map(|since| (since + bytes / SLOWEST_DOWNLOAD).min(now));
         }
         self.buffered_fragments = buffered;
         // A stream that does not parse to its end still yields the messages before the bad
@@ -2519,8 +2537,9 @@ impl<T: PacketTransport> Connection<T> {
                 }
             }
             SvcMessage::FileTxferFailed(path) => {
+                // What it means is said once: by the end of the connection, or by the line about
+                // all the files that are missing.
                 if self.resources.file_failed(&path) {
-                    self.print(format!("Server failed to transfer {path}"));
                     self.signon_progress = Some(now);
                     if self.awaiting_resources && self.state == ConnState::Signon {
                         self.request_missing();
@@ -2727,7 +2746,9 @@ impl<T: PacketTransport> Connection<T> {
             self.print(format!("Downloaded {path} via HTTP"));
         }
         if activity || has_pending {
+            // The fetcher gives a silent web server up by itself.
             self.signon_progress = Some(now);
+            self.download_started = self.download_started.map(|_| now);
         }
         if (!downloaded.is_empty() || needs_fallback)
             && self.awaiting_resources
@@ -2760,6 +2781,9 @@ impl<T: PacketTransport> Connection<T> {
             self.send_stringcmd(&format!("dlfile {path}"));
         }
         if outcome.done {
+            if let Some(line) = self.resources.take_missing_line() {
+                self.print(line);
+            }
             self.finish_resources();
         }
     }

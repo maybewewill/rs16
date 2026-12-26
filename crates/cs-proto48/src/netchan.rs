@@ -120,8 +120,8 @@ pub struct NetChan {
     incoming_expected: [u16; MAX_STREAMS],
     /// Bytes charged for the pieces in `incoming_frags`, per stream (see [`fragment_charge`]).
     incoming_bytes: [usize; MAX_STREAMS],
-    /// Limit on `incoming_bytes` of one stream.
-    max_incoming_stream: usize,
+    /// Limit on `incoming_bytes` of the stream of messages and of the stream of files.
+    max_incoming_stream: [usize; MAX_STREAMS],
 
     /// Default fragment size used when slicing large payloads.
     pub fragment_size: usize,
@@ -151,7 +151,7 @@ impl NetChan {
             incoming_frags: [BTreeMap::new(), BTreeMap::new()],
             incoming_expected: [0; MAX_STREAMS],
             incoming_bytes: [0; MAX_STREAMS],
-            max_incoming_stream: DEFAULT_MAX_INCOMING_STREAM,
+            max_incoming_stream: [DEFAULT_MAX_INCOMING_STREAM; MAX_STREAMS],
             fragment_size: fragment_size.clamp(16, FRAGMENT_S2C_MAX_SIZE),
         }
     }
@@ -180,7 +180,12 @@ impl NetChan {
     /// take a stream past it discards that stream's pieces and is refused. The same limit bounds
     /// the output of a compressed normal stream, so no reassembled stream is larger than it.
     pub fn set_max_incoming_stream(&mut self, bytes: usize) {
-        self.max_incoming_stream = bytes;
+        self.max_incoming_stream = [bytes; MAX_STREAMS];
+    }
+
+    /// The same limit for the stream of files alone: a map is longer than any message.
+    pub fn set_max_incoming_file(&mut self, bytes: usize) {
+        self.max_incoming_stream[FRAG_FILE_STREAM] = bytes;
     }
 
     /// Bytes charged for the pieces buffered for reassembly in both incoming streams: each
@@ -224,11 +229,11 @@ impl NetChan {
             .get(&idx)
             .map_or(0, |old| fragment_charge(old.len()));
         let buffered = self.incoming_bytes[s] - replaced + fragment_charge(piece.len());
-        if buffered > self.max_incoming_stream {
+        if buffered > self.max_incoming_stream[s] {
             self.discard_incoming(s);
             return Err(ProtoError::StreamRefused(format!(
                 "fragment stream {s}: {buffered} bytes buffered, limit {}",
-                self.max_incoming_stream
+                self.max_incoming_stream[s]
             )));
         }
         self.incoming_expected[s] = total;
@@ -373,6 +378,39 @@ impl NetChan {
             })
             .sum();
         self.reliable_queue.len() + self.reliable_buf.len() + fragments
+    }
+
+    /// [`pending_reliable_bytes`](Self::pending_reliable_bytes) without the files: they are as
+    /// long as they are, and say nothing about how well the peer keeps up.
+    pub fn pending_message_bytes(&self) -> usize {
+        let file = &self.fragbufs[FRAG_FILE_STREAM];
+        let waiting = &self.waitlist[FRAG_FILE_STREAM];
+        let queued: usize = file
+            .iter()
+            .chain(waiting.iter().flat_map(|(_, frags)| frags))
+            .map(|f| f.data.len())
+            .sum();
+        let sent = if self.file_piece_in_flight() {
+            usize::from(self.frag_length[FRAG_FILE_STREAM])
+        } else {
+            0
+        };
+        self.pending_reliable_bytes() - queued - sent
+    }
+
+    /// Whether a file is on its way: from its queueing until its last piece is acknowledged.
+    pub fn is_sending_a_file(&self) -> bool {
+        !self.active_file_names.is_empty()
+    }
+
+    /// Whether a reliable payload was sent and is not yet acknowledged.
+    pub fn is_reliable_in_flight(&self) -> bool {
+        !self.reliable_buf.is_empty()
+    }
+
+    /// Whether the reliable payload in flight carries a piece of a file.
+    pub fn file_piece_in_flight(&self) -> bool {
+        self.is_reliable_in_flight() && self.reliable_fragment[FRAG_FILE_STREAM]
     }
 
     /// Bytes the next [`build_packet`](Self::build_packet) writes ahead of its unreliable
@@ -650,7 +688,7 @@ impl NetChan {
         let completed_normal_stream = completed[FRAG_NORMAL_STREAM]
             .take()
             .map(|stream| {
-                decompress_stream(&stream, self.max_incoming_stream)
+                decompress_stream(&stream, self.max_incoming_stream[FRAG_NORMAL_STREAM])
                     .map_err(|e| ProtoError::StreamRefused(e.to_string()))
             })
             .transpose()?;
@@ -844,6 +882,36 @@ mod tests {
             x as u8
         };
         (0..len).map(next).collect()
+    }
+
+    #[test]
+    fn files_do_not_count_as_messages() {
+        let mut server = NetChan::new(1024);
+        let mut client = NetChan::new(64);
+        client.set_max_incoming_stream(3000);
+        let file = noise(5000);
+        assert!(server.create_file_fragments("maps/a.bsp", &file, None));
+        server.write_reliable(&[1; 10]);
+        assert!(server.is_sending_a_file() && !server.is_reliable_in_flight());
+        assert_eq!(server.pending_message_bytes(), 10);
+        assert!(server.pending_reliable_bytes() > 5000);
+        // In flight, the piece of the file and the message are one payload.
+        let packet = server.build_packet(&[]);
+        assert!(server.file_piece_in_flight());
+        assert_eq!(server.pending_message_bytes(), 10);
+
+        // The limit for files is one of its own.
+        client.set_max_incoming_file(6000);
+        client.process_packet(&packet).unwrap().unwrap();
+        let mut got = None;
+        for _ in 0..20 {
+            server.process_packet(&client.build_packet(&[])).unwrap();
+            let incoming = client.process_packet(&server.build_packet(&[])).unwrap();
+            got = got.or(incoming.and_then(|i| i.completed_file_stream));
+        }
+        assert!(got.expect("the file").ends_with(&file));
+        assert!(!server.is_sending_a_file() && !server.file_piece_in_flight());
+        assert_eq!(server.pending_reliable_bytes(), 0);
     }
 
     #[test]

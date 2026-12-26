@@ -26,6 +26,10 @@ def look(p, args):
     open = p.open_menu
     note("nothing" if open is None else f"{open.plugin} {open.title} {open.page}")
 
+@mod.console_command("health")
+def health(p, args):
+    mod.send_message("Health", [7], to=p, hooks=True)
+
 @mod.console_command("shut")
 def shut(p, args):
     note(f"{p.close_menu()} {p.open_menu is None}")
@@ -119,4 +123,17 @@ fn a_menu_of_somebody_else_ends_that_of_a_plugin() {
         assert!(said.starts_with(&start), "{other}: {said}");
         assert_eq!(said.matches("chosen").count(), 1, "{other}: {said}");
     }
+}
+
+/// The menu goes out in the middle of another message, where nobody hears of it.
+#[test]
+fn a_menu_of_amxx_in_a_message_covers_that_of_a_plugin() {
+    let mut b = bench("menus");
+    let who = b.join("One", 1, false);
+    for command in ["own", "health", "look", "menuselect 2", "look"] {
+        b.send(who, command);
+    }
+    let said = said(&b, "menus", "said");
+    let theirs = "open_menu.amxx Theirs 0";
+    assert_eq!(said.trim(), format!("{theirs} {theirs}"));
 }

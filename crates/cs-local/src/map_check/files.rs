@@ -1,7 +1,9 @@
 //! The files a map needs beside itself.
 
+use std::collections::BTreeSet;
+
 use cs_assets::bsp::{BspMap, LIGHT_LEFT_OUT, TEXTURE_NOT_FOUND};
-use cs_engine::PrecacheTables;
+use cs_engine::{MAX_LIST, PrecacheTables, files_of_map};
 use cs_vfs::Vfs;
 
 use super::{Report, Severity, count};
@@ -71,8 +73,42 @@ pub(super) fn missing_wads(game: &Vfs, bsp: &BspMap) -> Vec<String> {
         .collect()
 }
 
+/// The files that this server sends to no player, as they are larger than `most` bytes.
+pub(super) fn check_downloads(
+    game: &Vfs,
+    map: &str,
+    tables: &PrecacheTables,
+    most: i32,
+    report: &mut Report,
+) {
+    let map = format!("maps/{map}.bsp");
+    let most = u64::try_from(most).unwrap_or(0);
+    let bytes = report.numbers["bytes"].as_u64();
+    let sounds = tables.sound_names().iter();
+    let too_large: Vec<String> = (tables.model_names().iter().cloned())
+        .chain(sounds.map(|name| format!("sound/{}", name.trim_start_matches(['*', '/']))))
+        .chain(tables.generic_names().iter().cloned())
+        .filter(|name| {
+            let size = if name.eq_ignore_ascii_case(&map) {
+                bytes
+            } else {
+                game.file_size(name)
+            };
+            size.is_some_and(|size| size > most)
+        })
+        .collect();
+    if !too_large.is_empty() {
+        let text = format!(
+            "{} than sv_filetransfermaxsize ({most} bytes): players get such a file only from sv_downloadurl or after a larger value.",
+            count(too_large.len(), "file is larger", "files are larger")
+        );
+        report.problem(Severity::Warning, "files", text, too_large);
+    }
+}
+
 /// What the game asked for when the map started.
 pub(super) fn check_precache(game: &Vfs, map: &str, tables: &PrecacheTables, report: &mut Report) {
+    let list = format!("maps/{map}.res");
     let map = format!("maps/{map}.bsp");
     let mut models = Vec::new();
     let mut sprites = Vec::new();
@@ -94,12 +130,33 @@ pub(super) fn check_precache(game: &Vfs, map: &str, tables: &PrecacheTables, rep
         .filter(|name| !game.exists(&format!("sound/{}", name.trim_start_matches(['*', '/']))))
         .cloned()
         .collect();
-    let other: Vec<String> = tables
+    let size = game.file_size(&list).unwrap_or(0);
+    if size > u64::from(MAX_LIST) {
+        let text = format!("{list} is too large and is not read.");
+        report.problem(Severity::Warning, "files", text, Vec::new());
+    }
+    let read = (size <= u64::from(MAX_LIST)).then(|| game.read_bytes(&list).ok());
+    let listed: BTreeSet<String> = read
+        .flatten()
+        .map(|text| {
+            files_of_map(&text)
+                .map(|name| name.to_lowercase().replace('\\', "/"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (listed, other): (Vec<String>, Vec<String>) = tables
         .generic_names()
         .iter()
         .filter(|name| !game.exists(name))
         .cloned()
-        .collect();
+        .partition(|name| listed.contains(&name.to_lowercase()));
+    if !listed.is_empty() {
+        let text = format!(
+            "{list} names {} not here. Players without them play on, but cannot get them from this server.",
+            count(listed.len(), "file that is", "files that are")
+        );
+        report.problem(Severity::Warning, "files", text, listed);
+    }
     for (topic, one, many, missing) in [
         ("models", "model is", "models are", models),
         ("sprites", "sprite is", "sprites are", sprites),

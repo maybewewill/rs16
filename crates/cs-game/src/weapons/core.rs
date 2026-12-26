@@ -632,6 +632,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
             Some(team),
             pos,
             cs_bot::tactics::SoundKind::Reload,
+            MAX_DIST_RELOAD_SOUND,
             now,
         );
         self.send_weapon_anim(anim, self.use_decrement);
@@ -1029,6 +1030,27 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         );
     }
 
+    /// Tells bots of a shot of this weapon, as loud as it is for players.
+    fn shot_heard(&mut self, from: Vec3) {
+        use super::info::{WPNSTATE_M4A1_SILENCED, WPNSTATE_USP_SILENCED};
+        let (id, state) = (self.weapon.id, self.weapon.weapon_state);
+        let silenced = match id {
+            WeaponId::Usp => state & WPNSTATE_USP_SILENCED != 0,
+            WeaponId::M4a1 => state & WPNSTATE_M4A1_SILENCED != 0,
+            _ => false,
+        };
+        let team = self.player().team;
+        crate::bots::emit_sound_event(
+            self.g,
+            Some(self.slot),
+            Some(team),
+            from,
+            cs_bot::tactics::SoundKind::Gunfire,
+            crate::bots::shot_reach(id, silenced),
+            self.eng.time(),
+        );
+    }
+
     /// `CBaseEntity::FireBullets3` (`cbase.cpp`/`combat.cpp`): the bullet of a gun, with its
     /// spread (from the shared random `shared_rand`), range, penetration and range modifier;
     /// returns the spread vector the event carries. `attacker` is the shooter's edict.
@@ -1050,6 +1072,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         is_pistol: bool,
         shared_rand: u32,
     ) -> Vec3 {
+        self.shot_heard(src);
         let shooter = self.edict();
         let (_, v_right, v_up) = self.view_vectors(shooter);
         let spread = spread * self.spread_of_plugin();
@@ -1093,6 +1116,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         damage: i32,
         attacker: Option<EdictId>,
     ) {
+        self.shot_heard(src);
         let shooter = self.edict();
         let (_, v_right, v_up) = self.view_vectors(shooter);
         let spread = spread * self.spread_of_plugin();

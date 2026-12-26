@@ -601,8 +601,8 @@ struct Table {
     left_out: Vec<String>,
 }
 
-/// Most names [`Table::left_out`] keeps.
-const MAX_LEFT_OUT: usize = 1024;
+/// Most names that [`PrecacheTables::left_out`] keeps of one table.
+pub const MAX_LEFT_OUT: usize = 1024;
 
 impl Table {
     fn new(kind: &'static str, capacity: usize) -> Self {

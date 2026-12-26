@@ -78,8 +78,12 @@ fn silent_client_times_out_and_others_see_removal() {
     assert!(!b.entities().contains_key(&entity_a));
     assert_eq!(b.userinfos()[&slot_a], "");
     assert_eq!(h.server.client_state(slot_of(&b)), ClientState::Active);
-    // Nothing is sent to a client that timed out.
-    assert_eq!(a.state(), &ProbeState::InGame);
+    // It is told, as by the original, should it still be there.
+    a.pump(h.now);
+    assert_eq!(
+        a.state(),
+        &ProbeState::Disconnected("Timed out".to_string())
+    );
 }
 
 #[test]

@@ -202,6 +202,15 @@ enum Spot {
     List,
 }
 
+impl Spot {
+    fn control(self) -> Option<Control> {
+        match self {
+            Self::Control(control) => Some(control),
+            _ => None,
+        }
+    }
+}
+
 /// What the held mouse button does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Grip {
@@ -220,14 +229,22 @@ pub struct SpectatorMenu {
     focus: Control,
     /// Where the tab key goes on from: it moves in an open list too, whose box keeps the keys.
     tab: Control,
+    /// The box that the mouse opened. The next tab key does not know of it yet and goes on from
+    /// where the keys were; the one after that goes on from here.
+    clicked: Option<Control>,
     list: Option<OpenList>,
     /// The space bar opened the list: the letter that comes with it still goes to the box.
     space: bool,
     held_key: Option<MenuKey>,
     grip: Option<Grip>,
+    /// The control under the mouse. A held button lets no other one feel the mouse.
+    over: Option<Control>,
+    /// The arrow button that is lit: the mouse came over it, and no key went up since.
     armed: Option<Control>,
     /// The mouse has not moved since the menu opened.
     resting: bool,
+    /// It is on a line of a list.
+    on_line: bool,
     places: Places,
 }
 
@@ -237,6 +254,7 @@ impl SpectatorMenu {
         self.list = None;
         self.grip = None;
         self.held_key = None;
+        self.over = None;
         self.armed = None;
         self.resting = true;
         self.take_focus(self.focus);
@@ -292,11 +310,23 @@ impl SpectatorMenu {
     }
 
     fn take_focus(&mut self, to: Control) {
+        self.show_focus(to);
+        self.tab = to;
+        self.clicked = None;
+    }
+
+    fn show_focus(&mut self, to: Control) {
         for of in Control::BOXES {
             self.select(of, of == to);
         }
         self.focus = to;
-        self.tab = to;
+    }
+
+    /// The next control, or the one before, gets the keys.
+    fn step_focus(&mut self, back: bool) {
+        let clicked = self.clicked;
+        self.take_focus(self.tab.beside(back));
+        self.tab = clicked.unwrap_or(self.tab);
     }
 
     fn combo(&self, of: Control) -> &ComboBox {
@@ -310,10 +340,8 @@ impl SpectatorMenu {
             return;
         }
         self.close_list();
+        // One without lines opens, too: its frame is a stroke above the box.
         let combo = &mut self.boxes[of as usize];
-        if combo.entries.is_empty() {
-            return;
-        }
         combo.selected = false;
         Entry::update_marks(&mut combo.entries, marked);
         // The line with the text of the box.
@@ -321,6 +349,7 @@ impl SpectatorMenu {
         if let Some(line) = same.filter(|&i| !combo.shows(i as isize)) {
             combo.scroll_to(line as isize);
         }
+        self.on_line = false;
         self.list = Some(OpenList {
             of,
             cursor: same.map_or(Cursor::default(), Cursor::at),
@@ -363,10 +392,7 @@ impl SpectatorMenu {
     fn finish(&mut self, of: Control) {
         self.list = None;
         self.grip = None;
-        self.focus = of;
-        for other in Control::BOXES {
-            self.select(other, other == of);
-        }
+        self.show_focus(of);
     }
 
     /// A key goes down. Returns the command to run. `marked` tells whether the switch behind a
@@ -377,25 +403,52 @@ impl SpectatorMenu {
             return self.list_key(key);
         }
         match key {
-            MenuKey::Tab { back } => self.take_focus(self.tab.beside(back)),
+            MenuKey::Tab { back } => self.step_focus(back),
+            // `Panel::OnKeyCodeTyped` (`0x10075700`), but a box goes on with the up key too, and
+            // the other two move the cursor in its text.
+            MenuKey::Down => self.step_focus(false),
+            MenuKey::Up => self.step_focus(!self.tab.is_box()),
+            MenuKey::Left | MenuKey::Right if self.tab.is_box() => {}
+            MenuKey::Left | MenuKey::Right => self.step_focus(key == MenuKey::Left),
             MenuKey::Enter | MenuKey::Space if !self.focus.is_box() => self.held_key = Some(key),
             MenuKey::Enter => self.toggle_list(self.focus, marked),
             MenuKey::Space => {
                 self.toggle_list(self.focus, marked);
                 self.space = true;
             }
-            _ => {}
         }
         None
     }
 
-    /// A key goes up: the arrow buttons work when it does.
-    pub fn key_up(&mut self, key: MenuKey) -> Option<String> {
-        if self.held_key != Some(key) {
+    /// A key goes up, `None` for one that does nothing here. The arrow buttons work when it does,
+    /// and the one that has the keys is not lit any more, whichever key it was (`0x10085740`).
+    pub fn key_up(&mut self, key: Option<MenuKey>) -> Option<String> {
+        if self.list.is_none() && self.armed == Some(self.focus) {
+            self.armed = None;
+        }
+        if key.is_none() || self.held_key != key {
             return None;
         }
         self.held_key = None;
         self.focus.command()
+    }
+
+    /// The mouse is over `control` now. A button gets lit and dark again only when that changes.
+    fn hover(&mut self, control: Option<Control>) {
+        let control = match self.grip {
+            Some(Grip::Button(held)) => control.filter(|&c| c == held),
+            _ => control,
+        };
+        if self.over != control {
+            self.over = control;
+            self.armed = control;
+        }
+    }
+
+    /// Whether an arrow button is painted lit. One that is held down is not (`0x10085a30`).
+    fn lit(&self, of: Control) -> bool {
+        let held = self.held_key.is_some() && self.focus == of;
+        self.armed == Some(of) && !held && self.grip != Some(Grip::Button(of))
     }
 
     fn list_key(&mut self, key: MenuKey) -> Option<String> {
@@ -496,10 +549,9 @@ impl SpectatorMenu {
     /// The mouse moved to `pos`: it lights the line under it and opens its sub menu.
     fn moved(&mut self, pos: Pos2) {
         let spot = self.spot(pos);
-        self.armed = match spot {
-            Some(Spot::Control(control)) => Some(control),
-            _ => None,
-        };
+        self.hover(spot.and_then(Spot::control));
+        let on_line = matches!(spot, Some(Spot::Line(_) | Spot::SubLine(_)));
+        let left_line = std::mem::replace(&mut self.on_line, on_line);
         if let Some(Grip::Handle(from, top)) = self.grip {
             self.drag(top + pos.y - from);
             return;
@@ -522,6 +574,8 @@ impl SpectatorMenu {
                 }
             }
             Some(Spot::SubLine(line)) => list.sub = Some(Cursor::at(line)),
+            // The line goes out when the mouse leaves it, not when it was never there.
+            _ if !left_line => {}
             _ => match &mut list.sub {
                 // The line of an open sub menu stays lit.
                 Some(sub) => sub.lit = false,
@@ -538,7 +592,8 @@ impl SpectatorMenu {
                 let open = self.list.is_some_and(|l| l.of == control);
                 if !open {
                     self.close_list();
-                    self.take_focus(control);
+                    self.show_focus(control);
+                    self.clicked = Some(control).filter(|&c| c != self.tab);
                 }
                 self.toggle_list(control, marked);
             }
@@ -556,7 +611,12 @@ impl SpectatorMenu {
                 self.grip = Some(Grip::Handle(pos.y, top));
             }
             Some(Spot::Line(_) | Spot::SubLine(_) | Spot::List) => {}
-            None => self.close_list(),
+            // Only the bar shuts a list, not the game's picture, and the keys go back.
+            None if self.list.is_some() && pos.y >= self.places.bar.top => {
+                self.close_list();
+                self.take_focus(self.tab);
+            }
+            None => {}
         }
     }
 
@@ -564,6 +624,7 @@ impl SpectatorMenu {
     fn mouse_up(&mut self, pos: Pos2) -> Option<String> {
         let grip = self.grip.take();
         let spot = self.spot(pos);
+        self.hover(spot.and_then(Spot::control));
         if let Some(Grip::Button(control)) = grip {
             return control
                 .command()
@@ -768,10 +829,15 @@ impl SpectatorMenu {
                     egui::Key::Tab => MenuKey::Tab {
                         back: modifiers.shift,
                     },
-                    _ => return None,
+                    _ if *pressed => {
+                        // The arrow button forgets the enter key or the space bar it is held with.
+                        self.held_key = None;
+                        return None;
+                    }
+                    _ => return self.key_up(None),
                 };
                 match (pressed, key) {
-                    (false, _) => self.key_up(key),
+                    (false, _) => self.key_up(Some(key)),
                     // A held key opens and picks once.
                     (true, MenuKey::Enter | MenuKey::Space) if *repeat => None,
                     (true, _) => self.key(key, marked),
@@ -834,8 +900,11 @@ impl SpectatorMenu {
             (Control::Next, MarlettGlyph::ARROW_RIGHT),
         ] {
             let r = self.places.bar.of(of);
-            let armed = self.armed == Some(of) || (self.held_key.is_some() && self.focus == of);
-            let fill = if armed { pen.selection } else { pen.button };
+            let fill = if self.lit(of) {
+                pen.selection
+            } else {
+                pen.button
+            };
             bar.rect_filled(r, 0.0, fill);
             pen.button_glyph(bar, r, glyph);
             if self.focus == of {
@@ -965,11 +1034,17 @@ fn line_text(text: &str, room: f32, wide: &mut dyn FnMut(char) -> f32) -> String
 
 /// Where the five controls are.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct BarPlaces([Rect; 5]);
+struct BarPlaces {
+    top: f32,
+    controls: [Rect; 5],
+}
 
 impl Default for BarPlaces {
     fn default() -> Self {
-        Self([Rect::NOTHING; 5])
+        Self {
+            top: f32::INFINITY,
+            controls: [Rect::NOTHING; 5],
+        }
     }
 }
 
@@ -1003,17 +1078,21 @@ impl BarPlaces {
                 Vec2::new(prop(w), prop(h)),
             )
         };
-        Self([
+        let controls = [
             place("playercombo", VguiCoord::CenterOffset(-150.0), 300.0),
             place("viewcombo", VguiCoord::RightOffset(140.0), 135.0),
             place("settingscombo", VguiCoord::Abs(5.0), 135.0),
             place("playerprev", VguiCoord::CenterOffset(-175.0), 20.0),
             place("playernext", VguiCoord::CenterOffset(155.0), 20.0),
-        ])
+        ];
+        Self {
+            top: bar_top,
+            controls,
+        }
     }
 
     fn of(&self, control: Control) -> Rect {
-        self.0[control as usize]
+        self.controls[control as usize]
     }
 }
 
@@ -1336,7 +1415,8 @@ impl<'a> Pen<'a> {
                 self.mark(painter, r, fill, on);
                 self.text(painter, line, &entry.text, TextAlignment::West, self.text);
             } else {
-                let (font, text) = self.fitted(&entry.text, r.width(), names, line_text);
+                // `0x1007f820`: the space before the text is not room for it.
+                let (font, text) = self.fitted(&entry.text, line.width(), names, line_text);
                 let align = TextAlignment::West;
                 self.write(painter, font, line, &text, align, self.text, false);
             }
@@ -1497,7 +1577,7 @@ TOGGLE "false" "3" "#Picture" "spec_mode -1 -1"
         let mut commands = Vec::new();
         for key in keys {
             commands.extend(m.key(*key, OFF));
-            commands.extend(m.key_up(*key));
+            commands.extend(m.key_up(Some(*key)));
         }
         commands
     }
@@ -1631,10 +1711,6 @@ TOGGLE "false" "3" "#Picture" "spec_mode -1 -1"
         assert!(!m.list_open());
         assert_eq!(m.combo(Control::Player).text, "P1 (CT)");
         assert!(m.combo(Control::Player).selected);
-        // A list that is empty does not open.
-        let mut m = menu(0, HIGH);
-        press(&mut m, &[ENTER]);
-        assert!(!m.list_open());
     }
 
     #[test]
@@ -1689,9 +1765,9 @@ TOGGLE "false" "3" "#Picture" "spec_mode -1 -1"
         let mut m = menu(4, HIGH);
         press(&mut m, &[TAB, TAB, TAB]);
         assert_eq!(m.key(ENTER, OFF), None);
-        assert_eq!(m.key_up(MenuKey::Space), None);
-        assert_eq!(m.key_up(ENTER).as_deref(), Some("follownext 0"));
-        assert_eq!(m.key_up(ENTER), None);
+        assert_eq!(m.key_up(Some(MenuKey::Space)), None);
+        assert_eq!(m.key_up(Some(ENTER)).as_deref(), Some("follownext 0"));
+        assert_eq!(m.key_up(Some(ENTER)), None);
         assert_eq!(press(&mut m, &[TAB, MenuKey::Space]), ["follownext 1"]);
     }
 
@@ -1776,18 +1852,137 @@ TOGGLE "false" "3" "#Picture" "spec_mode -1 -1"
         assert!(!m.list.unwrap().cursor.lit);
         assert_eq!(click(&mut m, HIGH, row).as_deref(), Some("follow \"P2\""));
         assert!(!m.list_open());
-        // The box again shuts its list, and so does a click beside everything.
-        for shut in [of_box, Pos2::new(600.0, 100.0)] {
+        // The box again shuts its list, and so does a click on the bar beside it, but none into the
+        // picture of the game.
+        let bar = m.places.bar.top + 5.0;
+        for (y, shuts) in [(of_box.y, true), (bar, true), (bar - 10.0, false)] {
             click(&mut m, HIGH, of_box);
             assert!(m.list_open());
-            assert_eq!(click(&mut m, HIGH, shut), None);
-            assert!(!m.list_open());
+            let beside = Pos2::new(if y == of_box.y { of_box.x } else { 180.0 }, y);
+            assert_eq!(click(&mut m, HIGH, beside), None);
+            assert_eq!(m.list_open(), !shuts, "{beside}");
         }
+        m.close_list();
         // Another box takes over.
         click(&mut m, HIGH, of_box);
         let view = m.places.bar.of(Control::View).center();
         click(&mut m, HIGH, view);
         assert_eq!(m.list.unwrap().of, Control::View);
+    }
+
+    /// Measured in retail, control by control.
+    #[test]
+    fn the_arrow_keys_go_round_like_tab_but_a_box_has_no_way_back() {
+        use Control::*;
+        let mut m = menu(4, HIGH);
+        let (left, right) = (MenuKey::Left, MenuKey::Right);
+        for (key, to) in [
+            (DOWN, View),
+            (DOWN, Settings),
+            (DOWN, Prev),
+            (DOWN, Next),
+            (DOWN, Player),
+            (UP, View),
+            (UP, Settings),
+            (UP, Prev),
+            (right, Next),
+            (right, Player),
+            (right, Player),
+            (left, Player),
+            (UP, View),
+            (UP, Settings),
+            (UP, Prev),
+            (UP, Settings),
+            (UP, Prev),
+            (right, Next),
+            (left, Prev),
+        ] {
+            press(&mut m, &[key]);
+            assert_eq!(m.focus, to, "{key:?}");
+        }
+    }
+
+    /// Measured in retail: after a click on a box the first tab goes on from the old place, and
+    /// the second from the box.
+    #[test]
+    fn a_clicked_box_has_the_keys_one_tab_later() {
+        use Control::*;
+        let mut m = menu(4, HIGH);
+        let bar = Pos2::new(300.0, m.places.bar.top + 5.0);
+        let twice = |m: &mut SpectatorMenu, of: Control| {
+            let at = m.places.bar.of(of).center();
+            click(m, HIGH, at);
+            click(m, HIGH, at);
+            assert_eq!((m.focus, m.list_open()), (of, false));
+        };
+        let tabs = |m: &mut SpectatorMenu, want: &[Control]| {
+            for &to in want {
+                press(m, &[TAB]);
+                assert_eq!(m.focus, to);
+                assert!(!to.is_box() || m.combo(to).selected);
+            }
+        };
+        twice(&mut m, Settings);
+        tabs(&mut m, &[View, Prev, Next]);
+        twice(&mut m, View);
+        tabs(&mut m, &[Player, Settings, Prev]);
+        // An arrow button has them at once.
+        let next = m.places.bar.of(Next).center();
+        click(&mut m, HIGH, next);
+        tabs(&mut m, &[Player]);
+        // The bar changes nothing without an open list, and gives the keys back with one.
+        twice(&mut m, Settings);
+        click(&mut m, HIGH, bar);
+        assert_eq!(m.focus, Settings);
+        tabs(&mut m, &[View, Prev]);
+        let settings = m.places.bar.of(Settings).center();
+        click(&mut m, HIGH, settings);
+        click(&mut m, HIGH, bar);
+        assert_eq!((m.focus, m.list_open()), (Prev, false));
+        assert!(!m.combo(Settings).selected);
+        tabs(&mut m, &[Next]);
+    }
+
+    /// Measured in captures of retail.
+    #[test]
+    fn a_line_stays_lit_until_the_mouse_leaves_it() {
+        let mut m = menu(4, HIGH);
+        m.set_text(Control::Settings, "Settings", None);
+        let at = m.places.bar.of(Control::Settings).center();
+        click(&mut m, HIGH, at);
+        let lit = |m: &SpectatorMenu| m.list.unwrap().cursor;
+        assert_eq!(lit(&m), Cursor::at(1));
+        // Past the list, from the box to the bar at the top.
+        click(&mut m, HIGH, Pos2::new(640.0, 33.0));
+        assert_eq!(lit(&m), Cursor::at(1));
+        let line = m.places.list.unwrap().row(0).center();
+        m.moved(line);
+        assert_eq!(lit(&m), Cursor::at(0));
+        m.moved(Pos2::new(640.0, 33.0));
+        assert!(m.list_open() && !lit(&m).lit);
+    }
+
+    /// Nobody plays yet. Measured in a capture of retail; `0x1008e880` opens it without a look at
+    /// the number of lines.
+    #[test]
+    fn a_list_without_lines_is_a_stroke_above_the_box() {
+        let mut m = menu(0, HIGH);
+        let of = m.places.bar.of(Control::Player).center();
+        click(&mut m, HIGH, of);
+        assert!(m.list_open());
+        assert_eq!(pixels(m.places.list.unwrap().frame), [390, 897, 741, 742]);
+        // Nothing to light, to pick or to find.
+        assert!(press(&mut m, &[DOWN, UP, MenuKey::Right]).is_empty());
+        assert_eq!(m.typed('p'), None);
+        assert_eq!(click(&mut m, HIGH, Pos2::new(500.0, 741.5)), None);
+        assert!(press(&mut m, &[ENTER]).is_empty());
+        m.set_entries(Control::Player, vec![player(0)]);
+        lay(&mut m, HIGH);
+        assert_eq!(m.places.list.unwrap().rows, 1);
+        press(&mut m, &[DOWN]);
+        assert_eq!(line(&m), Some(0));
+        click(&mut m, HIGH, of);
+        assert!(!m.list_open());
     }
 
     #[test]
@@ -1798,6 +1993,59 @@ TOGGLE "false" "3" "#Picture" "spec_mode -1 -1"
         m.mouse_down(next, 0.0, OFF);
         assert_eq!(m.mouse_up(Pos2::new(600.0, 100.0)), None);
         assert_eq!(m.focus, Control::Next);
+    }
+
+    /// Seen in retail with a real mouse: held, let go, a key, a small move, away and back.
+    #[test]
+    fn an_arrow_button_is_lit_until_it_is_held_or_a_key_goes_up() {
+        let mut m = menu(4, HIGH);
+        let prev = m.places.bar.of(Control::Prev).center();
+        let next = m.places.bar.of(Control::Next).center();
+        let away = Pos2::new(600.0, 100.0);
+        m.moved(prev);
+        assert!(m.lit(Control::Prev));
+        m.mouse_down(prev, 0.0, OFF);
+        assert!(!m.lit(Control::Prev));
+        // While it is held no other button feels the mouse.
+        m.moved(next);
+        assert!(!m.lit(Control::Next));
+        m.moved(prev);
+        m.mouse_up(prev);
+        assert!(m.lit(Control::Prev));
+        m.key_up(None);
+        assert!(!m.lit(Control::Prev));
+        m.moved(prev + Vec2::splat(1.0));
+        assert!(!m.lit(Control::Prev));
+        m.moved(away);
+        m.moved(prev);
+        assert!(m.lit(Control::Prev));
+        // The keys go to the button that was clicked last, not to the one under the mouse.
+        m.moved(next);
+        m.key_up(None);
+        assert!(m.lit(Control::Next));
+        // Let go over another button: that one is lit then.
+        m.moved(prev);
+        m.mouse_down(prev, 0.0, OFF);
+        assert_eq!(m.mouse_up(next), None);
+        assert!(m.lit(Control::Next) && !m.lit(Control::Prev));
+    }
+
+    #[test]
+    fn another_key_ends_what_the_space_bar_began() {
+        let mut m = menu(4, HIGH);
+        press(&mut m, &[TAB]);
+        m.focus = Control::Next;
+        m.key(MenuKey::Space, OFF);
+        assert!(!m.lit(Control::Next));
+        let other = egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        m.event(&other, 0.0, None, OFF);
+        assert_eq!(m.key_up(Some(MenuKey::Space)), None);
     }
 
     #[test]

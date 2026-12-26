@@ -104,8 +104,7 @@ impl Mind {
             (known || near || sight::on_screen(me, l.pos).is_some())
                 && (known || sight::free(a.world, me.eye, l.pos + UP, a.smokes))
         };
-        // Each look costs a trace.
-        if let Some((_, secs, lies)) = good.into_iter().take(4).find(|g| seen(&g.2)) {
+        if let Some((_, secs, lies)) = good.into_iter().find(|g| seen(&g.2)) {
             let same = self.gun.filter(|g| g.lies == lies);
             self.gun = same.or(Some(Gun {
                 lies,

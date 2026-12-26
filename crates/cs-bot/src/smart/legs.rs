@@ -27,6 +27,8 @@ pub struct Legs {
     /// Where and when the feet last got on.
     mark: Vec3,
     mark_time: f32,
+    /// The lowest and the highest place on this ladder so far, and when we were on it last.
+    rungs: (f32, f32, f32),
     /// How often in a row they did not.
     stuck: u8,
     /// A way out: a direction, until when, and with a jump.
@@ -301,6 +303,14 @@ impl Legs {
         next.is_some_and(|w| matches!(w.action, PathAction::LadderTraverse { .. }))
     }
 
+    /// On a ladder of the way, or in the air just behind its end.
+    pub fn on_rungs(&self, me: &Me, now: f32) -> bool {
+        match me.ladder {
+            Some(_) => self.climbs(),
+            None => !me.ground && (0.0..0.8).contains(&(now - self.rungs.2)),
+        }
+    }
+
     /// Makes the way to `goal` when it is new, old, or lost. `false`: there is none.
     pub fn plan(&mut self, me: &Me, goal: Vec3, a: &Around<'_>, scratch: &mut Scratch) -> bool {
         let now = a.round.now;
@@ -468,6 +478,13 @@ impl Legs {
             };
         }
         self.advance(me, a);
+        let z = me.pos.z;
+        if me.ladder.is_none() || now < self.back || self.rungs.2 > now {
+            (self.rungs.0, self.rungs.1) = (z, z);
+        }
+        if me.ladder.is_some() {
+            self.rungs.2 = now;
+        }
         if let Some(mut step) = self.climb(me, a, goal) {
             if step.go == Vec2::ZERO && me.ladder.is_none() {
                 // Somebody else is on it. Not for ever: then another way.
@@ -500,6 +517,8 @@ impl Legs {
             // feet rest on an edge behind the ladder and it is not far down.
             let patience = match me.ladder {
                 None => 1.5,
+                // One that only stands beside the way.
+                Some(_) if !self.climbs() => 1.2,
                 Some((low, _)) if feet.z - low.z < 160.0 && goal.z < feet.z - 40.0 => 0.7,
                 Some(_) => 2.5,
             };
@@ -607,10 +626,15 @@ impl Legs {
 
     fn no_progress(&mut self, me: &Me, now: f32, secs: f32) -> bool {
         // A jump in one place is no progress.
-        let far = if me.ground || me.ladder.is_some() {
+        let flat = (me.pos - self.mark).truncate().length();
+        let far = if me.ladder.is_some() {
+            // Nor is up and down on a ladder: only a rung where we were not yet.
+            let (low, high, _) = self.rungs;
+            flat.max(me.pos.z - high).max(low - me.pos.z)
+        } else if me.ground {
             me.pos.distance(self.mark)
         } else {
-            (me.pos - self.mark).truncate().length()
+            flat
         };
         // Ducked and quiet one is three to six times slower.
         let on = far > if me.ducked { 9.0 } else { 22.0 };
@@ -620,6 +644,8 @@ impl Legs {
             }
             self.mark = me.pos;
             self.mark_time = now;
+            self.rungs.0 = self.rungs.0.min(me.pos.z);
+            self.rungs.1 = self.rungs.1.max(me.pos.z);
         }
         now - self.mark_time > secs
     }
@@ -947,4 +973,57 @@ pub fn beside(mesh: &NavMesh, at: Vec3, dice: &mut Dice) -> Option<Vec3> {
 /// Yaw and pitch from the eyes to a place.
 pub fn towards(me: &Me, to: Vec3) -> (f32, f32) {
     Smart::angles(me.eye, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::BotTeam;
+
+    /// Seconds until the feet are said to get nowhere on a ladder, where `z` is the height then.
+    fn hangs(z: impl Fn(f32) -> f32) -> Option<f32> {
+        let mut legs = Legs::default();
+        let mut me = Me {
+            id: 0,
+            team: BotTeam::Terrorist,
+            pos: Vec3::ZERO,
+            eye: Vec3::Z * 17.0,
+            vel: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            punch: Vec3::ZERO,
+            fov: 90.0,
+            ground: false,
+            ducked: false,
+            ladder: Some((Vec3::ZERO, Vec3::Z * 300.0)),
+            health: 100.0,
+            armor: 0.0,
+            helmet: false,
+            money: 0,
+            inv: Default::default(),
+            ready: true,
+            reloading: false,
+            top: 250.0,
+            bomb: false,
+            kit: false,
+            vip: false,
+            in_site: false,
+            white: 0.0,
+        };
+        me.pos.z = z(0.0);
+        (legs.mark, legs.rungs) = (me.pos, (me.pos.z, me.pos.z, 0.0));
+        (0..300).map(|i| i as f32 * 0.03).find(|now| {
+            me.pos.z = z(*now);
+            legs.no_progress(&me, *now, 1.2)
+        })
+    }
+
+    /// Up and down between the same rungs is no progress; one rung after the other is.
+    #[test]
+    fn who_only_swings_on_a_ladder_gets_nowhere() {
+        let swings = |t: f32| 217.0 + 13.0 * (t * 4.0).sin();
+        assert!(hangs(swings).is_some_and(|t| t < 4.0));
+        assert_eq!(hangs(|t| 30.0 + 30.0 * t), None);
+        assert_eq!(hangs(|t| 300.0 - 30.0 * t), None);
+    }
 }

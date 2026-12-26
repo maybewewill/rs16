@@ -385,3 +385,39 @@ fn func_traincontrols_says_where_the_driver_stands() {
     place(&mut b, -30.0);
     assert!(press(&mut b, train, USE).0, "at the controls");
 }
+
+/// Corners in a ring without any way between them: the original goes round until its stack is full.
+/// Ours goes on with the map, and the train with its next corner when there is one.
+#[test]
+fn a_train_without_a_way_does_not_stop_the_server() {
+    let corner = |name, target, spawnflags| {
+        entity(&[
+            ("classname", "path_corner"),
+            ("targetname", name),
+            ("target", target),
+            ("spawnflags", spawnflags),
+            ("origin", "100 0 0"),
+        ])
+    };
+    // To itself, and two that send it to each other at once (2: teleport).
+    for ring in [
+        vec![corner("a", "a", "0")],
+        vec![corner("a", "b", "2"), corner("b", "a", "2")],
+    ] {
+        let train = entity(&[
+            ("classname", "func_train"),
+            ("target", "a"),
+            ("speed", "200"),
+        ]);
+        let things = [stub_spawns(), ring, vec![train]].concat();
+        let mut b = Bench::on(ServerMap::stub_with_entities("test", things));
+        b.step(100);
+        let (at, again) = b.run(|_, eng| {
+            let id = eng.find_by_classname(None, "func_train").unwrap();
+            let train = eng.ent(id).unwrap();
+            (train.origin, train.nextthink > train.ltime)
+        });
+        assert_eq!(at, Vec3::new(100.0, 0.0, 0.0));
+        assert!(again);
+    }
+}

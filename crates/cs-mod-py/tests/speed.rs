@@ -190,6 +190,11 @@ fn the_showpieces_with_31_bots() {
         for (plugin, line, says) in [
             (None, "", nothing),
             (Some("mods/show/commander"), "", &commander[..]),
+            (
+                Some("mods/show/battle_royale"),
+                "battle_royale 1; battle_time 60",
+                nothing,
+            ),
         ] {
             let raw = vfs.read_bytes(&format!("maps/{name}.bsp")).unwrap();
             let bsp = cs_assets::bsp::BspMap::load(&vfs, name).unwrap();
@@ -199,14 +204,12 @@ fn the_showpieces_with_31_bots() {
             let paths: Vec<&str> = plugin.into_iter().collect();
             let files = cs_engine::ServerAssets::default();
             let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
-            let (host, map) = (host_with(&[]), map.unwrap());
+            let (host, map) = (host_with(&[("times", TIMES)]), map.unwrap());
             let mut b = plain::Bench::with_game(game, host, &paths, files, map, &configs);
-            for line in [
-                "mp_autoteambalance 0",
-                "mp_limitteams 0",
-                "mp_roundtime 9",
-                line,
-            ] {
+            for line in ["mp_autoteambalance 0", "mp_limitteams 0", "mp_roundtime 9"]
+                .into_iter()
+                .chain(line.split("; "))
+            {
                 let _ = b.server.console_command(line);
             }
             let ann = b.join("Ann", 1, false);
@@ -214,6 +217,7 @@ fn the_showpieces_with_31_bots() {
                 let _ = b.server.console_command("bot_add");
             }
             b.run(2.0);
+            let _ = b.server.console_command("mp_freezetime 3");
             let _ = b.server.console_command("sv_restart 1");
             b.run(3.0);
             for words in says {
@@ -222,6 +226,22 @@ fn the_showpieces_with_31_bots() {
             }
             let ms = frames(|s| b.run(s), 20.0);
             println!("{name}, {plugin:?}: usual, one of fifty, longest: {ms:.3?} ms");
+            if !says.is_empty() {
+                // An order to all of them, in eight directions.
+                let orders = (0..8).map(|way| {
+                    b.players[ann].angles = [40.0, 45.0 * way as f32, 0.0];
+                    b.run(0.2);
+                    b.players[ann].buttons = 1 << 11;
+                    let [_, _, longest] = frames(|s| b.run(s), 1.0);
+                    b.players[ann].buttons = 0;
+                    b.run(0.2);
+                    longest
+                });
+                let orders: Vec<f64> = orders.collect();
+                println!("  the longest frame after an order to all: {orders:.1?} ms");
+            }
+            println!("  {:?}", b.server.console_command("worst"));
+            b.finish();
         }
     }
 }
@@ -230,6 +250,28 @@ fn heard(b: &Bench) -> u32 {
     let told = b.stored("sounds", "heard").unwrap_or_default();
     told.parse().unwrap_or(0)
 }
+
+/// The longest calls of the other plugins.
+const TIMES: &str = r#"
+from cs16 import mod
+
+@mod.info(id="times", version="1", permissions=["entities", "commands", "timers"])
+def _meta():
+    pass
+
+worst = []
+
+@mod.timer(0.9)
+def look():
+    for call in mod.call_times() or []:
+        if call.plugin != "times":
+            worst.append((round(call.worst, 1), call.what, round(mod.time)))
+
+@mod.console_command("worst")
+def tell(player, words):
+    """The ten longest: milliseconds, what, and when."""
+    return str(sorted(worst, reverse=True)[:10])
+"#;
 
 fn milliseconds(mut bench: Bench) -> f64 {
     bench.add_bots(32);

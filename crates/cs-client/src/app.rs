@@ -89,7 +89,7 @@ use cs_client::ui::screens::{
     QuitQuestion, ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode,
     SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, WindowKey, collect_spec_sidebar_players,
     decode_voice_ban_file, encode_voice_ban_file, end_of_connection, follow_server_windows,
-    grid_bind, motd::WINDOW_BRIEFING, voice_ban_lines, window_key,
+    grid_bind, map_not_loaded, motd::WINDOW_BRIEFING, voice_ban_lines, window_key,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -1634,9 +1634,7 @@ impl Cs16App {
                 }
                 if let Err(err) = self.load_map(map_name) {
                     error!(map = map_name, %err, "Failed to load BSP map");
-                    self.cvars
-                        .error(format!("Failed to load map \"{map_name}\": {err}"));
-                    self.end_session();
+                    self.end_without_map(map_name, &err);
                     return;
                 }
                 self.after_session_start();
@@ -1645,6 +1643,11 @@ impl Cs16App {
                 error!(map = map_name, %err, "Failed to start the local game");
                 self.cvars
                     .error(format!("Failed to start \"{map_name}\": {err}"));
+                // A map that is not there at all is a mistyped name: the console's line will do.
+                if vfs.exists(&format!("maps/{map_name}.bsp")) {
+                    self.disconnect_err_ui
+                        .trigger(map_not_loaded(map_name, &err.to_string()));
+                }
             }
         }
     }
@@ -1669,6 +1672,15 @@ impl Cs16App {
                 .cvars
                 .error(format!("Failed to connect to {addr}: {err}")),
         }
+    }
+
+    /// Back to the menu because `map_name` could not be loaded, with a window that says so.
+    fn end_without_map(&mut self, map_name: &str, err: &str) {
+        self.cvars
+            .error(format!("Failed to load map \"{map_name}\": {err}"));
+        self.end_session();
+        self.disconnect_err_ui
+            .trigger(map_not_loaded(map_name, err));
     }
 
     fn after_session_start(&mut self) {
@@ -3969,9 +3981,7 @@ impl Cs16App {
             && self.session.loaded_map() != Some(map.as_str())
             && let Err(err) = self.load_map(&map)
         {
-            self.cvars
-                .error(format!("Failed to load map \"{map}\": {err}"));
-            self.end_session();
+            self.end_without_map(&map, &err);
         }
 
         if self.run_shell_commands(event_loop) {

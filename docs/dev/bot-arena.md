@@ -65,7 +65,7 @@ The two rows with things on the floor end when a bot comes to where it can see t
 
 A small version of this is a test of the crate (`tests/honest.rs`). Its map is one open house where nothing on the floor stays hidden for long, so it plays more and shorter games for these two rows. The smart brain has to be clean in every row. The classic one has one known fault, which the test names: like the bots of the original it follows an enemy until its next look, up to a tenth of a second after the enemy went behind a wall ([why](bots.md)).
 
-The enemies of these games stand still and are silent, so nothing here says whether bots hear more than they should.
+The enemies of these games stand still and are silent, so nothing here says whether bots hear more than they should. Two tests do that: `crates/cs-game/tests/bot_brain/ears.rs` and `crates/cs-clientcore/tests/shot_reach.rs`.
 
 ## Numbers from different times
 

@@ -22,6 +22,7 @@ const USAGE: &str = "usage: cargo xtask parity [--dir <path>] [--min <pct>]\n   
                      cargo xtask import-amxx <cstrike_or_amxmodx_dir> [--out-dir <dir>]\n       \
                      cargo xtask map-check <map file or folder>... --gamedir <Half-Life folder> [--jobs 4] [--seconds 30] [--out target/map-check.json]\n       \
                      cargo xtask map-damage [map file]... [--count 1000] [--from 0] [--jobs 4]\n       \
+                     cargo xtask made-maps <folder>\n       \
                      cargo xtask bots arena [--map <name> | --maps all] [--rounds <n>] [--a <cvar=v,..>] [--b <cvar=v,..>] [--seed <n>] [--jobs <n>] (--help for all)";
 
 const MAP_CHECK: Program = Program {
@@ -89,6 +90,13 @@ fn main() -> ExitCode {
             }
         },
         Some("map-damage") => match xtask::map_damage::run(args) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some("made-maps") => match xtask::map_damage::write_made(args) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");

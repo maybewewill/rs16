@@ -444,8 +444,22 @@ impl MapSense {
         self.places.is_empty()
     }
 
+    /// The place with this number. One of another map is nowhere: no way leads there, and nothing
+    /// can be seen from it.
     pub fn place(&self, c: Cell) -> &Place {
-        &self.places[usize::from(c)]
+        static NOWHERE: Place = Place {
+            floor: Vec3::ZERO,
+            cover: false,
+            crouch: false,
+            far: [0; DIRS],
+            links: Vec::new(),
+            steep: Vec::new(),
+        };
+        self.places.get(usize::from(c)).unwrap_or(&NOWHERE)
+    }
+
+    fn knows(&self, c: Cell) -> bool {
+        usize::from(c) < self.places.len()
     }
 
     pub fn links(&self, c: Cell) -> &[(Cell, f32)] {
@@ -465,13 +479,15 @@ impl MapSense {
 
     /// Whether players at the two places see each other.
     pub fn sees(&self, a: Cell, b: Cell) -> bool {
-        let (a, b) = (usize::from(a), usize::from(b));
-        self.sight[a * self.row + b / 64] >> (b % 64) & 1 != 0
+        let b = usize::from(b);
+        let bits = self.view(a).get(b / 64);
+        bits.is_some_and(|bits| bits >> (b % 64) & 1 != 0)
     }
 
     /// The places that can be seen from `a`, as bits.
     pub fn view(&self, a: Cell) -> &[u64] {
-        &self.sight[usize::from(a) * self.row..][..self.row]
+        let from = usize::from(a) * self.row;
+        self.sight.get(from..from + self.row).unwrap_or(&[])
     }
 
     /// How many places can be seen from `a`: an open place has many.
@@ -494,6 +510,9 @@ impl MapSense {
 
     /// Seconds a running player needs from `a` to `b`; infinite without a way.
     pub fn secs(&self, a: Cell, b: Cell) -> f32 {
+        if !self.knows(a) || !self.knows(b) {
+            return f32::INFINITY;
+        }
         match self.times[usize::from(a) * self.places.len() + usize::from(b)] {
             NO_WAY => f32::INFINITY,
             t => f32::from(t) * TICK,
@@ -592,6 +611,9 @@ impl MapSense {
         upright: bool,
         cost: impl Fn(Cell) -> f32,
     ) -> Option<Vec<Cell>> {
+        if !self.knows(a) || !self.knows(b) {
+            return None;
+        }
         let (secs, from) = self.spread(a, upright, cost);
         if !secs[usize::from(b)].is_finite() {
             return None;

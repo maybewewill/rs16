@@ -43,8 +43,13 @@ class Commander:
         self.turn = 0
         self.orders = []         # who is told in the next moments where to go
         friends = [p.origin for p in mod.players() if p.team == self.team and p.alive] or [player.origin]
-        x, y, z = [sum(axis) / len(friends) for axis in zip(*friends)]
-        self.place, self.view = (x - HEIGHT / 2, y, z + HEIGHT), (60.0, 0.0, 0.0)
+        x, y, z = [sum(axis) / len(axis) for axis in zip(*friends)]
+        # Behind them, with the view to the middle of the map: there is nothing to see outside of it.
+        starts = [s.origin for s in mod.entities("info_player_start") + mod.entities("info_player_deathmatch")]
+        a, b, c = [sum(axis) / len(axis) for axis in zip(*(starts or friends))]
+        ahead = math.atan2(b - y, a - x)
+        self.place = x - HEIGHT / 2 * math.cos(ahead), y - HEIGHT / 2 * math.sin(ahead), z + HEIGHT
+        self.view = 60.0, math.degrees(ahead), 0.0
         player.take_buttons(KEYS)
         self.go_up()
 

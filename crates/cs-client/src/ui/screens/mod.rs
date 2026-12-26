@@ -20,8 +20,8 @@ pub use command_menu::CommandMenuUi;
 pub use dialogs::{
     DemoPlayerUi, DemoTransportState, DemoUiAction, DialogRenderCtx, DisconnectErrorDialog,
     LoadingDialogUi, PlayerListDialogUi, PlayerListSource, QuitQuestion, ServerPasswordUi,
-    decode_voice_ban_file, encode_voice_ban_file, end_of_connection, player_voice_id,
-    voice_ban_lines,
+    decode_voice_ban_file, encode_voice_ban_file, end_of_connection, map_not_loaded,
+    player_voice_id, voice_ban_lines,
 };
 pub use menu_windows::{MenuWindow, MenuWindows};
 pub use motd::{MotdRenderCtx, MotdVguiUi};

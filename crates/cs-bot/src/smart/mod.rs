@@ -148,6 +148,8 @@ pub struct Noise {
     pub team: Option<BotTeam>,
     pub pos: Vec3,
     pub kind: SoundKind,
+    /// How far a person hears it.
+    pub reach: f32,
     pub time: f32,
 }
 

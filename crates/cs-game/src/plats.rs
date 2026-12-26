@@ -23,6 +23,9 @@ const SF_CORNER_FIREONCE: u32 = 4;
 const SF_TRAIN_WAIT_RETRIGGER: u32 = 1;
 /// `SF_TRAIN_PASSABLE`.
 const SF_TRAIN_PASSABLE: u32 = 8;
+/// Corners a train may go through at the same moment. Corners in a ring without a way between them
+/// have no end: the original goes round until its stack is full.
+const CORNERS_AT_ONCE: u32 = 100;
 /// `CHAN_STATIC` (the movement sound of a plat or train) and `CHAN_WEAPON` (its stop sound).
 const CHAN_STATIC: u8 = 6;
 const CHAN_WEAPON: u8 = 1;
@@ -599,6 +602,8 @@ pub(crate) struct FuncTrain {
     sounds: PlatSounds,
     /// `m_flActivateFinished`: `Blocked` hurts at most every 0.5 s.
     blocked_until: f64,
+    /// Corners it went through since its last think or use.
+    at_once: u32,
 }
 
 impl FuncTrain {
@@ -695,7 +700,12 @@ impl FuncTrain {
             }
         }
         if self.wait == 0.0 {
-            self.next(g, eng, id);
+            self.at_once += 1;
+            if self.at_once < CORNERS_AT_ONCE {
+                self.next(g, eng, id);
+            } else if let Some(v) = eng.ent_mut(id) {
+                v.nextthink = v.ltime + 0.1;
+            }
             return;
         }
         if let Some(v) = eng.ent_mut(id) {
@@ -779,6 +789,7 @@ impl GameEntity for FuncTrain {
         let Some(v) = eng.ent_mut(id) else {
             return;
         };
+        self.at_once = 0;
         v.spawnflags ^= SF_TRAIN_WAIT_RETRIGGER;
         if v.spawnflags & SF_TRAIN_WAIT_RETRIGGER == 0 {
             // "Move toward my target".
@@ -794,6 +805,7 @@ impl GameEntity for FuncTrain {
     }
 
     fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        self.at_once = 0;
         if let Some(dest) = self.dest {
             linear_move_done(eng, id, dest);
             self.wait(g, eng, id);

@@ -138,14 +138,6 @@ impl WeaponBehavior for C4 {
             crate::player::freeze_max_speed(w.eng, w.slot);
             w.set_animation(PlayerAnim::Attack1);
             crate::player::set_progress_bar_time(w.g, w.eng, w.slot, C4_ARMING_ON_TIME as i32);
-            crate::bots::emit_sound_event(
-                w.g,
-                Some(w.slot),
-                Some(crate::player::Team::Terrorist),
-                origin,
-                cs_bot::tactics::SoundKind::BombPlanting,
-                w.eng.time(),
-            );
             let _ = crate::mod_hooks::fire_hook(w.g, w.eng, |sink, g, eng| {
                 sink.on_bomb_planting(g, eng, cs_mod_api::HookPhase::Post, &mut plant_ctx)
             });
@@ -209,6 +201,16 @@ impl WeaponBehavior for C4 {
                     w.slot,
                     CHAN_WEAPON,
                     "weapons/c4_plant.wav",
+                );
+                // The keys before it make no sound for others.
+                crate::bots::emit_sound_event(
+                    w.g,
+                    Some(w.slot),
+                    Some(crate::player::Team::Terrorist),
+                    origin,
+                    cs_bot::tactics::SoundKind::BombPlanting,
+                    cs_bot::tactics::SoundKind::BombPlanting.default_radius(),
+                    w.eng.time(),
                 );
                 if let Some(v) = w.eng.ent_mut(id) {
                     v.body = 0;

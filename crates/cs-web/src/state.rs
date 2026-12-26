@@ -3324,14 +3324,8 @@ impl WebClientState {
 
         let server_map = match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game } => game
-                .connection()
-                .precache()
-                .world_model()
-                .map(normalize_map_name),
-            SessionMode::Remote { conn, .. } => {
-                conn.precache().world_model().map(normalize_map_name)
-            }
+            SessionMode::Local { game } => game.connection().map_to_load().map(normalize_map_name),
+            SessionMode::Remote { conn, .. } => conn.map_to_load().map(normalize_map_name),
         };
 
         let map_sync = match (server_map, self.loaded_map.as_deref()) {

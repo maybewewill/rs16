@@ -57,6 +57,7 @@ impl BotManager {
             path_scratch: _,
             ladders: _,
             nav_in_background: _,
+            nav_missing: _,
             #[cfg(not(target_arch = "wasm32"))]
                 nav_job: _,
             smarts,

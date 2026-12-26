@@ -328,6 +328,8 @@ impl<G: GameDll> Server<G> {
             return;
         }
         if let Some(reason) = farewell {
+            let name = self.views[index].userinfo.get("name").unwrap_or_default();
+            tracing::info!(slot, name, reason, "player dropped");
             self.queue_farewell(index, reason);
         }
         if self.clients[index].put_in_server {
@@ -434,9 +436,10 @@ impl<G: GameDll> Server<G> {
         }
     }
 
-    /// Releases, without telling them, clients that did not reach `Active` within
-    /// `signon_timeout_secs` of connecting or of the last map change, and clients from which
-    /// no datagram was accepted for `timeout_secs`.
+    /// Releases clients that did not reach `Active` within `signon_timeout_secs` of connecting,
+    /// of the last map change or of the last piece of a file they got, and clients from which
+    /// no datagram was accepted for `timeout_secs`. They are told as by the original
+    /// (`SV_CheckTimeouts`, hw.dll), whose only reason is the silence.
     pub(crate) fn drop_timed_out_clients(&mut self) {
         let timeout_secs = match self.cvars.get("sv_timeout") {
             Some(c) if c.value != c.default_value => {
@@ -459,7 +462,7 @@ impl<G: GameDll> Server<G> {
                 && self.real_time - client.signon_since > self.cfg.signon_timeout_secs;
             let silent = self.real_time - client.last_heard > timeout_secs;
             if stalled || silent {
-                self.free_slot(slot);
+                self.kick(slot, "Timed out");
             }
         }
     }

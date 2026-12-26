@@ -2457,10 +2457,17 @@ fn water_fog(name: &str, miptex: &[u8]) -> Option<[u8; 4]> {
 
 /// Water is cut along this grid, because it only moves at its corners.
 const WATER_GRID: f32 = 64.0;
+/// Twice as wide as a map can be. Water that is wider is damage, and has no end of pieces.
+const WATER_WIDEST: f32 = 16384.0;
 
 /// Cut a water polygon into pieces like retail (hw.dll 0x10251b20): at the grid line next to the
 /// middle, unless one side would be narrower than eight units.
 fn cut_water_polygon(poly: &[Vec3], out: &mut Vec<Vec<Vec3>>) {
+    let far = |v: &Vec3| (*v - poly[0]).abs().max_element() > WATER_WIDEST;
+    if poly.iter().any(far) {
+        out.push(poly.to_vec());
+        return;
+    }
     for axis in 0..3 {
         let along = |v: &Vec3| v[axis];
         let min = poly.iter().map(along).fold(f32::INFINITY, f32::min);
@@ -3666,6 +3673,9 @@ mod tests {
         pieces.clear();
         cut_water_polygon(&square(70.0), &mut pieces);
         assert_eq!(pieces, [square(70.0)], "six units are too few for a piece");
+        pieces.clear();
+        cut_water_polygon(&square(1e30), &mut pieces);
+        assert_eq!(pieces.len(), 1, "damage is not cut");
     }
 
     #[test]

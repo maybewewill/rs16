@@ -1494,7 +1494,12 @@ impl<G: GameDll> Server<G> {
                 .into_iter()
                 .map(|(slot, reason)| (slot, Some(reason)))
                 .collect();
-            drops.extend(self.overloaded_slots().into_iter().map(|slot| (slot, None)));
+            // `SV_SendClientMessages` (hw.dll `0x1020d7c0`) drops with these words.
+            drops.extend(
+                self.overloaded_slots()
+                    .into_iter()
+                    .map(|slot| (slot, Some("Reliable channel overflowed".to_string()))),
+            );
             if drops.is_empty() {
                 return;
             }
@@ -1569,13 +1574,14 @@ impl<G: GameDll> Server<G> {
             .clear_effects_from(1, EF_NOINTERP | EF_MUZZLEFLASH);
     }
 
-    /// Connected clients whose unacknowledged reliable data exceeds [`MAX_RELIABLE_BACKLOG`].
+    /// Connected clients whose unacknowledged messages exceed [`MAX_RELIABLE_BACKLOG`]. The files
+    /// a client asked for do not count: a map alone is longer than that.
     fn overloaded_slots(&self) -> Vec<u8> {
         self.clients
             .iter()
             .enumerate()
             .filter(|(_, c)| {
-                !c.is_free() && !c.fake && c.chan.pending_reliable_bytes() > MAX_RELIABLE_BACKLOG
+                !c.is_free() && !c.fake && c.chan.pending_message_bytes() > MAX_RELIABLE_BACKLOG
             })
             .map(|(slot, _)| slot as u8)
             .collect()
@@ -1704,6 +1710,7 @@ impl<G: GameDll> Server<G> {
 
     fn handle_netchan(&mut self, slot: u8, data: &[u8]) {
         let index = usize::from(slot);
+        let file_piece = self.clients[index].chan.file_piece_in_flight();
         let incoming = match self.clients[index].chan.process_packet(data) {
             Ok(Some(incoming)) => incoming,
             // A duplicate or out-of-order datagram.
@@ -1725,6 +1732,7 @@ impl<G: GameDll> Server<G> {
             self.clients[index].refused_streams = 0;
         }
         self.note_accepted(slot, incoming.sequence_ack);
+        self.note_download(slot, file_piece);
         // The delta request is per packet: one without `clc_delta` asks for a full update.
         self.clients[index].delta_seq = None;
         let Some(schema) = self.usercmd_schema.clone() else {
@@ -1819,6 +1827,7 @@ impl<G: GameDll> Server<G> {
         {
             self.handle_incoming_file_stream(slot, &stream);
         }
+        self.send_asked_files(slot);
     }
 
     /// Counts a stream the netchan of `slot` refused; the client is sent a farewell and dropped
@@ -2028,7 +2037,7 @@ impl<G: GameDll> Server<G> {
     /// expects it and only while `stage_done` is clear; honouring one sets `stage_done`. Any
     /// other command needs a token from the client's string command bucket, and a `setinfo` one
     /// from its `setinfo` bucket as well.
-    fn handle_stringcmd(&mut self, slot: u8, line: &str, stage_done: &mut bool) {
+    pub(crate) fn handle_stringcmd(&mut self, slot: u8, line: &str, stage_done: &mut bool) {
         let argv = tokenize_goldsrc_line(line);
         let Some(cmd) = argv.first() else {
             return;
@@ -2038,8 +2047,16 @@ impl<G: GameDll> Server<G> {
         if is_stage_cmd && *stage_done {
             return;
         }
-        if !is_stage_cmd && !self.clients[usize::from(slot)].stringcmds.try_take() {
-            return;
+        if !is_stage_cmd {
+            let client = &mut self.clients[usize::from(slot)];
+            let allowance = if cmd == "dlfile" {
+                &mut client.file_asks
+            } else {
+                &mut client.stringcmds
+            };
+            if !allowance.try_take() {
+                return;
+            }
         }
         match (cmd.as_str(), state) {
             // `new` while the `new` stage's output is the latest sent is a repeat: ignored.

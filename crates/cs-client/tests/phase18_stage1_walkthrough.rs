@@ -1227,7 +1227,12 @@ fn step5_audio_1to1_footsteps_and_5004_events() {
 
 #[test]
 fn step6_zbot_combat_and_crimson_blood_dust2_and_inferno() {
-    for map in ["de_dust2", "de_inferno"] {
+    for (map, brain) in [
+        ("de_dust2", "0"),
+        ("de_dust2", "1"),
+        ("de_inferno", "0"),
+        ("de_inferno", "1"),
+    ] {
         let Some(vfs) = require_steam_map(map) else {
             eprintln!("skipping {map}: Steam map absent");
             continue;
@@ -1241,8 +1246,12 @@ fn step6_zbot_combat_and_crimson_blood_dust2_and_inferno() {
                 // Longer than the 2 s a bot waits before it buys.
                 ("mp_freezetime", "4"),
                 ("bot_join_after_player", "0"),
+                ("bot_brain", brain),
             ],
         );
+        // Bots stand still while the navigation of a new map is made, and that takes longer than
+        // this round where nobody made it before.
+        game.cs_game_mut().make_bot_nav_at_once();
         let _ = game.console("bot_quota 6");
         // Retail default is `bot_difficulty 0`; this scenario exercises the normal-skill buyers.
         let _ = game.console("bot_difficulty 1");
@@ -1332,15 +1341,15 @@ fn step6_zbot_combat_and_crimson_blood_dust2_and_inferno() {
         }
         assert!(
             saw_bot_bought_rifle,
-            "{map}: ZBots must buy primary rifles during freeze time"
+            "{map}, brain {brain}: ZBots must buy primary rifles during freeze time"
         );
         assert!(
             saw_bot_rollout_weapon,
-            "{map}: ZBots with primary rifles must pull out a 250 u/s grenade or Knife for safe spawn rollout"
+            "{map}, brain {brain}: ZBots with primary rifles must pull out a 250 u/s grenade or Knife for safe spawn rollout"
         );
         assert!(
             saw_smooth_non_cardinal_velocity,
-            "{map}: ZBots must steer with smooth continuous non-8-way velocity vectors"
+            "{map}, brain {brain}: ZBots must steer with smooth continuous non-8-way velocity vectors"
         );
 
         // Freeze bots, buy M4A1, position a Terrorist ZBot cleanly in front of the player, shoot & kill it!

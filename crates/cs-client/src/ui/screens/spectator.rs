@@ -551,6 +551,8 @@ pub struct SpectatorVguiUi {
     /// `show` has painted the menu since it opened, and it did so in an earlier opening.
     menu_shown: bool,
     menu_known: bool,
+    /// The boxes of the menu have the texts they are made with.
+    menu_titled: bool,
     /// Name and team of the players in the list, until `show` has made its lines.
     players: Option<Vec<(String, String)>>,
     /// The bars were filled: the boxes of the menu get their texts.
@@ -857,6 +859,11 @@ impl SpectatorVguiUi {
     /// Gives the menu what `observe` found and opens it.
     fn fill_menu(&mut self, s: &SpectatorRenderCtx<'_>) {
         let say = |token: &str| spec_loc(s.loc, s.titles, token, token);
+        // The bar is made with this title (`0x100af639`); the first watched player replaces it.
+        if !std::mem::replace(&mut self.menu_titled, true) {
+            let title = spec_loc(s.loc, s.titles, "#CAM_OPTIONS", "Camera Options");
+            self.menu.set_text(Control::View, &title, None);
+        }
         if std::mem::take(&mut self.filled) {
             let label = spectator_bottom_label(s.loc, self.target.as_ref());
             let color = team_color(self.target.as_ref().map(|t| t.team_id));
@@ -1284,6 +1291,9 @@ mod tests {
         let names = ["me", "Ann", "Bob"].map(String::from);
         let names = (0..).zip(names).collect();
         let ctx = egui::Context::default();
+        // Nobody is watched yet.
+        frame(&mut ui, &ctx, &SpectatorRenderCtx::default(), vec![]);
+        assert_eq!(ui.menu.text(Control::View), "Camera Options");
         let step = |ui: &mut SpectatorVguiUi, hud: &mut HudState, watched, keys, events| {
             hud.spectator_updates += 1;
             let (target, money) = ui.observe(hud, &names, watched, Some(0), 32);

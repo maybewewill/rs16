@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use cs_assets::bsp::BspMap;
-use cs_engine::{MAX_GENERIC, MAX_MODELS, MAX_SOUNDS, Server, ServerMap};
+use cs_engine::consts::FL_ONGROUND;
+use cs_engine::{MAX_GENERIC, MAX_LEFT_OUT, MAX_MODELS, MAX_SOUNDS, Server, ServerMap};
 use cs_game::CsGame;
 use cs_game::player::Team;
 use cs_vfs::Vfs;
 use glam::Vec3;
+use serde_json::Value;
 
 use super::{CheckOptions, Report, Severity, count, files};
 use crate::{FRAME_SECS, LocalGame, LocalOptions};
@@ -19,6 +21,9 @@ struct Walk {
     last: Option<Vec3>,
     moved: f32,
     lived: bool,
+    /// How often it stood somewhere, and how often the mesh of the bots had nothing there.
+    stood: usize,
+    lost: usize,
 }
 
 pub(super) fn check(
@@ -48,6 +53,8 @@ pub(super) fn check(
     report.seconds("start_s", start);
     room(local.server(), report);
     files::check_precache(game, &map_name, local.server().precache(), report);
+    let most = local.server().cvar_i32("sv_filetransfermaxsize");
+    files::check_downloads(game, &map_name, local.server().precache(), most, report);
     let missing = files::missing_wads(game, bsp);
     if !missing.is_empty() && report.problems.iter().any(|p| p.topic == "textures") {
         let text = "Files with textures (.wad) that the map names are missing.";
@@ -187,9 +194,10 @@ fn tables(server: &Server<CsGame>, report: &mut Report) {
         ("files", MAX_GENERIC, left_out[2]),
     ] {
         if !left_out.is_empty() {
+            let n = left_out.len();
+            let least = if n < MAX_LEFT_OUT { "" } else { "at least " };
             let text = format!(
-                "The map needs {} {what} more than the {most} there is room for. The original game cannot run it at all; here they are missing.",
-                left_out.len()
+                "The map needs {least}{n} {what} more than the {most} there is room for. The original game cannot run it at all; here they are missing."
             );
             report.problem(Severity::Error, "limits", text, left_out.to_vec());
         }
@@ -213,6 +221,7 @@ fn navigation(server: &Server<CsGame>, report: &mut Report) {
 }
 
 fn watch(server: &Server<CsGame>, walks: &mut BTreeMap<u8, Walk>) {
+    let mesh = server.game().bot_nav_mesh();
     let players = &server.game().state().players;
     for (slot, player) in (0u8..).zip(players.iter()) {
         let Some(player) = player else { continue };
@@ -233,6 +242,11 @@ fn watch(server: &Server<CsGame>, walks: &mut BTreeMap<u8, Walk>) {
             walk.moved += (at - last).length();
         }
         walk.last = Some(at);
+        if edict.vars.flags & FL_ONGROUND != 0 {
+            let known = mesh.is_some_and(|m| m.get_nav_area(at, 120.0).is_some());
+            walk.stood += 1;
+            walk.lost += usize::from(!known);
+        }
     }
 }
 
@@ -244,6 +258,15 @@ fn bots(options: &CheckOptions, walks: &BTreeMap<u8, Walk>, report: &mut Report)
     report.number("bots_walked", walked);
     if options.bots == 0 {
         return;
+    }
+    let stood: usize = walks.values().map(|w| w.stood).sum();
+    let lost: usize = walks.values().map(|w| w.lost).sum();
+    let percent = (lost * 100).checked_div(stood).unwrap_or(0);
+    report.number("bots_lost_percent", percent);
+    let areas = report.numbers.get("nav_areas").and_then(Value::as_u64);
+    if percent >= 30 && areas.is_some_and(|n| n > 0) {
+        let text = format!("Bots do not know the floor they stand on in {percent} % of the time.");
+        report.problem(Severity::Warning, "bots", text, Vec::new());
     }
     if lived == 0 {
         let text = "No bot came into the game: the map has no place where they can start.";

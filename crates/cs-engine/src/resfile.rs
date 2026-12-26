@@ -1,6 +1,7 @@
 //! `maps/<map>.res`: the files a map needs besides itself (its wads, sky, models, sounds), so that
 //! a player who joins is told of them and can fetch them.
 
+use crate::console::clean;
 use crate::game::GameDll;
 use crate::server::Server;
 
@@ -8,6 +9,11 @@ use crate::server::Server;
 const MAX_NAME: usize = 63;
 /// The longest word its reader takes (`COM_Parse`).
 const MAX_WORD: usize = 0x7ff;
+/// The largest list that is read, in bytes: far beyond any real one, but larger ones cost seconds.
+pub const MAX_LIST: u32 = 1 << 20;
+/// Most lines of the log about the names of one file, of each kind. A list from the net may have a
+/// hundred thousand bad names.
+const MAX_LINES: usize = 10;
 
 /// `COM_Parse` (hw.dll `0x101b8d60`): the next word of `text`, and what follows it. `None` at the
 /// end. Words end at spaces and at `{}()':,`, each of which is a word of its own; `//` starts a
@@ -64,30 +70,35 @@ fn refusal(name: &[u8]) -> Option<String> {
     (!printable).then(|| "invalid files: ".to_string())
 }
 
-/// The names in the text of a `.res` file, and a line for each one that is refused. An empty name
-/// (`""`) ends the list, as in the original.
-fn names(text: &[u8]) -> (Vec<String>, Vec<String>) {
-    let mut text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+/// A name as the original keeps it, never longer than it has room for.
+fn name_of(word: &[u8]) -> String {
+    let word = &word[..word.len().min(MAX_NAME)];
+    let mut name = String::from_utf8_lossy(word).into_owned();
+    // A byte that is no text became three.
+    name.truncate(name.floor_char_boundary(MAX_NAME));
+    name
+}
+
+/// The names in the text of a `.res` file, one at a time, or a line that says why one is refused.
+/// An empty name (`""`) ends the list, as in the original.
+fn names(text: &[u8]) -> impl Iterator<Item = Result<String, String>> {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
     // The file is a C string to the original.
-    text = text.split(|&c| c == 0).next().unwrap_or_default();
-    let (mut good, mut refused) = (Vec::new(), Vec::new());
-    while let Some((word, rest)) = next_word(text) {
-        if word.is_empty() {
-            break;
-        }
+    let mut text = text.split(|&c| c == 0).next().unwrap_or_default();
+    std::iter::from_fn(move || {
+        let (word, rest) = next_word(text).filter(|(word, _)| !word.is_empty())?;
         text = rest;
-        match refusal(word) {
-            Some(why) => refused.push(format!(
-                "Can't precache {why} {}",
-                String::from_utf8_lossy(word)
-            )),
-            None => {
-                let word = &word[..word.len().min(MAX_NAME)];
-                good.push(String::from_utf8_lossy(word).into_owned());
-            }
-        }
-    }
-    (good, refused)
+        let name = name_of(word);
+        Some(match refusal(word) {
+            Some(why) => Err(format!("Can't precache {why} {}", clean(&name))),
+            None => Ok(name),
+        })
+    })
+}
+
+/// The files that the text of a `.res` file offers to players, refused ones left out.
+pub fn files_of_map(text: &[u8]) -> impl Iterator<Item = String> {
+    names(text).filter_map(Result::ok)
 }
 
 impl<G: GameDll> Server<G> {
@@ -95,18 +106,41 @@ impl<G: GameDll> Server<G> {
     /// and before the tables are closed.
     pub(crate) fn precache_map_resources(&mut self) {
         let file = format!("maps/{}.res", self.map.name);
-        let Some(text) = self.file_provider().and_then(|p| p.read_file(&file)) else {
+        // A file too large to have a size here has none, like one that does not exist.
+        let provider = self.file_provider();
+        let Some(size) = provider.and_then(|p| p.file_size(&file)) else {
             return;
         };
-        let (good, refused) = names(&text);
-        for line in refused {
-            tracing::warn!(%file, "{line}");
+        if size > MAX_LIST {
+            tracing::warn!(%file, size, "the map's list of files is too large and is not read");
+            return;
         }
-        for name in good {
-            // The original stops the server at a full table; a map is no reason for that.
-            if let Err(error) = self.precache.precache_generic(&name) {
-                tracing::warn!(%file, %name, ?error, "file of the map not offered to players");
+        let Some(text) = provider.and_then(|p| p.read_file(&file)) else {
+            return;
+        };
+        let (mut refused, mut left_out) = (0, 0);
+        for name in names(&text) {
+            match name {
+                Err(line) => {
+                    refused += 1;
+                    if refused <= MAX_LINES {
+                        tracing::warn!(%file, "{line}");
+                    }
+                }
+                // The original stops the server at a full table; a map is no reason for that.
+                Ok(name) => {
+                    if let Err(error) = self.precache.precache_generic(&name) {
+                        left_out += 1;
+                        if left_out <= MAX_LINES {
+                            let name = clean(&name);
+                            tracing::warn!(%file, %name, ?error, "file of the map not offered to players");
+                        }
+                    }
+                }
             }
+        }
+        if refused > MAX_LINES || left_out > MAX_LINES {
+            tracing::warn!(%file, refused, left_out, "more names of the map's list are not offered to players");
         }
     }
 }
@@ -115,8 +149,17 @@ impl<G: GameDll> Server<G> {
 mod tests {
     use super::*;
 
+    /// The names that are taken, and the lines about the others.
+    fn split(text: &[u8]) -> (Vec<String>, Vec<String>) {
+        let (good, refused): (Vec<_>, Vec<_>) = names(text).partition(Result::is_ok);
+        (
+            good.into_iter().filter_map(Result::ok).collect(),
+            refused.into_iter().filter_map(Result::err).collect(),
+        )
+    }
+
     fn read(text: &str) -> Vec<String> {
-        names(text.as_bytes()).0
+        split(text.as_bytes()).0
     }
 
     #[test]
@@ -160,12 +203,12 @@ mod tests {
             "\" x.wav\"",
             "\u{e9}t\u{e9}.wav",
         ] {
-            let (good, refused) = names(format!("{bad}\nlast.wav").as_bytes());
+            let (good, refused) = split(format!("{bad}\nlast.wav").as_bytes());
             assert_eq!(good, ["last.wav"], "{bad}");
             assert_eq!(refused.len(), 1, "{bad}");
         }
         assert_eq!(
-            names(b"server.cfg").1,
+            split(b"server.cfg").1,
             ["Can't precache .cfg files:  server.cfg"]
         );
     }
@@ -173,7 +216,7 @@ mod tests {
     #[test]
     fn an_empty_name_or_a_zero_byte_ends_the_list() {
         assert_eq!(read("a.wav \"\" b.wav"), ["a.wav"]);
-        assert_eq!(names(b"a.wav\n\0b.wav").0, ["a.wav"]);
+        assert_eq!(split(b"a.wav\n\0b.wav").0, ["a.wav"]);
         // Never closed: the rest of the file is one name, cut where the original cuts it.
         let long = format!("\"{}", "a".repeat(3000));
         let got = read(&long);
@@ -185,9 +228,24 @@ mod tests {
     fn any_bytes_are_read_to_the_end() {
         for a in 0..=255u8 {
             for b in [0, b' ', b'"', b'/', b'\n', b':', 0x80, 0xff] {
-                let _ = names(&[a, b, a, b'/', b'/', b, a]);
-                let _ = names(&[b, a, b'"', a, b]);
+                let _ = split(&[a, b, a, b'/', b'/', b, a]);
+                let _ = split(&[b, a, b'"', a, b]);
             }
         }
+    }
+
+    #[test]
+    fn a_name_cannot_write_into_the_log_or_grow() {
+        let (good, refused) = split(b"\"x.cfg\n[INFO] all is well\x1b[2J\"");
+        assert!(good.is_empty());
+        assert_eq!(
+            refused,
+            ["Can't precache .cfg files:  x.cfg?[INFO] all is well?[2J"]
+        );
+        let (good, refused) = split(&[&b"a"[..], &[0xff; 1000]].concat());
+        assert!(refused.is_empty());
+        assert!(good.iter().all(|name| name.len() <= MAX_NAME), "{good:?}");
+        let (_, refused) = split(&[&b"\"x.cfg"[..], &[b'a'; 2000], b"\""].concat());
+        assert!(refused[0].len() < 100, "{refused:?}");
     }
 }

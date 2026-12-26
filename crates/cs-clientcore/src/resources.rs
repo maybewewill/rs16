@@ -45,12 +45,12 @@ pub const SOUND_PATH: &str = "sound/";
 const CONSISTENCY_LIST_INDEX_BITS: u32 = 10;
 /// Bits of a resource index in `clc_fileconsistency` (`SV_ParseConsistencyResponse`, 12 bits).
 pub const CONSISTENCY_RESPONSE_INDEX_BITS: u32 = 12;
-/// A resource the server could not find reports this size (the 24-bit field read as -1).
 /// Download locations kept from `svc_resourcelocation`.
 pub const MAX_DOWNLOAD_LOCATIONS: usize = 16;
 /// Largest file the client accepts (`MAX_NETCHAN_DECOMPRESSED_SIZE`, Xash `net_chan.c`).
 pub const MAX_FILE_SIZE: u32 = 64 * 1024 * 1024;
-const MISSING_ON_SERVER: u32 = 0x00FF_FFFF;
+/// The longest stream such a file comes in: its name, the packer's and its size go before it.
+pub const MAX_FILE_STREAM: usize = MAX_FILE_SIZE as usize + 1024;
 
 /// The client's view of its game files. The shell supplies a real one; [`AllFilesPresent`]
 /// stands in where there is nothing to check (tests, the headless probe).
@@ -191,6 +191,8 @@ pub struct ResourceManager {
     download_locations: Vec<String>,
     total_to_transfer: u64,
     fatal_failure: Option<String>,
+    /// Files that neither the client nor, as it seems, the server has.
+    not_here: Vec<String>,
     /// `key_lower -> (rel_path, location_index, is_bz2)`.
     http_inflight: BTreeMap<String, (String, usize, bool)>,
     http_exhausted: BTreeSet<String>,
@@ -220,6 +222,7 @@ impl ResourceManager {
             })
             .collect();
         self.on_hand.clear();
+        self.not_here.clear();
         self.consistency.clear();
         self.need_consistency_response = !consistency_indices.is_empty();
         for &index in consistency_indices {
@@ -327,7 +330,7 @@ impl ResourceManager {
                     }
                     if !files.exists(&resource_path(&r.entry)) {
                         r.was_missing = true;
-                        total += u64::from(r.entry.download_size & MISSING_ON_SERVER);
+                        total += u64::from(r.entry.download_size);
                     }
                 }
                 // Customizations: only those sent with an md5 need fetching; the client has no
@@ -341,9 +344,16 @@ impl ResourceManager {
 
     /// `CL_BatchResourceRequest` for the resources the server's list names: settles what is
     /// present, asks for the missing files that may be fetched, and reports the rest.
-    /// `allow_download` is `cl_allowdownload`.
+    /// `allow_download` is `cl_allowdownload`. A map's list often names a model or a sound that
+    /// the map uses as well: the original asks for such a file twice, this asks once.
     pub fn batch_request(&mut self, allow_download: bool) -> BatchOutcome {
         let mut out = BatchOutcome::default();
+        let mut on_its_way: BTreeSet<String> = self
+            .needed
+            .iter()
+            .filter(|r| r.requested)
+            .map(|r| resource_path(&r.entry).to_ascii_lowercase())
+            .collect();
         let mut still_needed = Vec::new();
         for mut r in std::mem::take(&mut self.needed) {
             if !r.was_missing {
@@ -360,18 +370,17 @@ impl ResourceManager {
             }
             // `CL_CheckFile`.
             let path = resource_path(&r.entry);
-            if r.entry.download_size == MISSING_ON_SERVER {
-                // The server has no such file either: not fatal any more.
-                self.on_hand.push(r.entry);
-                continue;
-            }
             if !is_safe_to_download(&path) || !allow_download {
-                out.skipped.push(if allow_download {
-                    format!("not downloading {path}: the path is not one the client accepts from a server")
-                } else {
-                    format!("not downloading {path}: downloads are off")
-                });
-                if r.entry.flags & RES_FATALIFMISSING != 0 && out.fatal.is_none() {
+                // The list of a map may name hundreds of generic files: `missing_line` tells of them.
+                if r.entry.res_type != res_type::GENERIC {
+                    out.skipped.push(if allow_download {
+                        format!("not downloading {path}: the path is not one the client accepts from a server")
+                    } else {
+                        format!("not downloading {path}: downloads are off")
+                    });
+                }
+                self.not_here.push(path.clone());
+                if stops_the_client(&r.entry) && out.fatal.is_none() {
                     out.fatal = Some(path);
                 }
                 self.on_hand.push(r.entry);
@@ -379,7 +388,9 @@ impl ResourceManager {
             }
             if !r.requested {
                 r.requested = true;
-                out.dlfiles.push(path);
+                if on_its_way.insert(path.to_ascii_lowercase()) {
+                    out.dlfiles.push(path);
+                }
             }
             still_needed.push(r);
         }
@@ -388,22 +399,19 @@ impl ResourceManager {
         out
     }
 
-    /// `CL_ProcessFile`: a file arrived. Settles the matching requested resource.
+    /// `CL_ProcessFile`: a file arrived. Settles the matching requested resources.
     ///
     /// The stream's name must be the very path that was requested (`resource_path`, the
     /// `dlfile` argument), compared without regard to case: no prefix stripping, so a
     /// server cannot answer a request for `sound/a.wav` with a file of another name.
     pub fn file_received(&mut self, name: &str) -> bool {
-        let Some(pos) = self
-            .needed
-            .iter()
-            .position(|r| r.requested && resource_path(&r.entry).eq_ignore_ascii_case(name))
-        else {
-            return false;
-        };
-        let r = self.needed.remove(pos);
-        self.on_hand.push(r.entry);
-        true
+        let (here, needed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.needed)
+            .into_iter()
+            .partition(|r| r.requested && resource_path(&r.entry).eq_ignore_ascii_case(name));
+        self.needed = needed;
+        let found = !here.is_empty();
+        self.on_hand.extend(here.into_iter().map(|r| r.entry));
+        found
     }
 
     /// Downloads requested and not yet received.
@@ -588,14 +596,37 @@ impl ResourceManager {
                 item.was_missing = false;
                 item.requested = false;
                 matched = true;
-                if (item.entry.flags & RES_FATALIFMISSING) != 0 {
+                if stops_the_client(&item.entry) {
                     self.fatal_failure = Some(rel_path);
+                } else {
+                    self.not_here.push(rel_path);
                 }
             }
         }
         let key = filename.to_ascii_lowercase();
         self.http_inflight.remove(&key);
         matched
+    }
+
+    /// One line for the console about the files that the player goes without, once.
+    pub fn take_missing_line(&mut self) -> Option<String> {
+        const NAMED: usize = 5;
+        let mut missing = std::mem::take(&mut self.not_here);
+        let mut named = BTreeSet::new();
+        missing.retain(|name| named.insert(name.to_ascii_lowercase()));
+        let names = missing.get(..NAMED).unwrap_or(&missing).join(", ");
+        // The names are the server's.
+        let names = names.replace(|c: char| c.is_control(), "?");
+        let files = match missing.len() {
+            0 => return None,
+            1 => "1 file".to_string(),
+            n => format!("{n} files"),
+        };
+        let more = match missing.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        Some(format!("{files} of this map missing: {names}{more}"))
     }
 
     /// Remaining downloads count and the next active resource path for loading overlays.
@@ -609,6 +640,13 @@ impl ResourceManager {
             .map(|r| res_rel_path(&r.entry));
         (pending, current)
     }
+}
+
+/// Whether the client cannot play without this file. Servers mark every generic file as needed (the
+/// list `maps/<map>.res` of a map gives many), but the original goes on without them: only a sound,
+/// a model or an event script ends the connection (`CL_PrecacheResources`, hw.dll `0x101a44c0`).
+fn stops_the_client(entry: &ResourceEntry) -> bool {
+    entry.flags & RES_FATALIFMISSING != 0 && entry.res_type != res_type::GENERIC
 }
 
 fn res_rel_path(entry: &ResourceEntry) -> String {
@@ -859,6 +897,105 @@ mod tests {
         assert!(out.done);
     }
 
+    /// What a list like `maps/kz_tower.res` names, on a server that has lost some of it.
+    #[test]
+    fn a_missing_generic_file_does_not_keep_the_player_out() {
+        let names = ["readme/kz.html", "gfx/env/kzup.tga"];
+        let list = names.map(|name| entry(res_type::GENERIC, name, 1, 0, RES_FATALIFMISSING));
+        for allowed in [false, true] {
+            let mut m = ResourceManager::default();
+            m.begin(&list, &[], 3).unwrap();
+            m.estimate_missing(&Files(vec![]));
+            let out = m.batch_request(allowed);
+            assert_eq!((out.fatal, out.skipped), (None, vec![]));
+            assert_eq!(out.done, !allowed);
+            if allowed {
+                assert_eq!(out.dlfiles, ["gfx/env/kzup.tga"]);
+                assert!(m.file_failed("gfx/env/kzup.tga"));
+                let out = m.batch_request_with_http(true, true, None);
+                assert_eq!((out.fatal, out.done), (None, true));
+            }
+            let line = m.take_missing_line();
+            let want = "2 files of this map missing: readme/kz.html, gfx/env/kzup.tga";
+            assert_eq!(line.as_deref(), Some(want));
+            assert_eq!(m.take_missing_line(), None, "it is said once");
+        }
+    }
+
+    /// The size has 24 bits: a map of 30 MB and a file the server lacks both have all of them set.
+    /// The original asks for either and hears from the server which one it was.
+    #[test]
+    fn a_file_too_large_for_the_size_field_is_asked_for() {
+        let list = ["maps/surf_huge.bsp", "models/lost.mdl"]
+            .map(|name| entry(res_type::MODEL, name, 1, 0x00FF_FFFF, RES_FATALIFMISSING));
+        let mut m = ResourceManager::default();
+        m.begin(&list, &[], 3).unwrap();
+        m.estimate_missing(&Files(vec![]));
+        let out = m.batch_request(true);
+        assert_eq!(out.dlfiles, ["maps/surf_huge.bsp", "models/lost.mdl"]);
+        assert!(m.file_received("maps/surf_huge.bsp"));
+        assert!(!m.batch_request(true).done);
+        assert!(m.file_failed("models/lost.mdl"));
+        let out = m.batch_request_with_http(true, true, None);
+        assert_eq!(out.fatal.as_deref(), Some("models/lost.mdl"));
+    }
+
+    #[test]
+    fn many_missing_files_are_one_short_line() {
+        let list: Vec<_> = (0..500)
+            .map(|n| entry(res_type::GENERIC, &format!("a/\n{n}"), n, 0, 1))
+            .collect();
+        let mut m = ResourceManager::default();
+        m.begin(&list, &[], 3).unwrap();
+        m.estimate_missing(&Files(vec![]));
+        assert!(m.batch_request(true).done);
+        assert_eq!(
+            m.take_missing_line().as_deref(),
+            Some("500 files of this map missing: a/?0, a/?1, a/?2, a/?3, a/?4 and 495 more")
+        );
+    }
+
+    /// `CL_PrecacheResources` of the original: which kinds of file end the connection when they are
+    /// marked as needed and cannot be had, and that none does without the mark.
+    #[test]
+    fn a_sound_a_model_and_a_script_are_needed_and_other_files_are_not() {
+        for (kind, name, needed) in [
+            (res_type::SOUND, "ambience/a.wav", true),
+            (res_type::SKIN, "a", false),
+            (res_type::MODEL, "models/a.mdl", true),
+            (res_type::GENERIC, "gfx/a.tga", false),
+            (res_type::EVENTSCRIPT, "events/a.sc", true),
+        ] {
+            for flags in [0, RES_FATALIFMISSING] {
+                let ends = needed && flags != 0;
+                let list = [entry(kind, name, 1, 10, flags)];
+                let start = || {
+                    let mut m = ResourceManager::default();
+                    m.begin(&list, &[], 3).unwrap();
+                    m.estimate_missing(&Files(vec![]));
+                    m
+                };
+                // Downloads are off, then the server cannot send it.
+                let refused = start().batch_request(false);
+                assert_eq!(
+                    (refused.fatal.is_some(), refused.done),
+                    (ends, true),
+                    "{name}"
+                );
+                let mut m = start();
+                for path in m.batch_request(true).dlfiles {
+                    assert!(m.file_failed(&path));
+                }
+                let failed = m.batch_request_with_http(true, true, None);
+                assert_eq!(
+                    (failed.fatal.is_some(), failed.done),
+                    (ends, true),
+                    "{name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn unsafe_paths_are_never_requested() {
         assert!(is_safe_to_download("models/a.mdl"));
@@ -1078,7 +1215,7 @@ mod tests {
 
     #[test]
     fn an_unsafe_resource_is_skipped_with_a_console_line() {
-        let list = [entry(res_type::GENERIC, "../evil.dll", 1, 5, 0)];
+        let list = [entry(res_type::MODEL, "../evil.dll", 1, 5, 0)];
         let mut m = ResourceManager::default();
         m.begin(&list, &[], 3).unwrap();
         m.estimate_missing(&Files(vec![]));
@@ -1189,6 +1326,31 @@ mod tests {
 
         let fallback = m.batch_request_with_http(true, true, Some(&mut http));
         assert_eq!(fallback.dlfiles, vec!["models/b.mdl"]);
+    }
+
+    /// 35hp, fy_pool_day and zm_dust_world list files that the map uses itself.
+    #[test]
+    fn a_file_named_twice_is_asked_for_once_and_settles_both() {
+        let list = [
+            entry(res_type::SOUND, "ambience/a.wav", 1, 10, 0),
+            entry(res_type::GENERIC, "sound/ambience/A.wav", 1, 10, 0),
+            entry(res_type::GENERIC, "gone.wad", 2, 10, 0),
+            entry(res_type::GENERIC, "gone.wad", 3, 10, 0),
+        ];
+        let mut m = ResourceManager::default();
+        m.begin(&list, &[], 1).unwrap();
+        m.estimate_missing(&WritableFiles::default());
+        let out = m.batch_request(true);
+        assert_eq!(out.dlfiles, ["sound/ambience/a.wav", "gone.wad"]);
+        assert!(m.batch_request(true).dlfiles.is_empty());
+        assert!(m.file_received("sound/ambience/a.wav"));
+        assert_eq!(m.pending_downloads(), 2);
+        assert!(m.file_failed("gone.wad"));
+        assert!(m.batch_request(true).done);
+        assert_eq!(
+            m.take_missing_line().as_deref(),
+            Some("1 file of this map missing: gone.wad")
+        );
     }
 
     #[test]

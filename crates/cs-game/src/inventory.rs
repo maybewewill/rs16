@@ -2823,6 +2823,9 @@ const SF_PLAYEREQUIP_USEONLY: u32 = 1;
 
 /// `MAX_EQUIP` of `CGamePlayerEquip`.
 const MAX_EQUIP: usize = 32;
+/// How many of one item a map may give at once. No bag holds as many; a damaged map asks for more
+/// than can be given in a day.
+const MAX_OF_ONE: i32 = 1024;
 
 /// `game_player_equip` (`CGamePlayerEquip`, `mp.dll` KeyValue 0x10082d80, Touch 0x100837b0,
 /// EquipPlayer 0x10082cb0): every key the entity does not know is a weapon, item or ammo name
@@ -2887,7 +2890,8 @@ impl GameEntity for GamePlayerEquip {
                     if self.items.len() < MAX_EQUIP {
                         // `UTIL_StripToken`.
                         let item = k.split('#').next().unwrap_or("").to_string();
-                        self.items.push((item, crate::menus::atoi(v).max(1)));
+                        self.items
+                            .push((item, crate::menus::atoi(v).clamp(1, MAX_OF_ONE)));
                     }
                 }
             }

@@ -41,8 +41,35 @@ The rest of the file is the blue tint (`mod.screen_fade`), two sounds that every
 How it works:
 
 1. `player.observe(place, angles)` lets the player out of the body. The flight is the free flight of spectators, which the own client works out itself, so it is smooth with any ping.
-2. **Roofs.** The game draws a wall only from the side it was made for. From outside of the map no ceiling is in the way, and one looks into the rooms as into a doll's house. Under the open sky houses have real roofs: a click on one goes through it to the floor of the room below, and one can fly in.
+2. **Roofs.** The game draws a wall only from the side it was made for. From outside of the map no ceiling is in the way, and one looks into the rooms as into a doll's house. Where nothing is drawn, outside of the map, the game leaves the old picture standing, so texts double there; `gl_clear 1` in the own console prevents it. Under the open sky houses have real roofs: a click on one goes through it to the floor of the room below, and one can fly in.
 3. `player.take_buttons(...)` keeps attack, use and reload from the game, and `player.taken_buttons()` says which are down. `mod.trace_lines` finds the floors under the crosshair, with many lines that begin along the view, because one that begins in a wall or outside of the map ends there.
 4. The rings are a sprite that the client itself keeps on a player (the message `temp_entity`), so they do not lag behind either. Only the commander is told of them.
 5. `bot.bot_go`, `bot_attack`, `bot_hold`, `bot_buy` and `bot_free` are the orders; the bots still shoot at whom they see.
 6. Three times a second `mod.trace_lines` looks who of the team sees which enemy, a few of them in each frame, and `player.set_sees` keeps the others from the commander: they are not even sent, so no cheat could show them.
+
+## Battle royale
+
+`mods/show/battle_royale`: a plane brings everybody, one after another they drop out of it with nothing but a knife, weapons lie all over the map, other planes bring crates, a ring of light closes in, and who is left last has won. It works on every map that has room, without a list of maps or places.
+
+| | |
+|---|---|
+| `battle_royale 1` | from the next round on; 0 ends it with the round |
+| `battle_now` | the same at once, also in the middle of another battle: for the console of the server and for admins with the flag `e`. When the round is won already, it begins with the next one |
+| `battle_time 210` | so many seconds until the ring is closed; never longer than the round |
+| `battle_wait 0` | so many seconds the ring stands still before each of its four moves; 0: a part of `battle_time` |
+| `battle_loot 70` | so many weapons lie on the ground |
+| `battle_crates 1` | a crate comes with each move of the ring |
+| `/wins` | who of the players has won how often; it is remembered |
+
+How it works:
+
+1. `mod.walk_area(...)` finds the places that a player can walk to from where players begin, a short walk at a time, and the largest of these areas is the land of the battle. Lifts and boxes are left out. The weapons, the middle of the ring and the places to come down are out of this list, so nothing lies in a wall, and from everywhere there is a way to the ring.
+2. Traces upwards find where the sky is open, and others the long free ways below it. All this is done once, in the first ten to fifteen seconds of a map, in about a thousand small steps of a few milliseconds, so the server does not stand still. A plane flies for six seconds at least, so over a small map it is slow. Where there is no way for it, everybody jumps from the sky at once, and on a map without a sky the battle begins on the ground.
+3. The players hang below the plane, in rows of four, as fast as the plane. Until their own drop players see all this from outside: a `Camera` flies beside the plane and looks at it. On the way down there is little gravity and ten times a second a new speed: in the direction of the view, nearly level, faster down for who looks down or flies against a wall. The view begins in the direction with the longest free way. The trails are messages only to those who see them from the plane or from the ground: near the eyes a trail is a wide ribbon.
+4. Nobody fights before they are down. `player_trace_attack` is stopped before the blood is drawn, `player_take_damage` for grenades and falls, and a flag of the engine keeps bots from aiming at who still flies.
+5. What lies on the ground is `armoury_entity`, the weapons that some maps have on the ground anyway. The color of the light around it says how good it is.
+6. The ring is a round `Zone`: it shrinks and wanders by itself, always to a place inside the old one where one can walk. Twenty-eight beams of light stand on it, seen from everywhere. Each is an entity with the flag that lets the client draw it as light from its `origin` to its `angles`, and `mod.set_entities` moves half of them with one call, each about ten times a second, so nothing flickers. Outside of it every second hurts, more with each stage, and the screen says how far it is and which way to run.
+7. The planes and the crates are two kinds of `Prop`. A crate falls slowly over a place inside the new ring, a golden light shows where, and `on_touch` gives the sniper rifle to whoever comes first.
+8. The game knows two teams. When only one is left it is split in two, until one player is left. So bots fight to the end without a word about battle royale in them. The plugin only leads them: each comes down over a weapon of its own, `bot_go` sends who has none to the nearest one and in time to where the ring will be, and `bot_free` lets them play again.
+9. Whatever is much work is done a little at a time. About fifty times a second `clock` does one thing: it steers all who fly with one call of `mod.set_entities`, or moves half of the beams, or takes the next thing from a list: a player boards or drops, a weapon is laid down, a bot is led, a crate is called. What the last battle left is cleared away in the same manner. So a battle with 32 players does not hold the server up.
+10. `PlayerData` remembers the battles won.

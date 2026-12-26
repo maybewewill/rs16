@@ -873,6 +873,14 @@ pub fn end_of_connection(state: &ConnState, why: String) -> ErrorText {
     }
 }
 
+/// The text when `map` could not be loaded: the original's words (`CL_PrecacheResources`, hw.dll
+/// `0x101a44c0`), and what is wrong with the file.
+pub fn map_not_loaded(map: &str, error: &str) -> ErrorText {
+    ErrorText::Left(format!(
+        "Cannot continue without model maps/{map}.bsp, disconnecting.\n{error}"
+    ))
+}
+
 /// Modal disconnect / VAC / connection error box.
 #[derive(Debug, Clone, Default)]
 pub struct DisconnectErrorDialog {
@@ -1606,6 +1614,9 @@ mod tests {
         let silent = SERVER_TIMEOUT_REASON.to_string();
         let left = end_of_connection(&ConnState::Disconnected(silent.clone()), silent.clone());
         assert_eq!(left.shown(None), silent);
+        let map = map_not_loaded("kz_tower", "file ends early").shown(None);
+        let reason = "Cannot continue without model maps/kz_tower.bsp, disconnecting.";
+        assert_eq!(map, told.replace("Kicked", reason) + "\nfile ends early");
 
         // 3. DemoPlayerFileDialog.res drives DemoList/LoadButton/CancelButton geometry + Escape closes.
         let file_res = r#""Resource/DemoPlayerFileDialog"

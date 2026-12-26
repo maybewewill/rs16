@@ -7,12 +7,20 @@ mod boxes;
 mod common;
 #[path = "bot_brain/duel.rs"]
 mod duel;
+#[path = "bot_brain/ears.rs"]
+mod ears;
 #[path = "bot_brain/fair.rs"]
 mod fair;
+#[path = "bot_brain/floor.rs"]
+mod floor;
 #[path = "bot_brain/foreign.rs"]
 mod foreign;
 #[path = "bot_brain/glass.rs"]
 mod glass;
+#[path = "bot_brain/maps.rs"]
+mod maps;
+#[path = "bot_brain/people.rs"]
+mod people;
 #[path = "bot_brain/rescue.rs"]
 mod rescue;
 #[path = "bot_brain/ways.rs"]
@@ -33,30 +41,49 @@ fn text(v: Vec3) -> String {
     format!("{} {} {}", v.x, v.y, v.z)
 }
 
-/// A field with a long wall across it, open at both ends, bots of both teams on their sides.
-fn field(brain: u8, cts: usize, ts: usize) -> Bench {
+/// Four places for each team beside each other.
+fn spawns_at(ct: Vec3, t: Vec3) -> Vec<Entity> {
     let mut ents: Vec<Entity> = vec![entity(&[("classname", "worldspawn")])];
     for n in 0..4 {
         let aside = Vec3::Y * 90.0 * n as f32;
-        for (class, home) in [
-            ("info_player_start", CT_HOME),
-            ("info_player_deathmatch", T_HOME),
-        ] {
+        for (class, home) in [("info_player_start", ct), ("info_player_deathmatch", t)] {
             ents.push(entity(&[
                 ("classname", class),
                 ("origin", &text(home + aside)),
             ]));
         }
     }
-    let walls = [(Vec3::new(-16.0, -600.0, 0.0), Vec3::new(16.0, 600.0, 160.0))];
+    ents
+}
+
+/// Four walls around the middle: `x` and `y` are half the lengths.
+fn fence(x: f32, y: f32) -> [(Vec3, Vec3); 4] {
+    let wall =
+        |a: [f32; 2], b: [f32; 2]| (Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 160.0));
+    [
+        wall([-x - 16.0, -y], [-x, y]),
+        wall([x, -y], [x + 16.0, y]),
+        wall([-x, -y - 16.0], [x, -y]),
+        wall([-x, y], [x, y + 16.0]),
+    ]
+}
+
+/// A field with a wall across it, `half` units to both sides, open at both ends.
+fn field_map(name: &str, half: f32) -> cs_engine::ServerMap {
+    let walls = [(Vec3::new(-16.0, -half, 0.0), Vec3::new(16.0, half, 160.0))];
+    let mut ents = spawns_at(CT_HOME, T_HOME);
     ents.push(entity(&[("classname", "func_wall"), ("model", "*1")]));
+    boxes::bsp_with_boxes(name, ents, &walls)
+}
+
+/// A field with a long wall across it, open at both ends, bots of both teams on their sides.
+fn field(brain: u8, cts: usize, ts: usize) -> Bench {
     let config = ServerConfig {
         max_clients: 10,
         max_edicts: 256,
         ..Default::default()
     };
-    let map = boxes::bsp_with_boxes("field", ents, &walls);
-    let mut b = Bench::with_config(map, config, &[], false);
+    let mut b = Bench::with_config(field_map("field", 600.0), config, &[], false);
     let settings = ["mp_freezetime 0", "mp_autoteambalance 0", "mp_limitteams 0"];
     for line in settings {
         let _ = b.server.console_command(line);

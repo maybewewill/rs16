@@ -2055,7 +2055,8 @@ impl GameEntity for FuncMortarField {
         eng.emit_sound(id, 2, "weapons/mortar.wav", 1.0, 0.0, pitch);
         let mut delay = 2.5_f32;
         let mut first_shell = true;
-        for _ in 0..self.count.max(0) {
+        // More than any map asks for. A damaged one asks for two thousand million.
+        for _ in 0..self.count.clamp(0, 1024) {
             let sx = start_x + random_float(g, -self.spread, self.spread);
             let sy = start_y + random_float(g, -self.spread, self.spread);
             let from = Vec3::new(sx, sy, maxs.z);

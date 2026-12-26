@@ -13,7 +13,7 @@ use cs_bot::smart::{
     Team, sight, throw,
 };
 use cs_bot::steps::{Ladder, Walker, past_mates, to_ladder};
-use cs_bot::tactics::{SmokeCloud, SoundKind};
+use cs_bot::tactics::{RadioMessage, SmokeCloud, SoundKind};
 use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, TraceResult};
 use glam::{Vec2, Vec3};
 use std::sync::OnceLock;
@@ -160,6 +160,12 @@ struct Game {
     throws: Throws,
     obstacles: PathObstacles,
     lying: Vec<Lying>,
+    /// Players who are people: they stand where they are.
+    people: Vec<Id>,
+    /// Who does not listen to the radio.
+    loners: Vec<Id>,
+    /// Whether the goals are left to people.
+    polite: bool,
 }
 
 fn side(team: BotTeam) -> usize {
@@ -209,6 +215,9 @@ impl Game {
             throws: Vec::new(),
             obstacles: PathObstacles::default(),
             lying: Vec::new(),
+            people: Vec::new(),
+            loners: Vec::new(),
+            polite: true,
         }
     }
 
@@ -282,8 +291,43 @@ impl Game {
             team: Some(team),
             pos,
             kind,
+            reach: kind.default_radius(),
             time: self.round.now,
         });
+    }
+
+    fn mate(&self, p: &Player) -> Mate {
+        Mate {
+            id: p.me.id,
+            pos: p.me.pos,
+            vel: p.me.vel,
+            yaw: p.me.yaw,
+            human: self.people.contains(&p.me.id),
+            bomb: p.me.bomb,
+            kit: p.me.kit,
+            vip: false,
+            health: p.me.health,
+            weapon: p.me.inv.active_weapon,
+            primary: p.me.inv.primary,
+            money: p.me.money,
+        }
+    }
+
+    /// Somebody of the CTs says something on the radio.
+    fn radio(&mut self, from: Id, said: RadioMessage) -> Option<(Id, RadioMessage)> {
+        let ours: Vec<Mate> = self.players.iter().map(|p| self.mate(p)).collect();
+        let feet = |m: &Mate| self.map.at(&self.mesh, m.pos - Vec3::Z * 28.0);
+        let cells: Vec<_> = ours.iter().map(feet).collect();
+        let desk = Desk {
+            map: &self.map,
+            round: &self.round,
+            mates: &ours,
+            cells: &cells,
+            skill: self.skill,
+            defer_to_people: self.polite,
+            loners: &self.loners,
+        };
+        self.crews[1].hear(from, None, said, &desk)
     }
 
     fn step(&mut self) {
@@ -293,20 +337,6 @@ impl Game {
         let now = self.round.now;
         self.noises.retain(|n| now - n.time < 1.0);
         self.scratch.throws = 2;
-        let mates = |p: &Player| Mate {
-            id: p.me.id,
-            pos: p.me.pos,
-            vel: p.me.vel,
-            yaw: p.me.yaw,
-            human: false,
-            bomb: p.me.bomb,
-            kit: p.me.kit,
-            vip: false,
-            health: p.me.health,
-            weapon: p.me.inv.active_weapon,
-            primary: p.me.inv.primary,
-            money: p.me.money,
-        };
         let others = |p: &Player| Other {
             id: p.me.id,
             pos: p.me.pos,
@@ -321,7 +351,7 @@ impl Game {
         let mut ours: [Vec<Mate>; 2] = Default::default();
         let mut bodies: [Vec<Other>; 2] = Default::default();
         for p in &self.players {
-            ours[side(p.me.team)].push(mates(p));
+            ours[side(p.me.team)].push(self.mate(p));
             bodies[side(p.me.team)].push(others(p));
         }
         for (s, o) in &self.dolls {
@@ -342,11 +372,17 @@ impl Game {
                 mates: &ours[s],
                 cells: &cells,
                 skill: self.skill,
-                defer_to_people: true,
+                defer_to_people: self.polite,
+                loners: &self.loners,
             };
             self.crews[s].lead(&desk, &eyes);
         }
-        for p in &mut self.players {
+        let people = &self.people;
+        for p in self
+            .players
+            .iter_mut()
+            .filter(|p| !people.contains(&p.me.id))
+        {
             let s = side(p.me.team);
             let others: Vec<Mate> = ours[s]
                 .iter()
@@ -1206,9 +1242,12 @@ fn who_stands_in_the_way_steps_aside() {
     assert!(off > 25.0, "only {off:.0} beside the way");
 }
 
-/// One of them stops on the way: who leads goes back for it, and brings both home.
-#[test]
-fn hostages_are_brought_home() {
+/// Where the hostages are brought, and where the two of them wait.
+const HOME: Vec3 = Vec3::new(2250.0, 1000.0, 0.0);
+const HOSTAGES: [Vec3; 2] = [Vec3::new(300.0, 1000.0, 0.0), Vec3::new(380.0, 1050.0, 0.0)];
+
+/// The two halls as a map with hostages.
+fn hostage_halls() -> Game {
     let mut world = halls();
     let zone = |kind, origin: Vec3, half: f32| NavZoneHint {
         kind,
@@ -1217,20 +1256,58 @@ fn hostages_are_brought_home() {
         maxs: (half > 0.0).then(|| origin + Vec3::new(half, half, 90.0)),
         label: None,
     };
-    let home = Vec3::new(2250.0, 1000.0, 0.0);
-    let mut hostages = [(300.0, 1000.0), (380.0, 1050.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
     world.zones = vec![
         zone(NavZoneKind::TSpawn, Vec3::new(150.0, 600.0, 0.0), 0.0),
         zone(NavZoneKind::CtSpawn, Vec3::new(2250.0, 600.0, 0.0), 0.0),
-        zone(NavZoneKind::HostageRescue, home, 100.0),
-        zone(NavZoneKind::Hostage, hostages[0], 0.0),
-        zone(NavZoneKind::Hostage, hostages[1], 0.0),
+        zone(NavZoneKind::HostageRescue, HOME, 100.0),
+        zone(NavZoneKind::Hostage, HOSTAGES[0], 0.0),
+        zone(NavZoneKind::Hostage, HOSTAGES[1], 0.0),
     ];
     let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
     let map = Maker::new(&mesh)
         .work(&world, usize::MAX)
         .expect("ready at once");
-    let mut g = Game::on(world, mesh, map, 3);
+    Game::on(world, mesh, map, 3)
+}
+
+/// Bots leave the hostages to a person of the team who can still bring them home. Then they go.
+#[test]
+fn hostages_are_left_to_a_person_who_has_the_time() {
+    // The seconds that were left when the bot was told to get them.
+    let told = |polite: bool| {
+        let mut g = hostage_halls();
+        g.polite = polite;
+        for y in [600.0, 700.0] {
+            let at = Vec3::new(2250.0, y, 0.0);
+            g.add(BotTeam::CounterTerrorist, at, 180.0, 5);
+        }
+        g.people = vec![0];
+        g.round.left = 150.0;
+        for _ in 0..(149.0 / DT) as usize {
+            let waits = |(id, pos): (u32, Vec3)| Hostage {
+                id,
+                pos,
+                follows: None,
+            };
+            g.round.hostages = (0..).zip(HOSTAGES).map(waits).collect();
+            g.step();
+            if matches!(g.crews[1].job(1, g.round.now), Job::Rescue { .. }) {
+                return Some(g.round.left);
+            }
+        }
+        None
+    };
+    let at_once = told(false).expect("the bot gets them");
+    assert!(at_once > 90.0, "with {at_once} s left");
+    let later = told(true).expect("the bot goes when it gets late");
+    assert!((40.0..80.0).contains(&later), "with {later} s left");
+}
+
+/// One of them stops on the way: who leads goes back for it, and brings both home.
+#[test]
+fn hostages_are_brought_home() {
+    let (home, mut hostages) = (HOME, HOSTAGES);
+    let mut g = hostage_halls();
     g.add(
         BotTeam::CounterTerrorist,
         Vec3::new(2250.0, 600.0, 0.0),
@@ -1371,4 +1448,131 @@ fn one_at_a_time_on_a_ladder() {
         let go = to_ladder(&world, &front, 300.0, &ladder, false, &[]);
         assert!(go.x < -0.2 && go.y * y <= 0.0, "from {x} {y}: {go}");
     }
+}
+
+// ---- What people want ----
+
+/// Weapons behind a wall do not keep one from the one that lies in sight.
+#[test]
+fn hidden_weapons_do_not_hide_one_in_sight() {
+    let mut g = Game::new(3);
+    g.add(
+        BotTeam::CounterTerrorist,
+        Vec3::new(2300.0, 250.0, 0.0),
+        105.0,
+        5,
+    );
+    let inv = &mut g.players[0].me.inv;
+    (inv.primary, inv.secondary) = (None, Some(W::Usp));
+    (inv.primary_clip, inv.primary_reserve) = (0, 0);
+    (inv.secondary_clip, inv.secondary_reserve) = (12, 24);
+    inv.active_weapon = Some(W::Usp);
+    let gun = |x: f32, y: f32, weapon| Lying {
+        pos: Vec3::new(x, y, 0.0),
+        weapon,
+    };
+    let seen = gun(2300.0, 800.0, W::Galil);
+    // Behind the block in the middle of the hall, straight ahead but out of sight.
+    g.lying = [
+        (1825.0, 700.0),
+        (1825.0, 720.0),
+        (1825.0, 740.0),
+        (1820.0, 755.0),
+        (1815.0, 730.0),
+    ]
+    .map(|(x, y)| gun(x, y, W::Awp))
+    .to_vec();
+    g.lying.push(seen);
+    let got = (0..90).any(|_| {
+        g.step();
+        g.players[0].me.feet().distance(seen.pos) < 34.0
+    });
+    assert!(got, "{}", g.players[0].mind.why());
+}
+
+/// A bomb beside a person who can still defuse it, and one bot. When the bot begins, if it does.
+fn begins_to_defuse(leave_it: bool, left: f32) -> Option<f32> {
+    let mut g = Game::new(3);
+    g.polite = leave_it;
+    for x in [1600.0, 1900.0] {
+        let at = Vec3::new(x, 1000.0, 0.0);
+        g.add(BotTeam::CounterTerrorist, at, 180.0, 4);
+    }
+    g.people = vec![0];
+    g.run(1.0);
+    let bomb = SITE + Vec3::new(50.0, -40.0, 0.0);
+    let start = g.round.now;
+    g.round.planted = Some(Planted {
+        pos: Some(bomb),
+        blows: start + left,
+        defuser: None,
+        done: None,
+    });
+    while g.round.now < start + left {
+        g.step();
+        let p = &g.players[1];
+        if p.act.hold_use && (bomb - p.me.feet()).truncate().length() < 48.0 {
+            return Some(start + left - g.round.now);
+        }
+    }
+    None
+}
+
+#[test]
+fn the_bomb_is_left_to_a_person_who_has_the_time() {
+    let at_once = begins_to_defuse(false, 40.0).expect("the bot defuses it");
+    assert!(at_once > 25.0, "with {at_once} s left");
+    // The person does nothing: then the bot, once it is too late for the person.
+    // It has no kit.
+    let later = begins_to_defuse(true, 40.0).expect("the bot after all");
+    assert!((10.2..16.0).contains(&later), "with {later} s left");
+}
+
+/// A few in each round, not always the same ones.
+#[test]
+fn some_play_alone() {
+    let alone = |level: i32, id: u64| {
+        let one = |round: &u64| Skill::level(level).plays_alone(round << 8 ^ id);
+        (0..1000).filter(one).count()
+    };
+    for id in 0..32 {
+        assert!((240..360).contains(&alone(0, id)), "{}", alone(0, id));
+        assert!((60..140).contains(&alone(4, id)), "{}", alone(4, id));
+    }
+}
+
+/// Some bots do not do what people say on the radio; the others do.
+#[test]
+fn loners_do_not_come_along() {
+    let mut g = Game::new(3);
+    for y in [300.0, 400.0, 500.0] {
+        let at = Vec3::new(2250.0, y, 0.0);
+        g.add(BotTeam::CounterTerrorist, at, 180.0, 4);
+    }
+    g.people = vec![0];
+    g.run(1.0);
+    let follows = |g: &Game, id| g.crews[1].job(id, g.round.now) == Job::Follow(0);
+    g.loners = vec![1];
+    assert_eq!(
+        g.radio(0, RadioMessage::FollowMe),
+        Some((2, RadioMessage::Affirmative))
+    );
+    assert!(!follows(&g, 1) && follows(&g, 2));
+    g.loners = vec![1, 2];
+    let none = g.radio(0, RadioMessage::RegroupTeam);
+    assert_eq!(none, Some((1, RadioMessage::Negative)));
+}
+
+/// Who joins when the round has begun already has something to do in it like the others.
+#[test]
+fn who_joins_late_gets_a_job() {
+    let mut g = Game::new(3);
+    let at = |y: f32| Vec3::new(150.0, y, 0.0);
+    g.add(BotTeam::Terrorist, at(500.0), 0.0, 5);
+    g.run(3.0);
+    g.add(BotTeam::Terrorist, at(700.0), 0.0, 6);
+    g.run(1.5);
+    let jobs = [0, 1].map(|id| g.crews[0].job(id, g.round.now));
+    let goes = |j: &Job| matches!(j, Job::Attack { .. } | Job::Plant { .. });
+    assert!(jobs.iter().all(goes), "{jobs:?}");
 }

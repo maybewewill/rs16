@@ -178,10 +178,20 @@ pub struct Desk<'a> {
     /// Where each of `mates` stands.
     pub cells: &'a [Option<Cell>],
     pub skill: Skill,
+    /// The bomb and the hostages are for people, as long as one of them has the time for it.
     pub defer_to_people: bool,
+    /// Bots who do not do what others tell them.
+    pub loners: &'a [Id],
 }
 
 impl Desk<'_> {
+    /// Whether some person of the team can be at `at` with `needs(person)` seconds left for the
+    /// work there, and the settings leave it to them.
+    fn leave_it(&self, at: Cell, left: f32, needs: impl Fn(&Mate) -> f32) -> bool {
+        let mut people = self.mates.iter().filter(|m| m.human && !m.vip);
+        self.defer_to_people && people.any(|m| self.secs(m.id, at) + needs(m) < left)
+    }
+
     fn cell(&self, id: Id) -> Option<Cell> {
         let i = self.mates.iter().position(|m| m.id == id)?;
         self.cells[i]
@@ -320,7 +330,8 @@ impl Team {
             .filter(|(secs, _)| secs.is_finite())
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let first = near.first()?.1;
+        let loner = near.first()?.1;
+        near.retain(|(_, id)| !d.loners.contains(id));
         let (many, order) = match said {
             R::FollowMe | R::CoverMe => (2, Some((Job::Follow(from), now + 40.0))),
             R::RegroupTeam | R::StickTogether => {
@@ -333,11 +344,17 @@ impl Team {
                 (2, Some((Job::Hold { at, watch: None }, now + 12.0)))
             }
             R::GoGoGo | R::StormTheFront => {
-                self.plan.go_at = now;
+                if !near.is_empty() {
+                    self.plan.go_at = now;
+                }
                 (near.len(), None)
             }
             R::TeamFallBack => (near.len(), Some((Job::Follow(from), now + 10.0))),
             _ => return None,
+        };
+        // The nearest one who listens answers; when nobody does, one says so.
+        let Some(first) = near.first().map(|n| n.1) else {
+            return Some((loner, R::Negative));
         };
         for (_, id) in near.iter().take(many) {
             // Who has the bomb in the hands goes on.
@@ -364,6 +381,12 @@ impl Team {
         }
         self.next = now + 0.5;
         self.thrown.retain(|t| now - t.2 < 20.0);
+        // Who came in when the round had begun already.
+        for m in d.mates {
+            if !self.order.contains(&m.id) {
+                self.order.push(m.id);
+            }
+        }
         for m in d.mates {
             // People do what they want; what they do is seen in where they are.
             if m.human {
@@ -1161,7 +1184,11 @@ impl Team {
             self.plan.phase = Phase::Save;
             return self.run_from(d, bots, cell);
         }
-        let person = defuser.is_some_and(|id| d.mates.iter().any(|m| m.id == id && m.human));
+        let person = defuser.is_some_and(|id| d.mates.iter().any(|m| m.id == id && m.human))
+            // Somebody has to do it when they do not, so not until the last moment.
+            || defuser.is_none()
+                && left > need + 3.0
+                && d.leave_it(cell, left, |m| if m.kit { 5.5 } else { 10.5 });
         let enemies = self.board.alive();
         let spare = left - need;
         let close: Vec<Id> = bots
@@ -1341,6 +1368,13 @@ impl Team {
                 }
         };
         let hand = hand.min_by(|a, b| far(*a).total_cmp(&far(*b)));
+        // There, and home again with them.
+        let homes = d.goals(GoalKind::Rescue);
+        let back = homes
+            .map(|h| d.map.secs(cell, h.1.cell))
+            .fold(f32::INFINITY, f32::min);
+        let theirs = !late && d.leave_it(cell, d.round.left, |_| back * 1.7 + 20.0);
+        let quiet = quiet && !theirs;
         if let Some(id) = hand.filter(|_| quiet && left_at(&d.map.goals[usize::from(goal)]) > 0) {
             self.give(id, Job::Rescue { goal }, now);
             free.retain(|f| *f != id);

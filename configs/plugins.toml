@@ -141,6 +141,12 @@ path = "../mods/show/commander"
 enabled = false
 runtime = "python"
 
+# battle_royale 1: a plane drops everybody, a ring closes in, and who is left last has won.
+[[plugins]]
+path = "../mods/show/battle_royale"
+enabled = false
+runtime = "python"
+
 # --- Part F: Tools for admins with the flag `l`, see docs/MODDING-TOOLS.md ---
 # /inspect describes what you look at, /inspect hooks measures the plugins.
 [[plugins]]

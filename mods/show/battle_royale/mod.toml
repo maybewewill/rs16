@@ -1,0 +1,11 @@
+[mod]
+id = "battle_royale"
+name = "Battle royale"
+version = "1.0.0"
+api_version = 2
+side = "server"
+entry_server = "main.py"
+permissions = ["entities", "traces", "messages", "commands", "timers", "sound", "hud", "cvars", "storage", "vfx", "admins"]
+fuel_per_frame = 10000000
+# A large map has some thousand places to walk to.
+max_memory_bytes = 16777216

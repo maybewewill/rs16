@@ -516,7 +516,10 @@ impl Mind {
                     rate *= 1.5;
                 }
                 if a.noises.iter().any(|n| {
-                    n.from == Some(o.id) && n.kind == SoundKind::Gunfire && now - n.time < 0.4
+                    n.from == Some(o.id)
+                        && n.kind == SoundKind::Gunfire
+                        && now - n.time < 0.4
+                        && me.pos.distance(n.pos) < n.reach * a.skill.ears()
                 }) {
                     rate *= 2.0;
                 }
@@ -579,7 +582,7 @@ impl Mind {
                 continue;
             }
             let far = me.pos.distance(n.pos);
-            let ears = n.kind.default_radius() * lerp(0.55, 1.0, a.skill.senses);
+            let ears = n.reach * a.skill.ears();
             if far > ears {
                 continue;
             }
@@ -894,9 +897,9 @@ impl Mind {
 
     /// Where the feet go: straight to a near place over the mesh, to a far one in pieces.
     fn go(&mut self, me: &Me, to: Vec3, a: &Around<'_>, scratch: &mut Scratch) -> bool {
-        // On a ladder one thing counts: its end. No other way because the floor below us changed.
-        if me.ladder.is_some()
-            && self.legs.climbs()
+        // On a ladder one thing counts: its end, and the floor behind it. No other way because the
+        // floor below us changed, or because we think of something else just then.
+        if self.legs.on_rungs(me, a.round.now)
             && self.legs.stuck() < 2
             && let Some(old) = self.legs.goal()
         {

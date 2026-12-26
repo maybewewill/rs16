@@ -9,6 +9,7 @@ public plugin_init() {
 	register_cvar("menu_cvar", "1")
 	register_clcmd("theirs", "theirs")
 	register_clcmd("heard", "heard")
+	register_message(get_user_msgid("Health"), "health")
 }
 
 public theirs(id) {
@@ -16,6 +17,11 @@ public theirs(id) {
 	menu_additem(menu, "One")
 	menu_display(id, menu)
 	return PLUGIN_HANDLED
+}
+
+public health(msg, dest, id) {
+	if (get_msg_arg_int(1) == 7)
+		theirs(id)
 }
 
 public chosen(id, menu, item) {

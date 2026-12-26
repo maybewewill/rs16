@@ -15,10 +15,11 @@ use cs_local::map_check::{CheckOptions, LogLines, check};
 /// The word that makes this process try some of the cases.
 pub const SOME: &str = "map-damage-some";
 
-/// Seconds without a new case after which one counts as hanging.
-const HANGS: Duration = Duration::from_secs(30);
+/// Seconds without a new line after which a case counts as hanging. The mesh of a big map alone
+/// takes a debug build more than thirty.
+const HANGS: Duration = Duration::from_secs(90);
 /// A case that takes longer is told of, it does not count as a fault.
-const SLOW: Duration = Duration::from_secs(5);
+const SLOW: Duration = Duration::from_secs(15);
 /// Memory a broken map may bring a server to.
 const MEMORY: usize = 1536 * 1024 * 1024;
 
@@ -69,6 +70,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
 /// `map-damage`: every job is a process that is started again after a case that ended it.
 pub fn run(args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     let options = parse(args)?;
+    if let Some(missing) = options.maps.iter().find(|path| !path.is_file()) {
+        return Err(format!("{}: no such file", missing.display()));
+    }
     let program = std::env::current_exe().map_err(|e| format!("cannot start myself: {e}"))?;
     std::fs::create_dir_all(&options.folder).map_err(|e| e.to_string())?;
     let started = Instant::now();
@@ -226,6 +230,20 @@ pub fn run_some(args: impl Iterator<Item = String>) -> Result<ExitCode, String> 
         .map_err(|e| e.to_string())?;
     // A panic has written its text already.
     Ok(ExitCode::from(u8::from(!work.join().unwrap_or(false))))
+}
+
+/// `made-maps`: writes the maps made in code to a folder, to walk through them in a game.
+pub fn write_made(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    let folder = args.next().ok_or("usage: cargo xtask made-maps <folder>")?;
+    let folder = PathBuf::from(folder);
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    for map in test_maps::all() {
+        let file = folder.join(format!("{}.bsp", map.name));
+        std::fs::write(&file, map.source.compile())
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        say(&file.display().to_string());
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn say(line: &str) {

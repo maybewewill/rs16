@@ -55,8 +55,8 @@ struct Seen {
 pub(crate) struct Smarts {
     sides: [Side; 2],
     settings_of: Option<u64>,
-    /// The mesh the picture belongs to: map and number of areas.
-    of: (String, usize),
+    /// The mesh the picture belongs to: map, and what makes one mesh differ from another.
+    of: (String, u64),
     maker: Option<Maker>,
     /// The owner of the server was told that there is no way to go on this map.
     told: bool,
@@ -151,6 +151,16 @@ pub(super) fn read_settings(g: &mut GameState, eng: &EngineApi<'_>) {
     }
 }
 
+/// A number that is another one for another mesh: how many areas, and where some of them are.
+fn mark(mesh: &NavMesh) -> u64 {
+    let all = mesh.areas();
+    let some = all.iter().step_by(all.len() / 16 + 1).map(|a| a.center());
+    let bits = some.flat_map(|c| c.to_array().map(|x| u64::from(x.to_bits())));
+    bits.fold(all.len() as u64, |n, x| {
+        (n ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
+    })
+}
+
 impl Smarts {
     /// Whether the bots of `team` have the new brain, and it can start.
     pub(super) fn plays(&self, team: Team) -> bool {
@@ -184,14 +194,15 @@ impl Smarts {
         }
     }
 
-    /// Makes the picture of the map, a piece in each frame.
-    fn see_map(&mut self, mesh: &NavMesh, name: &str, eng: &EngineApi<'_>, seed: u64) {
-        if self.of.0 != name || self.of.1 != mesh.areas().len() {
-            self.of = (name.to_string(), mesh.areas().len());
+    /// Makes the picture of the map, a piece in each frame. Whether it was finished just now.
+    fn see_map(&mut self, mesh: &NavMesh, name: &str, eng: &EngineApi<'_>, seed: u64) -> bool {
+        let mark = mark(mesh);
+        if self.of.0 != name || self.of.1 != mark {
+            self.of = (name.to_string(), mark);
             (self.map, self.maker, self.told) = (None, None, false);
         }
         if self.map.is_some() {
-            return;
+            return false;
         }
         let maker = self.maker.get_or_insert_with(|| Maker::new(mesh));
         if let Some(map) = maker.work(&EngineNavWorld(eng), LINES) {
@@ -202,11 +213,13 @@ impl Smarts {
             self.map = Some(Arc::new(map));
             (self.next_scan, self.players) = (0.0, Vec::new());
         }
+        self.map.is_some()
     }
 
     fn see_players(&mut self, g: &GameState, eng: &EngineApi<'_>, now: f32) {
         self.players.clear();
         self.steps.resize(MAX_PLAYERS, 0.0);
+        let steps = eng.cvar_f32("mp_footsteps") != 0.0;
         for (slot, p) in g
             .players
             .iter()
@@ -232,6 +245,8 @@ impl Smarts {
             // Who runs is heard; who walks or crouches is not.
             let runs = v.flags & FL_ONGROUND != 0 && !ducked;
             if runs
+                && steps
+                && !p.silent_footsteps
                 && v.velocity.truncate().length() > 155.0
                 && (now - self.steps[slot]).abs() > 0.3
             {
@@ -241,6 +256,7 @@ impl Smarts {
                     team: Some(bot_team(side)),
                     pos: v.origin,
                     kind: SoundKind::Footstep,
+                    reach: SoundKind::Footstep.default_radius(),
                     time: now,
                 });
             }
@@ -287,8 +303,9 @@ impl Smarts {
 
     /// Whether a living player of a team is near enough to a sound of this kind.
     fn hears(&self, side: usize, kind: SoundKind) -> bool {
+        let ears = self.sides[side].skill.ears();
         self.noises.iter().filter(|n| n.kind == kind).any(|n| {
-            let ears = kind.default_radius();
+            let ears = n.reach * ears;
             self.players
                 .iter()
                 .any(|p| p.side == side && p.mate.pos.distance(n.pos) < ears)
@@ -433,10 +450,16 @@ impl Smarts {
             .iter()
             .filter(|r| r.event_seq > self.heard)
             .collect();
+        let some_alone = g.bots.settings.weapon_restrictions.allow_rogues;
+        let this_round = self.of.1 ^ u64::from(self.round) << 8;
         for (side, crew) in self.crews.iter_mut().enumerate() {
             if !self.sides[side].on {
                 continue;
             }
+            // The few who do not listen to anybody, chosen anew in each round.
+            let skill = self.sides[side].skill;
+            let alone = |id: &Id| some_alone && skill.plays_alone(this_round ^ u64::from(*id));
+            let loners: Vec<Id> = (0..MAX_PLAYERS as Id).filter(alone).collect();
             for (pos, _) in died.iter().filter(|d| d.1 == side) {
                 if let Some(cell) = map.at(mesh, *pos) {
                     crew.died(cell);
@@ -458,6 +481,7 @@ impl Smarts {
                 cells: &cells,
                 skill: self.sides[side].skill,
                 defer_to_people: g.bots.settings.bot_defer_to_human,
+                loners: &loners,
             };
             if desk.round.age < 1.0 {
                 // Money in the hands counts together with what is carried over.
@@ -491,7 +515,19 @@ pub(super) fn frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
     let mut s = std::mem::take(&mut g.bots.smarts);
     let wanted = s.sides.iter().any(|side| side.on);
     if wanted && let Some(mesh) = g.bots.nav_mesh.as_ref() {
-        s.see_map(mesh, &g.bots.nav_map_name, eng, u64::from(g.rng) ^ 0x5eed);
+        let seed = u64::from(g.rng) ^ 0x5eed;
+        if s.see_map(mesh, &g.bots.nav_map_name, eng, seed) {
+            // What they remember are places of the old picture.
+            for (slot, bot) in (0u8..).zip(&mut g.bots.slots) {
+                if let Some(body) = bot.as_mut().and_then(|b| b.body.as_mut()) {
+                    body.mind = Mind::new(slot, seed ^ u64::from(slot));
+                    body.go = Vec2::ZERO;
+                    if let Some(v) = eng.ent(eng.client_edict(slot)) {
+                        body.mind.hand.set(v.v_angle.y, 0.0);
+                    }
+                }
+            }
+        }
     }
     if !wanted || s.map.is_none() {
         g.bots.smarts = s;
@@ -528,6 +564,7 @@ pub(super) fn frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         team: e.team,
         pos: e.pos,
         kind: e.kind,
+        reach: e.radius,
         time: e.time,
     }));
     let died: Vec<(Vec3, usize)> = before
@@ -540,6 +577,9 @@ pub(super) fn frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         s.next_scan = now + SCAN;
         s.obstacles = collect_obstacles(eng);
         s.lying = lying_weapons(eng);
+        // A weapon that bots may not have is not worth a look: the game would not give it to them.
+        let may = &g.bots.settings.weapon_restrictions;
+        s.lying.retain(|l| may.allows_weapon(l.weapon));
         s.smokes = track_smoke_clouds(g, eng, now);
         s.see_round(g, eng, now);
         if let Some(mesh) = g.bots.nav_mesh.as_ref() {

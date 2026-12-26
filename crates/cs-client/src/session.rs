@@ -414,7 +414,7 @@ impl Session {
         self.hud_client_data
     }
 
-    /// The map the server runs, once the resource list named it.
+    /// The map the server runs, once the resource list named it and its files are here.
     pub fn server_map(&self) -> Option<String> {
         match &self.kind {
             Kind::Demo { player, .. } => {
@@ -429,8 +429,7 @@ impl Session {
                 })
             }
             _ => with_conn!(self, c => c
-                .precache()
-                .world_model()
+                .map_to_load()
                 .map(|m| m.trim_start_matches("maps/").trim_end_matches(".bsp").to_string()),
                 else None),
         }

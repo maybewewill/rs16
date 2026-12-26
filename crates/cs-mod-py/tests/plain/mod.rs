@@ -374,6 +374,17 @@ pub fn console_line(b: &Bench, who: usize) -> String {
     text.split("\\n").next().unwrap().to_string()
 }
 
+/// A test that has failed also says what went wrong inside of the plugins.
+impl Drop for Bench {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for fault in self.server.game().host.list_faults() {
+                println!("{} at {}: {}", fault.mod_id, fault.trigger, fault.error);
+            }
+        }
+    }
+}
+
 /// The lines of `who` since the last command that start with `kind`.
 pub fn seen<'a>(b: &'a Bench, who: usize, kind: &str) -> Vec<&'a str> {
     let lines = b.players[who].seen.iter().map(String::as_str);

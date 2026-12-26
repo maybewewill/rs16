@@ -4,7 +4,7 @@
 use cs_mod_sdk::live::acts::{self, Harm, UseType};
 use cs_mod_sdk::live::vaults::Vault;
 use cs_mod_sdk::live::{
-    Answer, clock, events, fields, files, hits, items, map, messages, plugins, server, things,
+    Answer, ask, clock, events, fields, files, hits, items, map, messages, plugins, server, things,
 };
 use cs_mod_sdk::{
     Entity, HookAction, HookId, HookPhase, HostBridge, Message, Player, Scheduler, Sound,
@@ -276,6 +276,21 @@ fn use_files(host: &mut impl HostBridge) -> Answer<()> {
     let text = files::read(host, "logs/day.txt")?.unwrap_or_default();
     let home = files::list(host, "")?.unwrap_or_default().join(",");
     let logs = files::list(host, "logs")?.unwrap_or_default().join(",");
+    for name in ["logs/a.txt", "logs/b.txt"] {
+        files::write(host, name, name)?;
+    }
+    // From the second name on, as many as go into so many bytes: what C++ asks for.
+    for (bytes, expected) in [(27, "b.txt"), (28, "b.txt,day.txt")] {
+        let args = ["logs".into(), 1.into(), bytes.into()];
+        let names: Option<Vec<String>> = ask(host, "file_list", &args)?;
+        let names = names.unwrap_or_default().join(",");
+        if names != expected {
+            note(host, "files", &names);
+        }
+    }
+    for name in ["logs/a.txt", "logs/b.txt"] {
+        files::delete(host, name)?;
+    }
     let moved = files::rename(host, "logs/day.txt", "old.txt")?;
     let gone = files::delete(host, "logs")?;
     files::log_event(host, "a line")?;

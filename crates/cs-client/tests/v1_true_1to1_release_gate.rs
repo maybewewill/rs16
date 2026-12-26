@@ -69,6 +69,7 @@ use cs_cvar::CVarRegistry;
 use cs_engine::ServerMap;
 use cs_engine::collision::Hull as EngHull;
 use cs_engine::consts::SOLID_NOT;
+use cs_game::bot_orders::{self, BotOrder};
 use cs_game::bots::{
     bot_cmd_tick_count, bot_follow_leader_id, bot_last_buttons, bot_on_ladder, bot_tactical_state,
 };
@@ -556,6 +557,46 @@ fn bsp_with_boxes(name: &str, entities: Vec<Entity>, boxes: &[(Vec3, Vec3)]) -> 
         batches: Vec::new(),
     };
     ServerMap::from_bsp(name, &minimal_bsp_raw(), Arc::new(bsp)).expect("valid synthetic BSP")
+}
+
+/// Bots that are there although nobody is in a team yet, with this brain, and the navigation of the
+/// map ready from the first frame on.
+fn start_bot_scene(
+    vfs: &Vfs,
+    map: ServerMap,
+    brain: &str,
+    seed: u32,
+    more: &[(&str, &str)],
+) -> LocalGame {
+    let cvars = [
+        ("mp_freezetime", "0"),
+        ("bot_join_after_player", "0"),
+        ("bot_brain", brain),
+    ];
+    let opts = LocalOptions {
+        max_clients: 4,
+        bots: 0,
+        random_seed: Some(seed),
+        initial_cvars: cvars
+            .iter()
+            .chain(more)
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        ..LocalOptions::repeatable()
+    };
+    let mut game = LocalGame::start_with_map(map, Some(vfs.clone()), &opts).expect("start");
+    game.cs_game_mut().make_bot_nav_at_once();
+    game
+}
+
+/// Sends the bot there. Where it goes by itself is its own affair: without an enemy one brain
+/// waits at the bomb place, the other one looks for somebody.
+fn send_bot(game: &mut LocalGame, bot: u8, to: Vec3) {
+    let order = BotOrder::Go(to);
+    let taken = game
+        .server_mut()
+        .outside_frame(|g, eng| bot_orders::give(g.state_mut(), eng, bot, order));
+    assert_eq!(taken, Ok(true), "a way to {to}");
 }
 
 fn bot_slots(game: &LocalGame) -> Vec<u8> {
@@ -1253,8 +1294,14 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
             &vfs,
             "de_dust2",
             0,
-            &[("mp_freezetime", "0"), ("bot_quota", "0")],
+            &[
+                ("mp_freezetime", "0"),
+                ("bot_quota", "0"),
+                // Nobody is in a team here, and then the bot would have to leave again.
+                ("bot_join_after_player", "0"),
+            ],
         );
+        game.cs_game_mut().make_bot_nav_at_once();
         let _ = game.console("bot_add_ct");
         game.run_frames(55);
         let bot = bot_slots(&game)[0];
@@ -1959,7 +2006,8 @@ fn gate_4_zbot_and_stock_map_setpieces() {
     };
 
     // 4A. ZBot climbs vertical `func_ladder` (> 120u, 0 `IN_JUMP`) + real `de_nuke` & `cs_assault` nav ladders!
-    {
+    let seeds = [cs_engine::FIXED_SEED, 1, 978, 2932, 3909];
+    for (brain, seed) in ["0", "1"].iter().flat_map(|b| seeds.map(|s| (*b, s))) {
         let ents = vec![
             entity(&[("classname", "worldspawn")]),
             entity(&[("classname", "info_player_start"), ("origin", "60 0 36")]),
@@ -1974,21 +2022,12 @@ fn gate_4_zbot_and_stock_map_setpieces() {
             ),
             (Vec3::new(148.0, -28.0, 0.0), Vec3::new(160.0, 28.0, 160.0)),
         ];
-        let opts = LocalOptions {
-            max_clients: 4,
-            bots: 0,
-            initial_cvars: vec![("mp_freezetime".into(), "0".into())],
-            ..LocalOptions::repeatable()
-        };
-        let mut game = LocalGame::start_with_map(
-            bsp_with_boxes("gate4_ladder", ents, &boxes),
-            Some(vfs.clone()),
-            &opts,
-        )
-        .expect("start ladder map");
+        let map = bsp_with_boxes("gate4_ladder", ents.clone(), &boxes);
+        let mut game = start_bot_scene(&vfs, map, brain, seed, &[]);
         let _ = game.console("bot_add_ct");
         game.run_frames(15);
         let bot = bot_slots(&game)[0];
+        send_bot(&mut game, bot, Vec3::new(310.0, 0.0, 160.0));
         let start_z = game
             .server()
             .edicts()
@@ -2025,24 +2064,25 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         }
         assert!(
             saw_ladder && reached_top,
-            "ZBot must climb func_ladder to top ledge"
+            "ZBot must climb func_ladder to top ledge (brain {brain}, seed {seed})"
         );
         assert_eq!(jumps_on_ladder, 0, "ZBot must press 0 jumps on ladder");
-
-        for map_name in ["de_nuke", "cs_assault"] {
-            let (mut sg, _, _, _) = start_local(&vfs, map_name, 0, &[("mp_freezetime", "0")]);
-            let _ = sg.console("bot_add_ct");
-            sg.run_frames(10);
-            let ladders = sg.cs_game().bot_nav_mesh().map_or(0, |m| m.ladders().len());
-            assert!(
-                ladders > 0,
-                "{map_name}: nav mesh must link func_ladder brushes (got {ladders})"
-            );
-        }
+    }
+    for map_name in ["de_nuke", "cs_assault"] {
+        let cvars = [("mp_freezetime", "0"), ("bot_join_after_player", "0")];
+        let (mut sg, _, _, _) = start_local(&vfs, map_name, 0, &cvars);
+        sg.cs_game_mut().make_bot_nav_at_once();
+        let _ = sg.console("bot_add_ct");
+        sg.run_frames(10);
+        let ladders = sg.cs_game().bot_nav_mesh().map_or(0, |m| m.ladders().len());
+        assert!(
+            ladders > 0,
+            "{map_name}: nav mesh must link func_ladder brushes (got {ladders})"
+        );
     }
 
     // 4B. ZBot opens `SF_DOOR_USE_ONLY` door with `IN_USE` at < 52u and passes through!
-    {
+    for brain in ["0", "1"] {
         let ents = vec![
             entity(&[("classname", "worldspawn")]),
             entity(&[("classname", "info_player_start"), ("origin", "40 0 36")]),
@@ -2066,21 +2106,12 @@ fn gate_4_zbot_and_stock_map_setpieces() {
                 Vec3::new(176.0, -56.0, 128.0),
             ),
         ];
-        let opts = LocalOptions {
-            max_clients: 4,
-            bots: 0,
-            initial_cvars: vec![("mp_freezetime".into(), "0".into())],
-            ..LocalOptions::repeatable()
-        };
-        let mut game = LocalGame::start_with_map(
-            bsp_with_boxes("gate4_door", ents, &boxes),
-            Some(vfs.clone()),
-            &opts,
-        )
-        .expect("start door map");
+        let map = bsp_with_boxes("gate4_door", ents, &boxes);
+        let mut game = start_bot_scene(&vfs, map, brain, cs_engine::FIXED_SEED, &[]);
         let _ = game.console("bot_add_ct");
         game.run_frames(15);
         let bot = bot_slots(&game)[0];
+        send_bot(&mut game, bot, Vec3::new(360.0, 0.0, 0.0));
         let mut use_dists = Vec::new();
         let mut max_door_y = 0.0f32;
         let mut max_bot_x = 0.0f32;
@@ -2120,12 +2151,12 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         );
         assert!(
             max_door_y > 50.0 && max_bot_x > 230.0,
-            "ZBot must open door & walk through"
+            "ZBot must open door & walk through (brain {brain})"
         );
     }
 
     // 4C. ZBot shoots/knifes through `func_breakable` vent/window and advances!
-    {
+    for brain in ["0", "1"] {
         let ents = vec![
             entity(&[("classname", "worldspawn")]),
             entity(&[("classname", "info_player_start"), ("origin", "40 0 36")]),
@@ -2147,21 +2178,12 @@ fn gate_4_zbot_and_stock_map_setpieces() {
                 Vec3::new(176.0, -56.0, 128.0),
             ),
         ];
-        let opts = LocalOptions {
-            max_clients: 4,
-            bots: 0,
-            initial_cvars: vec![("mp_freezetime".into(), "0".into())],
-            ..LocalOptions::repeatable()
-        };
-        let mut game = LocalGame::start_with_map(
-            bsp_with_boxes("gate4_breakable", ents, &boxes),
-            Some(vfs.clone()),
-            &opts,
-        )
-        .expect("start breakable map");
+        let map = bsp_with_boxes("gate4_breakable", ents, &boxes);
+        let mut game = start_bot_scene(&vfs, map, brain, cs_engine::FIXED_SEED, &[]);
         let _ = game.console("bot_add_ct");
         game.run_frames(15);
         let bot = bot_slots(&game)[0];
+        send_bot(&mut game, bot, Vec3::new(360.0, 0.0, 0.0));
         let mut shattered = false;
         let mut max_bot_x = 0.0f32;
         for _ in 0..840 {
@@ -2190,7 +2212,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         }
         assert!(
             shattered && max_bot_x > 230.0,
-            "ZBot must shatter func_breakable and advance"
+            "ZBot must shatter func_breakable and advance (brain {brain})"
         );
     }
 
@@ -2206,6 +2228,8 @@ fn gate_4_zbot_and_stock_map_setpieces() {
                 ("mp_startmoney", "16000"),
                 ("mp_autoteambalance", "0"),
                 ("mp_limitteams", "0"),
+                // The states asked for below are those of the classic brain.
+                ("bot_brain", "0"),
             ],
         );
         join_player(&mut game, &mut view, "2", "1");
@@ -2361,6 +2385,8 @@ fn gate_4_zbot_and_stock_map_setpieces() {
                 ("mp_autoteambalance", "0"),
                 ("mp_limitteams", "0"),
                 ("bot_stop", "1"),
+                // `Blind` is a state of the classic brain; the other one is asked in its own tests.
+                ("bot_brain", "0"),
             ],
         );
         // The sign-on is half a second shorter since the client and the server share a frame;
@@ -2555,7 +2581,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
     }
 
     // 4E. ZBot rescues hostages into `func_hostage_rescue` + obeys human `"followme"` radio!
-    {
+    for brain in ["0", "1"] {
         let ents = vec![
             entity(&[("classname", "worldspawn")]),
             entity(&[("classname", "info_player_start"), ("origin", "0 0 36")]),
@@ -2564,21 +2590,9 @@ fn gate_4_zbot_and_stock_map_setpieces() {
             entity(&[("classname", "func_hostage_rescue"), ("model", "*1")]),
         ];
         let boxes = [(Vec3::new(-296.0, -96.0, 0.0), Vec3::new(-104.0, 96.0, 96.0))];
-        let opts = LocalOptions {
-            max_clients: 4,
-            bots: 0,
-            initial_cvars: vec![
-                ("mp_freezetime".into(), "0".into()),
-                ("bot_defer_to_human".into(), "0".into()),
-            ],
-            ..LocalOptions::repeatable()
-        };
-        let mut game = LocalGame::start_with_map(
-            bsp_with_boxes("gate4_hostages", ents, &boxes),
-            Some(vfs.clone()),
-            &opts,
-        )
-        .expect("start hostage map");
+        let map = bsp_with_boxes("gate4_hostages", ents, &boxes);
+        let more = [("bot_defer_to_human", "0")];
+        let mut game = start_bot_scene(&vfs, map, brain, cs_engine::FIXED_SEED, &more);
         let _ = game.console("bot_add_ct");
         let mut rescued = 0usize;
         for _ in 0..2400 {
@@ -2601,17 +2615,25 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         }
         assert!(
             rescued >= 2,
-            "CT ZBot must gather & escort hostages into func_hostage_rescue (rescued={rescued})"
+            "CT ZBot must gather & escort hostages into func_hostage_rescue (brain {brain}, rescued={rescued})"
         );
-
+    }
+    // From here to the next letter: states of the classic brain.
+    {
         // Real Steam `cs_office` & `cs_italy` CT bot enters RescueHostage!
         for map_name in ["cs_italy", "cs_office"] {
             let (mut sg, _, _, _) = start_local(
                 &vfs,
                 map_name,
                 0,
-                &[("mp_freezetime", "0"), ("bot_defer_to_human", "0")],
+                &[
+                    ("mp_freezetime", "0"),
+                    ("bot_defer_to_human", "0"),
+                    ("bot_join_after_player", "0"),
+                    ("bot_brain", "0"),
+                ],
             );
+            sg.cs_game_mut().make_bot_nav_at_once();
             let _ = sg.console("bot_add_ct");
             // Retail `CHalfLifeMultiplay` adds `+2s` to the very first round's `intro_round_time`
             // even when `mp_freezetime 0`, so step past the initial freeze period (~2.0s) plus
@@ -2636,8 +2658,13 @@ fn gate_4_zbot_and_stock_map_setpieces() {
             &vfs,
             "de_dust2",
             0,
-            &[("mp_freezetime", "0"), ("bot_chatter", "normal")],
+            &[
+                ("mp_freezetime", "0"),
+                ("bot_chatter", "normal"),
+                ("bot_brain", "0"),
+            ],
         );
+        rg.cs_game_mut().make_bot_nav_at_once();
         join_player(&mut rg, &mut rview, "2", "1");
         let _ = rg.console("bot_add_ct");
         // Wait past retail `CHalfLifeMultiplay`'s `+2s` initial freeze period so bots run full

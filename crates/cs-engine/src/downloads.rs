@@ -548,6 +548,13 @@ impl CustomizationStore {
 
 /// Maximum size of a client-uploaded custom decal spray (GoldSrc `tempdecal.wad` limit).
 pub const MAX_CUSTOM_SPRAY_BYTES: usize = 65536;
+/// Files a client may ask for on one map: more than a map can name, with 512 sounds and as many
+/// models and other files, all of them missing.
+pub const MAX_ASKED_FILES: usize = 2048;
+/// Files a client may ask for per second once it asked for [`MAX_ASKED_FILES`] at once.
+pub(crate) const FILE_ASKS_PER_SEC: f64 = 80.0;
+/// Asked files looked up per datagram of a client: those that are not here take no time to send.
+const LOOKED_UP_AT_ONCE: usize = 64;
 /// Maximum file size served via NetChan `dlfile`, whatever `sv_filetransfermaxsize` allows.
 pub const MAX_SERVER_DLFILE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -789,24 +796,78 @@ impl<G: GameDll> Server<G> {
         client.state = ClientState::Signon(SignonStage::AwaitSpawn);
     }
 
+    /// `dlfile`: the file waits for those asked for before it, so that the server holds one file
+    /// for a player and not all of a map. A file asked for twice is sent twice, as by the original
+    /// (hw.dll `0x10206a60`): a map's list often names a sound or a model that the map uses, the
+    /// game's client then has it down twice and waits for both.
     pub(crate) fn handle_dlfile(&mut self, slot: u8, argv: &[String]) {
         let Some(path) = argv.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             return;
         };
-        let send_failed = |server: &mut Self| {
-            let mut w = MsgWriter::new();
-            write_svc_filetxferfailed(&mut w, path);
-            server.clients[usize::from(slot)]
-                .chan
-                .write_reliable(w.as_slice());
-        };
+        let customization = path.starts_with("!MD5");
+        if !customization && !is_safe_server_download(path) {
+            self.refuse_file(slot, path);
+            return;
+        }
+        let client = &mut self.clients[usize::from(slot)];
+        if client.asked_files.len() >= MAX_ASKED_FILES || client.files_promised >= MAX_ASKED_FILES {
+            self.refuse_file(slot, path);
+            return;
+        }
+        // The files of other players come and go as long as the map runs: they do not count.
+        client.files_promised += usize::from(!customization);
+        client.asked_files.push_back(path.to_string());
+        self.send_asked_files(slot);
+    }
+
+    /// Tells the client in `slot` that it does not get the file `path`.
+    fn refuse_file(&mut self, slot: u8, path: &str) {
+        let mut w = MsgWriter::new();
+        write_svc_filetxferfailed(&mut w, path);
+        self.clients[usize::from(slot)]
+            .chan
+            .write_reliable(w.as_slice());
+    }
+
+    /// Starts the next file the client in `slot` asked for when the one before it has arrived.
+    pub(crate) fn send_asked_files(&mut self, slot: u8) {
+        for _ in 0..LOOKED_UP_AT_ONCE {
+            let client = &mut self.clients[usize::from(slot)];
+            if client.is_free() || client.chan.is_sending_a_file() {
+                return;
+            }
+            let Some(path) = client.asked_files.pop_front() else {
+                return;
+            };
+            self.send_file(slot, &path);
+        }
+    }
+
+    /// The time for the sign-on does not run while files arrive: `file_piece` says that a piece
+    /// of one was on its way before the datagram that was just accepted. A client that fetches
+    /// from `sv_downloadurl` shows nothing of it here; as long as it acknowledges what it is sent
+    /// it may take its time, as in the original, which only drops clients that say nothing
+    /// (`SV_CheckTimeouts`).
+    pub(crate) fn note_download(&mut self, slot: u8, file_piece: bool) {
+        let client = &self.clients[usize::from(slot)];
+        if client.chan.is_reliable_in_flight() {
+            return;
+        }
+        let elsewhere = client.state == ClientState::Signon(SignonStage::AwaitSpawn)
+            && !self.cvars.get_str("sv_downloadurl").trim().is_empty();
+        if file_piece || elsewhere {
+            self.clients[usize::from(slot)].signon_since = self.real_time;
+        }
+    }
+
+    fn send_file(&mut self, slot: u8, path: &str) {
         if self.cvars.get_f32("sv_allowdownload") <= 0.0 {
-            send_failed(self);
+            self.refuse_file(slot, path);
             return;
         }
         let has_fastdl = !self.cvars.get_str("sv_downloadurl").trim().is_empty();
         if has_fastdl && self.cvars.get_f32("sv_allow_dlfile") <= 0.0 && !path.starts_with("!MD5") {
-            send_failed(self);
+            self.refuse_file(slot, path);
             return;
         }
         let payload = if path.starts_with("!MD5") {
@@ -819,7 +880,7 @@ impl<G: GameDll> Server<G> {
             None
         };
         let Some(bytes) = payload.filter(|b| !b.is_empty()) else {
-            send_failed(self);
+            self.refuse_file(slot, path);
             return;
         };
         // `Netchan_CreateFileFragments` (hw.dll `0x101db790`) looks at the size of files only;
@@ -830,7 +891,7 @@ impl<G: GameDll> Server<G> {
             let max = f64::from(self.cvars.get_f32("sv_filetransfermaxsize"));
             if bytes.len() as f64 > max || bytes.len() > MAX_SERVER_DLFILE_BYTES {
                 tracing::warn!(slot, path, len = bytes.len(), "file is too big to transfer");
-                send_failed(self);
+                self.refuse_file(slot, path);
                 return;
             }
             if self.cvars.get_f32("sv_filetransfercompression") != 0.0 {
@@ -844,7 +905,7 @@ impl<G: GameDll> Server<G> {
             &bytes,
             packed.as_deref(),
         ) {
-            send_failed(self);
+            self.refuse_file(slot, path);
         }
     }
 
@@ -1431,6 +1492,187 @@ mod tests {
             let chan = &srv.clients[0].chan;
             assert_eq!(chan.is_file_transfer_active("models/big.mdl"), sent);
         }
+    }
+
+    /// `len` bytes that do not pack.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x = 1u32;
+        std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .take(len)
+        .collect()
+    }
+
+    /// A net with one player at the other end.
+    #[derive(Default)]
+    struct Wire {
+        to_server: std::collections::VecDeque<Vec<u8>>,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl cs_transport::PacketTransport for Wire {
+        fn send(
+            &mut self,
+            _to: cs_transport::PeerAddr,
+            data: &[u8],
+        ) -> Result<(), cs_transport::TransportError> {
+            self.sent.push(data.to_vec());
+            Ok(())
+        }
+
+        fn recv(&mut self) -> Option<(cs_transport::PeerAddr, Vec<u8>)> {
+            let data = self.to_server.pop_front()?;
+            Some((cs_transport::PeerAddr::Loopback(1), data))
+        }
+    }
+
+    /// A server with `files`, and slot 0 at the point where a player asks for them.
+    fn server_of(files: &[(&str, &[u8])]) -> Server<EmptyGame> {
+        let mut srv = dummy_server();
+        let files = files
+            .iter()
+            .map(|(name, bytes)| (name.to_string(), bytes.to_vec()))
+            .collect();
+        srv.set_file_provider(Box::new(MapFiles(files)));
+        connect_slot0(&mut srv);
+        srv.clients[0].state = ClientState::Signon(SignonStage::AwaitSpawn);
+        srv
+    }
+
+    fn ask(srv: &mut Server<EmptyGame>, path: &str) {
+        srv.handle_stringcmd(0, &format!("dlfile {path}"), &mut false);
+    }
+
+    /// Runs the server for `secs`; the player answers every `every` seconds, and takes in what
+    /// it is sent when it `acknowledges`. Returns the files that arrived.
+    fn run(
+        srv: &mut Server<EmptyGame>,
+        wire: &mut Wire,
+        player: &mut cs_proto48::netchan::NetChan,
+        acknowledges: bool,
+        secs: f64,
+        every: f64,
+    ) -> Vec<Vec<u8>> {
+        let mut files = Vec::new();
+        let end = srv.real_time + secs;
+        while srv.real_time < end && !srv.clients[0].is_free() {
+            for packet in std::mem::take(&mut wire.sent) {
+                if acknowledges && let Ok(Some(incoming)) = player.process_packet(&packet) {
+                    files.extend(incoming.completed_file_stream);
+                }
+            }
+            wire.to_server.push_back(player.build_packet(&[]));
+            let now = srv.real_time + every;
+            srv.frame(wire, now);
+        }
+        files
+    }
+
+    #[test]
+    fn a_player_gets_every_file_of_a_map_longer_than_the_limit_for_messages() {
+        use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan};
+        let (map, wad) = (noise(700_000), noise(300_000));
+        let mut srv = server_of(&[
+            ("maps/a.bsp", &map),
+            ("a.wad", &wad),
+            ("sound/a.wav", b"RIFF"),
+        ]);
+        let mut player = NetChan::new(FRAGMENT_C2S_SIZE);
+        player.set_max_incoming_stream(1 << 20);
+        let asked = [
+            "maps/a.bsp",
+            "gone.wad",
+            "sound/a.wav",
+            "a.wad",
+            "sound/a.wav",
+        ];
+        for path in asked {
+            ask(&mut srv, path);
+        }
+        // One file is held for the player, however many were asked for.
+        assert!(srv.clients[0].chan.pending_reliable_bytes() < map.len() + 1000);
+        assert_eq!(srv.clients[0].asked_files.len(), 4);
+
+        let mut wire = Wire::default();
+        let files = run(&mut srv, &mut wire, &mut player, true, 60.0, 0.05);
+        assert!(!srv.clients[0].is_free());
+        let lengths: Vec<_> = files.iter().map(Vec::len).collect();
+        assert_eq!(files.len(), 4, "{lengths:?}");
+        assert!(files[0].starts_with(b"maps/a.bsp\0") && files[0].ends_with(&map));
+        assert!(files[1].ends_with(b"RIFF"));
+        assert!(files[2].starts_with(b"a.wad\0") && files[2].ends_with(&wad));
+        // The game's client strikes one of two equal names off its list for each file it gets.
+        assert_eq!(files[3], files[1]);
+    }
+
+    #[test]
+    fn a_download_may_take_long_but_must_go_on() {
+        use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan};
+        let map = noise(200_000);
+        // A piece a second takes longer than a sign-on may, and nobody is dropped.
+        let mut srv = server_of(&[("maps/a.bsp", &map)]);
+        let limit = srv.cfg.signon_timeout_secs;
+        ask(&mut srv, "maps/a.bsp");
+        let mut wire = Wire::default();
+        let mut player = NetChan::new(FRAGMENT_C2S_SIZE);
+        let files = run(&mut srv, &mut wire, &mut player, true, 1.5 * limit, 1.0);
+        assert!(files.is_empty() && !srv.clients[0].is_free());
+        let files = run(&mut srv, &mut wire, &mut player, true, 30.0, 1.0);
+        assert!(files.len() == 1 && !srv.clients[0].is_free());
+        // With the files here the time runs again.
+        run(&mut srv, &mut wire, &mut player, true, limit + 5.0, 1.0);
+        assert!(srv.clients[0].is_free());
+
+        // One who asks and never acknowledges is heard all the time, and dropped, with a word.
+        let mut srv = server_of(&[("maps/a.bsp", &map)]);
+        ask(&mut srv, "maps/a.bsp");
+        let mut wire = Wire::default();
+        let mut player = NetChan::new(FRAGMENT_C2S_SIZE);
+        run(&mut srv, &mut wire, &mut player, false, limit - 5.0, 1.0);
+        assert!(!srv.clients[0].is_free());
+        run(&mut srv, &mut wire, &mut player, false, 10.0, 1.0);
+        assert!(srv.clients[0].is_free());
+        let last = wire.sent.last().expect("a farewell");
+        let mut reader = NetChan::new(FRAGMENT_C2S_SIZE);
+        let farewell = reader.process_packet(last).unwrap().unwrap().payload;
+        assert!(farewell.windows(9).any(|w| w == b"Timed out"));
+    }
+
+    /// The server sees nothing of what a player fetches from the web server of `sv_downloadurl`.
+    #[test]
+    fn a_player_who_fetches_from_the_web_may_take_long() {
+        use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan};
+        for (url, stays) in [("http://files.test/cstrike", true), ("", false)] {
+            let mut srv = server_of(&[]);
+            srv.cvars.set("sv_downloadurl", url);
+            let secs = 3.0 * srv.cfg.signon_timeout_secs;
+            let mut player = NetChan::new(FRAGMENT_C2S_SIZE);
+            run(&mut srv, &mut Wire::default(), &mut player, true, secs, 1.0);
+            assert_eq!(!srv.clients[0].is_free(), stays, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_files_a_player_may_ask_for_have_an_end() {
+        // All the files of a large map in one go, far more than other commands may be sent.
+        let mut srv = server_of(&[("maps/a.bsp", &noise(5000))]);
+        ask(&mut srv, "maps/a.bsp");
+        for i in 0..1500 {
+            ask(&mut srv, &format!("sound/kz/{i}.wav"));
+        }
+        assert_eq!(srv.clients[0].asked_files.len(), 1500);
+        for i in 1500..4000 {
+            ask(&mut srv, &format!("sound/kz/{i}.wav"));
+        }
+        assert!(srv.clients[0].asked_files.len() < MAX_ASKED_FILES);
+        // A new map starts afresh.
+        srv.clients[0].restart_signon(0.0);
+        assert!(srv.clients[0].asked_files.is_empty());
+        assert_eq!(srv.clients[0].files_promised, 0);
     }
 
     #[test]

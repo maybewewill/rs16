@@ -305,6 +305,8 @@ fn fills_the_precache_tables_as_the_server_sent_them() {
     let reply = exchange(&mut server, &mut conn, &mut now, &resource_list(&list, &[]));
     let tables = conn.precache();
     assert_eq!(tables.world_model(), Some("maps/de_dust2.bsp"));
+    // Every file is here: nothing to wait for.
+    assert_eq!(conn.map_to_load(), tables.world_model());
     assert_eq!(tables.model(7), Some("models/p_ak47.mdl"));
     assert_eq!(tables.sound(4), Some("weapons/ak47-1.wav"));
     assert_eq!(tables.event(2), Some("events/ak47.sc"));
@@ -349,6 +351,7 @@ fn missing_files_are_requested_then_the_client_spawns_when_they_arrive() {
 
     // The files come as file streams: name, compressor, size, data.
     for (name, _) in [("models/extra.mdl", 0), ("sound/extra/boom.wav", 1)] {
+        assert_eq!(conn.map_to_load(), None, "{name} is not here yet");
         let mut stream = format!("{name}\0\0").into_bytes();
         stream.extend_from_slice(&4u32.to_le_bytes());
         stream.extend_from_slice(b"data");
@@ -365,6 +368,7 @@ fn missing_files_are_requested_then_the_client_spawns_when_they_arrive() {
         *stored.lock().unwrap(),
         vec!["models/extra.mdl", "sound/extra/boom.wav"]
     );
+    assert_eq!(conn.map_to_load(), Some("maps/de_dust2.bsp"));
 }
 
 /// A file stream of the given name and body, delivered to the client.
@@ -917,6 +921,46 @@ fn a_fatal_missing_file_with_downloads_off_ends_the_connection_with_its_name() {
     assert!(reason.contains("maps/de_dust2.bsp"), "{reason}");
 }
 
+/// The list of a map may name files that the server has not got either. The original plays on
+/// without them, with downloads and without.
+#[test]
+fn a_missing_file_of_the_maps_list_does_not_end_the_connection() {
+    for allowed in ["0", "1"] {
+        let (mut server, mut conn) = new_pair(config());
+        conn.set_files(Box::new(game_files(&["maps/de_dust2.bsp"]).0));
+        conn.set_cvar("cl_allowdownload", allowed);
+        let mut now = handshake(&mut server, &mut conn);
+        up_to_resource_request(&mut server, &mut conn, &mut now);
+        let list = [
+            entry(res_type::GENERIC, "readme/kz.html", 1, 0, 1),
+            entry(res_type::GENERIC, "stars.wad", 2, 0, 1),
+            entry(res_type::MODEL, "maps/de_dust2.bsp", 1, 1024, 1),
+        ];
+        let mut said = string_cmds(&exchange(
+            &mut server,
+            &mut conn,
+            &mut now,
+            &resource_list(&list, &[]),
+        ));
+        if allowed == "1" {
+            assert!(said.contains(&"dlfile stars.wad".to_string()), "{said:?}");
+            let mut failed = vec![svc::FILETXFERFAILED];
+            failed.extend(b"stars.wad\0");
+            said = string_cmds(&exchange(&mut server, &mut conn, &mut now, &failed));
+        }
+        assert!(
+            !matches!(conn.state(), ConnState::Disconnected(_)),
+            "{:?}",
+            conn.state()
+        );
+        assert!(said.iter().any(|c| c.starts_with("spawn ")), "{said:?}");
+        let console = conn.take_console_lines();
+        let told = console.iter().filter(|line| line.contains("missing"));
+        let want = "2 files of this map missing: readme/kz.html, stars.wad";
+        assert_eq!(told.collect::<Vec<_>>(), [want], "{console:?}");
+    }
+}
+
 #[test]
 fn answers_consistency_as_the_original() {
     let (mut server, mut conn) = new_pair(config());
@@ -1309,6 +1353,44 @@ fn datagrams_alone_do_not_keep_a_pending_download_alive() {
     assert!(reason.contains("timed out"), "{reason}");
 }
 
+/// Seconds until the client leaves a server that sends one piece of `piece` bytes of a file of
+/// 500,000 a second, or until it has the file; and the state it is in then.
+fn piece_by_piece(piece: usize) -> (f64, ConnState) {
+    let (mut server, mut conn, start) = waiting_for_a_download();
+    let mut now = start;
+    server.chan.fragment_size = piece;
+    let file = [7u8; 500_000];
+    assert!(
+        server
+            .chan
+            .create_file_fragments("models/slow.mdl", &file, None)
+    );
+    while conn.state() == &ConnState::Signon && server.chan.is_sending_a_file() {
+        let packet = server.chan.build_packet(&[]);
+        server.send_raw(&packet);
+        for _ in 0..2 {
+            now += 0.5;
+            conn.pump(now);
+        }
+        server.recv_clc();
+    }
+    (now - start, conn.state().clone())
+}
+
+#[test]
+fn a_long_download_goes_on_as_long_as_it_gets_somewhere() {
+    let (secs, state) = piece_by_piece(FRAGMENT_S2C_MAX_SIZE);
+    assert!(secs > 450.0, "{secs}");
+    assert_eq!(state, ConnState::Signon);
+    // Sixteen bytes a second are a server that keeps the player waiting.
+    let (secs, state) = piece_by_piece(16);
+    assert!((300.0..330.0).contains(&secs), "{secs}");
+    assert!(
+        matches!(&state, ConnState::Disconnected(why) if why.contains("did not finish")),
+        "{state:?}"
+    );
+}
+
 #[test]
 fn downloads_have_an_absolute_cap_even_with_signon_progress() {
     let (mut server, mut conn, mut now) = waiting_for_a_download();
@@ -1346,11 +1428,6 @@ fn a_custom_map_wad_is_downloaded_by_its_exact_name() {
     ];
     let reply = exchange(&mut server, &mut conn, &mut now, &resource_list(&list, &[]));
     assert_eq!(string_cmds(&reply), vec!["dlfile custom_tex.wad"]);
-    assert!(
-        conn.console_log()
-            .iter()
-            .any(|l| l.contains("not downloading ../x.dll"))
-    );
     // Another name, even a safe one, is not what was asked for.
     deliver_file(&mut server, &mut conn, &mut now, "other.wad", "", 3, b"abc");
     assert!(stored.lock().unwrap().is_empty());
@@ -1364,6 +1441,11 @@ fn a_custom_map_wad_is_downloaded_by_its_exact_name() {
         b"abc",
     );
     assert_eq!(*stored.lock().unwrap(), vec!["custom_tex.wad"]);
+    assert!(
+        conn.console_log()
+            .iter()
+            .any(|l| l == "1 file of this map missing: ../x.dll")
+    );
 }
 
 #[test]

@@ -76,6 +76,16 @@ cs-server --check-maps cstrike/maps/kz_tower.bsp        # or a folder with maps
 
 Each map is loaded and played by bots for half a minute, in a process of its own, so that one that breaks the server breaks only the check. The report says in plain sentences what is missing or wrong. The exit code is 0 when every map can be played.
 
+### Maps Made by Players
+
+Put the files of the map into the `cstrike` folder of the server: `maps/<map>.bsp`, its list `maps/<map>.res` if it came with one, and its wads, models and sounds. Check it with `--check-maps`, which also names the files that are missing or too large to be sent.
+
+- Players without the map get it when they join, also those with the original game: the map, the models and sounds it uses, and the files that `maps/<map>.res` names, except programs and `.cfg` files. A wad that no list names is not sent: write its name into the `.res` file, one file per line.
+- The files come through the game's own connection, 15 to 25 KB a second at the usual `rate` of 30000. A small map is there in half a minute, one of 6 MB takes two to three.
+- The server sends no file that is larger than `sv_filetransfermaxsize` (10485760 bytes), and none above 64 MB, whatever the value.
+- For large maps set `sv_downloadurl "http://example.com/cstrike/"` in `server.cfg`: a web server with the same folders (`maps/`, `models/`, `sound/`). Players fetch the files there, and what it does not have comes from the game server.
+- With `sv_allowdownload 0` the server itself sends no files.
+
 ---
 
 ## 2. Docker & Docker Compose

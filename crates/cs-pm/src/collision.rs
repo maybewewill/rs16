@@ -811,7 +811,8 @@ fn back_out_of_solid(
     while is_solid(mid) {
         // The subtraction is in double (hw.dll 0x10237540).
         frac = (f64::from(frac) - 0.1) as f32;
-        if frac < 0.0 {
+        // Between the planes of a damaged map the place can be no number, and never gets below 0.
+        if frac < 0.0 || frac.is_nan() {
             return (midf, mid, true);
         }
         midf = p1f + (p2f - p1f) * frac;
@@ -943,6 +944,9 @@ mod tests {
         assert!(past);
         assert!((midf - 0.05).abs() < 1e-4, "{midf}"); // 0.35 -> 0.25 -> 0.15 -> 0.05 -> < 0
         assert!((point.x - 95.0).abs() < 1e-3);
+        // A place that is no number: the end, not a loop.
+        let (.., past) = back_out_of_solid(everywhere, f32::NAN, 0.5, p1, p1f, p2f, p1, p2);
+        assert!(past);
         // Already out of solid: untouched.
         let (midf, _, past) =
             back_out_of_solid(|_| false, 0.5, 0.5, p1 + (p2 - p1) * 0.5, p1f, p2f, p1, p2);

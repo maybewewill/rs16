@@ -347,6 +347,14 @@ impl AmxxNativeDispatch<'_, '_> {
         true
     }
 
+    fn put_up(&mut self, slot: u8, keys: i32, time: i32, text: &str) {
+        self.leave_game_menu(slot);
+        send(self.eng, slot, keys, time, text);
+        // The host has heard the message and told the plugin whose menu this one covers. Whatever
+        // became of that, the keys are for this one.
+        self.state.services.lock().menus.clear_slot(slot);
+    }
+
     /// The client no longer looks at a menu of the game, so its keys belong to the plugin.
     fn leave_game_menu(&mut self, slot: u8) {
         let id = u16::from(slot) + 1;
@@ -402,8 +410,7 @@ impl AmxxNativeDispatch<'_, '_> {
             t if t.is_finite() => t.ceil() as i32,
             _ => -1,
         };
-        self.leave_game_menu(slot);
-        send(self.eng, slot, keys, time, &text);
+        self.put_up(slot, keys, time, &text);
         true
     }
 
@@ -543,8 +550,7 @@ impl AmxxNativeDispatch<'_, '_> {
             let shown = &mut self.state.menus.shown[usize::from(slot)];
             (shown.keys, shown.menu, shown.new_menu) = (keys, menu, -1);
             self.set_expiry(slot, time);
-            self.leave_game_menu(slot);
-            send(self.eng, slot, keys, time, &text);
+            self.put_up(slot, keys, time, &text);
         }
         Ok(1)
     }

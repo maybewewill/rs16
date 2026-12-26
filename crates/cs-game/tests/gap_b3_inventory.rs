@@ -220,6 +220,22 @@ fn gap_275_game_player_equip_touch_equips_even_a_survivor_and_master_gates_it() 
     });
 }
 
+/// Numbers of a damaged map: each player got a knife two thousand million times.
+#[test]
+fn an_equip_entity_ends_whatever_number_the_map_asks_for() {
+    let mut b = bench(
+        vec![entity(&[
+            ("classname", "game_player_equip"),
+            ("weapon_ak47", "340282350000000000000000000000000000000"),
+        ])],
+        &[Team::Ct],
+    );
+    b.run(|game, eng| {
+        assert!(game.spawn_player(eng, 0, Team::Ct, 0));
+        assert!(has(game, 0, WeaponId::Ak47));
+    });
+}
+
 #[test]
 fn gap_275_the_vip_gets_the_default_items_besides_the_equip_entity() {
     let mut b = bench(

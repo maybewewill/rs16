@@ -641,6 +641,22 @@ fn gap_084_mortar_field_without_control_starts_inside_its_box_and_spreads() {
     });
 }
 
+/// The number is one of a damaged map.
+#[test]
+fn a_mortar_field_ends_whatever_number_of_shells_the_map_asks_for() {
+    let mut b = setup(vec![entity(&[
+        ("classname", "func_mortar_field"),
+        ("origin", "0 0 128"),
+        ("m_iCount", "340282350000000000000000000000000000000"),
+    ])]);
+    b.run(|game, eng| {
+        let field = find(eng, "func_mortar_field");
+        let p0 = eng.client_edict(0);
+        game.test_use_entity_by(eng, field, p0);
+        assert!(count_class(eng, "monster_mortar") > 0);
+    });
+}
+
 #[test]
 fn gap_084_mortar_field_with_no_count_makes_no_shell() {
     // Retail has no default for `m_iCount`: zero shells (the sound still plays).

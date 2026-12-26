@@ -281,3 +281,29 @@ def shop():
     let told = said(&[("class", body)], 2, 2.0).remove(0);
     assert_eq!(told, "False False 0 False True True 100 True");
 }
+
+#[test]
+fn a_class_without_weapons_buys_none_of_a_plugin() {
+    let body = r#"
+from cs16 import PlayerClass, Weapon, WeaponId
+gun = Weapon.custom("thunder", WeaponId.DEAGLE, "Thunder", price=1000)
+axe = Weapon.custom("axe", WeaponId.KNIFE, "Axe", price=500)
+bare = PlayerClass("Bare", weapons=[])
+armed = PlayerClass("Armed", weapons=["deagle"])
+bought = []
+
+@mod.timer(0.1)
+def shop():
+    alive = [p for p in mod.players() if p.alive]
+    if bought or len(alive) < 2:
+        return
+    bought.append(1)
+    for p, kind in zip(alive, (bare, armed)):
+        kind.give(p)
+        p.money = 16000
+        for name in ("thunder", "axe"):
+            note(f"{p.buy_custom_weapon(name)} {p.money}")
+"#;
+    let told = said(&[("class", body)], 2, 2.0).remove(0);
+    assert_eq!(told, "False 16000 False 16000 True 15000 True 14500");
+}

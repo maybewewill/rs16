@@ -317,6 +317,11 @@ struct BotSlot {
     buy: crate::bot_buy::BuyState,
     last_pos: Vec3,
     stuck_ticks: u8,
+    /// On a ladder that is not on the way: the lowest and the highest place there so far, and
+    /// since when there was no new one.
+    pole: Option<(f32, f32, f64)>,
+    /// Until when ladders that are not on the way are left alone.
+    keep_off: f64,
     hostage_use_cooldown: f64,
     hostage_use_target: Option<(EdictId, Vec3)>,
     door_use_cooldown: f64,
@@ -380,6 +385,8 @@ impl BotSlot {
             buy: crate::bot_buy::BuyState::default(),
             last_pos: Vec3::ZERO,
             stuck_ticks: 0,
+            pole: None,
+            keep_off: 0.0,
             hostage_use_cooldown: 0.0,
             hostage_use_target: None,
             door_use_cooldown: 0.0,
@@ -453,6 +460,9 @@ pub(crate) struct BotManager {
     pub(crate) nav_in_background: bool,
     #[cfg(not(target_arch = "wasm32"))]
     nav_job: Option<nav_work::NavJob>,
+    /// The map no mesh was found for, with the checksum and the length of its file: files are not
+    /// read again in each frame.
+    nav_missing: Option<(String, Option<(u32, u32)>)>,
     /// What the new brain knows of the map and of the round, for both teams.
     smarts: smart::Smarts,
     smart_scratch: cs_bot::smart::Scratch,
@@ -496,6 +506,7 @@ impl Default for BotManager {
             nav_in_background: false,
             #[cfg(not(target_arch = "wasm32"))]
             nav_job: None,
+            nav_missing: None,
             smarts: smart::Smarts::default(),
             smart_scratch: cs_bot::smart::Scratch::default(),
         }
@@ -557,7 +568,10 @@ impl BotManager {
         #[cfg(not(target_arch = "wasm32"))]
         let nav_cache_dir_override = self.nav_cache_dir_override.take();
         let nav_cache_storage = self.nav_cache_storage.take();
+        let nav_in_background = self.nav_in_background;
+        // The work on the mesh of the old map ends with this.
         *self = Self::default();
+        self.nav_in_background = nav_in_background;
         self.quota_enabled = quota_enabled;
         self.next_bot_id = next_bot_id;
         self.settings = settings;
@@ -799,6 +813,7 @@ pub fn nav_loaded_from_cache(g: &GameState) -> bool {
 /// Clears the mounted navmesh so the next frame reloads it from VFS / `nav_cache` (for tests).
 pub fn clear_nav_cache_mesh(g: &mut GameState) {
     g.bots.nav_mesh = None;
+    g.bots.nav_missing = None;
     g.bots.nav_map_name.clear();
     g.bots.nav_loaded_from_file = false;
     g.bots.nav_loaded_from_cache = false;
@@ -921,6 +936,8 @@ fn ensure_nav(g: &mut GameState, eng: &EngineApi<'_>) {
     }
     let map_name = eng.map_name().to_string();
     #[cfg(not(target_arch = "wasm32"))]
+    let mut beside = g.bots.nav_in_background;
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(job) = g.bots.nav_job.take().filter(|job| job.map == map_name) {
         match job.take() {
             Ok(None) => {
@@ -935,9 +952,47 @@ fn ensure_nav(g: &mut GameState, eng: &EngineApi<'_>) {
                 return take_new_nav(g, map_name, mesh, bsp_info);
             }
             // Once more, and this time the game waits for it.
-            Err(()) => g.bots.nav_in_background = false,
+            Err(()) => beside = false,
         }
     }
+    let missing = g.bots.nav_missing.as_ref().filter(|m| m.0 == map_name);
+    let bsp_info = match missing.map(|m| m.1) {
+        Some(info) => info,
+        None => {
+            let Some(info) = look_for_nav(g, eng, &map_name) else {
+                return;
+            };
+            if !g.bots.settings.bot_nav_autogen {
+                tracing::warn!(
+                    map = map_name,
+                    "no navigation for this map, and bot_nav_autogen is 0: bots stay where they are"
+                );
+            }
+            g.bots.nav_missing = Some((map_name.clone(), info));
+            info
+        }
+    };
+    if !g.bots.settings.bot_nav_autogen {
+        return;
+    }
+    let cfg = build_nav_config(eng, g.bots.settings.bot_quicksave, false);
+    #[cfg(not(target_arch = "wasm32"))]
+    if beside && let Some(job) = nav_work::NavJob::start(eng, &map_name, cfg.clone()) {
+        g.bots.nav_job = Some(job);
+        return;
+    }
+    let mesh = generate_nav_mesh(&EngineNavWorld(eng), &cfg);
+    take_new_nav(g, map_name, mesh, bsp_info);
+}
+
+/// Uses the mesh that is kept for this map, in its folder or in the cache. `Some`: there is none;
+/// then the checksum and the length of the file of the map.
+fn look_for_nav(
+    g: &mut GameState,
+    eng: &EngineApi<'_>,
+    map_name: &str,
+) -> Option<Option<(u32, u32)>> {
+    let map_name = map_name.to_string();
     if let Some(vfs) = g.vfs.as_ref()
         && let Some(mesh) = try_load_nav_from_vfs(vfs, &map_name)
     {
@@ -946,7 +1001,7 @@ fn ensure_nav(g: &mut GameState, eng: &EngineApi<'_>) {
         g.bots.nav_map_name = map_name;
         g.bots.nav_loaded_from_file = true;
         g.bots.nav_loaded_from_cache = false;
-        return;
+        return None;
     }
     let bsp_info = g
         .vfs
@@ -969,21 +1024,9 @@ fn ensure_nav(g: &mut GameState, eng: &EngineApi<'_>) {
         g.bots.nav_map_name = map_name;
         g.bots.nav_loaded_from_file = true;
         g.bots.nav_loaded_from_cache = true;
-        return;
+        return None;
     }
-    if !g.bots.settings.bot_nav_autogen {
-        return;
-    }
-    let cfg = build_nav_config(eng, g.bots.settings.bot_quicksave, false);
-    #[cfg(not(target_arch = "wasm32"))]
-    if g.bots.nav_in_background
-        && let Some(job) = nav_work::NavJob::start(eng, &map_name, cfg.clone())
-    {
-        g.bots.nav_job = Some(job);
-        return;
-    }
-    let mesh = generate_nav_mesh(&EngineNavWorld(eng), &cfg);
-    take_new_nav(g, map_name, mesh, bsp_info);
+    Some(bsp_info)
 }
 
 /// Uses a mesh that was just made, and keeps it for the next time.
@@ -2554,8 +2597,12 @@ fn steer_path(
                 } else {
                     (goal - origin).truncate().normalize_or_zero()
                 };
-                let asc = goal.z >= origin.z - 16.0;
-                (asc, l_xy, into, t_z, b_z, goal)
+                // Up or down as the way goes on, not as the goal lies.
+                let next = bot.path.as_ref();
+                let next = next.and_then(|p| p.waypoints.get(bot.path_wp_idx));
+                let to = next.map_or(goal, |w| w.pos);
+                let asc = to.z >= origin.z - 16.0;
+                (asc, l_xy, into, t_z, b_z, to)
             };
 
         let into_yaw = into_xy.y.atan2(into_xy.x).to_degrees().rem_euclid(360.0);
@@ -2745,13 +2792,40 @@ fn yaw_pitch_to_enemy(eng: &EngineApi<'_>, eye: Vec3, enemy: u8) -> Option<(f32,
     Some(cs_bot::tactics::yaw_pitch_to(eye, v.origin))
 }
 
-/// Emits an acoustic event into the ZBot world perception buffer.
+/// How far players hear a sound with this attenuation: from there on their client plays nothing
+/// (`S_StartSound`, the clip distance of 1000 units).
+pub(crate) fn sound_reach(attenuation: f32) -> f32 {
+    1000.0 / attenuation.max(0.1)
+}
+
+/// How far players hear a shot: the attenuations the client uses in its `EV_Fire*` events.
+pub fn shot_reach(id: WeaponId, silenced: bool) -> f32 {
+    sound_reach(match id {
+        WeaponId::Awp => 0.28,
+        WeaponId::Ak47 | WeaponId::G3sg1 | WeaponId::Sg550 | WeaponId::Sg552 | WeaponId::Galil => {
+            0.40
+        }
+        WeaponId::Aug | WeaponId::Famas | WeaponId::M3 => 0.48,
+        WeaponId::M4a1 if silenced => 1.40,
+        WeaponId::M4a1 | WeaponId::M249 | WeaponId::Xm1014 => 0.52,
+        WeaponId::Deagle => 0.60,
+        WeaponId::Mp5n | WeaponId::P90 | WeaponId::Ump45 => 0.64,
+        WeaponId::Mac10 => 0.72,
+        WeaponId::Usp if silenced => 2.0,
+        WeaponId::Tmp | WeaponId::Scout => 1.60,
+        _ => 0.80,
+    })
+}
+
+/// Emits an acoustic event into the ZBot world perception buffer. `reach`: how far a player hears
+/// it; bots never hear further.
 pub(crate) fn emit_sound_event(
     g: &mut GameState,
     source_slot: Option<u8>,
     team: Option<Team>,
     pos: Vec3,
     kind: SoundKind,
+    reach: f32,
     now: f64,
 ) {
     if g.bots.slots.iter().all(Option::is_none) {
@@ -2765,7 +2839,7 @@ pub(crate) fn emit_sound_event(
         team: team.and_then(to_bot_team),
         pos,
         kind,
-        radius: kind.default_radius(),
+        radius: reach,
         time: now as f32,
     });
 }
@@ -3148,11 +3222,12 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
     g.bots.incoming_radios.retain(|r| now_f32 - r.time <= 4.0);
 
     // Emit periodic footstep sound events for sprinting players.
+    let steps = eng.cvar_f32("mp_footsteps") != 0.0;
     for slot in 0..max_clients {
         let Some(p) = g.players[slot].as_ref() else {
             continue;
         };
-        if !p.alive {
+        if !p.alive || !steps || p.silent_footsteps {
             continue;
         }
         if let Some(v) = eng.ent(eng.client_edict(slot as u8))
@@ -3167,6 +3242,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 Some(p.team),
                 v.origin,
                 SoundKind::Footstep,
+                SoundKind::Footstep.default_radius(),
                 now,
             );
         }
@@ -4036,6 +4112,29 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             since_last
         };
         b.on_ladder = on_ladder;
+        let next = b.path.as_ref().and_then(|p| p.waypoints.get(b.path_wp_idx));
+        let on_way = next.is_some_and(|w| matches!(w.action, PathAction::LadderTraverse { .. }));
+        if on_way || on_floor {
+            b.pole = None;
+        } else if on_ladder {
+            // It leads nowhere when the ceiling is lower: up and down there is no progress.
+            let z = origin.z;
+            let (low, high, since) = b.pole.filter(|p| p.2 <= now).unwrap_or((z, z, now));
+            let new = z > high + 22.0 || z < low - 22.0;
+            b.pole = Some(match new {
+                true => (low.min(z), high.max(z), now),
+                false => (low, high, since),
+            });
+            if !new && now - since > 1.5 {
+                (b.pole, b.keep_off) = (None, now + 2.5);
+                (b.path, b.path_replan_time) = (None, 0.0);
+            }
+        }
+        let lets_go = !on_way && (0.0..2.6).contains(&(b.keep_off - now));
+        let (on_ladder, touching_ladder) = match lets_go {
+            true => (false, None),
+            false => (on_ladder, touching_ladder),
+        };
 
         // Continuous analog path steering, 3D ladder climb, door +use, & breakable shatter.
         let mut override_look: Option<(f32, f32, bool)> = None;
@@ -4083,6 +4182,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             } else {
                 b.ladder_look = None;
             }
+
+            jump |= lets_go && hv.movetype == MOVETYPE_FLY;
 
             // Door `+use` edge interaction (`< 52u`, facing door, rising `!was_using -> IN_USE`).
             if !b.is_blind
@@ -4396,6 +4497,7 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.last_buttons = 0;
             b.last_pos = Vec3::ZERO;
             b.stuck_ticks = 0;
+            (b.pole, b.keep_off) = (None, 0.0);
             b.hostage_use_cooldown = 0.0;
             b.hostage_use_target = None;
             b.door_use_cooldown = 0.0;
@@ -4403,6 +4505,19 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.breakable_target = None;
         }
     }
+}
+
+/// What bots could hear lately: the kind of each sound, and how far it reaches. For tests only.
+#[cfg(feature = "test-hooks")]
+pub fn sounds(g: &GameState) -> Vec<(SoundKind, f32)> {
+    let all = g.bots.sound_events.iter();
+    all.map(|e| (e.kind, e.radius)).collect()
+}
+
+/// Whether a thread still makes the mesh of `map`. For tests only.
+#[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
+pub fn makes_nav(map: &str) -> bool {
+    nav_work::makes(map)
 }
 
 /// What a bot with the new brain is doing; `None` for all others.

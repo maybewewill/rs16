@@ -794,6 +794,7 @@ impl Grenade {
                 Some(Team::Ct),
                 pos,
                 cs_bot::tactics::SoundKind::BombDefusing,
+                cs_bot::tactics::SoundKind::BombDefusing.default_radius(),
                 eng.time(),
             );
         }
@@ -989,6 +990,7 @@ impl Grenade {
                     None,
                     origin,
                     cs_bot::tactics::SoundKind::BombBeep,
+                    crate::bots::sound_reach(self.attenu),
                     eng.time(),
                 );
             }
@@ -1261,6 +1263,7 @@ impl Grenade {
             None,
             origin,
             cs_bot::tactics::SoundKind::GrenadeBounce,
+            cs_bot::tactics::SoundKind::GrenadeBounce.default_radius(),
             eng.time(),
         );
         if damage > 50.0 {

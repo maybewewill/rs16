@@ -8,6 +8,7 @@ use cs_proto48::messages::{MoveVarsMsg, write_svc_voicedata};
 use cs_proto48::netchan::{FRAGMENT_S2C_MAX_SIZE, NetChan};
 use cs_transport::PeerAddr;
 
+use crate::downloads::{FILE_ASKS_PER_SEC, MAX_ASKED_FILES};
 use crate::frame::{EncodedEntity, FrameRing, MAX_DATAGRAM};
 use crate::lifecycle::{PingTracker, SETINFO_BURST, SETINFO_RATE_PER_SEC};
 use crate::usercmd::{MsecBudget, TokenBucket};
@@ -59,7 +60,8 @@ pub(crate) struct Client {
     pub(crate) userid: i32,
     /// Server time of the `connect` that took the slot.
     pub(crate) connected_at: f64,
-    /// Server time the current sign-on started: the connect, or the last map change.
+    /// Server time the current sign-on started or last got on: the connect, the last map change,
+    /// or the last piece of a file that arrived.
     pub(crate) signon_since: f64,
     /// `GameDll::client_put_in_server` was called for this connection.
     pub(crate) put_in_server: bool,
@@ -88,6 +90,13 @@ pub(crate) struct Client {
     pub(crate) stringcmds: TokenBucket,
     /// Rate limit for `setinfo`, on top of `stringcmds`.
     pub(crate) setinfos: TokenBucket,
+    /// Rate limit for `dlfile` in place of `stringcmds`: a player without a map asks for all of
+    /// its files at once.
+    pub(crate) file_asks: TokenBucket,
+    /// Files the client asked for and that wait for the one before them.
+    pub(crate) asked_files: VecDeque<String>,
+    /// Files of the server the client was promised on this map.
+    pub(crate) files_promised: usize,
     /// Rate limit for incoming `clc_voicedata` packets (50 Hz typical + burst).
     pub(crate) voice_packets: TokenBucket,
     /// Bitmask of player slots muted by this client (`vban <mask>`).
@@ -187,6 +196,9 @@ impl Client {
             refused_streams: 0,
             stringcmds: TokenBucket::stringcmds(),
             setinfos: TokenBucket::new(SETINFO_RATE_PER_SEC, SETINFO_BURST),
+            file_asks: TokenBucket::new(FILE_ASKS_PER_SEC, MAX_ASKED_FILES as f64),
+            asked_files: VecDeque::new(),
+            files_promised: 0,
             voice_packets: TokenBucket::new(60.0, 20.0),
             voice_ban_mask: 0,
             voice_loopback: false,
@@ -310,6 +322,8 @@ impl Client {
         self.cvar_responses.clear();
         self.last_fullupdate = 0.0;
         self.reset_frames();
+        self.asked_files.clear();
+        self.files_promised = 0;
         self.chan.clear();
         self.chan.fragment_size = FRAGMENT_S2C_MAX_SIZE;
     }

@@ -22,6 +22,17 @@ impl Default for Skill {
 }
 
 impl Skill {
+    /// The part of the reach of a sound that these ears have: never more than those of a person.
+    pub fn ears(&self) -> f32 {
+        0.55 + 0.45 * self.senses.clamp(0.0, 1.0)
+    }
+
+    /// Whether somebody does not listen to the others in a round; `n` stands for both. A few of
+    /// them, and fewer in a good team.
+    pub fn plays_alone(&self, n: u64) -> bool {
+        Dice(n).chance(lerp(0.3, 0.1, self.teamwork))
+    }
+
     /// The levels of `bot_difficulty`: easy, normal, hard, expert, elite. The best ones differ in
     /// what they know and do together, less in how they shoot. The hands are measured: somebody who
     /// comes into sight 800 units away is dead after about 2, 1.4, 1.3 and 0.7 seconds, the first

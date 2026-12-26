@@ -21,7 +21,7 @@ type Maker = fn() -> MapSource;
 
 /// Every map of this module.
 pub fn all() -> Vec<TestMap> {
-    let maps: [(&'static str, Maker); 19] = [
+    let maps: [(&'static str, Maker); 20] = [
         ("kz_tower", kz_tower),
         ("surf_ramps", surf_ramps),
         ("bhop_blocks", bhop_blocks),
@@ -41,6 +41,7 @@ pub fn all() -> Vec<TestMap> {
         ("de_fourbombs", four_bombs),
         ("de_train2", train_and_car),
         ("de_nowad", no_wad),
+        ("de_voices", voices),
     ];
     maps.into_iter()
         .map(|(name, make)| TestMap {
@@ -633,6 +634,87 @@ pub fn train_and_car() -> MapSource {
             at + Vec3::new(-32.0, -24.0, 8.0),
             at + Vec3::new(32.0, 24.0, 80.0),
         ));
+    }
+    map
+}
+
+/// Everything of a map that talks, each at the end of a straight walk from the start in the middle:
+/// east and north a button and a door that are locked, west and south open ones. In the corners are
+/// buttons that let the ambient sound and the two speakers with groups of their own talk, and one
+/// that opens the locks. The third speaker has a group of Half-Life's.
+pub fn voices() -> MapSource {
+    let mut map = MapSource::room((-512.0, -512.0, 0.0), (512.0, 512.0, 256.0));
+    spawns(&mut map, CT, 1, Vec3::ZERO, 0);
+    spawns(&mut map, T, 1, Vec3::new(0.0, 96.0, 0.0), 0);
+
+    map.thing(Thing::at("multisource", 0.0, 0.0, 200.0).key("targetname", "power"));
+    // One button for a wall, a square one for a corner.
+    let on_wall = |x: f32| button("nothing", (x, -16.0, 40.0), (x + 12.0, 16.0, 72.0));
+    let in_corner = |target, x: f32, y: f32| {
+        let at = |v: f32| if v < 0.0 { -512.0 } else { 496.0 };
+        let (x, y) = (at(x), at(y));
+        button(target, (x, y, 40.0), (x + 16.0, y + 16.0, 72.0))
+    };
+    let door = |y: f32| {
+        // It rises too little for anybody to walk under it.
+        Thing::new("func_door")
+            .key("angles", "-90 0 0")
+            .key("speed", 50)
+            .key("wait", 3)
+            .key("lip", 72)
+            .block(Block::solid((-48.0, y, 0.0), (48.0, y + 8.0, 96.0)).texture("door"))
+    };
+    let locked = |thing: Thing, sentence| {
+        thing
+            .key("master", "power")
+            .key("locked_sound", 2)
+            .key("locked_sentence", sentence)
+    };
+    let open = |thing: Thing, sentence| {
+        thing
+            .key("unlocked_sound", 3)
+            .key("unlocked_sentence", sentence)
+    };
+    map.thing(locked(on_wall(500.0), 1));
+    map.thing(locked(door(500.0), 2));
+    map.thing(open(on_wall(-512.0), 1));
+    map.thing(open(door(-508.0), 2));
+    map.thing(in_corner("hello", 1.0, 1.0));
+    map.thing(in_corner("say_danger", -1.0, 1.0));
+    map.thing(in_corner("say_warning", -1.0, -1.0));
+    map.thing(in_corner("power", 1.0, -1.0));
+
+    map.thing(
+        Thing::at("ambient_generic", 0.0, -256.0, 128.0)
+            .key("targetname", "hello")
+            .key("message", "!BA_HELLO0")
+            .key("health", 7)
+            // Medium radius, silent at the start, not looping.
+            .key("spawnflags", 4 + 16 + 32),
+    );
+    let speaker = |x, y, health| Thing::at("speaker", x, y, 200.0).key("health", health);
+    map.thing(speaker(0.0, 256.0, 5).key("preset", 1));
+    for (name, group, health, x) in [("danger", "DR", 5, -256.0), ("warning", "WE", 10, 256.0)] {
+        map.thing(
+            speaker(x, 0.0, health)
+                .key("targetname", name)
+                .key("message", group),
+        );
+        // A speaker that waits for its turn is only stopped by a use: off and on again.
+        for (state, word) in [(0, "off"), (1, "on")] {
+            map.thing(
+                Thing::at("trigger_relay", x, 0.0, 180.0)
+                    .key("targetname", format!("{name}_{word}"))
+                    .key("target", name)
+                    .key("triggerstate", state),
+            );
+        }
+        map.thing(
+            Thing::at("multi_manager", x, 0.0, 160.0)
+                .key("targetname", format!("say_{name}"))
+                .key(&format!("{name}_off"), 0)
+                .key(&format!("{name}_on"), 0.2),
+        );
     }
     map
 }

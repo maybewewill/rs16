@@ -49,6 +49,86 @@ fn the_files_that_a_map_names_are_offered_until_the_next_map() {
     assert_eq!(offered(&h), before);
 }
 
+/// Counts the warnings.
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}={value:?} ");
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().unwrap().push(text.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A list from the net with twenty thousand names of each kind.
+#[test]
+fn a_huge_list_of_files_says_so_in_a_few_lines() {
+    let text: String = (0..20_000)
+        .map(|n| format!("maps/{n}.cfg\nsound/{n}.wav\n"))
+        .collect();
+    let (mut h, _) = server(&[("maps/kz_tower.res", &text)]);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Warnings(lines.clone()), || {
+        h.server.change_map(ServerMap::stub("kz_tower"));
+    });
+    let tables = h.server.precache();
+    let names = tables.generic_names();
+    assert_eq!(names.len(), cs_engine::MAX_GENERIC - 1);
+    let first = names.iter().position(|name| name == "sound/0.wav").unwrap();
+    assert_eq!(
+        tables.left_out()[2][0],
+        format!("sound/{}.wav", names.len() - first)
+    );
+
+    let lines = lines.lock().unwrap();
+    let of_the_list = |line: &&String| line.contains("maps/kz_tower.res");
+    assert_eq!(lines.iter().filter(of_the_list).count(), 21, "{lines:?}");
+    let last = lines.iter().rfind(of_the_list).unwrap();
+    assert!(last.contains("refused=20000"), "{last}");
+    assert!(
+        last.contains(&format!("left_out={}", 20_000 - (names.len() - first))),
+        "{last}"
+    );
+}
+
+#[test]
+fn a_list_of_megabytes_is_not_read_and_that_is_said_once() {
+    let text = "a.wav ".repeat(200_000);
+    assert!(text.len() > cs_engine::MAX_LIST as usize);
+    let (mut h, _) = server(&[("maps/kz_tower.res", &text)]);
+    let before = h.server.precache().generic_names().len();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Warnings(lines.clone()), || {
+        h.server.change_map(ServerMap::stub("kz_tower"));
+    });
+    assert_eq!(h.server.precache().generic_names().len(), before);
+    let lines = lines.lock().unwrap();
+    let told = lines.iter().filter(|line| line.contains("not read"));
+    assert_eq!(told.count(), 1, "{lines:?}");
+}
+
 const KZ: (&str, &str) = (
     "configs/maps/kz.cfg",
     "mp_freezetime 0\nmp_roundtime 9 // long\n",

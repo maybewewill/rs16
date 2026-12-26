@@ -10,13 +10,15 @@ Two brains play the bots. `bot_brain 0` is the classic one, after the bots of Co
 | `bot_difficulty_t`, `bot_difficulty_ct` | -1 to 4 | for one team, -1 = `bot_difficulty` |
 | `bot_skill_aim` | -1 to 100 | how steady and how exact they aim |
 | `bot_skill_reaction` | -1 to 100 | how soon they notice somebody and shoot, never below 0.15 s |
-| `bot_skill_senses` | -1 to 100 | how well they see and hear |
-| `bot_skill_teamwork` | -1 to 100 | how much they tell each other and wait for each other |
+| `bot_skill_senses` | -1 to 100 | how soon they see somebody at the edge of the screen or far away, and how much of what a person hears they hear |
+| `bot_skill_teamwork` | -1 to 100 | how soon they tell each other what they saw, and how few play alone |
 | `bot_skill_grenades` | -1 to 100 | how often and how well they throw |
 | `bot_skill_tactics` | -1 to 100 | how well they plan |
 | `bot_aggression` | 0 to 100 | 0 = careful, 100 = always forward |
 
 -1 takes the value from the difficulty. Every skill has one for each team, with `_t` or `_ct` at the end.
+
+Two more settings are about people. With `bot_defer_to_human 1` bots leave the bomb and the hostages to the people of their team, and only cover them, as long as one of these people can still make it in time; after that they do it themselves. With `bot_allow_rogues 1` one to three bots in ten, others in each round and more of them on the lower levels, do not listen to the radio and say so. Orders from plugins reach these as well.
 
 On easy, normal and hard the hands of both brains are about equally good, and what makes the second one win more rounds is how it plays; expert and elite also shoot better. Also the easiest bots find their way, plant, defuse and lead hostages. From the moment somebody who strafes can be seen until they are dead takes one bot with a rifle this long (150, 400 and 800 units away, the average of the three; for each the middle of 27 to 45 deaths, so a tenth of a second or two means nothing):
 
@@ -29,6 +31,8 @@ The levels differ in the head as well: with the second brain on both sides, norm
 
 The brain gets only what a player could perceive: enemies in sight that are not behind smoke, sounds within hearing, the radio and the display. A test (`crates/cs-game/tests/bot_brain/fair.rs`) plays the same game twice with a hidden enemy in another place and compares every command.
 
+Bots of both brains hear a sound at most as far as a player's client plays it, which is 1000 units divided by its attenuation: a silenced USP 500, a silenced M4A1 714, a pistol 1250, an M4A1 1923, an AK-47 2500, an AWP 3571, the bomb 667 at first and 5000 at the end, a reload 512. The second brain hears between 55 % (easy) and all (elite) of that. Steps that make no sound for players, with `mp_footsteps 0` or because a plugin says so, make none for bots.
+
 The classic brain is like the original, also where that knows a little more than a player:
 
 - It goes on aiming at the real place of an enemy until its next look, up to 0.1 s after the enemy went behind a wall. The original does the same: `CCSBot::Upkeep` (mp.dll `0x1002bb10`) aims with every command at where the enemy is, and whether the enemy is in sight is found out ten times a second.
@@ -37,7 +41,7 @@ The classic brain is like the original, also where that knows a little more than
 
 ## Any map
 
-A bot knows a map from its floor: the server makes a navigation mesh in the background when a map has none, and keeps it. From the mesh the brain makes its own picture: places, what one sees from each, ways and good posts at the goals of the map, and where the teams meet when there is no goal. On a map without a way to walk (`surf_`, some `kz_`) the bots stand, look around and fight whom they see, and the log of the server says so once.
+A bot knows a map from its floor: the server makes a navigation mesh in the background when a map has none, and keeps it in `nav_cache` in the data folder of the program (on Windows below `%LOCALAPPDATA%`, else below `$XDG_DATA_HOME` or `~/.local/share`). With `bot_nav_autogen 0` it makes none; then the bots stand on a map without a mesh, and the log says why. From the mesh the brain makes its own picture: places, what one sees from each, ways and good posts at the goals of the map, and where the teams meet when there is no goal. On a map without a way to walk (`surf_`, some `kz_`) the bots stand, look around and fight whom they see, and the log of the server says so once.
 
 Doors that only a button opens count as walls until they are open. When there is no other way a bot goes and presses the button.
 
@@ -49,7 +53,7 @@ When the time that is left is hardly enough to walk to the goal and do the work 
 
 A group that waits at a corner before it goes in sends a flash around it first, if there is a throw that no mate would look into, and starts to run so that the flash goes off just before anybody of them can be seen.
 
-Bots pick up a better weapon that lies in their sight, and who has money for two rifles throws one to a mate without any, bot or person.
+Bots pick up a better weapon that lies in their sight and that `bot_allow_*` lets them have, and who has money for two rifles throws one to a mate without any, bot or person.
 
 ## Where things are
 
