@@ -35,7 +35,9 @@ fn send_text(eng: &mut EngineApi<'_>, slot: u8, message: &str, number: u8, text:
     own_message(|| eng.send_raw_usermsg(MsgDest::One(slot), message, &bytes));
 }
 
-fn client_print(eng: &mut EngineApi<'_>, slot: u8, kind: i32, text: &str) -> i32 {
+/// `client_print` to one client: `kind` as `print_notify`, `print_console`, `print_chat` and
+/// `print_center`.
+pub fn client_print(eng: &mut EngineApi<'_>, slot: u8, kind: i32, text: &str) -> i32 {
     let text = match kind {
         PRINT_CENTER => format!("{}\n", text.replace('\n', "\r")),
         PRINT_NOTIFY | PRINT_CONSOLE => format!("{}\n\n", cut(text, CLIENT_LINE)),

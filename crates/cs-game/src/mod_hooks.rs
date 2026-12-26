@@ -608,15 +608,59 @@ where
 // Custom Weapon Registry
 // ---------------------------------------------------------------------------
 
+/// What a weapon of a plugin did; the host tells the plugin with its next frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CustomWeaponEvent {
+    Shot {
+        id: String,
+        slot: u8,
+    },
+    Hit {
+        id: String,
+        attacker: u8,
+        victim: u8,
+        damage: f32,
+        hit_group: i32,
+    },
+}
+
+/// Nobody may take them: no more than this many wait.
+const MAX_WEAPON_EVENTS: usize = 256;
+
 /// Server-wide declarative custom weapon registry and per-player active overrides.
 #[derive(Debug, Clone, Default)]
 pub struct CustomWeaponRegistry {
     specs: BTreeMap<String, CustomWeaponSpec>,
     /// `(slot, base WeaponId)` -> registered `id_name`.
     player_weapons: BTreeMap<(u8, WeaponId), String>,
+    events: Vec<CustomWeaponEvent>,
 }
 
 impl CustomWeaponRegistry {
+    /// A shot is only known once its bullets have flown: it goes before the hits it made.
+    pub fn note(&mut self, event: CustomWeaponEvent) {
+        if self.events.len() >= MAX_WEAPON_EVENTS {
+            return;
+        }
+        let mut at = self.events.len();
+        if let CustomWeaponEvent::Shot { slot, .. } = event {
+            use CustomWeaponEvent::{Hit, Shot};
+            let last = |e: &CustomWeaponEvent| matches!(e, Shot { slot: s, .. } if *s == slot);
+            let from = self.events.iter().rposition(last).map_or(0, |i| i + 1);
+            let own =
+                |e: &CustomWeaponEvent| matches!(e, Hit { attacker, .. } if *attacker == slot);
+            at = self.events[from..]
+                .iter()
+                .position(own)
+                .map_or(at, |i| from + i);
+        }
+        self.events.insert(at, event);
+    }
+
+    pub fn take_events(&mut self) -> Vec<CustomWeaponEvent> {
+        std::mem::take(&mut self.events)
+    }
+
     pub fn register(&mut self, spec: CustomWeaponSpec) {
         let key = spec.id_name.trim().to_ascii_lowercase();
         if key.is_empty() {
@@ -649,6 +693,7 @@ impl CustomWeaponRegistry {
     }
 
     pub fn clear_all_players(&mut self) {
+        self.events.clear();
         self.player_weapons.clear();
     }
 
@@ -695,7 +740,8 @@ fn precache_custom_weapon(eng: &mut EngineApi<'_>, spec: &mut CustomWeaponSpec) 
             let _ = eng.precache_model(name);
         }
     }
-    if let Some(sound) = &spec.fire_sound {
+    let sounds = [&spec.fire_sound, &spec.reload_sound, &spec.deploy_sound];
+    for sound in sounds.into_iter().flatten() {
         precache_plugin_sound(eng, sound);
     }
 }
@@ -823,6 +869,12 @@ pub fn give_custom_weapon(
         if let Some(clip) = spec.clip_size {
             p.items[s][i].weapon.clip = clip.max(0);
         }
+        let ammo = usize::try_from(p.items[s][i].weapon.primary_ammo_type).ok();
+        if let Some(reserve) = spec.reserve
+            && let Some(held) = ammo.and_then(|a| p.ammo.get_mut(a))
+        {
+            *held = reserve;
+        }
     }
     if !crate::weapons::core::select_item(g, eng, slot, base_id) {
         // Already active: re-deploy so custom viewmodel/weaponmodel take effect immediately.
@@ -830,6 +882,8 @@ pub fn give_custom_weapon(
             b.deploy(w);
         });
     }
+    // The base weapon may have been drawn before this one was bound: its speed is in force.
+    crate::player::reset_max_speed_hooked(g, eng, slot);
     true
 }
 

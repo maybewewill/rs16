@@ -785,6 +785,7 @@ impl LocalGame {
             game.load_map_cycle(vfs);
         }
         game.enable_cvar_bot_quota();
+        game.make_bot_nav_in_background();
         let cfg = ServerConfig {
             hostname: opts.hostname.clone(),
             max_clients: opts.max_clients,
@@ -830,6 +831,7 @@ impl LocalGame {
             game.load_map_cycle(vfs);
         }
         game.enable_cvar_bot_quota();
+        game.make_bot_nav_in_background();
         let cfg = ServerConfig {
             hostname: opts.hostname.clone(),
             max_clients: opts.max_clients,

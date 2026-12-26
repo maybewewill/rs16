@@ -196,6 +196,12 @@ pub fn install_cs16_module(vm: &mut PyVm) -> Result<(), PyError> {
     cs16_attrs.insert("Player".to_string(), PyVal::Handle(player_ctor));
     cs16_attrs.insert("Menu".to_string(), PyVal::Handle(menu_ctor));
     cs16_attrs.insert("CustomWeapon".to_string(), PyVal::Handle(cwpn_ctor));
+    let custom = vm.alloc(HeapObj::NativeFn("cs16.weapon_custom".to_string()))?;
+    let weapon = vm.alloc(HeapObj::Native(NativeObjKind::Module {
+        name: "Weapon".to_string(),
+        attrs: BTreeMap::from([("custom".to_string(), PyVal::Handle(custom))]),
+    }))?;
+    cs16_attrs.insert("Weapon".to_string(), PyVal::Handle(weapon));
     cs16_attrs.insert("Color".to_string(), color_mod);
     cs16_attrs.insert("HookAction".to_string(), hook_action_mod);
     cs16_attrs.insert("HookPhase".to_string(), hook_phase_mod);
@@ -261,6 +267,14 @@ pub fn call_cs16_fn(
         }
         "Menu" => make_menu_obj(vm, args, kwargs),
         "CustomWeapon" => make_custom_weapon_obj(vm, args, kwargs),
+        // `Weapon.custom(...)`: made and registered at once; the object takes the functions.
+        "weapon_custom" => {
+            let made = make_custom_weapon_obj(vm, args, kwargs)?;
+            let spec = spec_of(vm, &made)
+                .ok_or_else(|| vm.runtime_err("TypeError", "invalid CustomWeapon spec"))?;
+            register_weapon(vm, spec, host)?;
+            Ok(made)
+        }
         _ => Err(vm.runtime_err("RuntimeError", format!("unknown cs16 callable '{name}'"))),
     }
 }
@@ -335,72 +349,61 @@ fn make_custom_weapon_obj(
     args: Vec<PyVal>,
     kwargs: BTreeMap<String, PyVal>,
 ) -> Result<PyVal, PyError> {
+    const OF: &str = "CustomWeapon";
     let mut spec = CustomWeaponSpec::default();
-    if let Some(id_v) = args
-        .first()
-        .or_else(|| kwargs.get("id_name"))
-        .or_else(|| kwargs.get("id"))
-    {
-        spec.id_name = vm.val_to_str(id_v);
+    let positional = ["id", "base", "name"];
+    if args.len() > positional.len() {
+        let why = format!("{OF}() takes id, base and name, the others by their names");
+        return Err(vm.runtime_err("TypeError", why));
     }
-    if let Some(bw) = args
-        .get(1)
-        .or_else(|| kwargs.get("base_weapon"))
-        .or_else(|| kwargs.get("base"))
-        && let Some(n) = bw.as_int()
-    {
-        spec.base_weapon = n.clamp(0, 255) as u8;
-    }
-    if let Some(dn) = args
-        .get(2)
-        .or_else(|| kwargs.get("display_name"))
-        .or_else(|| kwargs.get("name"))
-    {
-        spec.display_name = vm.val_to_str(dn);
+    let first = positional.iter().zip(&args).map(|(k, v)| (*k, v));
+    let others = kwargs.iter().map(|(k, v)| (k.as_str(), v));
+    for (key, value) in first.chain(others) {
+        if matches!(value, PyVal::None) {
+            continue;
+        }
+        if !spec.set(key, &vm.val_to_str(value)) {
+            let value = vm.val_to_str(value);
+            let why = format!("{OF}: `{key}` cannot be `{value}`");
+            return Err(vm.runtime_err("ValueError", why));
+        }
     }
     if spec.display_name.is_empty() {
         spec.display_name = spec.id_name.clone();
     }
-    if let Some(v) = kwargs.get("v_model")
-        && !matches!(v, PyVal::None)
-    {
-        spec.v_model = Some(vm.val_to_str(v));
-    }
-    if let Some(v) = kwargs.get("p_model")
-        && !matches!(v, PyVal::None)
-    {
-        spec.p_model = Some(vm.val_to_str(v));
-    }
-    if let Some(v) = kwargs.get("w_model")
-        && !matches!(v, PyVal::None)
-    {
-        spec.w_model = Some(vm.val_to_str(v));
-    }
-    if let Some(v) = kwargs.get("fire_sound")
-        && !matches!(v, PyVal::None)
-    {
-        spec.fire_sound = Some(vm.val_to_str(v));
-    }
-    if let Some(f) = kwargs.get("damage_mult").and_then(PyVal::as_float) {
-        spec.damage_mult = f as f32;
-    }
-    if let Some(c) = kwargs.get("clip_size").and_then(PyVal::as_int) {
-        spec.clip_size = Some(c.max(0) as i32);
-    }
-    if let Some(f) = kwargs.get("deploy_speed_mult").and_then(PyVal::as_float) {
-        spec.deploy_speed_mult = f as f32;
-    }
-    if let Some(f) = kwargs.get("recoil_mult").and_then(PyVal::as_float) {
-        spec.recoil_mult = f as f32;
-    }
-    if let Some(f) = kwargs.get("knockback").and_then(PyVal::as_float) {
-        spec.knockback = f as f32;
-    }
-    if let Some(c) = kwargs.get("cost").and_then(PyVal::as_int) {
-        spec.cost = c.max(0) as i32;
+    if let Some(why) = spec.wrong() {
+        return Err(vm.runtime_err("ValueError", format!("{OF}: {why}")));
     }
     let id = vm.alloc(HeapObj::Native(NativeObjKind::CustomWeapon(spec)))?;
     Ok(PyVal::Handle(id))
+}
+
+/// The spec behind an object of `CustomWeapon`.
+fn spec_of(vm: &PyVm, value: &PyVal) -> Option<CustomWeaponSpec> {
+    let PyVal::Handle(id) = value else {
+        return None;
+    };
+    match vm.heap.get(*id) {
+        Some(HeapObj::Native(NativeObjKind::CustomWeapon(spec))) => Some(spec.clone()),
+        _ => None,
+    }
+}
+
+/// While a plugin loads the weapon waits for the map; later it is made at once.
+fn register_weapon(
+    vm: &mut PyVm,
+    spec: CustomWeaponSpec,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<(), PyError> {
+    if let Some(h) = host {
+        if !(h.has_perm(Permission::Weapons) || h.has_perm(Permission::Entities)) {
+            return Err(vm.runtime_err("PermissionError", "weapons permission required"));
+        }
+        h.ask(EngineOp::RegisterCustomWeapon(spec));
+    } else {
+        vm.init_custom_weapons.push(spec);
+    }
+    Ok(())
 }
 
 pub fn apply_decorator(
@@ -448,17 +451,30 @@ pub fn apply_decorator(
             });
             Ok(target)
         }
-        PyDecoratorKind::ChatCommand { commands, suppress } => {
+        PyDecoratorKind::ChatCommand {
+            commands,
+            suppress,
+            description,
+            flags,
+        } => {
             vm.chat_commands.push(RegisteredChatCmd {
                 commands,
                 suppress,
+                description,
+                flags,
                 func: target.clone(),
             });
             Ok(target)
         }
-        PyDecoratorKind::ConsoleCommand { commands } => {
+        PyDecoratorKind::ConsoleCommand {
+            commands,
+            description,
+            flags,
+        } => {
             vm.console_commands.push(RegisteredConsoleCmd {
                 commands,
+                description,
+                flags,
                 func: target.clone(),
             });
             Ok(target)
@@ -714,6 +730,8 @@ pub fn get_native_attr(
             _ => native_method(vm, obj_id, "menu", methods::MENU, attr),
         },
         NativeObjKind::CustomWeapon(spec) => match attr {
+            "on_shot" | "on_hit" => live::custom::get_attr(vm, obj_id, attr),
+            "damage" => Ok(PyVal::Float(f64::from(spec.damage_mult))),
             "id_name" | "id" => Ok(PyVal::Str(spec.id_name)),
             "base_weapon" => Ok(PyVal::Int(i64::from(spec.base_weapon))),
             "display_name" => Ok(PyVal::Str(spec.display_name)),
@@ -1339,6 +1357,12 @@ pub fn call_native_method(
         };
         return live::cvars::call_method(vm, name, m, args, kwargs, host);
     }
+    if let Some(m) = method.strip_prefix("custom.") {
+        let Some(spec) = spec_of(vm, &receiver) else {
+            return Err(vm.runtime_err("TypeError", "expected CustomWeapon"));
+        };
+        return live::custom::call_method(vm, spec.id_name, m, args, kwargs, host);
+    }
     if let Some(m) = method.strip_prefix("vfx.") {
         return call_vfx_method(vm, m, args, kwargs, host);
     }
@@ -1516,8 +1540,14 @@ fn call_mod_method(
                 .or_else(|| kwargs.get("silent"))
                 .map(|v| vm.is_truthy(v))
                 .unwrap_or(true);
+            let (description, flags) = command_about(vm, &kwargs)?;
             let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
-                PyDecoratorKind::ChatCommand { commands, suppress },
+                PyDecoratorKind::ChatCommand {
+                    commands,
+                    suppress,
+                    description,
+                    flags,
+                },
             )))?;
             Ok(PyVal::Handle(did))
         }
@@ -1539,8 +1569,13 @@ fn call_mod_method(
                     "console_command() requires at least one command",
                 ));
             }
+            let (description, flags) = command_about(vm, &kwargs)?;
             let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
-                PyDecoratorKind::ConsoleCommand { commands },
+                PyDecoratorKind::ConsoleCommand {
+                    commands,
+                    description,
+                    flags,
+                },
             )))?;
             Ok(PyVal::Handle(did))
         }
@@ -1944,28 +1979,16 @@ fn call_mod_method(
             Ok(PyVal::None)
         }
         "register_custom_weapon" => {
-            let spec = if let Some(PyVal::Handle(id)) = args.first()
-                && let Some(HeapObj::Native(NativeObjKind::CustomWeapon(s))) = vm.heap.get(*id)
-            {
-                s.clone()
-            } else {
-                let obj = make_custom_weapon_obj(vm, args, kwargs)?;
-                if let PyVal::Handle(id) = obj
-                    && let Some(HeapObj::Native(NativeObjKind::CustomWeapon(s))) = vm.heap.get(id)
-                {
-                    s.clone()
-                } else {
-                    return Err(vm.runtime_err("TypeError", "invalid CustomWeapon spec"));
+            let given = args.first().and_then(|v| spec_of(vm, v));
+            let spec = match given {
+                Some(spec) => spec,
+                None => {
+                    let made = make_custom_weapon_obj(vm, args, kwargs)?;
+                    spec_of(vm, &made)
+                        .ok_or_else(|| vm.runtime_err("TypeError", "invalid CustomWeapon spec"))?
                 }
             };
-            if let Some(h) = host {
-                if !(h.has_perm(Permission::Weapons) || h.has_perm(Permission::Entities)) {
-                    return Err(vm.runtime_err("PermissionError", "weapons permission required"));
-                }
-                h.ask(EngineOp::RegisterCustomWeapon(spec));
-            } else {
-                vm.init_custom_weapons.push(spec);
-            }
+            register_weapon(vm, spec, host)?;
             Ok(PyVal::None)
         }
         "call_fn" => {
@@ -3184,9 +3207,12 @@ fn call_player_method(
             Ok(PyVal::None)
         }
         "give_custom_weapon" => {
-            let id_name = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "give_custom_weapon(id_name) requires str")
-            })?;
+            let id_name = args
+                .first()
+                .map(|v| spec_of(vm, v).map_or_else(|| vm.val_to_str(v), |s| s.id_name))
+                .ok_or_else(|| {
+                    vm.runtime_err("TypeError", "give_custom_weapon(id_name) requires str")
+                })?;
             let Some(h) = host else {
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
@@ -4677,6 +4703,20 @@ pub(crate) fn py_of_rpc(value: RpcValue) -> PyVal {
         RpcValue::Str(s) => PyVal::Str(s),
         RpcValue::Bytes(b) => PyVal::Str(String::from_utf8_lossy(&b).into_owned()),
     }
+}
+
+/// The `description=` and `flags=` of a command decorator.
+fn command_about(vm: &PyVm, kwargs: &BTreeMap<String, PyVal>) -> Result<(String, u32), PyError> {
+    let description = kwargs.get("description");
+    let description = description.map_or_else(String::new, |v| vm.val_to_str(v));
+    let flags = match kwargs.get("flags") {
+        None | Some(PyVal::None) => 0,
+        Some(value) => value
+            .as_int()
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or_else(|| vm.runtime_err("TypeError", "flags takes ADMIN_* numbers"))?,
+    };
+    Ok((description, flags))
 }
 
 #[cfg(test)]

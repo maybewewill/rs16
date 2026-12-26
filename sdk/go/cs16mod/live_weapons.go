@@ -60,6 +60,11 @@ func (w Weapon) Burst() (bool, error) {
 // EntityNumber is the number AMX Mod X plugins know the weapon by.
 func (w Weapon) EntityNumber() (int32, error) { return w.number("weapon_number") }
 
+// Custom is the id given to register_custom_weapon, empty for a weapon of the game.
+func (w Weapon) Custom() (string, error) {
+	return liveAs[string]("weapon_custom", w.Player, w.ID)
+}
+
 func (w Weapon) SetClip(clip int32) error      { return w.set("weapon_set_clip", clip) }
 func (w Weapon) SetReserve(amount int32) error { return w.set("weapon_set_reserve", amount) }
 func (w Weapon) SetSilenced(on bool) error     { return w.set("weapon_set_silenced", on) }

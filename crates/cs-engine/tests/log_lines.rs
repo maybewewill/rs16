@@ -317,3 +317,48 @@ fn players_are_told_of_a_changed_server_cvar() {
     assert_eq!(after(&mut h, "version"), [changed]);
     assert!(told(&mut late).is_empty());
 }
+
+/// `map` is a new server for the original: "Server shutting down" for the players and "Server
+/// shutdown" in the log. `changelevel` and `restart` keep everybody.
+#[test]
+fn the_command_map_sends_everybody_away() {
+    let mut h = Harness::new(4);
+    say(&mut h, "mp_logfile 0");
+    say(&mut h, "log on");
+    let mut change = |h: &mut Harness, p: &mut Probe, line: &str| {
+        for _ in 0..200 {
+            h.step(&mut [&mut *p], 1);
+        }
+        assert_eq!(p.state(), &ProbeState::InGame, "before {line}");
+        lines(h);
+        let done = h.server.console_command(line);
+        assert!(matches!(done, ConsoleOutcome::ChangeLevel(_)), "{line}");
+        h.server.change_map(ServerMap::stub("second"));
+        let told = lines(h);
+        h.step(&mut [&mut *p], 20);
+        let gone = told.iter().position(|l| l == "Server shutdown");
+        let loading = told.iter().position(|l| l.starts_with("Loading map"));
+        assert!(gone < loading, "{line}: {told:?}");
+        gone.is_some()
+    };
+    let left = ProbeState::Disconnected("Server shutting down".to_string());
+
+    let mut a = h.add_probe("a");
+    for line in ["changelevel second", "restart"] {
+        assert!(!change(&mut h, &mut a, line), "{line}");
+        assert_ne!(a.state(), &left, "{line}");
+    }
+    assert!(change(&mut h, &mut a, "map second"));
+    assert_eq!(a.state(), &left);
+    assert_eq!(h.server.client_count(), 0);
+
+    // The next change is an ordinary one again.
+    let mut b = h.add_probe("b");
+    assert!(!change(&mut h, &mut b, "changelevel second"));
+    assert_ne!(b.state(), &left);
+
+    // The host of a local game stays: the client starts a new game itself.
+    h.server.set_listen_server(true);
+    assert!(!change(&mut h, &mut b, "map second"));
+    assert_ne!(b.state(), &left);
+}

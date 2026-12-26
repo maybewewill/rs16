@@ -677,6 +677,7 @@ if bomb:
 | `weapon.id`, `clip`, `reserve` | the number, the rounds in the weapon and beside it; the last two can be set |
 | `weapon.silenced`, `burst` | silencer of the USP and M4A1, burst mode of the Glock and FAMAS; can be set |
 | `weapon.entity_number` | the number AMX Mod X plugins know the weapon by (not an `Entity`) |
+| `weapon.custom` | the id given to `register_custom_weapon`, `None` for a weapon of the game; it stays with the weapon that is dropped and picked up |
 | `mod.bomb()` | the planted bomb as an `Entity`, or `None` |
 | `bomb.explode_time()`, `set_explode_time(t)` | when it goes off, in server time |
 | `bomb.defuser()` | the `Player` who defuses it now, or `None` |
@@ -704,6 +705,70 @@ if r.bomb == "planted" and mod.time_left:
 | `mod.objectives` | what the map has to do: 1 bomb, 2 hostages, 4 VIP, 8 escape |
 
 Needs no permission. In Rust `Round.number(host)?` and `time_left(host)?`, in Go `RoundNumber()`, in C++ `cs16::Round`.
+
+### Commands
+
+```python
+@mod.chat_command("/slay", flags=16, description="slays a player")   # 16 is ADMIN_SLAY, the letter e
+def slay(admin, args):
+    target = mod.find_target(admin, args, 1 | 4)        # obey immunity, only the living
+    if target:
+        target.run_command("kill")
+        mod.show_activity(admin, f"slays {target.name}")
+```
+
+| Python | What it does |
+|---|---|
+| `chat_command(..., flags=0, description="")`, `console_command` the same | a player needs one of `flags`, else reads "You have no access to that command" |
+| `mod.commands()` | `[name, description, flags, console, plugin]` of every command |
+| `player.has_access(flags)` | the same check for your own menus |
+| `player.client_cmd(text)`, `mod.client_cmd(None, text)` | the client runs `text` in its console; `None` is everybody |
+| `player.run_command(name, arg1, arg2)` | the game takes it as sent by the player, like `engclient_cmd`: other plugins do not hear of it |
+| `mod.find_target(admin, word, flags=1)` | the one player a part of a name, an auth id or `#userid` means, or `None`, as AMX Mod X's `cmd_target`: 1 immunity, 2 allow self, 4 alive, 8 no bots |
+| `mod.show_activity(admin, text)` | tells the players, as `amx_show_activity` says |
+
+`client_cmd` and `run_command` need the permission `client_cmd`; flags, `find_target` and `has_access` need `commands`; `show_activity` needs `messages`. Rust: `add_command`, `find_target`, `player.client_cmd`; Go and C++ have the same names.
+
+### Weapons of your own
+
+```python
+from cs16 import Weapon, WeaponId
+
+thunder = Weapon.custom("thunder", WeaponId.DEAGLE, "Thunder",
+                        damage=1.6, fire_rate=0.6, clip=4, reserve=20, price=2000,
+                        v_model="models/thunder/v_thunder.mdl")
+
+@thunder.on_hit
+def drain(player, victim, damage, hit_group):
+    player.health = min(player.health + int(damage / 4), 100)
+
+player.buy_custom_weapon("thunder")     # takes the price; give_custom_weapon(thunder) is free
+```
+
+| Name | Meaning |
+|---|---|
+| `name` | what the plugin calls it |
+| `v_model`, `p_model`, `w_model` | in the hands, as the others see it, on the ground |
+| `damage`, `recoil`, `spread`, `knockback` | factors against the base weapon |
+| `fire_rate` | factor: 2.0 shoots twice as often |
+| `clip`, `reserve` | rounds in a magazine, spare rounds that come with it |
+| `reload_time` | seconds; the two pump shotguns load as their base does |
+| `speed` | how fast its owner runs, in units per second; a scope slows as the base does |
+| `price` | what `buy_custom_weapon` takes |
+| `fire_sound`, `reload_sound`, `deploy_sound` | files under `sound/` |
+| `on_shot(player)`, `on_hit(player, victim, damage, hit_group)` | called after the shot or the hit, with the next frame at the latest |
+
+It stays the same weapon when it is dropped and picked up, and `player.weapon().custom` tells its id. `on_shot`, `on_hit` and buying need the permission `entities`. In Rust `CustomWeapon::new("thunder", 26).damage(1.6).register(host)` and `CustomWeapon::on_hit(host, "thunder", ...)`; in Go `CustomWeapon{ID: "thunder", Base: 26, Damage: 1.6}.Register()`; in C++ `cs16::CustomWeapon` with `register_weapon()`.
+
+**Players with the original client** see the models and hear the sounds, and the server decides every shot, hit and round of ammunition. Their client, however, predicts the base weapon, and no server can change that:
+
+- A slower `fire_rate` is held by the server, and a reload waits as long as the next shot would. With a ping longer than the time between two shots the client may show a shot that does not happen. A faster one is fired by the server, but the shooter sees and hears fewer shots than there are.
+- The sound of the base weapon is played by the client itself; `fire_sound` comes from the server, on the same channel, so the shooter may hear both starts.
+- On its own screen the shooter's bullet holes and tracers use the base spread and recoil pattern.
+- The reload animation has the length of the base weapon; a smaller `clip` shows the base's full magazine for a moment while reloading.
+- Name, icon, crosshair and the picture in the kill feed are those of the base weapon. A view model needs the sequences of the base model.
+
+The whole example is `mods/examples/custom_weapon.py`.
 
 ## 5. Players With the Original Client
 

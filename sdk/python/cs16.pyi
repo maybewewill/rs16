@@ -5,7 +5,7 @@ mark it as a Sources Root in PyCharm for full IntelliSense and static type check
 """
 
 import builtins
-from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Tuple, TypeVar, Union
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Tuple, TypeVar, Union, overload
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 Vec3 = Tuple[float, float, float]
@@ -228,6 +228,7 @@ class RenderMode:
 class CustomWeapon:
     """Declarative custom weapon archetype registered with `mod.register_custom_weapon(...)`."""
 
+    id: str
     id_name: str
     base_weapon: int
     display_name: str
@@ -250,7 +251,35 @@ class CustomWeapon:
         recoil_mult: float = 1.0,
         knockback: float = 1.0,
         cost: int = 0,
+        damage: float = 1.0,
+        fire_rate: float = 1.0,
+        clip: Optional[int] = None,
+        reserve: Optional[int] = None,
+        reload_time: Optional[float] = None,
+        recoil: float = 1.0,
+        spread: float = 1.0,
+        speed: Optional[float] = None,
+        price: int = 0,
+        reload_sound: Optional[str] = None,
+        deploy_sound: Optional[str] = None,
     ) -> None: ...
+
+    def on_shot(self, func: _F) -> _F:
+        """``func(player)`` after every shot. Permission ``entities``."""
+        ...
+
+    def on_hit(self, func: _F) -> _F:
+        """``func(player, victim, damage, hit_group)`` for every player it hurts."""
+        ...
+
+
+class _CarriedOrCustom:
+    """``Weapon.custom(...)`` makes a weapon; on a carried weapon ``custom`` is its id."""
+
+    @overload
+    def __get__(self, weapon: None, owner: type) -> Callable[..., CustomWeapon]: ...
+    @overload
+    def __get__(self, weapon: "Weapon", owner: type) -> Optional[str]: ...
 
 
 class Menu:
@@ -401,7 +430,26 @@ class _ModFiles:
         ...
 
 
-class _ModClients: ...
+class _ModClients:
+    def client_cmd(self, player: Optional["Player"], text: str) -> None:
+        """The client runs ``text`` in its console; ``None`` is everybody. Permission
+        ``client_cmd``."""
+        ...
+
+    def commands(self) -> "builtins.list[builtins.list[Any]]":
+        """``[name, description, flags, console, plugin]`` of every plugin command."""
+        ...
+
+    def find_target(
+        self, admin: Optional["Player"], word: str, flags: "builtins.int" = 1
+    ) -> Optional["Player"]:
+        """The one player ``word`` means, as AMX Mod X's ``cmd_target``: 1 obey immunity, 2 the
+        admin may be meant, 4 only the living, 8 no bots. The admin reads why there is none."""
+        ...
+
+    def show_activity(self, admin: Optional["Player"], text: str) -> None:
+        """Tells the players what an admin did, as ``amx_show_activity`` says."""
+        ...
 
 
 class _ModCvars:
@@ -870,7 +918,21 @@ class _PlayerEntities:
     """The entity of the player, with all its fields."""
 
 
-class _PlayerClients: ...
+class _PlayerClients:
+    def client_cmd(self, text: str) -> None:
+        """The client runs ``text`` in its console. Permission ``client_cmd``."""
+        ...
+
+    def run_command(
+        self, name: str, arg1: Optional[str] = None, arg2: Optional[str] = None
+    ) -> None:
+        """The game takes it as sent by this player; other plugins do not hear of it.
+        Permission ``client_cmd``."""
+        ...
+
+    def has_access(self, flags: "builtins.int") -> bool:
+        """Whether the player has one of ``flags``; who has not is told so."""
+        ...
 
 
 class _PlayerCvars:
@@ -899,9 +961,16 @@ class Weapon:
     burst: bool
     entity_number: int
     """The number AMX Mod X plugins know it by; not an ``Entity``."""
+    custom: _CarriedOrCustom
+    """On a carried weapon the id of the plugin's weapon, ``None`` for one of the game.
+    ``Weapon.custom(id, base, name, ...)`` makes one: the arguments of ``CustomWeapon``."""
 
 
 class _PlayerWeapons:
+    def buy_custom_weapon(self, id: str) -> bool:
+        """Takes the price and gives the weapon; ``False`` for the dead and without the money."""
+        ...
+
     def weapon(self, id: Optional["builtins.int"] = None) -> Optional[Weapon]:
         """The carried weapon with this ``CSW_*`` number, or the one in the hands."""
         ...
@@ -1803,14 +1872,22 @@ class Mod(
         ...
 
     def chat_command(
-        self, *commands: Union[str, Sequence[str]], suppress: bool = True
+        self,
+        *commands: Union[str, Sequence[str]],
+        suppress: bool = True,
+        flags: "builtins.int" = 0,
+        description: str = "",
     ) -> Callable[[_F], _F]:
         """The function gets `(player, args: str, line: str)`: what follows the command as one
-        string, and the whole line. For a list of words take `args.split()`. It may take fewer."""
+        string, and the whole line. For a list of words take `args.split()`. It may take fewer.
+        With ``flags`` (``ADMIN_*`` numbers) a player needs one of them."""
         ...
 
     def console_command(
-        self, *commands: Union[str, Sequence[str]]
+        self,
+        *commands: Union[str, Sequence[str]],
+        flags: "builtins.int" = 0,
+        description: str = "",
     ) -> Callable[[_F], _F]:
         """A command of the server's console and of the players' consoles. The function gets the
         player, ``None`` for the server, and the list of words after the command. A text it

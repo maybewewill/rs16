@@ -51,6 +51,11 @@ impl Weapon {
         ask(host, "weapon_clip", &self.args())
     }
 
+    /// The id given to `register_custom_weapon`; `None` for a weapon of the game.
+    pub fn custom(self, host: &mut impl HostBridge) -> Answer<Option<String>> {
+        ask(host, "weapon_custom", &self.args())
+    }
+
     /// The ammunition beside the clip.
     pub fn reserve(self, host: &mut impl HostBridge) -> Answer<i32> {
         ask(host, "weapon_reserve", &self.args())

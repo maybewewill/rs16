@@ -52,8 +52,8 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | log_message, elog_message, log_to_file | 3 | tier 1 | `mod.log_event` (a line of the game log), `mod.files` for own logs |
 |  | get_user_index, get_playersnum, get_players, find_player, find_player_ex, get_maxplayers | 6 | have | `mod.players()` and a condition; `mod.max_clients` |
 |  | read_argv, read_argv_int, read_argv_float, read_args, read_argc | 5 | have | arguments of the command function |
-|  | client_cmd | 1 | tier 1 | `player.client_cmd` (permission `client_cmd`) |
-|  | console_cmd, engclient_cmd, amxclient_cmd | 3 | tier 1 | `player.run_command` as that client on the server |
+|  | client_cmd | 1 | have | `player.client_cmd` (permission `client_cmd`) |
+|  | console_cmd, engclient_cmd, amxclient_cmd | 3 | have | `player.run_command`: the game takes it as `engclient_cmd` does; plugins are not told, so `amxclient_cmd` is only half there |
 |  | server_cmd, get_mapname, get_gametime, server_exec | 4 | have | `mod.server_exec`, `mod.map_name`, `mod.time` |
 |  | get_timeleft | 1 | have | `mod.time_left` |
 |  | get_time, format_time, get_systime, parse_time | 4 | tier 1 | `mod.now()`, date fields |
@@ -63,7 +63,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | set_user_flags, remove_user_flags | 2 | have | `player.set_flags`, `add_flags`, `remove_flags` |
 |  | admins_push, admins_flush | 2 | tier 1 | admins added by a plugin |
 |  | register_clcmd, register_concmd, register_srvcmd | 3 | have | `@mod.chat_command`, `@mod.console_command` |
-|  | get_clcmd, get_clcmdsnum, get_srvcmd, get_srvcmdsnum, get_concmd, get_concmd_plid, get_concmdsnum | 7 | tier 1 | description and admin flag of a command; list of all commands |
+|  | get_clcmd, get_clcmdsnum, get_srvcmd, get_srvcmdsnum, get_concmd, get_concmd_plid, get_concmdsnum | 7 | have | description and admin flag of a command; list of all commands |
 |  | register_menuid, register_menucmd | 2 | have | `Menu`, hook `menu_select` |
 |  | get_user_menu | 1 | tier 2 | which menu a player has open |
 |  | emit_sound | 1 | have | `emit_sound` |
@@ -81,7 +81,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | has_map_ent_class | 1 | have | `mod.entities(class)` |
 |  | AutoExecConfig | 1 | tier 2 | a config file per plugin |
 | `amxmisc` | is_user_admin, access, has_flag, has_all_flags | 4 | have | `player.has_flag` |
-|  | cmd_access, cmd_target, show_activity, show_activity_id, show_activity_key | 5 | tier 1 | admin flag and usage of a command, `mod.find_target`, `mod.show_activity` |
+|  | cmd_access, cmd_target, show_activity, show_activity_id, show_activity_key | 5 | have | admin flag and usage of a command, `mod.find_target`, `mod.show_activity` |
 |  | colored_menus, cstrike_running, is_running, constraint_offset | 4 | not done | always the same answer here |
 |  | get_basedir, get_configsdir, get_datadir, get_customdir | 4 | tier 1 | `mod.files`: only the plugin's own folder |
 |  | register_menu, AddMenuItem, AddClientMenuItem, AddMenuItem_call, reset_menu, set_task_ex, get_players_ex, get_playersnum_ex | 8 | have | `Menu`, timers, `mod.players()` |
@@ -102,7 +102,7 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | cs_get_item_id, cs_get_item_alias, cs_get_translated_item_alias, cs_get_weapon_info, cs_get_weapon_class, cs_is_valid_itemid | 6 | tier 2 | table of weapons and items (price, slot, clip) |
 |  | CS_InternalCommand, CS_OnBuyAttempt, CS_OnBuy | 3 | have | hooks `buy_attempt`, `can_buy_item` and `client_command` |
 | `csx` | client_damage, client_death, grenade_throw, bomb_planting, bomb_planted, bomb_explode, bomb_defusing, bomb_defused | 8 | have | hooks `player_take_damage`, `player_killed`, `grenade_throw`, `bomb_*` |
-|  | custom_weapon_add, custom_weapon_dmg, custom_weapon_shot | 3 | have | `CustomWeapon` and damage hooks count for it |
+|  | custom_weapon_add, custom_weapon_dmg, custom_weapon_shot | 3 | have | `Weapon.custom` / `CustomWeapon`: own models, sounds, damage, rate, magazine, reload, recoil, spread, speed, price; `on_shot`, `on_hit`, `player.buy_custom_weapon` |
 |  | xmod_is_melee_wpn, xmod_get_wpnname, xmod_get_wpnlogname, xmod_get_maxweapons, xmod_get_stats_size | 5 | have | `WeaponId` |
 |  | get_map_objectives | 1 | have | `mod.objectives` |
 | `csstats` | get_user_stats, get_stats, get_statsnum, get_user_stats2, get_stats2 | 5 | have | plugin `statsx`, `mod.leaderboard` |

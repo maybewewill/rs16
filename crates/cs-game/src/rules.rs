@@ -652,6 +652,14 @@ impl Rules {
         self.restart_round_time
     }
 
+    /// Whether the match may end with this round, because of `mp_maxrounds` or of `mp_winlimit`
+    /// and a team that needs one more win.
+    pub fn may_be_last_round(&self, wins: [i32; 2]) -> bool {
+        let most = wins[0].max(wins[1]);
+        (self.max_rounds > 0 && self.total_rounds_played + 1 >= self.max_rounds)
+            || (self.max_rounds_won > 0 && most + 1 >= self.max_rounds_won)
+    }
+
     /// `m_iTotalRoundsPlayed`.
     pub fn total_rounds_played(&self) -> i32 {
         self.total_rounds_played

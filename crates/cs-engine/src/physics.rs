@@ -141,11 +141,7 @@ impl<G: GameDll> Server<G> {
     /// 0.8. `sv_time` does not advance, so a think due before `sv_time + 0.1` (or `+ 0.8`) runs
     /// now and its effects are in the baselines.
     pub(crate) fn settle_physics(&mut self) {
-        let (passes, frametime) = if self.cfg.max_clients <= 1 {
-            (SETTLE_PASSES_SINGLE, 0.1)
-        } else {
-            (SETTLE_PASSES_MULTI, 0.8)
-        };
+        let (passes, frametime) = self.settle_step();
         self.frametime = frametime;
         for _ in 0..passes {
             self.run_physics();
@@ -154,6 +150,15 @@ impl<G: GameDll> Server<G> {
             self.finish_frame_touches();
         }
         self.frametime = 0.0;
+    }
+
+    /// How many passes [`settle_physics`](Self::settle_physics) runs and how long each is.
+    pub(crate) fn settle_step(&self) -> (usize, f64) {
+        if self.cfg.max_clients <= 1 {
+            (SETTLE_PASSES_SINGLE, 0.1)
+        } else {
+            (SETTLE_PASSES_MULTI, 0.8)
+        }
     }
 
     /// The `switch (ent->v.movetype)` of `SV_Physics`.

@@ -1211,8 +1211,9 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "bot_difficulty",
         "0",
         srv,
-        "Bot skill level (0=Easy, 1=Normal, 2=Hard, 3=Expert)",
+        "Bot skill level (0=Easy, 1=Normal, 2=Hard, 3=Expert, 4=Elite: only with bot_brain 1)",
     );
+    register_bot_brain_cvars(reg);
     reg.register("bot_prefix", "", srv, "Prefix added to bot names");
     reg.register(
         "bot_profile_db",
@@ -3485,6 +3486,75 @@ pub fn register_default_binds(reg: &mut CVarRegistry) {
     ];
     for (key, cmd) in defaults {
         reg.bind(key, cmd);
+    }
+}
+
+/// The new brain of the bots. Each setting exists for both teams together and for one alone.
+fn register_bot_brain_cvars(reg: &mut CVarRegistry) {
+    let srv = CVarFlags::SERVER;
+    reg.register(
+        "bot_difficulty_t",
+        "-1",
+        srv,
+        "Skill level of the terrorist bots with bot_brain 1 (0..4, -1 = bot_difficulty)",
+    );
+    reg.register(
+        "bot_difficulty_ct",
+        "-1",
+        srv,
+        "Skill level of the CT bots with bot_brain 1 (0..4, -1 = bot_difficulty)",
+    );
+    for (name, value, help) in [
+        (
+            "bot_brain",
+            "0",
+            "How bots think: 0 = as in Condition Zero, 1 = the new brain that plays as a team",
+        ),
+        (
+            "bot_skill_aim",
+            "-1",
+            "How well bots aim with bot_brain 1 (0..100, -1 = from bot_difficulty)",
+        ),
+        (
+            "bot_skill_reaction",
+            "-1",
+            "How fast bots react with bot_brain 1 (0..100, -1 = from bot_difficulty)",
+        ),
+        (
+            "bot_skill_senses",
+            "-1",
+            "How well bots see and hear with bot_brain 1 (0..100, -1 = from bot_difficulty)",
+        ),
+        (
+            "bot_skill_teamwork",
+            "-1",
+            "How well bots play together with bot_brain 1 (0..100, -1 = from bot_difficulty)",
+        ),
+        (
+            "bot_skill_grenades",
+            "-1",
+            "How well bots use grenades with bot_brain 1 (0..100, -1 = from bot_difficulty)",
+        ),
+        (
+            "bot_skill_tactics",
+            "-1",
+            "How well bots plan with bot_brain 1 (0..100, -1 = from bot_difficulty)",
+        ),
+        (
+            "bot_aggression",
+            "50",
+            "How much bots look for a fight with bot_brain 1 (0 = careful, 100 = always forward)",
+        ),
+    ] {
+        reg.register(name, value, srv, help);
+        for team in ["t", "ct"] {
+            reg.register(
+                &format!("{name}_{team}"),
+                "-1",
+                srv,
+                &format!("{name} for this team alone (-1 = as {name})"),
+            );
+        }
     }
 }
 

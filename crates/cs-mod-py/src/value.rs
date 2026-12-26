@@ -234,9 +234,13 @@ pub enum PyDecoratorKind {
     ChatCommand {
         commands: Vec<String>,
         suppress: bool,
+        description: String,
+        flags: u32,
     },
     ConsoleCommand {
         commands: Vec<String>,
+        description: String,
+        flags: u32,
     },
     Timer {
         interval_sec: f64,

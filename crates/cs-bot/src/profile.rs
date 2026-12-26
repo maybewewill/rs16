@@ -33,7 +33,8 @@ impl BotDifficulty {
             "0" => return Some(Self::Easy),
             "1" => return Some(Self::Normal),
             "2" => return Some(Self::Hard),
-            "3" => return Some(Self::Expert),
+            // There are no better profiles; the new brain has a level above.
+            "3" | "4" => return Some(Self::Expert),
             _ => {}
         }
         if s.eq_ignore_ascii_case("easy") {
@@ -42,7 +43,7 @@ impl BotDifficulty {
             Some(Self::Normal)
         } else if s.eq_ignore_ascii_case("hard") {
             Some(Self::Hard)
-        } else if s.eq_ignore_ascii_case("expert") {
+        } else if s.eq_ignore_ascii_case("expert") || s.eq_ignore_ascii_case("elite") {
             Some(Self::Expert)
         } else {
             None
@@ -387,6 +388,22 @@ pub struct BotProfile {
     pub team: Option<BotTeam>,
     /// Spring-damper parameters for look angle tracking.
     pub look_spring: LookSpringParams,
+}
+
+impl BotProfile {
+    /// Plays as well as `other` from now on, and stays who it is: name, voice, looks, weapons.
+    pub fn play_like(&mut self, other: &Self) {
+        *self = Self {
+            name: std::mem::take(&mut self.name),
+            weapon_preferences: std::mem::take(&mut self.weapon_preferences),
+            cost: self.cost,
+            voice_pitch: self.voice_pitch,
+            skin: self.skin,
+            voice_bank: self.voice_bank.take(),
+            team: self.team,
+            ..other.clone()
+        };
+    }
 }
 
 impl Default for BotProfile {

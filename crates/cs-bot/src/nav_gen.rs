@@ -20,10 +20,12 @@ use cs_assets::nav::{
     NavLadder, SpotEncounter, SpotOrder, UNDEFINED_PLACE,
 };
 use cs_pm::collision::{CONTENTS_SOLID, Hull, TraceResult};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use tracing::debug;
 
 use crate::nav_mesh::NavMesh;
+
+mod narrow;
 
 /// Grid step size in GoldSrc units (`GenerationStepSize = 25.0`).
 pub const GENERATION_STEP_SIZE: f32 = 25.0;
@@ -103,6 +105,11 @@ pub trait NavWorld {
     /// through closed doorways, windows, and vents while still respecting static walls/ceilings.
     fn trace_line_ignore_obstacles(&self, start: Vec3, end: Vec3) -> TraceResult {
         self.trace_line(start, end)
+    }
+
+    /// The same for a body: what opens does not count.
+    fn trace_body(&self, start: Vec3, end: Vec3, hull: Hull) -> TraceResult {
+        self.trace_hull(start, end, hull)
     }
 }
 
@@ -263,6 +270,14 @@ pub fn generate_nav_mesh<W: NavWorld + ?Sized>(world: &W, config: &NavGenConfig)
 
     // Compact surviving areas into NavFile structs with sequential 1-based IDs.
     let mut nav_areas = compact_areas(&areas);
+    let hints = world.zone_hints().into_iter().map(|h| h.origin);
+    let ends: Vec<Vec3> = ladder_geoms
+        .iter()
+        .flat_map(|l| [l.top, l.bottom])
+        .chain(world.seed_points())
+        .chain(hints)
+        .collect();
+    narrow::add_narrow_ways(world, &nodes, &ends, &mut nav_areas);
     if nav_areas.is_empty() {
         return NavMesh::from_nav_file(NavFile {
             version: NAV_VERSION,
@@ -361,6 +376,47 @@ fn get_ground_height<W: NavWorld + ?Sized>(world: &W, pos: Vec3) -> Option<(f32,
     None
 }
 
+/// The floor for somebody who comes at the height `level`. A slot in the floor or a gap between two
+/// boxes swallows a line and carries a body.
+fn floor_for_body<W: NavWorld + ?Sized>(world: &W, pos: Vec3, level: f32) -> Option<(f32, Vec3)> {
+    let floor = get_ground_height(world, pos);
+    if floor.is_some_and(|f| f.0 > level - STEP_HEIGHT - 2.0) {
+        return floor;
+    }
+    let half = Hull::Crouched.half_extents().z;
+    let from = pos.with_z(level + half + STEP_HEIGHT);
+    let to = pos.with_z(level + half - STEP_HEIGHT);
+    let hit = world.trace_body(from, to, Hull::Crouched);
+    if hit.start_solid || hit.fraction >= 1.0 {
+        return floor;
+    }
+    Some((hit.end_pos.z - half, hit.plane_normal))
+}
+
+/// The floor at `to` for somebody who walks up there step by step, each of them low enough.
+fn steep_stair<W: NavWorld + ?Sized>(world: &W, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
+    let mut floor = (from.z, Vec3::Z);
+    for part in 1..=5 {
+        let at = from.lerp(to, part as f32 * 0.2);
+        let above = at.with_z(floor.0 + STEP_HEIGHT + 0.5);
+        let below = at.with_z(floor.0 - STEP_HEIGHT);
+        let hit = world.trace_line_ignore_obstacles(above, below);
+        if hit.start_solid || hit.fraction >= 1.0 {
+            return None;
+        }
+        floor = (hit.end_pos.z, hit.plane_normal);
+    }
+    Some(floor)
+}
+
+/// A place on the floor where the search for the walkable ground can begin.
+fn seed_floor<W: NavWorld + ?Sized>(world: &W, at: Vec3) -> Option<(Vec3, Vec3, NavAttribute)> {
+    let (z, normal) = get_ground_height(world, at)?;
+    let feet = at.with_z(z);
+    let attrs = compute_node_attributes(world, feet)?;
+    (normal.z >= MAX_UNIT_Z_SLOPE).then_some((feet, normal, attrs))
+}
+
 fn build_ladder_geometries<W: NavWorld + ?Sized>(world: &W, step: f32) -> Vec<LadderGeom> {
     let mut out = Vec::new();
     for hint in world.ladders() {
@@ -373,11 +429,12 @@ fn build_ladder_geometries<W: NavWorld + ?Sized>(world: &W, step: f32) -> Vec<La
         let y_size = hint.maxs.y - hint.mins.y;
         let mid_z = (bottom.z + top.z) * 0.5;
         let high_z = (top.z - 8.0).max(bottom.z + 8.0);
+        // A crate that breaks may stand over the ladder: it hides nothing.
         let probe_blocked = |axis_delta: Vec3| -> bool {
             let mid_start = Vec3::new(center_x, center_y, mid_z);
             let high_start = Vec3::new(center_x, center_y, high_z);
-            let tr_mid = world.trace_line(mid_start, mid_start + axis_delta);
-            let tr_high = world.trace_line(high_start, high_start + axis_delta);
+            let tr_mid = world.trace_line_ignore_obstacles(mid_start, mid_start + axis_delta);
+            let tr_high = world.trace_line_ignore_obstacles(high_start, high_start + axis_delta);
             tr_mid.fraction < 1.0
                 || tr_mid.start_solid
                 || tr_high.fraction < 1.0
@@ -393,7 +450,7 @@ fn build_ladder_geometries<W: NavWorld + ?Sized>(world: &W, step: f32) -> Vec<La
             } else {
                 let from = bottom + Vec3::new(0.0, step, step);
                 let to = top + Vec3::new(0.0, step, -step);
-                let tr = world.trace_line(from, to);
+                let tr = world.trace_line_ignore_obstacles(from, to);
                 if tr.fraction < 1.0 || tr.start_solid {
                     NavDir::North
                 } else {
@@ -411,7 +468,7 @@ fn build_ladder_geometries<W: NavWorld + ?Sized>(world: &W, step: f32) -> Vec<La
             } else {
                 let from = bottom + Vec3::new(step, 0.0, step);
                 let to = top + Vec3::new(step, 0.0, -step);
-                let tr = world.trace_line(from, to);
+                let tr = world.trace_line_ignore_obstacles(from, to);
                 if tr.fraction < 1.0 || tr.start_solid {
                     NavDir::West
                 } else {
@@ -432,7 +489,7 @@ fn build_ladder_geometries<W: NavWorld + ?Sized>(world: &W, step: f32) -> Vec<La
             let mut t = 0.0;
             while t <= raw_len {
                 let on = bottom + along * t;
-                let tr = world.trace_line(on, on + offset);
+                let tr = world.trace_line_ignore_obstacles(on, on + offset);
                 if tr.fraction >= 1.0 && !tr.start_solid {
                     bottom = on;
                     break;
@@ -442,7 +499,7 @@ fn build_ladder_geometries<W: NavWorld + ?Sized>(world: &W, step: f32) -> Vec<La
             let mut t = 0.0;
             while t <= raw_len {
                 let on = top - along * t;
-                let tr = world.trace_line(on, on + offset);
+                let tr = world.trace_line_ignore_obstacles(on, on + offset);
                 if tr.fraction >= 1.0 && !tr.start_solid {
                     top = on;
                     break;
@@ -503,8 +560,15 @@ fn compute_node_attributes<W: NavWorld + ?Sized>(world: &W, feet: Vec3) -> Optio
             let floor = feet + Vec3::new(x, y, STEP_HEIGHT + 0.5);
             let ceiling = feet + Vec3::new(x, y, HUMAN_HEIGHT - eps);
             let tr = world.trace_line_ignore_obstacles(floor, ceiling);
-            if tr.fraction < 1.0 || tr.start_solid {
-                crouch = true;
+            if tr.start_solid {
+                // The next step of a staircase, or a box beside us: only what hangs above counts.
+                let down = world.trace_line_ignore_obstacles(ceiling, floor);
+                let low = ceiling.lerp(floor, down.fraction).z - feet.z;
+                crouch = !down.start_solid && low > JUMP_CROUCH_HEIGHT;
+            } else {
+                crouch = tr.fraction < 1.0;
+            }
+            if crouch {
                 break;
             }
         }
@@ -512,11 +576,84 @@ fn compute_node_attributes<W: NavWorld + ?Sized>(world: &W, feet: Vec3) -> Optio
             break;
         }
     }
+    // Rails and beams between the lines: a body knows them.
+    crouch |= !fits(world, feet, Hull::Standing) && fits(world, feet, Hull::Crouched);
     if crouch {
         Some(NavAttribute::CROUCH)
     } else {
         Some(NavAttribute::NONE)
     }
+}
+
+/// Whether a body fits on `feet`, or a step above it: on a slope the box stands higher than its middle.
+fn fits<W: NavWorld + ?Sized>(world: &W, feet: Vec3, hull: Hull) -> bool {
+    let half = hull.half_extents().z;
+    [1.0, STEP_HEIGHT].iter().any(|up| {
+        let at = feet + Vec3::Z * (half + up);
+        !world.trace_body(at, at, hull).start_solid
+    })
+}
+
+/// Whether something nobody sees keeps a player from standing on `feet`: a clip brush, solid for a
+/// body and nothing for a line. Near a wall one can see the body does not fit either, but beside
+/// that place it does; such places stay.
+fn clipped<W: NavWorld + ?Sized>(world: &W, feet: Vec3) -> bool {
+    if fits(world, feet, Hull::Crouched) {
+        return false;
+    }
+    let body = feet + Vec3::Z * 20.0;
+    for up in [-16.0, 0.0, 16.0f32] {
+        for y in [-16.0, 0.0, 16.0f32] {
+            for x in [-16.0, 0.0, 16.0f32] {
+                let to = body + Vec3::new(x, y, up);
+                let hit = world.trace_line_ignore_obstacles(body, to);
+                if hit.fraction < 1.0 || hit.start_solid {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether something a line does not find parts two places of the floor for a body: a clip brush, a
+/// rail, the two sides of a ladder. A body beside the line counts as well, for doors and corners.
+fn parted<W: NavWorld + ?Sized>(world: &W, from: Vec3, to: Vec3) -> bool {
+    let half = Hull::Crouched.half_extents().z;
+    let along = (to - from).truncate();
+    let (dir, long) = (along.normalize_or_zero(), along.length());
+    let straight = |up: f32| {
+        let up = Vec3::Z * (half + up);
+        let hit = world.trace_body(from + up, to + up, Hull::Crouched);
+        hit.fraction >= 1.0 && !hit.start_solid
+    };
+    if straight(1.0) || straight(STEP_HEIGHT) {
+        return false;
+    }
+    let free = |on: f32, off: f32| {
+        let at = from.lerp(to, on / long) + (dir.perp() * off).extend(half);
+        [1.0, STEP_HEIGHT, 30.0].iter().any(|up| {
+            let at = at + Vec3::Z * up;
+            !world.trace_body(at, at, Hull::Crouched).start_solid
+        })
+    };
+    // On each line beside ours: free, then not, then free again?
+    let mut parted = false;
+    for off in [0.0, 4.0, -4.0, 8.0, -8.0, 12.0, -12.0, 16.0, -16.0] {
+        let (mut pieces, mut was) = (0, false);
+        let mut on = -20.0;
+        while on <= long + 20.0 {
+            let is = free(on, off);
+            pieces += usize::from(is && !was);
+            was = is;
+            on += 4.0;
+        }
+        if pieces == 1 {
+            return false;
+        }
+        parted |= pieces > 1;
+    }
+    parted
 }
 
 fn sample_walkable_nodes<W: NavWorld + ?Sized>(
@@ -571,16 +708,24 @@ fn sample_walkable_nodes<W: NavWorld + ?Sized>(
             break;
         }
         let snapped = snap_xy(seed, step);
-        let Some((z, normal)) = get_ground_height(world, snapped) else {
+        let Some((feet, normal, attrs)) = seed_floor(world, snapped).or_else(|| {
+            // Some maps let their players start high in the air, or half in a wall.
+            let deep = world.trace_line_ignore_obstacles(seed, seed - Vec3::Z * 4096.0);
+            let floor = snapped.with_z(deep.end_pos.z);
+            let around = NavDir::ALL.map(|d| (d.to_vec2() * step).extend(0.0));
+            let beside = around.map(|d| snapped + d);
+            let below = around.map(|d| floor + d);
+            [floor]
+                .into_iter()
+                .chain(beside)
+                .chain(below)
+                .find_map(|at| seed_floor(world, at))
+        }) else {
             continue;
         };
-        if normal.z < MAX_UNIT_Z_SLOPE {
+        if clipped(world, feet) {
             continue;
         }
-        let feet = Vec3::new(snapped.x, snapped.y, z);
-        let Some(attrs) = compute_node_attributes(world, feet) else {
-            continue;
-        };
         if find_node_at(&nodes, &buckets, feet, step).is_none() {
             let idx = insert_node(&mut nodes, &mut buckets, feet, normal, attrs);
             queue.push_back(idx);
@@ -595,7 +740,24 @@ fn sample_walkable_nodes<W: NavWorld + ?Sized>(
             }
             let dv = dir.to_vec2() * step;
             let candidate_xy = snap_xy(Vec3::new(from.x + dv.x, from.y + dv.y, from.z), step);
-            let Some((to_z, to_normal)) = get_ground_height(world, candidate_xy) else {
+            let mut ground = get_ground_height(world, candidate_xy);
+            if ground.is_none_or(|g| g.0 < from.z - STEP_HEIGHT) {
+                // Down, or over a gap: over it when there is floor on both sides of it.
+                let floor = |d: glam::Vec2| {
+                    let floor = get_ground_height(world, candidate_xy + d.extend(0.0));
+                    floor.is_some_and(|g| (g.0 - from.z).abs() <= STEP_HEIGHT)
+                };
+                let between = |d: glam::Vec2| floor(d) && floor(-d);
+                if between(dv) || between(dv.perp()) {
+                    ground = floor_for_body(world, candidate_xy, from.z);
+                }
+            }
+            // Of a steep stair a line finds only the steps near by.
+            let climb = ground.is_none_or(|g| g.0 > from.z + STEP_HEIGHT);
+            let stair = climb
+                .then(|| steep_stair(world, from, candidate_xy))
+                .flatten();
+            let Some((to_z, to_normal)) = stair.or(ground) else {
                 continue;
             };
             let to = Vec3::new(candidate_xy.x, candidate_xy.y, to_z);
@@ -636,7 +798,7 @@ fn sample_walkable_nodes<W: NavWorld + ?Sized>(
             for frac in [0.25f32, 0.5, 0.75] {
                 let mid_xy = from.lerp(to, frac);
                 let probe_pos = Vec3::new(mid_xy.x, mid_xy.y, hi_z);
-                let Some((mid_z, mid_normal)) = get_ground_height(world, probe_pos) else {
+                let Some((mid_z, mid_normal)) = floor_for_body(world, probe_pos, lo_z) else {
                     slope_ok = false;
                     break;
                 };
@@ -666,7 +828,10 @@ fn sample_walkable_nodes<W: NavWorld + ?Sized>(
             let Some(mut attrs) = compute_node_attributes(world, to) else {
                 continue;
             };
-            if delta_z > STEP_HEIGHT {
+            if clipped(world, to) || (!is_jump_or_drop && parted(world, from, to)) {
+                continue;
+            }
+            if delta_z > STEP_HEIGHT && stair.is_none() {
                 attrs.insert(NavAttribute::JUMP);
             }
 
@@ -849,6 +1014,24 @@ fn build_rectangular_areas(
     areas
 }
 
+/// Whether a whole body gets from the edge at `from` over it and down to `to`, not only a line.
+fn falls_through<W: NavWorld + ?Sized>(world: &W, from: Vec3, to: Vec3, dir: Vec2) -> bool {
+    let half = Hull::Crouched.half_extents().z;
+    let free = |a: Vec3, b: Vec3| {
+        let hit = world.trace_body(a, b, Hull::Crouched);
+        hit.fraction >= 1.0 && !hit.start_solid
+    };
+    // Just walking, or over a rail; and in a narrow shaft a little nearer or further.
+    [1.0, JUMP_HEIGHT].into_iter().any(|up| {
+        let high = from.z + half + up;
+        [0.0, -8.0, 8.0].into_iter().any(|more| {
+            let to = to + (dir * more).extend(0.0);
+            free(from.with_z(high), to.with_z(high))
+                && free(to.with_z(high), to.with_z(to.z + half + 2.0))
+        })
+    })
+}
+
 fn find_jump_down_area<W: NavWorld + ?Sized>(
     world: &W,
     areas: &[GenArea],
@@ -865,7 +1048,7 @@ fn find_jump_down_area<W: NavWorld + ?Sized>(
     for i in 1..=4 {
         let probe = start + Vec3::new(dv.x * step * i as f32, dv.y * step * i as f32, 0.0);
         let tr = world.trace_line(start, probe);
-        if tr.fraction < 1.0 || tr.start_solid {
+        if tr.fraction < 1.0 || tr.start_solid || clipped(world, probe.with_z(from_pos.z)) {
             break;
         }
         // Find highest alive area beneath `probe` within DeathDrop
@@ -891,6 +1074,7 @@ fn find_jump_down_area<W: NavWorld + ?Sized>(
                     && !tr1.start_solid
                     && tr2.fraction >= 1.0
                     && !tr2.start_solid
+                    && falls_through(world, from_pos, probe.with_z(target_z), dv)
                 {
                     return Some(target_idx);
                 }
@@ -1157,6 +1341,39 @@ fn merge_generated_areas(nodes: &mut [NavNode], areas: &mut [GenArea]) {
     }
 }
 
+/// Who had a way to the area `idx`, which now ends where `new_idx` begins, gets it to the right one
+/// of them, or to both. Nobody gets a way that was not there: one drops from a roof and does not
+/// come back. Whoever has the new area in the direction `back` was behind the old one.
+fn relink(areas: &mut [GenArea], idx: usize, new_idx: usize, back: NavDir) {
+    let halves = [idx, new_idx].map(|i| (areas[i].nw_corner, areas[i].se_corner));
+    for (i, other) in areas.iter_mut().enumerate() {
+        if i == idx || i == new_idx || !other.alive {
+            continue;
+        }
+        let along = back.to_vec2().abs().extend(0.0);
+        let beside = halves.map(|(nw, se)| {
+            other.nw_corner.dot(along) < se.dot(along) - 0.1
+                && other.se_corner.dot(along) > nw.dot(along) + 0.1
+        });
+        for dir in NavDir::ALL {
+            let list = &mut other.connections[dir.as_index()];
+            if !list.contains(&idx) || dir == back.opposite() {
+                continue;
+            }
+            if dir != back && beside[0] {
+                if beside[1] {
+                    push_unique(list, new_idx);
+                }
+                continue;
+            }
+            if dir == back || beside[1] {
+                list.retain(|c| *c != idx);
+                push_unique(list, new_idx);
+            }
+        }
+    }
+}
+
 fn split_area_x(areas: &mut Vec<GenArea>, idx: usize, step: f32) {
     if !areas[idx].alive || areas[idx].is_roughly_square() {
         return;
@@ -1179,23 +1396,14 @@ fn split_area_x(areas: &mut Vec<GenArea>, idx: usize, step: f32) {
     east_area.nw_corner = Vec3::new(split_x, areas[idx].nw_corner.y, nw_z);
     east_area.sw_z = se_z;
     east_area.connections[NavDir::West.as_index()] = vec![idx];
-    east_area.connections[NavDir::East.as_index()] = old_east.clone();
+    east_area.connections[NavDir::East.as_index()] = old_east;
 
     areas[idx].se_corner = Vec3::new(split_x, areas[idx].se_corner.y, se_z);
     areas[idx].ne_z = nw_z;
     areas[idx].connections[NavDir::East.as_index()] = vec![new_idx];
 
-    for other in old_east {
-        areas[other].connections[NavDir::West.as_index()].retain(|&c| c != idx);
-        push_unique(
-            &mut areas[other].connections[NavDir::West.as_index()],
-            new_idx,
-        );
-    }
-
     // Keep overlapping north/south connections on both halves.
     for dir in [NavDir::North, NavDir::South] {
-        let opp = dir.opposite();
         let list = areas[idx].connections[dir.as_index()].clone();
         areas[idx].connections[dir.as_index()].clear();
         east_area.connections[dir.as_index()].clear();
@@ -1206,19 +1414,15 @@ fn split_area_x(areas: &mut Vec<GenArea>, idx: usize, step: f32) {
                 && east_area.se_corner.x > areas[other].nw_corner.x + 0.1;
             if overlap_left {
                 push_unique(&mut areas[idx].connections[dir.as_index()], other);
-            } else {
-                areas[other].connections[opp.as_index()].retain(|&c| c != idx);
             }
             if overlap_right {
                 push_unique(&mut east_area.connections[dir.as_index()], other);
-                if areas[other].connections[opp.as_index()].contains(&idx) || !overlap_left {
-                    push_unique(&mut areas[other].connections[opp.as_index()], new_idx);
-                }
             }
         }
     }
 
     areas.push(east_area);
+    relink(areas, idx, new_idx, NavDir::West);
     split_area_x(areas, idx, step);
     split_area_x(areas, new_idx, step);
 }
@@ -1245,22 +1449,13 @@ fn split_area_y(areas: &mut Vec<GenArea>, idx: usize, step: f32) {
     south_area.nw_corner = Vec3::new(areas[idx].nw_corner.x, split_y, nw_z);
     south_area.ne_z = se_z;
     south_area.connections[NavDir::North.as_index()] = vec![idx];
-    south_area.connections[NavDir::South.as_index()] = old_south.clone();
+    south_area.connections[NavDir::South.as_index()] = old_south;
 
     areas[idx].se_corner = Vec3::new(areas[idx].se_corner.x, split_y, se_z);
     areas[idx].sw_z = nw_z;
     areas[idx].connections[NavDir::South.as_index()] = vec![new_idx];
 
-    for other in old_south {
-        areas[other].connections[NavDir::North.as_index()].retain(|&c| c != idx);
-        push_unique(
-            &mut areas[other].connections[NavDir::North.as_index()],
-            new_idx,
-        );
-    }
-
     for dir in [NavDir::East, NavDir::West] {
-        let opp = dir.opposite();
         let list = areas[idx].connections[dir.as_index()].clone();
         areas[idx].connections[dir.as_index()].clear();
         south_area.connections[dir.as_index()].clear();
@@ -1271,19 +1466,15 @@ fn split_area_y(areas: &mut Vec<GenArea>, idx: usize, step: f32) {
                 && south_area.se_corner.y > areas[other].nw_corner.y + 0.1;
             if overlap_top {
                 push_unique(&mut areas[idx].connections[dir.as_index()], other);
-            } else {
-                areas[other].connections[opp.as_index()].retain(|&c| c != idx);
             }
             if overlap_bot {
                 push_unique(&mut south_area.connections[dir.as_index()], other);
-                if areas[other].connections[opp.as_index()].contains(&idx) || !overlap_top {
-                    push_unique(&mut areas[other].connections[opp.as_index()], new_idx);
-                }
             }
         }
     }
 
     areas.push(south_area);
+    relink(areas, idx, new_idx, NavDir::North);
     split_area_y(areas, idx, step);
     split_area_y(areas, new_idx, step);
 }
@@ -1377,7 +1568,7 @@ fn find_first_area_in_direction<W: NavWorld + ?Sized>(
     for _ in 0..steps {
         pos.x += dv.x;
         pos.y += dv.y;
-        let tr = world.trace_line(start, pos);
+        let tr = world.trace_line_ignore_obstacles(start, pos);
         if tr.fraction < 1.0 || tr.start_solid {
             break;
         }
@@ -1403,8 +1594,8 @@ fn find_nearest_area_idx(areas: &[NavArea], pos: Vec3) -> Option<usize> {
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| {
-            a.distance_squared_to_point(pos)
-                .total_cmp(&b.distance_squared_to_point(pos))
+            let far = |a: &NavArea| a.closest_point(pos).distance_squared(pos);
+            far(a).total_cmp(&far(b))
         })
         .map(|(i, _)| i)
 }
@@ -1422,27 +1613,44 @@ fn link_ladders<W: NavWorld + ?Sized>(
         let ladder_id = (i + 1) as u32;
         let d2 = g.dir.to_vec2() * HALF_HUMAN_WIDTH;
 
+        // The floor below belongs to the lower half of the ladder, the one above to the upper half:
+        // a short ladder has both within reach of each end.
+        let middle = (g.bottom.z + g.top.z) * 0.5;
         let bottom_center = g.bottom + Vec3::new(d2.x, d2.y, step);
         let bottom_idx = areas
             .iter()
             .enumerate()
-            .filter(|(_, a)| (a.center().z - g.bottom.z).abs() <= 72.0)
-            .min_by(|(_, a), (_, b)| {
-                a.distance_squared_to_point(bottom_center)
-                    .total_cmp(&b.distance_squared_to_point(bottom_center))
+            .filter(|(_, a)| {
+                // Only what one steps onto from the ladder, not the other side of the rock.
+                let p = a.closest_point(bottom_center);
+                let far = (p - bottom_center).truncate().length();
+                let open = || {
+                    let to = p + Vec3::Z * step;
+                    let from = bottom_center.with_z(bottom_center.z.max(to.z));
+                    world.trace_line_ignore_obstacles(from, to).fraction >= 1.0
+                };
+                let down = g.bottom.z - p.z;
+                far <= near_range
+                    && p.z < middle
+                    && (-72.0..=200.0).contains(&down)
+                    && (far < 1.0 || open())
             })
-            .map(|(idx, _)| idx)
-            .or_else(|| find_nearest_area_idx(areas, bottom_center));
+            .min_by(|(_, a), (_, b)| {
+                let far = |a: &NavArea| a.closest_point(bottom_center).distance(bottom_center);
+                far(a).total_cmp(&far(b))
+            })
+            .map(|(idx, _)| idx);
 
         let top_center = g.top + Vec3::new(d2.x, d2.y, step);
         let find_top_links = |origin: Vec3| {
+            let beneath = (origin.z - middle).clamp(0.0, 120.0);
             let fwd = find_first_area_in_direction(
                 world,
                 areas,
                 origin,
                 g.dir.opposite(),
                 near_range,
-                120.0,
+                beneath,
                 step,
             )
             .filter(|&idx| Some(idx) != bottom_idx);
@@ -1452,7 +1660,7 @@ fn link_ladders<W: NavWorld + ?Sized>(
                 origin,
                 g.dir.left(),
                 near_range,
-                120.0,
+                beneath,
                 step,
             )
             .filter(|&idx| Some(idx) != bottom_idx);
@@ -1462,7 +1670,7 @@ fn link_ladders<W: NavWorld + ?Sized>(
                 origin,
                 g.dir.right(),
                 near_range,
-                120.0,
+                beneath,
                 step,
             )
             .filter(|&idx| Some(idx) != bottom_idx);
@@ -1472,7 +1680,7 @@ fn link_ladders<W: NavWorld + ?Sized>(
                 origin,
                 g.dir,
                 2.0 * near_range,
-                120.0,
+                beneath,
                 step,
             )
             .filter(|&idx| Some(idx) != bottom_idx);
@@ -1941,12 +2149,13 @@ fn tag_places_from_hints<W: NavWorld + ?Sized>(world: &W, file: &mut NavFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec2;
 
     /// Simple AABB-backed mock world for deterministic Condition Zero nav_gen tests.
     struct MockWorld {
         solids: Vec<(Vec3, Vec3)>,
         seeds: Vec<Vec3>,
+        /// Solid for bodies only.
+        clips: Vec<(Vec3, Vec3)>,
         ladders: Vec<NavLadderHint>,
         zones: Vec<NavZoneHint>,
     }
@@ -1983,6 +2192,7 @@ mod tests {
                         Vec3::new(max.x, max.y + 32.0, ceiling_z),
                     ),
                 ],
+                clips: Vec::new(),
                 seeds: Vec::new(),
                 ladders: Vec::new(),
                 zones: Vec::new(),
@@ -2042,7 +2252,8 @@ mod tests {
             let mut best_n = Vec3::Z;
             let mut start_solid = false;
 
-            for &(bmin, bmax) in &self.solids {
+            let clips = self.clips.iter().filter(|_| hull != Hull::Point);
+            for &(bmin, bmax) in self.solids.iter().chain(clips) {
                 if let Some((t, n, ss)) = sweep_ray_aabb(start, end, bmin - ext, bmax + ext) {
                     if ss {
                         start_solid = true;
@@ -2070,7 +2281,8 @@ mod tests {
 
         fn point_contents(&self, pos: Vec3, hull: Hull) -> i32 {
             let ext = hull.half_extents();
-            for &(bmin, bmax) in &self.solids {
+            let clips = self.clips.iter().filter(|_| hull != Hull::Point);
+            for &(bmin, bmax) in self.solids.iter().chain(clips) {
                 let mn = bmin - ext;
                 let mx = bmax + ext;
                 if pos.x > mn.x
@@ -2096,6 +2308,16 @@ mod tests {
 
         fn zone_hints(&self) -> Vec<NavZoneHint> {
             self.zones.clone()
+        }
+    }
+
+    #[test]
+    fn a_start_high_in_the_air_or_in_a_wall_still_gives_a_mesh() {
+        for seed in [Vec3::new(150.0, 150.0, 700.0), Vec3::new(8.0, 150.0, 16.0)] {
+            let mut world = MockWorld::room_with_floor(Vec2::ZERO, Vec2::splat(300.0), 0.0, 900.0);
+            world.seeds = vec![seed];
+            let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+            assert!(!mesh.areas().is_empty(), "nothing from {seed}");
         }
     }
 
@@ -2152,6 +2374,215 @@ mod tests {
         let bytes = mesh.to_nav_file().to_bytes().expect("encode generated nav");
         let reparsed = NavFile::parse(&bytes).expect("decode generated nav");
         assert_eq!(reparsed.areas.len(), mesh.areas().len());
+    }
+
+    /// A wall nobody sees is a wall; one with a door in it has a way through the door only.
+    #[test]
+    fn a_clip_brush_is_a_wall() {
+        let mut world = MockWorld::room_with_floor(Vec2::ZERO, Vec2::new(600.0, 300.0), 0.0, 200.0);
+        world.seeds = vec![Vec3::new(50.0, 150.0, 16.0)];
+        let beyond = |world: &MockWorld| {
+            let mesh = generate_nav_mesh(world, &NavGenConfig::default());
+            assert!(!mesh.areas().is_empty());
+            mesh.areas().iter().any(|a| a.se_corner.x > 400.0)
+        };
+        assert!(beyond(&world));
+        let wall = |from: f32, to: f32| {
+            let lo = Vec3::new(300.0, from, 0.0);
+            (lo, Vec3::new(304.0, to, 200.0))
+        };
+        world.clips = vec![wall(-32.0, 332.0)];
+        assert!(!beyond(&world), "through the wall");
+        world.clips = vec![wall(-32.0, 100.0), wall(200.0, 332.0)];
+        assert!(beyond(&world), "not through the door");
+    }
+
+    /// A thin wall nobody sees between two samples, or right at one, beside a wall one can see.
+    #[test]
+    fn a_thin_clip_brush_parts_the_floor() {
+        for x in [288.0, 300.0, 306.0] {
+            let mut world =
+                MockWorld::room_with_floor(Vec2::ZERO, Vec2::new(600.0, 300.0), 0.0, 200.0);
+            world.seeds = vec![Vec3::new(50.0, 150.0, 16.0)];
+            let wall = |from: f32, to: f32| {
+                let lo = Vec3::new(x, from, 0.0);
+                (lo, Vec3::new(x + 1.0, to, 200.0))
+            };
+            world.clips = vec![wall(-32.0, 200.0)];
+            let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+            let from = Vec3::new(150.0, 50.0, 10.0);
+            let to = Vec3::new(450.0, 50.0, 10.0);
+            let way = crate::path::find_path_simple(&mesh, from, to).unwrap();
+            assert!(way.reached_goal, "wall at {x}: no way around it");
+            let around = way.waypoints.iter().any(|w| w.pos.y > 200.0);
+            assert!(around, "wall at {x}: through it");
+        }
+    }
+
+    /// Nobody falls into a slot that is narrower than a body.
+    #[test]
+    fn a_slot_in_the_floor_is_no_end() {
+        let across = |wide: f32| {
+            let mut world =
+                MockWorld::room_with_floor(Vec2::ZERO, Vec2::new(600.0, 300.0), -300.0, 200.0);
+            for (a, b) in [(-32.0, 292.0), (292.0 + wide, 632.0)] {
+                let floor = (Vec3::new(a, -32.0, -300.0), Vec3::new(b, 332.0, 0.0));
+                world.solids.push(floor);
+            }
+            world.seeds = vec![Vec3::new(50.0, 150.0, 16.0)];
+            let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+            let at = |x: f32| mesh.get_nav_area(Vec3::new(x, 150.0, 20.0), 60.0);
+            let (a, b) = (at(100.0).unwrap(), at(500.0));
+            b.is_some_and(|b| {
+                let mut seen = vec![a];
+                let mut next = 0;
+                while next < seen.len() {
+                    for d in NavDir::ALL {
+                        for &to in mesh.adjacent_indices(seen[next], d) {
+                            push_unique(&mut seen, to);
+                        }
+                    }
+                    next += 1;
+                }
+                seen.contains(&b)
+            })
+        };
+        assert!(across(16.0), "stops at a slot");
+        assert!(!across(120.0), "walks on air");
+    }
+
+    /// Under a thin rail one goes ducked, and up the steps of boxes upright.
+    #[test]
+    fn a_body_knows_where_to_duck() {
+        let mut world = MockWorld::room_with_floor(Vec2::ZERO, Vec2::new(600.0, 300.0), 0.0, 400.0);
+        world.seeds = vec![Vec3::new(50.0, 150.0, 16.0)];
+        let ducks = |world: &MockWorld, x: f32| {
+            let mesh = generate_nav_mesh(world, &NavGenConfig::default());
+            let area = mesh.get_nav_area(Vec3::new(x, 150.0, 20.0), 200.0).unwrap();
+            mesh.areas()[area].attributes.contains(NavAttribute::CROUCH)
+        };
+        world.clips = vec![(Vec3::new(300.0, 0.0, 45.0), Vec3::new(302.0, 300.0, 60.0))];
+        assert!(ducks(&world, 310.0) && !ducks(&world, 200.0));
+        world.clips.clear();
+        for k in 0..4 {
+            let at = 250.0 + 30.0 * k as f32;
+            let top = 25.0 * (k + 1) as f32;
+            let step = (Vec3::new(at, 0.0, 0.0), Vec3::new(at + 30.0, 300.0, top));
+            world.solids.push(step);
+        }
+        let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+        let up = mesh.areas().iter().filter(|a| a.nw_corner.z > 10.0);
+        let bad = up
+            .clone()
+            .filter(|a| a.attributes.contains(NavAttribute::CROUCH));
+        assert!(up.count() >= 2 && bad.count() == 0);
+    }
+
+    /// A ladder whose lower end is in a hole of its own is no way from the next corridor.
+    #[test]
+    fn a_ladder_far_away_is_no_way() {
+        let mut world = MockWorld::room_with_floor(Vec2::ZERO, Vec2::new(300.0, 300.0), 0.0, 300.0);
+        world.seeds = vec![Vec3::new(50.0, 150.0, 16.0)];
+        world.ladders = vec![NavLadderHint {
+            mins: Vec3::new(900.0, 125.0, 0.0),
+            maxs: Vec3::new(905.0, 175.0, 160.0),
+        }];
+        let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+        assert!(!mesh.areas().is_empty());
+        assert!(mesh.ladders().iter().all(|l| l.bottom_area_id.is_none()));
+        assert!((0..mesh.areas().len()).all(|a| mesh.ladder_up_indices(a).is_empty()));
+    }
+
+    /// Steps as high as they are deep, between walls that leave room for one row of samples only.
+    #[test]
+    fn a_steep_narrow_stair_is_a_way() {
+        let size = Vec2::new(600.0, 300.0);
+        let mut world = MockWorld::room_with_floor(Vec2::ZERO, size, 0.0, 400.0);
+        let mut solid =
+            |low: [f32; 3], high: [f32; 3]| world.solids.push((low.into(), high.into()));
+        solid([240.0, 0.0, 0.0], [400.0, 176.0, 400.0]);
+        solid([240.0, 224.0, 0.0], [400.0, 300.0, 400.0]);
+        solid([400.0, 0.0, 0.0], [600.0, 300.0, 160.0]);
+        for n in 0..10u8 {
+            let n = f32::from(n) * 16.0;
+            solid([240.0 + n, 176.0, 0.0], [400.0, 224.0, 16.0 + n]);
+        }
+        world.seeds = vec![Vec3::new(50.0, 150.0, 16.0)];
+        let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+        let place = |x: f32, z: f32| mesh.get_nav_area(Vec3::new(x, 150.0, z), 60.0).unwrap();
+        for (from, to) in [
+            (place(50.0, 20.0), place(550.0, 180.0)),
+            (place(550.0, 180.0), place(50.0, 20.0)),
+        ] {
+            let (mut seen, mut open) = (vec![from], vec![from]);
+            while let Some(i) = open.pop() {
+                for d in NavDir::ALL {
+                    for &n in mesh.adjacent_indices(i, d) {
+                        if !seen.contains(&n) {
+                            seen.push(n);
+                            open.push(n);
+                        }
+                    }
+                }
+            }
+            assert!(seen.contains(&to), "no way from {from} to {to}");
+        }
+    }
+
+    /// From a long roof one drops to the ground and does not walk up the wall.
+    #[test]
+    fn a_drop_has_no_way_back() {
+        let size = Vec2::new(900.0, 300.0);
+        let mut world = MockWorld::room_with_floor(Vec2::ZERO, size, 0.0, 400.0);
+        let roof = (Vec3::ZERO, Vec3::new(900.0, 100.0, 120.0));
+        world.solids.push(roof);
+        world.seeds = vec![Vec3::new(50.0, 50.0, 136.0), Vec3::new(50.0, 200.0, 16.0)];
+        let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+        let areas = mesh.areas();
+        let (mut down, mut up) = (0, 0);
+        for a in areas {
+            let to = a.connections.iter().flatten();
+            for b in to.filter_map(|id| areas.iter().find(|b| b.id == *id)) {
+                let rise = b.nw_corner.z - a.nw_corner.z;
+                down += usize::from(rise < -100.0);
+                up += usize::from(rise > 100.0);
+            }
+        }
+        assert!(down >= 3, "{down} drops");
+        assert_eq!(up, 0);
+    }
+
+    /// The way up out of a duct is shorter than the reach around its ends: the floor below is the
+    /// lower end all the same, and the one above the upper.
+    #[test]
+    fn a_short_ladder_knows_its_ends() {
+        let mut world = MockWorld::room_with_floor(Vec2::ZERO, Vec2::new(300.0, 300.0), 0.0, 300.0);
+        world
+            .solids
+            .push((Vec3::new(150.0, 0.0, 64.0), Vec3::new(300.0, 300.0, 80.0)));
+        world.seeds = vec![Vec3::new(50.0, 150.0, 16.0), Vec3::new(250.0, 150.0, 96.0)];
+        world.ladders = vec![NavLadderHint {
+            mins: Vec3::new(142.0, 125.0, 0.0),
+            maxs: Vec3::new(150.0, 175.0, 78.0),
+        }];
+        let mesh = generate_nav_mesh(&world, &NavGenConfig::default());
+        let l = &mesh.ladders()[0];
+        let height = |id: Option<u32>| {
+            let area = &mesh.areas()[mesh.area_index_by_id(id?)?];
+            Some(area.center().z)
+        };
+        assert!(height(l.bottom_area_id).unwrap() < 40.0, "{l:?}");
+        let tops = [
+            l.top_forward_area_id,
+            l.top_left_area_id,
+            l.top_right_area_id,
+            l.top_behind_area_id,
+        ];
+        let tops: Vec<f32> = tops.into_iter().filter_map(height).collect();
+        assert!(
+            !tops.is_empty() && tops.iter().all(|z| *z > 40.0),
+            "{tops:?}"
+        );
     }
 
     #[test]

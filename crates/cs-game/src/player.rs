@@ -1608,11 +1608,19 @@ pub(crate) fn reset_max_speed(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) 
 pub(crate) fn apply_max_speed(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, item: Option<f32>) {
     let id = eng.client_edict(slot);
     let freeze = g.rules.is_freeze_period();
-    let (is_vip, speed_override) = g
+    let (is_vip, speed_override, held, zoomed) = g
         .players
         .get(usize::from(slot))
         .and_then(Option::as_ref)
-        .map_or((false, None), |p| (p.is_vip, p.maxspeed_override));
+        .map_or((false, None, None, false), |p| {
+            (p.is_vip, p.maxspeed_override, p.active_item, p.fov != 90)
+        });
+    // A weapon of a plugin may be heavier or lighter; a scope slows as the base does.
+    let own = held
+        .filter(|_| !zoomed)
+        .and_then(|id| g.custom_weapons.active_for(slot, id))
+        .and_then(|spec| spec.speed);
+    let item = own.or(item);
     if let Some(v) = eng.ent_mut(id) {
         v.max_speed = if v.iuser1 != 0 {
             OBSERVER_MAX_SPEED
@@ -3204,7 +3212,10 @@ pub(crate) fn take_damage_with(
     };
     let attacker_slot = attacker.and_then(|a| player_slot(g, eng, a));
     let mut damage = damage;
-    if let Some(spec) = custom_weapon(g, attacker_slot, attacker_weapon)
+    let thrown = inflictor
+        .and_then(|i| eng.ent(i))
+        .is_some_and(|v| v.classname == "grenade");
+    if let Some(spec) = custom_weapon(g, attacker_slot, attacker_weapon, thrown)
         && spec.damage_mult.is_finite()
         && spec.damage_mult >= 0.0
     {
@@ -3276,13 +3287,18 @@ pub(crate) fn take_damage_with(
     call.result.map_or(took, |r| r != 0)
 }
 
-/// The custom weapon a player attacks with.
+/// The custom weapon a player attacks with. `thrown`: it is a grenade that hurts, which a gun
+/// in the hand has nothing to do with.
 fn custom_weapon(
     g: &GameState,
     slot: Option<usize>,
     weapon: Option<WeaponId>,
+    thrown: bool,
 ) -> Option<cs_mod_api::CustomWeaponSpec> {
     let (slot, weapon) = slot.zip(weapon)?;
+    if thrown && weapon != WeaponId::HeGrenade {
+        return None;
+    }
     g.custom_weapons.active_for(slot as u8, weapon).cloned()
 }
 
@@ -3313,7 +3329,7 @@ fn hurt_player(
     let inflictor_is_grenade = inflictor
         .and_then(|i| eng.ent(i))
         .is_some_and(|v| v.classname == "grenade");
-    let custom_weapon_spec = custom_weapon(g, attacker_slot, attacker_weapon);
+    let custom_weapon_spec = custom_weapon(g, attacker_slot, attacker_weapon, inflictor_is_grenade);
     if eng
         .ent(id)
         .is_some_and(|v| v.flags & cs_engine::consts::FL_GODMODE != 0)
@@ -3513,6 +3529,17 @@ fn hurt_player(
     if !(attacker_slot == Some(index) && bits & dmg::FALL != 0) {
         let hit = (damage, armor_before, teammate);
         log_hit(g, eng, slot, inflictor, attacker, attacker_weapon, hit);
+    }
+
+    if let (Some(spec), Some(a)) = (&custom_weapon_spec, attacker_slot) {
+        let hit = crate::mod_hooks::CustomWeaponEvent::Hit {
+            id: spec.id_name.trim().to_ascii_lowercase(),
+            attacker: a as u8,
+            victim: slot,
+            damage,
+            hit_group,
+        };
+        g.custom_weapons.note(hit);
     }
 
     // Apply custom weapon knockback if configured (`knockback != 1.0`).

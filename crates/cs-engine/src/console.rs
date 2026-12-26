@@ -1332,7 +1332,7 @@ impl<G: GameDll> Server<G> {
     }
 
     /// `Host_Map_f` (hw.dll `0x101cdf30`).
-    fn console_map(&self, args: &[String], raw: &str) -> ConsoleOutcome {
+    fn console_map(&mut self, args: &[String], raw: &str) -> ConsoleOutcome {
         let Some(first) = args.first() else {
             return output("map <levelname> : changes server to specified map\n");
         };
@@ -1356,11 +1356,14 @@ impl<G: GameDll> Server<G> {
                 clean(map)
             ));
         }
-        change_to(map)
+        let outcome = change_to(map);
+        self.outbox.new_server = matches!(outcome, ConsoleOutcome::ChangeLevel(_));
+        outcome
     }
 
     /// `Host_Changelevel_f` (hw.dll `0x101ccb80`).
-    fn console_changelevel(&self, args: &[String]) -> ConsoleOutcome {
+    fn console_changelevel(&mut self, args: &[String]) -> ConsoleOutcome {
+        self.outbox.new_server = false;
         let Some(map) = args.first() else {
             return output("changelevel <levelname> : continue game on a new level\n");
         };
@@ -1396,7 +1399,8 @@ impl<G: GameDll> Server<G> {
         output(words + "\n")
     }
 
-    fn console_restart(&self) -> ConsoleOutcome {
+    fn console_restart(&mut self) -> ConsoleOutcome {
+        self.outbox.new_server = false;
         ConsoleOutcome::ChangeLevel(self.map.name.clone())
     }
 

@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use cs_assets::nav::{NavAttribute, NavDir};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use crate::nav_gen::{HALF_HUMAN_WIDTH, HUMAN_HEIGHT, JUMP_CROUCH_HEIGHT, STEP_HEIGHT};
 use crate::nav_mesh::NavMesh;
@@ -111,23 +111,127 @@ impl NavPath {
 pub struct PathObstacles {
     pub doors: Vec<(Vec3, Vec3)>,
     pub breakables: Vec<(Vec3, Vec3)>,
+    /// Closed doors that neither a push nor the use key opens.
+    pub shut: Vec<Shut>,
+    grid: ObstacleGrid,
+}
+
+/// A door that something else opens: a button, if somebody can press one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shut {
+    pub low: Vec3,
+    pub high: Vec3,
+    /// Or a plate on the wall that somebody has to touch.
+    pub button: Option<Vec3>,
+}
+
+/// Whether what opens the door is a thin plate on the wall beside the passage: nobody runs into
+/// it who only wants to go through.
+pub fn beside_the_door(door: (Vec3, Vec3), plate: (Vec3, Vec3)) -> bool {
+    let (wide, size) = (door.1 - door.0, plate.1 - plate.0);
+    let across = usize::from(wide.x < wide.y);
+    size.x.min(size.y) < 10.0
+        && (plate.1[across] < door.0[across] || plate.0[across] > door.1[across])
+}
+
+/// Which boxes lie in which square of the map: a long search asks for each of thousands of steps
+/// what is in the way, and trying all boxes of a map with many of them took most of its time.
+#[derive(Debug, Clone, Default)]
+struct ObstacleGrid {
+    /// How many doors and breakables it was made of.
+    of: (usize, usize),
+    low: Vec2,
+    wide: usize,
+    high: usize,
+    /// Where the boxes of each square begin in `boxes`.
+    start: Vec<u32>,
+    /// Doors first, then breakables.
+    boxes: Vec<u32>,
+}
+
+impl ObstacleGrid {
+    const SIZE: f32 = 192.0;
+
+    /// The squares that a box touches, with the 16 units [`segment_intersects_aabb`] adds.
+    fn squares(&self, lo: Vec2, hi: Vec2) -> impl Iterator<Item = usize> + use<> {
+        let at =
+            |v: f32, most: usize| (v / Self::SIZE).clamp(0.0, most.max(1) as f32 - 1.0) as usize;
+        let (lo, hi, wide) = (lo - self.low, hi - self.low, self.wide);
+        let (x0, x1) = (at(lo.x, self.wide), at(hi.x, self.wide));
+        let (y0, y1) = (at(lo.y, self.high), at(hi.y, self.high));
+        (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| y * wide + x))
+    }
 }
 
 impl PathObstacles {
+    pub fn new(doors: Vec<(Vec3, Vec3)>, breakables: Vec<(Vec3, Vec3)>) -> Self {
+        const ROOM: Vec2 = Vec2::splat(17.0);
+        let all = || doors.iter().chain(&breakables);
+        let low = all().fold(Vec2::INFINITY, |v, b| v.min(b.0.truncate())) - ROOM;
+        let top = all().fold(Vec2::NEG_INFINITY, |v, b| v.max(b.1.truncate())) + ROOM;
+        let mut grid = ObstacleGrid {
+            of: (doors.len(), breakables.len()),
+            low,
+            ..Default::default()
+        };
+        let size = ((top - low) / ObstacleGrid::SIZE).ceil();
+        if all().next().is_some() && size.max_element() < 512.0 {
+            (grid.wide, grid.high) = (size.x.max(1.0) as usize, size.y.max(1.0) as usize);
+            let mut squares: Vec<Vec<u32>> = vec![Vec::new(); grid.wide * grid.high];
+            for (i, b) in all().enumerate() {
+                for s in grid.squares(b.0.truncate() - ROOM, b.1.truncate() + ROOM) {
+                    squares[s].push(i as u32);
+                }
+            }
+            grid.start.push(0);
+            for s in squares {
+                grid.boxes.extend(s);
+                grid.start.push(grid.boxes.len() as u32);
+            }
+        }
+        Self {
+            doors,
+            breakables,
+            shut: Vec::new(),
+            grid,
+        }
+    }
+
+    /// Whether a door nobody can push open is between two places.
+    pub fn shut_between(&self, a: Vec3, b: Vec3) -> bool {
+        let hits = |s: &Shut| segment_intersects_aabb(a, b, s.low, s.high);
+        self.shut.iter().any(hits)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.doors.is_empty() && self.breakables.is_empty()
     }
 
+    /// Whether a door and something breakable are between two places.
     fn check_segment(&self, a: Vec3, b: Vec3) -> (bool, bool) {
-        let has_door = self
-            .doors
-            .iter()
-            .any(|&(mn, mx)| segment_intersects_aabb(a, b, mn, mx));
-        let has_breakable = self
-            .breakables
-            .iter()
-            .any(|&(mn, mx)| segment_intersects_aabb(a, b, mn, mx));
-        (has_door, has_breakable)
+        let hits = |&(mn, mx): &(Vec3, Vec3)| segment_intersects_aabb(a, b, mn, mx);
+        let grid = &self.grid;
+        if grid.start.is_empty() || grid.of != (self.doors.len(), self.breakables.len()) {
+            return (
+                self.doors.iter().any(hits),
+                self.breakables.iter().any(hits),
+            );
+        }
+        let (lo, hi) = (a.min(b).truncate(), a.max(b).truncate());
+        let top = grid.low + Vec2::new(grid.wide as f32, grid.high as f32) * ObstacleGrid::SIZE;
+        let mut found = (false, false);
+        if hi.cmplt(grid.low).any() || lo.cmpgt(top).any() {
+            return found;
+        }
+        for s in grid.squares(lo, hi) {
+            for i in &grid.boxes[grid.start[s] as usize..grid.start[s + 1] as usize] {
+                match (*i as usize).checked_sub(self.doors.len()) {
+                    None => found.0 = found.0 || hits(&self.doors[*i as usize]),
+                    Some(i) => found.1 = found.1 || hits(&self.breakables[i]),
+                }
+            }
+        }
+        found
     }
 }
 
@@ -155,6 +259,22 @@ pub struct PathCostParams {
     pub allow_jump_down: bool,
     pub allow_ladders: bool,
     pub allow_crouch: bool,
+    /// What a border counts for that is higher or lower than a stair, for who cannot jump.
+    pub ledge_cost: f32,
+    /// Ids of areas where somebody got stuck: only when there is no other way. 0 is none.
+    pub shun: [u32; 4],
+}
+
+impl PathCostParams {
+    /// For somebody who neither ducks, jumps nor climbs, as hostages do.
+    pub fn upright() -> Self {
+        Self {
+            crouch_penalty: 60.0,
+            ledge_cost: 1500.0,
+            ladder_penalty: 30.0,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for PathCostParams {
@@ -172,6 +292,8 @@ impl Default for PathCostParams {
             allow_jump_down: true,
             allow_ladders: true,
             allow_crouch: true,
+            ledge_cost: 0.0,
+            shun: [0; 4],
         }
     }
 }
@@ -232,10 +354,24 @@ pub struct PathScratch {
     state_gen: Vec<u32>,
     closed_gen: Vec<u32>,
     parents: Vec<ParentLink>,
+    /// Where one comes into an area: large ones are long, and their middles tell little about it.
+    entries: Vec<Vec3>,
     open: BinaryHeap<HeapEntry>,
     chain: Vec<(usize, ParentLink)>,
     generation: u32,
+    /// Areas looked at in this frame.
+    spent: u32,
+    /// Places [`reachable`] has still to look at.
+    stack: Vec<usize>,
 }
+
+/// Units of the way that a border into a place to duck in, or to avoid, counts for.
+const COMING_IN: f32 = 16.0;
+/// Units of the way that a jump counts for.
+const JUMP_LENGTH: f32 = 60.0;
+
+/// So many areas may be looked at in one frame; who comes after that waits for the next one.
+const SPENT_MOST: u32 = 1200;
 
 impl Default for PathScratch {
     fn default() -> Self {
@@ -250,10 +386,28 @@ impl PathScratch {
             state_gen: Vec::new(),
             closed_gen: Vec::new(),
             parents: Vec::new(),
+            entries: Vec::new(),
             open: BinaryHeap::new(),
             chain: Vec::new(),
             generation: 0,
+            spent: 0,
+            stack: Vec::new(),
         }
+    }
+
+    /// A new frame: all searches may be made again.
+    pub fn rest(&mut self) {
+        self.spent = 0;
+    }
+
+    /// Areas looked at in this frame.
+    pub fn spent(&self) -> u32 {
+        self.spent
+    }
+
+    /// Enough searched for one frame.
+    pub fn tired(&self) -> bool {
+        self.spent >= SPENT_MOST
     }
 
     fn prepare(&mut self, n: usize) -> u32 {
@@ -268,6 +422,7 @@ impl PathScratch {
             self.state_gen.resize(n, 0);
             self.closed_gen.resize(n, 0);
             self.parents.resize(n, ParentLink::EMPTY);
+            self.entries.resize(n, Vec3::ZERO);
         }
         self.open.clear();
         self.chain.clear();
@@ -294,8 +449,9 @@ impl PathScratch {
     }
 
     #[inline]
-    fn set_open_node(&mut self, idx: usize, gen_id: u32, g: f32, parent: ParentLink) {
+    fn set_open_node(&mut self, idx: usize, gen_id: u32, g: f32, entry: Vec3, parent: ParentLink) {
         self.g_score[idx] = g;
+        self.entries[idx] = entry;
         self.state_gen[idx] = gen_id;
         self.parents[idx] = parent;
     }
@@ -362,8 +518,8 @@ pub fn find_path_with_scratch(
     };
 
     let gen_id = scratch.prepare(n);
-    scratch.set_open_node(start_idx, gen_id, 0.0, ParentLink::EMPTY);
-    let start_h = mesh.areas()[start_idx].center().distance(goal_pos_snapped);
+    scratch.set_open_node(start_idx, gen_id, 0.0, start, ParentLink::EMPTY);
+    let start_h = start.distance(goal_pos_snapped);
     scratch.open.push(HeapEntry {
         area_idx: start_idx,
         f_score: start_h,
@@ -378,6 +534,7 @@ pub fn find_path_with_scratch(
             continue;
         }
         scratch.mark_closed(curr, gen_id);
+        scratch.spent += 1;
 
         if Some(curr) == goal_idx_opt {
             closest_idx = curr;
@@ -388,6 +545,15 @@ pub fn find_path_with_scratch(
         let curr_area = &mesh.areas()[curr];
         let curr_center = curr_area.center();
         let curr_g = scratch.g_score(curr, gen_id);
+        let entry = scratch.entries[curr];
+        // A floor may go on below a closed door: what counts is from where to where one walks.
+        let came_from = match obstacles.shut.is_empty() {
+            true => None,
+            false if curr == start_idx => Some(start),
+            false => scratch
+                .parent(curr, gen_id)
+                .map(|link| mesh.areas()[link.prev_idx].center()),
+        };
 
         // 1. Expand 4 cardinal directions.
         for dir in NavDir::ALL {
@@ -401,7 +567,8 @@ pub fn find_path_with_scratch(
                 }
 
                 let is_bidir = mesh.adjacent_indices(next, dir.opposite()).contains(&curr);
-                let dz = next_area.center().z - curr_center.z;
+                let into = mesh.compute_closest_point_in_portal(curr, next, dir, entry);
+                let dz = mesh.rise(curr, next, into);
                 let is_jump_down = !is_bidir && dz < -STEP_HEIGHT;
                 if is_jump_down && !params.allow_jump_down {
                     continue;
@@ -419,13 +586,30 @@ pub fn find_path_with_scratch(
                 };
 
                 let next_center = next_area.center();
-                let dist = curr_center.distance(next_center).max(1.0);
+                if let Some(from) = came_from {
+                    let up = Vec3::Z * 20.0;
+                    let shut = |a: Vec3| obstacles.shut_between(a + up, next_center + up);
+                    if shut(curr_center) || shut(from) {
+                        continue;
+                    }
+                }
+                let dist = entry.distance(into).max(1.0);
                 let (has_door, has_breakable) = obstacles.check_segment(curr_center, next_center);
-                let edge_cost =
-                    compute_edge_cost(mesh, next, dist, None, how, has_door, has_breakable, params);
-                let cand_g = curr_g + edge_cost;
+                let edge_cost = compute_edge_cost(
+                    mesh,
+                    (curr, next),
+                    dist,
+                    how,
+                    has_door,
+                    has_breakable,
+                    params,
+                );
+                let mut cand_g = curr_g + edge_cost;
+                if params.ledge_cost > 0.0 && dz.abs() > STEP_HEIGHT {
+                    cand_g += params.ledge_cost;
+                }
                 if cand_g < scratch.g_score(next, gen_id) {
-                    let h = next_center.distance(goal_pos_snapped);
+                    let h = into.distance(goal_pos_snapped);
                     if h < closest_dist {
                         closest_dist = h;
                         closest_idx = next;
@@ -434,6 +618,7 @@ pub fn find_path_with_scratch(
                         next,
                         gen_id,
                         cand_g,
+                        into,
                         ParentLink {
                             prev_idx: curr,
                             how,
@@ -451,6 +636,7 @@ pub fn find_path_with_scratch(
         }
 
         // 2. Expand ladder connections (up and down).
+        let climb = |length: f32| length.max(25.0) * params.ladder_penalty.max(0.1);
         if params.allow_ladders {
             for &l_idx in mesh.ladder_up_indices(curr) {
                 let ladder = &mesh.ladders()[l_idx];
@@ -473,20 +659,19 @@ pub fn find_path_with_scratch(
                     {
                         continue;
                     }
-                    let dist = ladder.length.max(25.0);
                     let edge_cost = compute_edge_cost(
                         mesh,
-                        next,
-                        dist,
-                        Some(l_idx),
+                        (curr, next),
+                        entry.distance(ladder.bottom),
                         TraverseKind::LadderUp,
                         false,
                         false,
                         params,
                     );
-                    let cand_g = curr_g + edge_cost;
+                    let cand_g = curr_g + edge_cost + climb(ladder.length);
                     if cand_g < scratch.g_score(next, gen_id) {
-                        let h = mesh.areas()[next].center().distance(goal_pos_snapped);
+                        let into = mesh.areas()[next].closest_point(ladder.top);
+                        let h = into.distance(goal_pos_snapped);
                         if h < closest_dist {
                             closest_dist = h;
                             closest_idx = next;
@@ -495,6 +680,7 @@ pub fn find_path_with_scratch(
                             next,
                             gen_id,
                             cand_g,
+                            into,
                             ParentLink {
                                 prev_idx: curr,
                                 how: TraverseKind::LadderUp,
@@ -522,20 +708,19 @@ pub fn find_path_with_scratch(
                 if next == curr || scratch.is_closed(next, gen_id) || mesh.is_area_blocked(next) {
                     continue;
                 }
-                let dist = ladder.length.max(25.0);
                 let edge_cost = compute_edge_cost(
                     mesh,
-                    next,
-                    dist,
-                    Some(l_idx),
+                    (curr, next),
+                    entry.distance(ladder.top),
                     TraverseKind::LadderDown,
                     false,
                     false,
                     params,
                 );
-                let cand_g = curr_g + edge_cost;
+                let cand_g = curr_g + edge_cost + climb(ladder.length);
                 if cand_g < scratch.g_score(next, gen_id) {
-                    let h = mesh.areas()[next].center().distance(goal_pos_snapped);
+                    let into = mesh.areas()[next].closest_point(ladder.bottom);
+                    let h = into.distance(goal_pos_snapped);
                     if h < closest_dist {
                         closest_dist = h;
                         closest_idx = next;
@@ -544,6 +729,7 @@ pub fn find_path_with_scratch(
                         next,
                         gen_id,
                         cand_g,
+                        into,
                         ParentLink {
                             prev_idx: curr,
                             how: TraverseKind::LadderDown,
@@ -604,36 +790,116 @@ pub fn find_path_with_scratch(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Which of `goals` one can walk to from `start`. One look over the mesh for all of them: a whole
+/// search for each one visits the whole map every time something cannot be reached.
+pub fn reachable(
+    mesh: &NavMesh,
+    start: Vec3,
+    goals: &[Vec3],
+    scratch: &mut PathScratch,
+) -> Vec<bool> {
+    let mut found = vec![false; goals.len()];
+    let Some(from) = mesh.get_nearest_nav_area(start, false) else {
+        return found;
+    };
+    // Things lie beside walls, where the mesh ends a little before them.
+    let area = |goal: &Vec3| {
+        let near = |i: &usize| mesh.areas()[*i].closest_point(*goal).distance(*goal) < 90.0;
+        mesh.get_nearest_nav_area(*goal, false).filter(near)
+    };
+    let areas: Vec<Option<usize>> = goals.iter().map(area).collect();
+    let gen_id = scratch.prepare(mesh.areas().len());
+    scratch.mark_closed(from, gen_id);
+    let mut open = std::mem::take(&mut scratch.stack);
+    open.clear();
+    open.push(from);
+    let mut steps_done = 0u32;
+    while let Some(at) = open.pop() {
+        steps_done += 1;
+        // Everything found: the rest of the map does not matter.
+        if steps_done.is_multiple_of(64)
+            && areas
+                .iter()
+                .flatten()
+                .all(|a| scratch.is_closed(*a, gen_id))
+        {
+            break;
+        }
+        let middle = mesh.areas()[at].center();
+        let steps = NavDir::ALL.into_iter().flat_map(|d| {
+            let next = mesh.adjacent_indices(at, d).iter().copied();
+            next.filter(move |n| {
+                let into = mesh.compute_closest_point_in_portal(at, *n, d, middle);
+                mesh.rise(at, *n, into) <= JUMP_CROUCH_HEIGHT + 4.0
+            })
+        });
+        let up = mesh
+            .ladder_up_indices(at)
+            .iter()
+            .map(|l| &mesh.ladders()[*l]);
+        let up = up.filter(|l| !l.is_dangling).flat_map(|l| {
+            [
+                l.top_forward_area_id,
+                l.top_left_area_id,
+                l.top_right_area_id,
+                l.top_behind_area_id,
+            ]
+        });
+        let down = mesh
+            .ladder_down_indices(at)
+            .iter()
+            .map(|l| mesh.ladders()[*l].bottom_area_id);
+        let ladders = up
+            .chain(down)
+            .flatten()
+            .filter_map(|id| mesh.area_index_by_id(id));
+        for next in steps.chain(ladders) {
+            if !scratch.is_closed(next, gen_id) && !mesh.is_area_blocked(next) {
+                scratch.mark_closed(next, gen_id);
+                open.push(next);
+            }
+        }
+    }
+    scratch.stack = open;
+    scratch.spent += steps_done;
+    for (area, found) in areas.iter().zip(&mut found) {
+        *found = area.is_some_and(|a| scratch.is_closed(a, gen_id));
+    }
+    found
+}
+
+/// The way through `curr`, `dist` long, and over into `next`.
 fn compute_edge_cost(
     mesh: &NavMesh,
-    next_idx: usize,
+    (curr, next): (usize, usize),
     dist: f32,
-    ladder_idx: Option<usize>,
     how: TraverseKind,
     has_door: bool,
     has_breakable: bool,
     params: &PathCostParams,
 ) -> f32 {
-    let next_area = &mesh.areas()[next_idx];
+    let (here, next_area) = (&mesh.areas()[curr], &mesh.areas()[next]);
+    // A few steps are ducked, or avoided, even where one only comes in.
     let mut cost = dist;
-
-    if next_area.attributes.contains(NavAttribute::CROUCH) {
+    if here.attributes.contains(NavAttribute::CROUCH) {
         cost += params.crouch_penalty * dist;
+    }
+    if next_area.attributes.contains(NavAttribute::CROUCH) {
+        cost += params.crouch_penalty * COMING_IN;
+    }
+    if here.attributes.contains(NavAttribute::AVOID) {
+        cost += params.avoid_penalty * dist;
+    }
+    if next_area.attributes.contains(NavAttribute::AVOID) {
+        cost += params.avoid_penalty * COMING_IN;
     }
     if next_area.attributes.contains(NavAttribute::JUMP)
         || matches!(how, TraverseKind::Jump | TraverseKind::JumpDown(_))
     {
-        cost += params.jump_penalty * dist;
-    }
-    if next_area.attributes.contains(NavAttribute::AVOID) {
-        cost += params.avoid_penalty * dist;
-    }
-    if ladder_idx.is_some() {
-        cost *= params.ladder_penalty.max(0.1);
+        cost += params.jump_penalty * JUMP_LENGTH;
     }
     if params.danger_weight > 0.0 {
-        let danger = mesh.peek_danger(next_idx, params.team, params.now);
+        let danger = mesh.peek_danger(next, params.team, params.now);
         cost += danger * params.danger_weight;
     }
     if has_door {
@@ -641,6 +907,9 @@ fn compute_edge_cost(
     }
     if has_breakable {
         cost += params.breakable_cost;
+    }
+    if params.shun.contains(&next_area.id) {
+        cost += 3000.0;
     }
     cost
 }
@@ -1092,10 +1361,10 @@ mod tests {
                 crouch_penalty: 0.0,
                 ..Default::default()
             },
-            &PathObstacles {
-                doors: vec![(Vec3::new(140.0, 40.0, 0.0), Vec3::new(160.0, 60.0, 72.0))],
-                breakables: Vec::new(),
-            },
+            &PathObstacles::new(
+                vec![(Vec3::new(140.0, 40.0, 0.0), Vec3::new(160.0, 60.0, 72.0))],
+                Vec::new(),
+            ),
         )
         .expect("crouch path");
         assert!(
@@ -1104,6 +1373,72 @@ mod tests {
                 .iter()
                 .any(|w| w.action == PathAction::CrouchRequired)
         );
+    }
+
+    #[test]
+    fn hostages_are_led_around_a_ledge() {
+        // 1 -> 2 -> 4 goes over a wall of 40 units, 1 -> 3 -> 5 -> 4 is longer and flat.
+        let mut areas = vec![
+            area_rect(1, 0.0, 0.0, 100.0, 100.0, 0.0),
+            area_rect(2, 100.0, 0.0, 200.0, 100.0, 40.0),
+            area_rect(3, 0.0, 100.0, 100.0, 1400.0, 0.0),
+            area_rect(4, 200.0, 0.0, 300.0, 100.0, 0.0),
+            area_rect(5, 100.0, 1300.0, 300.0, 1400.0, 0.0),
+            area_rect(6, 200.0, 100.0, 300.0, 1300.0, 0.0),
+        ];
+        let links = [
+            (0, NavDir::East, 2),
+            (0, NavDir::South, 3),
+            (1, NavDir::East, 4),
+            (2, NavDir::East, 5),
+            (4, NavDir::North, 6),
+            (5, NavDir::North, 4),
+        ];
+        for (from, dir, to) in links {
+            areas[from].connections[dir.as_index()] = vec![to];
+        }
+        let mesh = NavMesh::from_nav_file(NavFile {
+            version: NAV_VERSION,
+            bsp_size: 1,
+            places: Vec::new(),
+            areas,
+            ladders: Vec::new(),
+        });
+        let (from, to) = (Vec3::new(50.0, 50.0, 0.0), Vec3::new(250.0, 50.0, 0.0));
+        let over = |params: PathCostParams| {
+            let way = find_path(&mesh, from, to, &params, &PathObstacles::default()).unwrap();
+            assert!(way.reached_goal);
+            way.waypoints.iter().any(|w| w.area_id == 2)
+        };
+        assert!(over(PathCostParams::default()), "a player jumps");
+        assert!(!over(PathCostParams::upright()), "a hostage cannot");
+    }
+
+    #[test]
+    fn the_way_is_measured_where_one_really_walks() {
+        // Two ways round a block from the end of a long floor: the middle of the floor is as far
+        // from both, the feet are at its south end.
+        let mut areas = vec![
+            area_rect(1, 0.0, 0.0, 100.0, 1000.0, 0.0),
+            area_rect(2, 100.0, 0.0, 500.0, 100.0, 0.0),
+            area_rect(3, 100.0, 900.0, 500.0, 1000.0, 0.0),
+            area_rect(4, 500.0, 0.0, 600.0, 1000.0, 0.0),
+        ];
+        areas[0].connections[NavDir::East.as_index()] = vec![2, 3];
+        areas[1].connections[NavDir::East.as_index()] = vec![4];
+        areas[2].connections[NavDir::East.as_index()] = vec![4];
+        let mesh = NavMesh::from_nav_file(NavFile {
+            version: NAV_VERSION,
+            bsp_size: 1,
+            places: Vec::new(),
+            areas,
+            ladders: Vec::new(),
+        });
+        for (y, by) in [(50.0, 2), (450.0, 2), (560.0, 3), (950.0, 3)] {
+            let to = Vec3::new(550.0, if by == 2 { 60.0 } else { 940.0 }, 0.0);
+            let way = find_path_simple(&mesh, Vec3::new(50.0, y, 0.0), to).unwrap();
+            assert!(way.waypoints.iter().any(|w| w.area_id == by), "from {y}");
+        }
     }
 
     #[test]
@@ -1194,6 +1529,49 @@ mod tests {
     }
 
     #[test]
+    fn the_squares_find_the_same_boxes_as_trying_all() {
+        let mut seed = 5u64;
+        let mut next = |most: f32| {
+            seed = crate::profile::mix64(seed.wrapping_add(1));
+            (seed >> 40) as f32 / (1u64 << 24) as f32 * most
+        };
+        let mut boxes = |n: usize| -> Vec<(Vec3, Vec3)> {
+            let one = |_| {
+                let at = Vec3::new(next(3000.0) - 1500.0, next(3000.0) - 2500.0, next(300.0));
+                (at, at + Vec3::new(next(260.0), next(90.0), next(120.0)))
+            };
+            (0..n).map(one).collect()
+        };
+        let fast = PathObstacles::new(boxes(60), boxes(90));
+        let ends = boxes(4000);
+        let slow = PathObstacles {
+            grid: ObstacleGrid::default(),
+            ..fast.clone()
+        };
+        let mut hit = 0;
+        for (a, b) in ends
+            .iter()
+            .zip(ends.iter().skip(1))
+            .map(|(x, y)| (x.0, y.1))
+        {
+            // Short steps as in the mesh, and long ones across the map.
+            for b in [b, a + (b - a).clamp_length_max(120.0)] {
+                assert_eq!(
+                    fast.check_segment(a, b),
+                    slow.check_segment(a, b),
+                    "{a} to {b}"
+                );
+                hit += usize::from(slow.check_segment(a, b) != (false, false));
+            }
+        }
+        assert!(hit > 500, "{hit}");
+        assert_eq!(
+            PathObstacles::default().check_segment(Vec3::ZERO, Vec3::ONE),
+            (false, false)
+        );
+    }
+
+    #[test]
     fn path_scratch_reuse_and_generation_wraparound_match_fresh_find_path() {
         let mut a1 = area_rect(1, 0.0, 100.0, 100.0, 200.0, 0.0);
         let mut a2 = area_rect(2, 100.0, 0.0, 200.0, 100.0, 0.0);
@@ -1226,6 +1604,11 @@ mod tests {
             (Vec3::new(50.0, 150.0, 0.0), Vec3::new(550.0, 550.0, 0.0)), // partial unreachable
             (Vec3::new(150.0, 50.0, 0.0), Vec3::new(150.0, 250.0, 0.0)),
         ];
+        let ends = queries.map(|q| q.1);
+        assert_eq!(
+            reachable(&mesh, queries[0].0, &ends, &mut scratch),
+            [true, true, false, true]
+        );
 
         for &(s, g) in &queries {
             let fresh = find_path(&mesh, s, g, &params, &obs);

@@ -19,7 +19,8 @@ const USAGE: &str = "usage: cargo xtask parity [--dir <path>] [--min <pct>]\n   
                      cargo xtask mod replay <dump.json> [--mod-path <override>] [--json]\n       \
                      cargo xtask mod-build [--out <dir>]\n       \
                      cargo xtask import-amxx <cstrike_or_amxmodx_dir> [--out-dir <dir>]\n       \
-                     cargo xtask map-check <map file or folder>... --gamedir <Half-Life folder> [--jobs 8] [--seconds 30] [--out target/map-check.json]";
+                     cargo xtask map-check <map file or folder>... --gamedir <Half-Life folder> [--jobs 8] [--seconds 30] [--out target/map-check.json]\n       \
+                     cargo xtask bots arena [--map <name> | --maps all] [--rounds <n>] [--a <cvar=v,..>] [--b <cvar=v,..>] [--seed <n>] [--jobs <n>] (--help for all)";
 
 const DEFAULT_DIR: &str = "docs/parity";
 const DEFAULT_WEB_OUT: &str = "dist/web";
@@ -93,6 +94,13 @@ fn main() -> ExitCode {
             }
         },
         Some("import-amxx") => match run_import_amxx(args) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some("bots") => match run_bots(args) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -197,6 +205,23 @@ fn finish_wasm_bindgen_result(
         }
         Err(e) => Err(format!("failed to invoke wasm-bindgen: {e}")),
     }
+}
+
+/// `bots arena`: bots against bots. It plays hours of the game, so it is a program of its own that
+/// is always built optimised; without the plugin languages of this one it is also a smaller build.
+fn run_bots(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    if args.next().as_deref() != Some("arena") {
+        return Err(format!("`bots` knows `arena`\n{USAGE}"));
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = std::process::Command::new(cargo)
+        .args(["run", "--quiet", "--release", "-p", "cs-arena", "--"])
+        .args(args)
+        .status()
+        .map_err(|e| format!("cannot start cargo: {e}"))?;
+    // A program that was killed has no code.
+    let code = status.code().and_then(|c| u8::try_from(c).ok());
+    Ok(ExitCode::from(code.unwrap_or(2)))
 }
 
 /// Stages `web/`, builds `cs-web` for `wasm32-unknown-unknown`, and emits JS bindings with `wasm-bindgen`.

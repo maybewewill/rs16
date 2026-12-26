@@ -95,6 +95,108 @@ pub struct CustomWeaponSpec {
     pub recoil_mult: f32,
     pub knockback: f32,
     pub cost: i32,
+    /// Shots in the time the base weapon takes for one: 2.0 is twice as fast.
+    pub fire_rate: f32,
+    pub spread_mult: f32,
+    /// Seconds for a new magazine.
+    pub reload_time: Option<f32>,
+    /// Spare rounds that come with it.
+    pub reserve: Option<i32>,
+    /// How fast its owner runs with it, in units per second.
+    pub speed: Option<f32>,
+    pub reload_sound: Option<String>,
+    pub deploy_sound: Option<String>,
+}
+
+impl CustomWeaponSpec {
+    /// The first value that no weapon can have, by its name and what it may be.
+    pub fn wrong(&self) -> Option<&'static str> {
+        let within = |x: f32, low: f32, high: f32| x >= low && x <= high;
+        let rounds = |n: Option<i32>, low: i32| n.is_none_or(|n| (low..=254).contains(&n));
+        let id = self.id_name.trim();
+        let checks = [
+            (
+                !id.is_empty() && id.len() <= 64,
+                "id must have 1 to 64 bytes",
+            ),
+            (
+                (1..=30).contains(&self.base_weapon),
+                "base must be a weapon of the game",
+            ),
+            (
+                within(self.damage_mult, 0.0, 100.0),
+                "damage must be from 0 to 100",
+            ),
+            (
+                within(self.fire_rate, 0.1, 10.0),
+                "fire_rate must be from 0.1 to 10",
+            ),
+            (rounds(self.clip_size, 1), "clip must be from 1 to 254"),
+            (rounds(self.reserve, 0), "reserve must be from 0 to 254"),
+            (
+                self.reload_time.is_none_or(|t| within(t, 0.1, 30.0)),
+                "reload_time must be from 0.1 to 30 seconds",
+            ),
+            (
+                within(self.recoil_mult, 0.0, 10.0),
+                "recoil must be from 0 to 10",
+            ),
+            (
+                within(self.spread_mult, 0.0, 10.0),
+                "spread must be from 0 to 10",
+            ),
+            (
+                self.speed.is_none_or(|x| within(x, 1.0, 2000.0)),
+                "speed must be from 1 to 2000",
+            ),
+            (
+                within(self.knockback, -100.0, 100.0),
+                "knockback must be from -100 to 100",
+            ),
+            (
+                within(self.deploy_speed_mult, 0.1, 10.0),
+                "deploy_speed_mult must be from 0.1 to 10",
+            ),
+            (self.cost >= 0, "price must not be less than 0"),
+        ];
+        checks.into_iter().find(|c| !c.0).map(|c| c.1)
+    }
+
+    /// Sets a value by the name plugins use for it; `false` for a name or a value that does not
+    /// fit.
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
+        let value = value.trim();
+        let number = value.parse::<f32>().ok().filter(|x| x.is_finite());
+        let whole = value.parse::<i32>().ok();
+        let text = || (!value.is_empty()).then(|| value.to_string());
+        let ratio = |to: &mut f32| number.map(|x| *to = x).is_some();
+        match key {
+            "id" | "id_name" => self.id_name = value.to_string(),
+            "base" | "base_weapon" => {
+                return value.parse().map(|n| self.base_weapon = n).is_ok();
+            }
+            "name" | "display_name" => self.display_name = value.to_string(),
+            "v_model" => self.v_model = text(),
+            "p_model" => self.p_model = text(),
+            "w_model" => self.w_model = text(),
+            "fire_sound" | "sound" => self.fire_sound = text(),
+            "reload_sound" => self.reload_sound = text(),
+            "deploy_sound" => self.deploy_sound = text(),
+            "damage" | "damage_mult" => return ratio(&mut self.damage_mult),
+            "fire_rate" => return ratio(&mut self.fire_rate),
+            "recoil" | "recoil_mult" => return ratio(&mut self.recoil_mult),
+            "spread" | "spread_mult" => return ratio(&mut self.spread_mult),
+            "knockback" => return ratio(&mut self.knockback),
+            "deploy_speed_mult" => return ratio(&mut self.deploy_speed_mult),
+            "clip" | "clip_size" => return whole.map(|n| self.clip_size = Some(n)).is_some(),
+            "reserve" => return whole.map(|n| self.reserve = Some(n)).is_some(),
+            "price" | "cost" => return whole.map(|n| self.cost = n).is_some(),
+            "reload_time" => return number.map(|x| self.reload_time = Some(x)).is_some(),
+            "speed" => return number.map(|x| self.speed = Some(x)).is_some(),
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl Default for CustomWeaponSpec {
@@ -113,6 +215,13 @@ impl Default for CustomWeaponSpec {
             recoil_mult: 1.0,
             knockback: 1.0,
             cost: 0,
+            fire_rate: 1.0,
+            spread_mult: 1.0,
+            reload_time: None,
+            reserve: None,
+            speed: None,
+            reload_sound: None,
+            deploy_sound: None,
         }
     }
 }

@@ -89,6 +89,8 @@ pub(crate) struct Outbox {
     /// The map the game asked to change to (`EngineApi::change_level`); the server's owner takes
     /// it between frames (`Server::take_pending_change_level`).
     pub(crate) change_level: Option<String>,
+    /// The next map is one of the command `map`: it shuts the server down first.
+    pub(crate) new_server: bool,
     /// The events queued for each client, waiting for its next update (see `events.rs`).
     pub(crate) events: Vec<crate::events::EventQueue>,
     /// The `event_t` delta schema `svc_event_reliable` is encoded with; `None` where the
@@ -176,6 +178,7 @@ impl Outbox {
             light_styles: default_light_styles(),
             dropped: 0,
             change_level: None,
+            new_server: false,
             events: vec![crate::events::EventQueue::default(); slots],
             event_schema: None,
             discard_direct: None,
@@ -830,6 +833,7 @@ impl EngineApi<'_> {
             return false;
         }
         self.outbox.change_level = Some(map.to_string());
+        self.outbox.new_server = false;
         true
     }
 }

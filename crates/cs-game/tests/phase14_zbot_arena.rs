@@ -15,6 +15,7 @@ use cs_engine::{ServerConfig, ServerMap};
 use cs_game::CsGame;
 use cs_game::weapons::WeaponId;
 use cs_platform::MemoryStorage;
+use cs_platform::xdg::nav_cache_filename;
 use cs_proto48::crypto::crc_map_bsp;
 use cs_vfs::{Vfs, VfsConfig};
 use glam::Vec3;
@@ -244,7 +245,7 @@ fn nav_cache_roundtrip_keyed_by_bsp_crc32() {
     assert!(!from_cache1);
     assert!(areas1 > 0);
 
-    let cached_file_a = cache_dir.join(format!("fy_pool_day_{crc_a:08x}.nav"));
+    let cached_file_a = cache_dir.join(nav_cache_filename("fy_pool_day", crc_a).unwrap());
     assert!(
         cached_file_a.is_file(),
         "expected cached file {}",
@@ -263,7 +264,7 @@ fn nav_cache_roundtrip_keyed_by_bsp_crc32() {
     // 3. Different bsp_crc32 -> cache miss, regenerates and writes new <map>_<crc_b>.nav.
     let (_built3, from_cache3, _areas3, _) = run_nav_cache_probe(&raw_b, Some(&cache_dir), false);
     assert!(!from_cache3);
-    let cached_file_b = cache_dir.join(format!("fy_pool_day_{crc_b:08x}.nav"));
+    let cached_file_b = cache_dir.join(nav_cache_filename("fy_pool_day", crc_b).unwrap());
     assert!(
         cached_file_b.is_file(),
         "expected new cache file {}",

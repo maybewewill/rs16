@@ -3,12 +3,16 @@
 mod bench;
 #[path = "../../cs-mod-host/tests/place_truth/mod.rs"]
 mod place_truth;
+mod plain;
+
+use std::path::Path;
 
 use bench::hand::{ATTACK, Hand};
 use bench::wasm::{host_with_wasm, rust_plugin};
 use bench::{Bench, host_with, plugin};
 
 use bench::said;
+use cs_engine::ServerAssets;
 
 const ARMS: &str = r#"
 from cs16 import Player
@@ -130,4 +134,122 @@ fn a_rust_plugin_handles_a_weapon() {
     assert!(b.active("live_b_rs"));
     let said = b.stored("live_b_rs", "weapons");
     assert_eq!(said.as_deref(), Some("7 40 true"));
+}
+
+const CUSTOM: &str = r#"
+from cs16 import mod, CustomWeapon, WeaponId
+
+@mod.info(id="custom", version="1.0.0", permissions=["entities", "commands", "storage"])
+def _meta():
+    pass
+
+mod.register_custom_weapon(CustomWeapon("fire_ak", WeaponId.AK47))
+
+def note(word):
+    mod.storage.set("said", mod.storage.get("said", "") + word + " ")
+
+def held(p):
+    gun = p.weapon(WeaponId.AK47)
+    return "-" if gun is None else str(gun.custom)
+
+def both():
+    a, b = mod.players()
+    note(f"{held(a)},{held(b)}")
+
+def take(p):
+    box = mod.entities("weaponbox")
+    note(str(len(box)))
+    x, y, z = box[0].origin
+    p.set_origin((x, y, z + 36))
+
+@mod.chat_command("/give")
+def give(player, args):
+    a, b = mod.players()
+    a.strip_weapons()
+    b.strip_weapons()
+    a.give_custom_weapon("fire_ak")
+    b.give_item("weapon_ak47")
+    both()
+    b.strip_weapons()
+
+@mod.chat_command("/drop")
+def drop(player, args):
+    mod.players()[0].drop_slot(1)
+
+@mod.chat_command("/take")
+def pick_up(player, args):
+    take(mod.players()[1])
+
+@mod.chat_command("/both")
+def tell(player, args):
+    both()
+
+@mod.chat_command("/slay")
+def slay(player, args):
+    mod.players()[int(args)].slay()
+
+@mod.chat_command("/round")
+def number(player, args):
+    note(str(mod.round.number))
+
+@mod.chat_command("/mine")
+def take_back(player, args):
+    a = mod.players()[0]
+    a.strip_weapons()
+    take(a)
+
+@mod.chat_command("/first")
+def first(player, args):
+    note(held(mod.players()[0]))
+
+@mod.chat_command("/plain")
+def plain_again(player, args):
+    a = mod.players()[0]
+    a.strip_weapons()
+    a.give_item("weapon_ak47")
+    note(held(a))
+"#;
+
+#[test]
+fn a_custom_weapon_stays_one_wherever_it_goes() {
+    // A box is picked up where it lies on a floor, which only a map with walls has.
+    let mut host = bench::host_with(&[]);
+    host.load_python_source("custom", "custom.py", CUSTOM, None)
+        .unwrap();
+    let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let files = ServerAssets::default();
+    let mut b = plain::Bench::on_map(host, &[], files, bench::walls(), &configs);
+    for line in ["mp_freezetime 0", "mp_autoteambalance 0", "mp_limitteams 0"] {
+        let _ = b.server.console_command(line);
+    }
+    let a = b.join("Keeper", 1, false);
+    b.join("Finder", 2, false);
+    b.run(6.0);
+    b.send(a, "say /give");
+    b.send(a, "say /drop");
+    // The box flies and comes to lie.
+    b.run(2.0);
+    b.send(a, "say /take");
+    b.run(0.5);
+    b.send(a, "say /both");
+    // The round is over; the next one starts, and the survivor keeps the gun.
+    b.send(a, "say /slay 0");
+    b.run(7.0);
+    b.send(a, "say /round");
+    b.send(a, "say /both");
+    b.send(a, "say /slay 1");
+    b.run(1.0);
+    b.send(a, "say /mine");
+    b.run(0.5);
+    b.send(a, "say /first");
+    b.run(7.0);
+    b.send(a, "say /first");
+    b.send(a, "say /plain");
+    let host = &b.server.game().host;
+    let said = host.stored("custom").and_then(|m| m.get("said").cloned());
+    assert_eq!(
+        said.unwrap_or_default().trim(),
+        "fire_ak,None 1 -,fire_ak 2 -,fire_ak 1 fire_ak fire_ak None"
+    );
+    b.finish();
 }

@@ -508,7 +508,10 @@ impl HostCallState {
     pub(crate) fn call_later(&mut self, name: String, args: Vec<LiveValue>) -> i32 {
         let result = match at_load(&name) {
             None => Err(LiveError::nowhere(&name)),
-            Some(p) if !self.permissions.contains(p) => Err(LiveError::Permission(p)),
+            // Listing one's own commands needs no permission while the server runs, either.
+            Some(p) if name != "command_add" && !self.permissions.contains(p) => {
+                Err(LiveError::Permission(p))
+            }
             Some(_) => {
                 self.ops.push(EngineOp::Live { name, args });
                 Ok(LiveValue::None)
@@ -636,66 +639,15 @@ pub fn parse_custom_weapon_spec(raw: &str) -> Option<CustomWeaponSpec> {
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim();
-        match key.as_str() {
-            "id" | "id_name" => spec.id_name = val.to_string(),
-            "base_weapon" | "base" => {
-                if let Ok(n) = val.parse::<u8>() {
-                    spec.base_weapon = n;
-                }
-            }
-            "display_name" | "name" => spec.display_name = val.to_string(),
-            "v_model" => spec.v_model = (!val.is_empty()).then(|| val.to_string()),
-            "p_model" => spec.p_model = (!val.is_empty()).then(|| val.to_string()),
-            "w_model" => spec.w_model = (!val.is_empty()).then(|| val.to_string()),
-            "fire_sound" | "sound" => spec.fire_sound = (!val.is_empty()).then(|| val.to_string()),
-            "damage_mult" => {
-                if let Ok(f) = val.parse::<f32>()
-                    && f.is_finite()
-                {
-                    spec.damage_mult = f;
-                }
-            }
-            "clip_size" | "clip" => {
-                if let Ok(n) = val.parse::<i32>() {
-                    spec.clip_size = Some(n.max(0));
-                }
-            }
-            "deploy_speed_mult" => {
-                if let Ok(f) = val.parse::<f32>()
-                    && f.is_finite()
-                {
-                    spec.deploy_speed_mult = f;
-                }
-            }
-            "recoil_mult" => {
-                if let Ok(f) = val.parse::<f32>()
-                    && f.is_finite()
-                {
-                    spec.recoil_mult = f;
-                }
-            }
-            "knockback" => {
-                if let Ok(f) = val.parse::<f32>()
-                    && f.is_finite()
-                {
-                    spec.knockback = f;
-                }
-            }
-            "cost" => {
-                if let Ok(n) = val.parse::<i32>() {
-                    spec.cost = n.max(0);
-                }
-            }
-            _ => {}
-        }
-    }
-    if spec.id_name.is_empty() {
-        return None;
+        // A value that does not read is left as the base weapon has it.
+        spec.set(&k.trim().to_ascii_lowercase(), v);
     }
     if spec.display_name.is_empty() {
         spec.display_name = spec.id_name.clone();
+    }
+    if let Some(why) = spec.wrong() {
+        tracing::warn!(id = spec.id_name, why, "a custom weapon is refused");
+        return None;
     }
     Some(spec)
 }

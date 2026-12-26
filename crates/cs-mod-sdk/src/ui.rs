@@ -299,6 +299,77 @@ impl CustomWeaponBuilder {
         self
     }
 
+    /// The name players read; the same as [`display_name`](Self::display_name).
+    pub fn name(self, name: impl Into<String>) -> Self {
+        self.display_name(name)
+    }
+
+    /// Damage against the base weapon: 2.0 is twice as much.
+    pub fn damage(mut self, x: f32) -> Self {
+        self.spec.damage_mult = x;
+        self
+    }
+
+    /// Shots in the time the base weapon takes for one.
+    pub fn fire_rate(mut self, x: f32) -> Self {
+        self.spec.fire_rate = x;
+        self
+    }
+
+    /// Rounds in a magazine.
+    pub fn clip(mut self, x: i32) -> Self {
+        self.spec.clip_size = Some(x);
+        self
+    }
+
+    /// Spare rounds that come with it.
+    pub fn reserve(mut self, x: i32) -> Self {
+        self.spec.reserve = Some(x);
+        self
+    }
+
+    /// Seconds for a new magazine.
+    pub fn reload_time(mut self, x: f32) -> Self {
+        self.spec.reload_time = Some(x);
+        self
+    }
+
+    /// Kick against the base weapon.
+    pub fn recoil(mut self, x: f32) -> Self {
+        self.spec.recoil_mult = x;
+        self
+    }
+
+    /// Spread of the bullets against the base weapon.
+    pub fn spread(mut self, x: f32) -> Self {
+        self.spec.spread_mult = x;
+        self
+    }
+
+    /// How fast its owner runs, in units per second.
+    pub fn speed(mut self, x: f32) -> Self {
+        self.spec.speed = Some(x);
+        self
+    }
+
+    /// What `player.buy_custom_weapon` takes.
+    pub fn price(mut self, x: i32) -> Self {
+        self.spec.cost = x;
+        self
+    }
+
+    /// Heard when a new magazine goes in.
+    pub fn reload_sound(mut self, sample: impl Into<String>) -> Self {
+        self.spec.reload_sound = Some(sample.into());
+        self
+    }
+
+    /// Heard when the weapon is drawn.
+    pub fn deploy_sound(mut self, sample: impl Into<String>) -> Self {
+        self.spec.deploy_sound = Some(sample.into());
+        self
+    }
+
     pub fn build(self) -> CustomWeaponSpec {
         self.spec
     }

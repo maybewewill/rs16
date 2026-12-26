@@ -70,6 +70,7 @@ pub(crate) fn get_attr(
         "silenced" => "weapon_silenced",
         "burst" => "weapon_burst",
         "entity_number" => "weapon_number",
+        "custom" => "weapon_custom",
         _ => {
             let why = format!("'Weapon' has no attribute '{attr}'");
             return Err(vm.runtime_err("AttributeError", why));

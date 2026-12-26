@@ -14,7 +14,9 @@ pub mod bots;
 pub mod call;
 pub mod camera;
 pub mod clients;
+pub mod commands;
 pub mod control;
+pub mod custom;
 pub mod cvars;
 pub mod data;
 pub mod entities;
@@ -42,6 +44,7 @@ pub mod zones;
 
 pub use call::Reply;
 pub use camera::Camera;
+pub use commands::{add_command, commands, find_target, show_activity};
 pub use cvars::{Cvar, CvarInfo};
 pub use data::PlayerData;
 pub use entities::{

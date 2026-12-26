@@ -17,6 +17,7 @@ pub struct BotsState {
     smoke_clouds: Vec<TrackedSmoke>,
     voice_end: [f64; MAX_PLAYERS],
     next_quota_check: f64,
+    smarts: smart::Smarts,
 }
 
 impl BotManager {
@@ -54,6 +55,12 @@ impl BotManager {
             slots,
             next_bot_id: _,
             path_scratch: _,
+            ladders: _,
+            nav_in_background: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                nav_job: _,
+            smarts,
+            smart_scratch: _,
         } = self;
         BotsState {
             map_name: nav_map_name.clone(),
@@ -67,6 +74,7 @@ impl BotManager {
             smoke_clouds: smoke_clouds.clone(),
             voice_end: *voice_end,
             next_quota_check: *next_quota_check,
+            smarts: smarts.clone(),
         }
     }
 
@@ -91,6 +99,7 @@ impl BotManager {
         self.smoke_clouds = state.smoke_clouds;
         self.voice_end = state.voice_end;
         self.next_quota_check = state.next_quota_check;
+        self.smarts = state.smarts;
     }
 }
 
@@ -101,7 +110,8 @@ impl BotSlot {
         if f64::from(self.prev_cmd_time) <= now + 0.5 {
             return;
         }
-        let new = Self::new(self.id, now, self.profile.clone(), settings, self.id);
+        let turn = self.id as usize;
+        let new = Self::new(self.id, turn, now, self.profile.clone(), settings, self.id);
         let buy = match self.buy.done() {
             true => std::mem::take(&mut self.buy),
             false => new.buy.clone(),

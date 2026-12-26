@@ -14,7 +14,9 @@ use crate::vm::{HostBridge, PyVm};
 mod bots;
 mod camera;
 mod clients;
+mod commands;
 mod control;
+pub(crate) mod custom;
 pub(crate) mod cvars;
 mod data;
 mod entities;
@@ -51,6 +53,8 @@ const TOPICS: &[&Topic] = &[
     &bots::TOPIC,
     &camera::TOPIC,
     &clients::TOPIC,
+    &commands::TOPIC,
+    &custom::TOPIC,
     &control::TOPIC,
     &cvars::TOPIC,
     &data::TOPIC,
@@ -262,6 +266,15 @@ pub(crate) fn run(
             answer(vm, value)
         }
     }
+}
+
+/// The answer of a call that gives a player or nothing.
+pub(crate) fn player_or_none(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
+    let LiveValue::Entity(number @ 1..=32) = value else {
+        return Ok(PyVal::None);
+    };
+    let player = NativeObjKind::Player((number - 1) as u8);
+    Ok(PyVal::Handle(vm.alloc(HeapObj::Native(player))?))
 }
 
 /// The answer for a method that says whether it did it.

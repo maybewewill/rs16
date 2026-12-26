@@ -35,12 +35,16 @@ pub(in crate::server_host) struct Classes {
     unused: Vec<(String, i32)>,
     /// The plugin whose calls from its loading are being done.
     loading: Option<String>,
+    pub(super) commands: super::commands::PluginCommands,
+    pub(super) weapons: super::custom::Listeners,
     pub(in crate::server_host) asks: super::asks::Asks,
 }
 
 impl Classes {
     /// The plugin is gone, stopped or loaded anew: nothing of it stays.
     pub fn forget_mod(&mut self, mod_id: &str) {
+        self.commands.forget_mod(mod_id);
+        self.weapons.forget_mod(mod_id);
         self.control.forget_mod(mod_id);
         self.asks.forget_mod(mod_id);
         self.data.forget_mod(mod_id);
@@ -176,6 +180,7 @@ pub(in crate::server_host) fn tick(
     menus::tick(core_arc, game.as_deref_mut(), eng);
     tasks::tick(core_arc, game.as_deref_mut(), eng);
     super::asks::tick(core_arc, game.as_deref_mut(), eng);
+    super::custom::tick(core_arc, game.as_deref_mut(), eng);
     modes::tick(core_arc, game.as_deref_mut(), eng);
     player_class::tick(core_arc, game.as_deref_mut(), eng);
     looks::tick(core_arc, game.as_deref_mut(), eng);

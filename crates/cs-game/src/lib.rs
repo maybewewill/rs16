@@ -434,6 +434,12 @@ impl CsGame {
         self.state.bots.quota_enabled = true;
     }
 
+    /// Lets the game go on while the navigation mesh of a new map is made; bots stay where they
+    /// are until it is ready. Without this the first frame with a bot waits for it.
+    pub fn make_bot_nav_in_background(&mut self) {
+        self.state.bots.nav_in_background = true;
+    }
+
     /// Whether the bot navigation mesh has been built/loaded: it is built on the first frame
     /// that has a bot, so a server without bots never builds it.
     pub fn bot_nav_built(&self) -> bool {

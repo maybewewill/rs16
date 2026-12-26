@@ -538,6 +538,25 @@ impl ModInstance for PyModInstance {
             }
         }
 
+        // What `mod.commands()` lists.
+        let chat = self.vm.chat_commands.iter();
+        let chat = chat.map(|c| (&c.commands, false, &c.description, c.flags));
+        let console = self.vm.console_commands.iter();
+        let console = console.map(|c| (&c.commands, true, &c.description, c.flags));
+        for (names, console, description, flags) in chat.chain(console) {
+            for name in names {
+                bridge.ops.push(EngineOp::Live {
+                    name: "command_add".to_string(),
+                    args: vec![
+                        LiveValue::Text(name.clone()),
+                        LiveValue::Int(console.into()),
+                        LiveValue::Text(description.clone()),
+                        LiveValue::Int(flags.into()),
+                    ],
+                });
+            }
+        }
+
         // Schedule decorator-registered and top-level startup timers
         for t in &self.vm.startup_timers {
             bridge.timers.push(TimerRequest {
@@ -627,7 +646,7 @@ impl ModInstance for PyModInstance {
                 Some(idx) => (&raw_msg[..idx], raw_msg[idx..].trim()),
                 None => (raw_msg, ""),
             };
-            let matched: Vec<(bool, PyVal)> = self
+            let matched: Vec<(bool, u32, PyVal)> = self
                 .vm
                 .chat_commands
                 .iter()
@@ -636,7 +655,7 @@ impl ModInstance for PyModInstance {
                         .iter()
                         .any(|alias| alias.eq_ignore_ascii_case(cmd_tok))
                 })
-                .map(|cc| (cc.suppress, cc.func.clone()))
+                .map(|cc| (cc.suppress, cc.flags, cc.func.clone()))
                 .collect();
 
             if !matched.is_empty() {
@@ -650,7 +669,19 @@ impl ModInstance for PyModInstance {
                         return self.ended(done, errors);
                     }
                 };
-                for (suppress, func) in matched {
+                for (suppress, flags, func) in matched {
+                    let may = may_use(&mut self.vm, &mut bridge, Some(slot), flags);
+                    if !may.unwrap_or_else(|err| {
+                        errors.push(err);
+                        false
+                    }) {
+                        let refused = match suppress {
+                            true => HookAction::Supercede,
+                            false => HookAction::Handled,
+                        };
+                        combined_action = merge_hook_action(combined_action, refused);
+                        continue;
+                    }
                     let call_res = self.vm.call_callback_flexible(
                         func,
                         vec![
@@ -697,7 +728,7 @@ impl ModInstance for PyModInstance {
             && !self.vm.console_commands.is_empty()
         {
             let cmd_name = ctx.event.str_args[0].trim();
-            let matched: Vec<PyVal> = self
+            let matched: Vec<(u32, PyVal)> = self
                 .vm
                 .console_commands
                 .iter()
@@ -706,9 +737,11 @@ impl ModInstance for PyModInstance {
                         .iter()
                         .any(|alias| alias.eq_ignore_ascii_case(cmd_name))
                 })
-                .map(|cc| cc.func.clone())
+                .map(|cc| (cc.flags, cc.func.clone()))
                 .collect();
             if !matched.is_empty() {
+                let slot = (hook == HookId::ClientCommand)
+                    .then(|| u8::try_from(ctx.event.i32_args[0]).unwrap_or(0));
                 let player_val = if hook == HookId::ClientCommand {
                     let slot = u8::try_from(ctx.event.i32_args[0]).unwrap_or(0);
                     let id = match self.vm.alloc(HeapObj::Native(NativeObjKind::Player(slot))) {
@@ -739,7 +772,15 @@ impl ModInstance for PyModInstance {
                         return self.ended(done, errors);
                     }
                 };
-                for func in matched {
+                for (flags, func) in matched {
+                    let may = may_use(&mut self.vm, &mut bridge, slot, flags);
+                    if !may.unwrap_or_else(|err| {
+                        errors.push(err);
+                        false
+                    }) {
+                        combined_action = merge_hook_action(combined_action, HookAction::Handled);
+                        continue;
+                    }
                     let ret = match self.vm.call_callback_flexible(
                         func,
                         vec![player_val.clone(), PyVal::Handle(list_id)],
@@ -1261,6 +1302,23 @@ fn merge_hook_action(cur: HookAction, next: HookAction) -> HookAction {
     } else {
         HookAction::Continue
     }
+}
+
+/// Whether the player who typed a command may use it: a command without flags is for anybody,
+/// and so is the server's console.
+fn may_use(
+    vm: &mut PyVm,
+    bridge: &mut HostBridge<'_>,
+    slot: Option<u8>,
+    flags: u32,
+) -> Result<bool, PyError> {
+    let Some(slot) = slot.filter(|_| flags != 0) else {
+        return Ok(true);
+    };
+    let player = LiveValue::Entity(i64::from(slot) + 1);
+    let args = [player, LiveValue::Int(flags.into())];
+    let may = crate::live::call(vm, Some(bridge), "command_access", &args)?;
+    Ok(may == LiveValue::Int(1))
 }
 
 #[cfg(test)]

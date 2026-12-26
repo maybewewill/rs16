@@ -154,6 +154,9 @@ pub fn task(g: &GameState, slot: u8) -> Option<&'static str> {
             BotOrder::Follow(_) => "follow",
         });
     }
+    if let Some(doing) = crate::bots::smart_doing(g, slot) {
+        return Some(doing);
+    }
     Some(match own {
         BotTacticalState::Idle => "idle",
         BotTacticalState::Hunt | BotTacticalState::AssassinateVip => "hunt",

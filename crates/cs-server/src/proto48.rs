@@ -553,6 +553,7 @@ fn start(args: &[String]) -> Result<(), String> {
         game.load_motd(&vfs);
         game.load_map_cycle(&vfs);
         game.enable_cvar_bot_quota();
+        game.make_bot_nav_in_background();
         match host {
             Some(h) => {
                 let label = match (h.list_mods().is_empty(), h.has_amxx()) {

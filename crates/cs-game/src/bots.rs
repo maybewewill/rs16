@@ -22,9 +22,11 @@ use cs_bot::nav_gen::{
 };
 use cs_bot::nav_mesh::NavMesh;
 use cs_bot::path::{
-    NavPath, PathAction, PathCostParams, PathObstacles, PathScratch, find_path_with_scratch,
+    NavPath, PathAction, PathCostParams, PathObstacles, PathScratch, Shut, beside_the_door,
+    find_path_with_scratch, reachable,
 };
 use cs_bot::profile::{BotDifficulty, BotProfile, BotProfileDb, BotTeam, BotWeapon};
+use cs_bot::steps::{Ladder, Walker, past_mates, to_ladder};
 use cs_bot::tactics::{
     BotChatterEvent, BotJoinTeam, BotSettings, BotTacticalBrain, BotTacticalState, GroundPickup,
     GroundPickupKind, IncomingRadio, PerceivedEnemyCandidate, RadioMessage, SmokeCloud, SoundEvent,
@@ -55,6 +57,8 @@ use crate::teams::{
 };
 use crate::weapons::{AmmoType, WeaponId, item_info};
 
+mod nav_work;
+mod smart;
 mod state;
 pub use state::{BotsState, restore, snapshot};
 
@@ -96,6 +100,7 @@ impl NavWorld for EngineNavWorld<'_, '_> {
             "info_hostage_rescue",
             "armoury_entity",
             "game_player_equip",
+            "info_teleport_destination",
         ] {
             let mut cursor = None;
             while let Some(id) = self.0.find_by_classname(cursor, class) {
@@ -178,18 +183,7 @@ impl NavWorld for EngineNavWorld<'_, '_> {
     }
 
     fn trace_line_ignore_obstacles(&self, start: Vec3, end: Vec3) -> TraceResult {
-        let is_passable_brush = |id: EdictId| -> bool {
-            self.0.ent(id).is_some_and(|v| match v.classname.as_str() {
-                "func_door" => v.skin == 0,
-                "func_door_rotating" => true,
-                "func_breakable" => {
-                    v.health > 0.0
-                        && (v.spawnflags & SF_BREAK_TRIGGER_ONLY) == 0
-                        && crate::entity::entity_takes_damage(self.0, id)
-                }
-                _ => false,
-            })
-        };
+        let is_passable_brush = |id: EdictId| opens(self.0, id);
         let tr = self.0.trace_line(start, end, MoveFilter::NoMonsters, None);
         let Some(hit_id) = tr.ent.filter(|&id| is_passable_brush(id)) else {
             return tr.trace;
@@ -203,6 +197,44 @@ impl NavWorld for EngineNavWorld<'_, '_> {
             tr2.trace
         }
     }
+
+    fn trace_body(&self, start: Vec3, end: Vec3, hull: Hull) -> TraceResult {
+        let filter = MoveFilter::NoMonsters;
+        let hit = self.0.trace_hull_ents(start, end, hull, filter, None);
+        match hit.ent.filter(|id| opens(self.0, *id)) {
+            None => hit.trace,
+            Some(_) => {
+                let hit = self.0.trace_hull_ents(start, end, hull, filter, hit.ent);
+                if hit.ent.is_some_and(|id| opens(self.0, id)) {
+                    self.0.trace_hull(start, end, hull)
+                } else {
+                    hit.trace
+                }
+            }
+        }
+    }
+}
+
+/// Whether shots or a knife break this thing in a sensible time. Some maps have panes with the
+/// health of a wall.
+fn breaks(eng: &EngineApi<'_>, id: EdictId) -> bool {
+    eng.ent(id).is_some_and(|v| {
+        v.classname == "func_breakable"
+            && v.health > 0.0
+            && v.health < 3000.0
+            && (v.spawnflags & SF_BREAK_TRIGGER_ONLY) == 0
+            && crate::entity::entity_takes_damage(eng, id)
+    })
+}
+
+/// Whether a bot gets through this thing: a door, or something that breaks.
+fn opens(eng: &EngineApi<'_>, id: EdictId) -> bool {
+    eng.ent(id).is_some_and(|v| match v.classname.as_str() {
+        "func_door" => v.skin == 0 && shut_door(eng, id).is_none(),
+        "func_door_rotating" => shut_door(eng, id).is_none(),
+        "func_breakable" => breaks(eng, id),
+        _ => false,
+    })
 }
 
 /// Flattened per-frame movement and action output emitted to `run_player_move` with every command.
@@ -240,6 +272,12 @@ struct BotSlot {
     path_goal: Option<Vec3>,
     path_replan_time: f64,
     move_goal: Option<Vec3>,
+    /// Out of a place where it is stuck: first there, until when.
+    detour: Option<(Vec3, f64)>,
+    /// How many ways out it has tried: the next time another one.
+    detours: usize,
+    /// What lies around and can be walked to, and until when that is good enough.
+    pickups: (f64, Vec<GroundPickup>),
     /// Explicit destination set by `bot_goto_mark` (mp.dll `0x10023bce`), cleared upon arrival
     /// or round reset.
     goto_mark_goal: Option<Vec3>,
@@ -283,10 +321,20 @@ struct BotSlot {
     door_use_cooldown: f64,
     last_used_door: Option<(EdictId, f64)>,
     breakable_target: Option<(EdictId, Vec3, f32)>,
+    /// With the new brain: its mind, from the start of a life to its end.
+    body: Option<smart::Body>,
 }
 
 impl BotSlot {
-    fn new(id: u64, now: f64, profile: BotProfile, settings: &BotSettings, seed: u64) -> Self {
+    /// `turn` says which frames are its own, so that bots who come together think one by one.
+    fn new(
+        id: u64,
+        turn: usize,
+        now: f64,
+        profile: BotProfile,
+        settings: &BotSettings,
+        seed: u64,
+    ) -> Self {
         let mut brain = BotTacticalBrain::default();
         brain.on_round_reset(&profile, settings, seed);
         Self {
@@ -298,6 +346,9 @@ impl BotSlot {
             path_goal: None,
             path_replan_time: 0.0,
             move_goal: None,
+            detour: None,
+            detours: 0,
+            pickups: (0.0, Vec::new()),
             goto_mark_goal: None,
             order: None,
             look_target_angles: None,
@@ -319,8 +370,8 @@ impl BotSlot {
             jump_crouch_since: None,
             wiggle_until: 0.0,
             wiggle_sign: 1.0,
-            next_command: now as f32 + COMMAND_INTERVAL,
-            next_full_think: now as f32,
+            next_command: now as f32 + COMMAND_INTERVAL * (1.0 + (turn % 4) as f32 / 4.0),
+            next_full_think: now as f32 + FULL_THINK_INTERVAL * (turn / 4 % 3) as f32 / 3.0,
             prev_cmd_time: now as f32,
             cmd: BotCmd::default(),
             last_buttons: 0,
@@ -333,6 +384,7 @@ impl BotSlot {
             door_use_cooldown: 0.0,
             last_used_door: None,
             breakable_target: None,
+            body: None,
         }
     }
 }
@@ -393,6 +445,16 @@ pub(crate) struct BotManager {
     slots: [Option<BotSlot>; MAX_PLAYERS],
     next_bot_id: u64,
     path_scratch: PathScratch,
+    /// The ladders of the map, as they are in this frame.
+    ladders: Vec<(Vec3, Vec3)>,
+    /// Whether the game goes on while the mesh of a new map is made. Servers do that; tests, where
+    /// the same has to happen each time, wait for it.
+    pub(crate) nav_in_background: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    nav_job: Option<nav_work::NavJob>,
+    /// What the new brain knows of the map and of the round, for both teams.
+    smarts: smart::Smarts,
+    smart_scratch: cs_bot::smart::Scratch,
 }
 
 impl Default for BotManager {
@@ -429,11 +491,25 @@ impl Default for BotManager {
             slots: std::array::from_fn(|_| None),
             next_bot_id: 1,
             path_scratch: PathScratch::new(),
+            ladders: Vec::new(),
+            nav_in_background: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            nav_job: None,
+            smarts: smart::Smarts::default(),
+            smart_scratch: cs_bot::smart::Scratch::default(),
         }
     }
 }
 
 impl BotManager {
+    /// Whether the mesh of this map is still being made beside the game.
+    fn making_nav(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.nav_job.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     pub(crate) fn buy_state(&self, slot: usize) -> Option<&crate::bot_buy::BuyState> {
         self.slots.get(slot)?.as_ref().map(|b| &b.buy)
     }
@@ -839,9 +915,27 @@ fn upgrade_loaded_nav_ladders(eng: &EngineApi<'_>, mesh: NavMesh) -> (NavMesh, b
 }
 
 fn ensure_nav(g: &mut GameState, eng: &EngineApi<'_>) {
-    let map_name = eng.map_name().to_string();
-    if g.bots.nav_mesh.is_some() && g.bots.nav_map_name == map_name {
+    if g.bots.nav_mesh.is_some() && g.bots.nav_map_name == eng.map_name() {
         return;
+    }
+    let map_name = eng.map_name().to_string();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(job) = g.bots.nav_job.take().filter(|job| job.map == map_name) {
+        match job.take() {
+            Ok(None) => {
+                // The one of the last map is of no use here.
+                g.bots.nav_mesh = None;
+                g.bots.nav_job = Some(job);
+                return;
+            }
+            Ok(Some(mesh)) => {
+                let vfs = g.vfs.as_ref();
+                let bsp_info = vfs.and_then(|vfs| read_map_bsp_crc_and_len(vfs, &map_name));
+                return take_new_nav(g, map_name, mesh, bsp_info);
+            }
+            // Once more, and this time the game waits for it.
+            Err(()) => g.bots.nav_in_background = false,
+        }
     }
     if let Some(vfs) = g.vfs.as_ref()
         && let Some(mesh) = try_load_nav_from_vfs(vfs, &map_name)
@@ -880,7 +974,30 @@ fn ensure_nav(g: &mut GameState, eng: &EngineApi<'_>) {
         return;
     }
     let cfg = build_nav_config(eng, g.bots.settings.bot_quicksave, false);
-    let mut mesh = generate_nav_mesh(&EngineNavWorld(eng), &cfg);
+    #[cfg(not(target_arch = "wasm32"))]
+    if g.bots.nav_in_background
+        && let Some(job) = nav_work::NavJob::start(eng, &map_name, cfg.clone())
+    {
+        g.bots.nav_job = Some(job);
+        return;
+    }
+    let mesh = generate_nav_mesh(&EngineNavWorld(eng), &cfg);
+    take_new_nav(g, map_name, mesh, bsp_info);
+}
+
+/// Uses a mesh that was just made, and keeps it for the next time.
+fn take_new_nav(
+    g: &mut GameState,
+    map_name: String,
+    mut mesh: NavMesh,
+    bsp_info: Option<(u32, u32)>,
+) {
+    if mesh.areas().is_empty() {
+        tracing::warn!(
+            map = map_name,
+            "bots find no floor to walk on in this map: they stay where they are"
+        );
+    }
     if let Some((crc32, bsp_len)) = bsp_info {
         mesh.set_bsp_size(bsp_len);
         let mut file = mesh.to_nav_file();
@@ -1025,7 +1142,8 @@ fn select_bot_profile_and_name(
         Team::Ct => Some(cs_bot::profile::BotTeam::CounterTerrorist),
         _ => None,
     };
-    let diff = requested_diff.unwrap_or(g.bots.settings.bot_difficulty);
+    let own = smart::level_of(eng, team).unwrap_or(g.bots.settings.bot_difficulty);
+    let diff = requested_diff.unwrap_or(own);
     let max_clients = usize::from(eng.max_clients());
     let prefix = g.bots.settings.bot_prefix.trim();
     let active_names: Vec<String> = (0..max_clients)
@@ -1155,7 +1273,9 @@ pub(crate) fn add_bot(
     let seed = u64::from(g.rng) ^ u64::from(slot);
     let id = g.bots.next_bot_id;
     g.bots.next_bot_id += 1;
-    g.bots.slots[usize::from(slot)] = Some(BotSlot::new(id, now, profile, &g.bots.settings, seed));
+    let before = g.bots.slots.iter().flatten().count();
+    let bot = BotSlot::new(id, before, now, profile, &g.bots.settings, seed);
+    g.bots.slots[usize::from(slot)] = Some(bot);
     Some(slot)
 }
 
@@ -1420,7 +1540,7 @@ fn advance_smoke_clouds(
 }
 
 fn collect_obstacles(eng: &EngineApi<'_>) -> PathObstacles {
-    let mut obs = PathObstacles::default();
+    let (mut doors, mut breakables, mut shut) = (Vec::new(), Vec::new(), Vec::new());
     for class in ["func_door", "func_door_rotating"] {
         let mut cursor = None;
         while let Some(id) = eng.find_by_classname(cursor, class) {
@@ -1428,7 +1548,10 @@ fn collect_obstacles(eng: &EngineApi<'_>) -> PathObstacles {
                 && v.solid != SOLID_NOT
                 && !(class == "func_door" && v.skin != 0)
             {
-                obs.doors.push((v.absmin, v.absmax));
+                match shut_door(eng, id) {
+                    Some(door) => shut.push(door),
+                    None => doors.push((v.absmin, v.absmax)),
+                }
             }
             cursor = Some(id);
         }
@@ -1437,15 +1560,45 @@ fn collect_obstacles(eng: &EngineApi<'_>) -> PathObstacles {
     while let Some(id) = eng.find_by_classname(cursor, "func_breakable") {
         if let Some(v) = eng.ent(id)
             && v.solid != SOLID_NOT
-            && v.health > 0.0
-            && (v.spawnflags & SF_BREAK_TRIGGER_ONLY) == 0
-            && crate::entity::entity_takes_damage(eng, id)
+            && breaks(eng, id)
         {
-            obs.breakables.push((v.absmin, v.absmax));
+            breakables.push((v.absmin, v.absmax));
         }
         cursor = Some(id);
     }
-    obs
+    let mut all = PathObstacles::new(doors, breakables);
+    all.shut = shut;
+    all
+}
+
+/// A door with a name does not open for who pushes it, only for what calls the name: something one
+/// walks into, which is as good as an open door, or a button.
+fn shut_door(eng: &EngineApi<'_>, id: EdictId) -> Option<Shut> {
+    let v = eng.ent(id)?;
+    if v.targetname.is_empty() || (v.spawnflags & SF_DOOR_USE_ONLY) != 0 {
+        return None;
+    }
+    let callers = |class: &str| {
+        let (mut cursor, mut found) = (None, Vec::new());
+        while let Some(it) = eng.find_by_classname(cursor, class) {
+            found.extend(eng.ent(it).filter(|c| c.target == v.targetname));
+            cursor = Some(it);
+        }
+        found
+    };
+    let mut plates = callers("trigger_multiple");
+    plates.extend(callers("trigger_once"));
+    let door = (v.absmin, v.absmax);
+    if !(plates.iter()).all(|p| beside_the_door(door, (p.absmin, p.absmax))) {
+        return None;
+    }
+    plates.splice(0..0, callers("func_button"));
+    let button = plates.first().map(|b| (b.absmin + b.absmax) * 0.5);
+    Some(Shut {
+        low: v.absmin,
+        high: v.absmax,
+        button,
+    })
 }
 
 fn find_hostages(g: &GameState, eng: &EngineApi<'_>) -> Vec<TacticalHostage> {
@@ -1640,7 +1793,6 @@ fn collect_ground_pickups(eng: &EngineApi<'_>) -> Vec<GroundPickup> {
 fn reachable_pickups_for_bot(
     pickups: &[GroundPickup],
     mesh: Option<&NavMesh>,
-    obstacles: &PathObstacles,
     origin: Vec3,
     profile: &BotProfile,
     scratch: &mut PathScratch,
@@ -1658,14 +1810,14 @@ fn reachable_pickups_for_bot(
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let params = PathCostParams::default();
-    let mut reachable = Vec::new();
-    for (_, pickup) in ranked.into_iter().take(12) {
-        if find_path_with_scratch(mesh, origin, pickup.pos, &params, obstacles, scratch).is_some() {
-            reachable.push(pickup);
-        }
-    }
-    reachable
+    let wanted: Vec<GroundPickup> = ranked.into_iter().take(12).map(|r| r.1).collect();
+    let places: Vec<Vec3> = wanted.iter().map(|p| p.pos).collect();
+    let found = reachable(mesh, origin, &places, scratch);
+    wanted
+        .into_iter()
+        .zip(found)
+        .filter_map(|(p, found)| found.then_some(p))
+        .collect()
 }
 
 fn select_desired_weapon(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &BotCmd) {
@@ -1870,7 +2022,8 @@ fn replan_path_if_needed(
             .is_none_or(|g| g.distance_squared(goal) > 64.0 * 64.0)
         || now >= bot.path_replan_time;
 
-    if need_replan {
+    // When all want a new way in the same frame some of them get it in the next one.
+    if need_replan && !scratch.tired() {
         let params = PathCostParams {
             team: usize::from(my_team == BotTeam::CounterTerrorist),
             now,
@@ -2002,42 +2155,29 @@ fn feeler_reflex_adjustment(
     (adjust, want_climb_jump)
 }
 
-/// Smooth repulsion vector away from nearby alive teammates so bots fan smoothly through
-/// spawn exits and doorways instead of clumping or locking shoulders.
-fn teammate_separation(
+/// The living teammates of a bot, to walk past them.
+fn walking_mates(
     g: &GameState,
     eng: &EngineApi<'_>,
     self_slot: usize,
     my_team: Team,
-    origin: Vec3,
     max_clients: usize,
-) -> glam::Vec2 {
-    let mut push = glam::Vec2::ZERO;
-    for (other, slot_player) in g.players.iter().enumerate().take(max_clients) {
-        if other == self_slot {
-            continue;
-        }
-        let Some(op) = slot_player.as_ref() else {
-            continue;
-        };
-        if !op.alive || op.team != my_team {
-            continue;
-        }
-        let Some(ov) = eng.ent(eng.client_edict(other as u8)) else {
-            continue;
-        };
-        if (ov.origin.z - origin.z).abs() > 48.0 {
-            continue;
-        }
-        let delta = (origin - ov.origin).truncate();
-        let dist_sq = delta.length_squared();
-        if dist_sq > 1.0 && dist_sq < 46.0 * 46.0 {
-            let dist = dist_sq.sqrt();
-            let weight = ((46.0 - dist) / 46.0) * 0.70;
-            push += (delta / dist) * weight;
-        }
-    }
-    push
+) -> Vec<Walker> {
+    let all = g.players.iter().enumerate().take(max_clients);
+    let mates = all.filter(|(slot, p)| {
+        *slot != self_slot && p.as_ref().is_some_and(|p| p.alive && p.team == my_team)
+    });
+    mates
+        .filter_map(|(slot, _)| {
+            let id = slot as u8;
+            let v = eng.ent(eng.client_edict(id))?;
+            Some(Walker {
+                id,
+                pos: v.origin,
+                vel: v.velocity,
+            })
+        })
+        .collect()
 }
 
 fn point_to_aabb_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
@@ -2080,29 +2220,26 @@ fn compute_flash_alpha(p: &player::Player, now_f32: f32) -> f32 {
     (effective / 255.0).clamp(0.0, 1.0)
 }
 
+/// Where the ladders are. Asked once a frame, not once for each bot.
+fn func_ladders(eng: &EngineApi<'_>, boxes: &mut Vec<(Vec3, Vec3)>) {
+    boxes.clear();
+    let mut cursor = None;
+    while let Some(id) = eng.find_by_classname(cursor, "func_ladder") {
+        boxes.extend(eng.ent(id).map(|v| (v.absmin, v.absmax)));
+        cursor = Some(id);
+    }
+}
+
 fn find_touching_func_ladder(
-    eng: &EngineApi<'_>,
+    ladders: &[(Vec3, Vec3)],
     origin: Vec3,
     ducking: bool,
 ) -> Option<(Vec3, Vec3)> {
     let half_z = if ducking { 18.0 } else { 36.0 };
-    let p_min = origin - Vec3::new(20.0, 20.0, half_z + 2.0);
-    let p_max = origin + Vec3::new(20.0, 20.0, half_z + 2.0);
-    let mut cursor = None;
-    while let Some(id) = eng.find_by_classname(cursor, "func_ladder") {
-        if let Some(v) = eng.ent(id)
-            && v.absmin.x <= p_max.x
-            && v.absmax.x >= p_min.x
-            && v.absmin.y <= p_max.y
-            && v.absmax.y >= p_min.y
-            && v.absmin.z <= p_max.z
-            && v.absmax.z >= p_min.z
-        {
-            return Some((v.absmin, v.absmax));
-        }
-        cursor = Some(id);
-    }
-    None
+    let half = Vec3::new(20.0, 20.0, half_z + 2.0);
+    let touches =
+        |b: &&(Vec3, Vec3)| b.0.cmple(origin + half).all() && b.1.cmpge(origin - half).all();
+    ladders.iter().find(touches).copied()
 }
 
 /// Probes ahead along the bot's steering vector for a closed/stationary usable door
@@ -2206,17 +2343,22 @@ fn find_blocking_breakable(
 
     let is_valid_breakable = |id: EdictId| -> Option<(EdictId, Vec3, f32)> {
         let v = eng.ent(id)?;
-        if v.classname != "func_breakable"
-            || v.solid == SOLID_NOT
-            || v.health <= 0.0
-            || (v.spawnflags & SF_BREAK_TRIGGER_ONLY) != 0
-            || !crate::entity::entity_takes_damage(eng, id)
-        {
+        if v.solid == SOLID_NOT || !breaks(eng, id) {
             return None;
         }
-        let center = (v.absmin + v.absmax) * 0.5;
+        // A place on it that a shot from here reaches: something may stand in front of it.
+        let middle = (v.absmin + v.absmax) * 0.5;
+        let near = eye.clamp(v.absmin, v.absmax);
+        let reached = [middle, near.lerp(middle, 0.1), near.lerp(middle, 0.5)]
+            .into_iter()
+            .find(|p| {
+                let on = *p + (*p - eye).normalize_or_zero() * 4.0;
+                eng.trace_line(eye, on, MoveFilter::NoMonsters, Some(self_edict))
+                    .ent
+                    == Some(id)
+            })?;
         let dist_box = point_to_aabb_distance(origin, v.absmin, v.absmax);
-        Some((id, center, dist_box))
+        Some((id, reached, dist_box))
     };
 
     for z_off in [12.0_f32, 26.0, (eye.z - origin.z).max(16.0)] {
@@ -2276,7 +2418,8 @@ fn steer_path(
     ducking: bool,
     yaw_deg: f32,
     now: f64,
-    teammate_push: glam::Vec2,
+    me: &Walker,
+    mates: &[Walker],
     on_ladder: bool,
     touching_ladder: Option<(Vec3, Vec3)>,
 ) -> SteerResult {
@@ -2419,16 +2562,25 @@ fn steer_path(
         let center_bias_deg = (-lateral_off * 0.6).clamp(-12.0, 12.0);
         let climb_yaw = (into_yaw + center_bias_deg).rem_euclid(360.0);
 
+        let ladder = Ladder {
+            top: ladder_xy.extend(top_z),
+            bottom: ladder_xy.extend(bottom_z),
+            out: -into_xy,
+        };
+        let slowly = |go: glam::Vec2| {
+            let (fwd, right) = world_dir_to_move(go, yaw_deg);
+            (fwd * go.length(), right * go.length())
+        };
         let (target_yaw, target_pitch, fwd, right, steer_target) = if ascending {
             if feet_z < top_z + 2.0 {
                 if !on_ladder {
-                    let approach_dir = (ladder_xy - origin.truncate()).normalize_or_zero();
-                    let ay = approach_dir
-                        .y
-                        .atan2(approach_dir.x)
-                        .to_degrees()
-                        .rem_euclid(360.0);
-                    let (pf, pr) = world_dir_to_move(approach_dir, yaw_deg);
+                    let go = to_ladder(&EngineNavWorld(eng), me, feet_z, &ladder, true, mates);
+                    let ay = if go.length_squared() > 0.01 {
+                        go.y.atan2(go.x).to_degrees().rem_euclid(360.0)
+                    } else {
+                        into_yaw
+                    };
+                    let (pf, pr) = slowly(go);
                     (
                         ay,
                         -35.0,
@@ -2467,8 +2619,8 @@ fn steer_path(
             }
         } else if feet_z > bottom_z + 12.0 {
             if !on_ladder {
-                let approach_dir = (ladder_xy - origin.truncate()).normalize_or_zero();
-                let (pf, pr) = world_dir_to_move(approach_dir, yaw_deg);
+                let go = to_ladder(&EngineNavWorld(eng), me, feet_z, &ladder, false, mates);
+                let (pf, pr) = slowly(go);
                 (
                     into_yaw,
                     60.0,
@@ -2556,7 +2708,7 @@ fn steer_path(
     // Whisker/feeler obstacle reflex around doorframes/crates.
     let (feeler_adj, climb_jump) =
         feeler_reflex_adjustment(eng, self_edict, origin, ducking || path_crouch, world_dir);
-    let mut steer = world_dir + feeler_adj + teammate_push;
+    let (mut steer, _) = past_mates(me, (world_dir + feeler_adj).normalize_or_zero(), mates);
 
     // Smooth diagonal wiggle during stuck recovery (continuous rotated angle, never binary ±1).
     if now < bot.wiggle_until && world_dir.length_squared() > 1e-4 {
@@ -2975,6 +3127,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
     if !has_bots && !quota_pending {
         return;
     }
+    smart::read_settings(g, eng);
 
     ensure_nav(g, eng);
     if !has_bots {
@@ -3014,22 +3167,26 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         }
     }
 
+    func_ladders(eng, &mut g.bots.ladders);
+    g.bots.path_scratch.rest();
+    g.bots.smart_scratch.path.rest();
+    smart::frame(g, eng);
     let freeze_period = g.rules.is_freeze_period();
+    // Those with the classic brain; the new one looks around for itself.
+    let classic = |p: &player::Player| {
+        p.alive && p.joining == JoinState::Joined && !g.bots.smarts.plays(p.team)
+    };
     let any_full_due = !freeze_period
         && (0..max_clients).any(|slot| {
             eng.is_fake_client(slot as u8)
-                && g.players[slot]
-                    .as_ref()
-                    .is_some_and(|p| p.alive && p.joining == JoinState::Joined)
+                && g.players[slot].as_ref().is_some_and(&classic)
                 && g.bots.slots[slot]
                     .as_ref()
                     .is_some_and(|b| b.command_due(now_f32) && now_f32 >= b.next_full_think)
         });
     let any_needs_buy = (0..max_clients).any(|slot| {
         eng.is_fake_client(slot as u8)
-            && g.players[slot]
-                .as_ref()
-                .is_some_and(|p| p.alive && p.joining == JoinState::Joined)
+            && g.players[slot].as_ref().is_some_and(&classic)
             && g.bots.slots[slot]
                 .as_ref()
                 .is_some_and(|b| b.command_due(now_f32) && !b.buy.done())
@@ -3087,7 +3244,6 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         let has_buyzones = g.rules.map_has_buy_zone();
         let has_spawn_equip = has_spawn_game_player_equip(eng);
         let ground_pickups = collect_ground_pickups(eng);
-        let map_lower = eng.map_name().to_ascii_lowercase();
         let any_player_has_firearm = (0..max_clients)
             .filter_map(|s| g.players[s].as_ref())
             .any(|p| p.alive && (p.has_primary || !p.items[PISTOL_SLOT].is_empty()));
@@ -3097,13 +3253,14 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 GroundPickupKind::Weapon(w) if w.is_primary() || w.is_pistol()
             )
         });
-        let knife_only_arena = g.bots.settings.weapon_restrictions.is_knives_only()
-            || ((map_lower.starts_with("35hp") || map_lower.starts_with("ka_"))
-                && !has_gun_pickup
-                && !any_player_has_firearm)
-            || (has_spawn_equip && !has_buyzones && !has_gun_pickup && !any_player_has_firearm);
         let buy_secs = (eng.cvar_f32("mp_buytime") * 60.0).max(15.0);
         let within_buytime = now - g.rules.round_start_time() <= f64::from(buy_secs);
+        // Nobody has a gun, none lies around and none can be bought: a fight with knives, whatever
+        // the map is called.
+        let knife_only_arena = g.bots.settings.weapon_restrictions.is_knives_only()
+            || (!has_gun_pickup
+                && !any_player_has_firearm
+                && !(has_buyzones && within_buytime && !has_spawn_equip));
 
         let mut patrol_waypoints = Vec::new();
         patrol_waypoints.extend_from_slice(&bomb_sites);
@@ -3181,6 +3338,11 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             continue;
         }
 
+        if g.bots.smarts.plays(my_team) {
+            smart::command(g, eng, slot, now_f32);
+            continue;
+        }
+
         crate::bot_buy::update(g, eng, slot);
 
         // During `mp_freezetime`, bots finish buying and stand completely calm at their spawn
@@ -3208,7 +3370,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     pitch_deg: 0.0,
                     ..BotCmd::default()
                 };
-                b.next_full_think = now_f32;
+                // Not all of them in the first frame of the round.
+                b.next_full_think = now_f32 + FULL_THINK_INTERVAL * slot as f32 / 32.0;
                 msec = b.take_msec(now_f32);
                 yaw
             };
@@ -3303,14 +3466,30 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             let bot_pickups = if p.has_primary || knife_only_arena {
                 Vec::new()
             } else {
-                reachable_pickups_for_bot(
-                    &ground_pickups,
-                    g.bots.nav_mesh.as_ref(),
-                    &obstacles,
-                    hv.origin,
-                    &profile,
-                    &mut g.bots.path_scratch,
-                )
+                // Looking for the ways to all of it is much work: now and then, and not everybody
+                // in the same frame.
+                let (until, known) = &g.bots.slots[slot]
+                    .as_ref()
+                    .map_or((0.0, &[][..]), |b| (b.pickups.0, &b.pickups.1[..]));
+                if (now >= *until || now < *until - 2.0) && !g.bots.path_scratch.tired() {
+                    let new = reachable_pickups_for_bot(
+                        &ground_pickups,
+                        g.bots.nav_mesh.as_ref(),
+                        hv.origin,
+                        &profile,
+                        &mut g.bots.path_scratch,
+                    );
+                    if let Some(b) = g.bots.slots[slot].as_mut() {
+                        b.pickups = (now + 0.7 + slot as f64 * 0.01, new.clone());
+                    }
+                    new
+                } else {
+                    known
+                        .iter()
+                        .filter(|p| ground_pickups.contains(p))
+                        .copied()
+                        .collect()
+                }
             };
             let team_cant_buy = match my_team {
                 Team::Ct => g.rules.ct_cant_buy(),
@@ -3406,7 +3585,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             };
             let mut move_goal = if let Some(goal) = goto_goal {
                 Some(goal)
-            } else if is_planting_c4 {
+            } else if is_planting_c4 || g.bots.making_nav() {
+                // Without the mesh it would only run against walls.
                 None
             } else {
                 decision.move_goal
@@ -3576,12 +3756,15 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             };
 
             let on_ladder_now = hv.movetype == MOVETYPE_FLY
-                || find_touching_func_ladder(eng, hv.origin, (hv.flags & FL_DUCKING) != 0)
-                    .is_some();
+                || find_touching_func_ladder(
+                    &g.bots.ladders,
+                    hv.origin,
+                    (hv.flags & FL_DUCKING) != 0,
+                )
+                .is_some();
 
             // Stuck detection (3D progress on ladders, never 2D `.truncate()`, never IN_JUMP on ladder!).
             let mut want_stuck_recenter = false;
-            let mut stuck_tick_val = 0usize;
             if let Some(b) = g.bots.slots[slot].as_mut() {
                 let on_ladder_wp = b
                     .path
@@ -3632,9 +3815,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                                 b.crouch_jump_until = now + 0.45;
                             }
                         }
-                        if b.stuck_ticks >= 7 {
+                        if b.stuck_ticks >= 7 && b.detour.is_none() {
                             want_stuck_recenter = true;
-                            stuck_tick_val = usize::from(b.stuck_ticks);
                             b.path_replan_time = 0.0;
                         }
                         if b.stuck_ticks >= 14 {
@@ -3647,7 +3829,13 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 }
 
                 b.last_pos = hv.origin;
-                b.move_goal = move_goal;
+                // The way out is walked to its end. With the old goal back at the next thought it
+                // would go to and fro on one spot.
+                b.detour = b.detour.filter(|(to, until)| {
+                    let there = hv.origin.truncate().distance(to.truncate()) < 30.0;
+                    now < *until && !there && decision.visible_enemy_count == 0
+                });
+                b.move_goal = b.detour.map(|(to, _)| to).or(move_goal);
                 b.look_target_angles = Some(look_target_angles);
                 b.look_attacking = look_attacking;
                 b.look_enemy = look_enemy;
@@ -3691,11 +3879,29 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                         }
                     }
                 }
-                if let Some(&target_pt) = (!candidates.is_empty())
-                    .then(|| &candidates[(slot + stuck_tick_val) % candidates.len()])
+                let tried = g.bots.slots[slot].as_ref().map_or(0, |b| b.detours);
+                let turn = (slot + tried) % candidates.len().max(1);
+                candidates.rotate_left(turn);
+                // One that nobody and nothing stands in, if there is one.
+                let free = candidates.iter().find(|c| {
+                    let to = c.truncate().extend(hv.origin.z);
+                    let way = hv.origin + (to - hv.origin).clamp_length_max(48.0);
+                    let lift = Vec3::Z * 18.0;
+                    let hit = eng.trace_hull_ents(
+                        hv.origin + lift,
+                        way + lift,
+                        Hull::Crouched,
+                        MoveFilter::Normal,
+                        Some(eng.client_edict(slot_u8)),
+                    );
+                    hit.trace.fraction >= 1.0
+                });
+                if let Some(&target_pt) = free.or(candidates.first())
                     && let Some(b) = g.bots.slots[slot].as_mut()
                 {
                     b.move_goal = Some(target_pt);
+                    b.detour = Some((target_pt, now + 1.0));
+                    b.detours = tried + 1;
                     b.path = None;
                 }
             }
@@ -3736,15 +3942,23 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             250.0
         };
         let touching_ladder = if !frozen {
-            find_touching_func_ladder(eng, origin, ducking)
+            find_touching_func_ladder(&g.bots.ladders, origin, ducking)
         } else {
             None
         };
-        let on_ladder = !frozen && (hv.movetype == MOVETYPE_FLY || touching_ladder.is_some());
-        let teammate_push = if !frozen && !on_ladder {
-            teammate_separation(g, eng, slot, my_team, origin, max_clients)
+        // Beside a ladder, with the feet on the floor, nobody climbs yet.
+        let on_floor = hv.flags & FL_ONGROUND != 0;
+        let on_ladder =
+            !frozen && (hv.movetype == MOVETYPE_FLY || (touching_ladder.is_some() && !on_floor));
+        let me = Walker {
+            id: slot_u8,
+            pos: origin,
+            vel: hv.velocity,
+        };
+        let mates = if frozen {
+            Vec::new()
         } else {
-            glam::Vec2::ZERO
+            walking_mates(g, eng, slot, my_team, max_clients)
         };
         let (active_is_knife, active_is_pistol, has_gun_ammo) = g.players[slot]
             .as_ref()
@@ -3822,7 +4036,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     ducking,
                     b.cmd.yaw_deg,
                     now,
-                    teammate_push,
+                    &me,
+                    &mates,
                     on_ladder,
                     touching_ladder,
                 );
@@ -4116,6 +4331,7 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
     g.bots.sound_events.clear();
     // `CBotManager::RestartRound` forgets the active grenades.
     g.bots.smoke_clouds.clear();
+    smart::on_round_restart(g);
     if let Some(mesh) = g.bots.nav_mesh.as_mut() {
         mesh.clear_blocked();
     }
@@ -4128,6 +4344,7 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.path_goal = None;
             b.path_replan_time = 0.0;
             b.move_goal = None;
+            b.detour = None;
             b.goto_mark_goal = None;
             b.order = None;
             b.look_target_angles = None;
@@ -4161,6 +4378,16 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.breakable_target = None;
         }
     }
+}
+
+/// What a bot with the new brain is doing; `None` for all others.
+pub fn smart_doing(g: &GameState, slot: u8) -> Option<&'static str> {
+    smart::doing(g, slot)
+}
+
+/// What a bot with the new brain wants and how it gets on, for somebody who looks for a mistake.
+pub fn smart_why(g: &GameState, slot: u8) -> Option<String> {
+    smart::why(g, slot)
 }
 
 /// Returns the current tactical FSM state of bot `slot`, if active.

@@ -1,0 +1,28 @@
+[package]
+name = "cs-arena"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Bots against bots without a window or a port, faster than real time, with a table of what they did."
+
+[dependencies]
+cs-assets.workspace = true
+cs-bot.workspace = true
+cs-cvar.workspace = true
+cs-engine.workspace = true
+cs-game.workspace = true
+cs-mod-api.workspace = true
+cs-platform.workspace = true
+cs-pm.workspace = true
+cs-proto48.workspace = true
+cs-transport.workspace = true
+cs-vfs.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+cs-assets = { workspace = true, features = ["test-fixtures"] }
+
+[lints]
+workspace = true

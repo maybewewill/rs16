@@ -334,7 +334,8 @@ impl NavMesh {
             if !any_z && z > pos.z + 72.0 {
                 continue;
             }
-            let d2 = area.distance_squared_to_point(pos);
+            // With the height: from the mouth of a vent the floor of the cellar is not near.
+            let d2 = area.closest_point(pos).distance_squared(pos);
             if best.is_none_or(|(_, bd2)| d2 < bd2) {
                 best = Some((idx, d2));
             }
@@ -366,7 +367,7 @@ impl NavMesh {
                     return None;
                 }
                 let cp = area.closest_point(pos);
-                Some((idx, area.distance_squared_to_point(pos), cp))
+                Some((idx, cp.distance_squared(pos), cp))
             })
             .collect();
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -724,6 +725,13 @@ impl NavMesh {
         area.encounters
             .iter()
             .find(|e| e.from_id == from_id && e.to_id == to_id)
+    }
+
+    /// How far up (or down) the step from one area into its neighbour is, on the way through
+    /// `at`. The middles of two areas say nothing: a long slope has its own far below its end.
+    pub fn rise(&self, from_idx: usize, to_idx: usize, at: Vec3) -> f32 {
+        let (from, to) = (&self.map.areas[from_idx], &self.map.areas[to_idx]);
+        to.closest_point(at).z - from.closest_point(at).z
     }
 
     /// Compute closest point within the shared portal between `from_idx` and `to_idx` along `dir`.

@@ -124,7 +124,8 @@ impl ServerConfig {
 }
 
 impl<G: GameDll> Server<G> {
-    /// Switches to `map` without dropping anyone: the game deactivates the old map and every
+    /// Switches to `map` without dropping anyone, unless the command `map` asked for it, which
+    /// sends everybody away on a dedicated server: the game deactivates the old map and every
     /// client is taken out of the server, the spawn count goes up, the edicts (with serials no
     /// old id can match), the area tree and the precache tables are rebuilt for `map` and the
     /// game activates it; then every connected client restarts its sign-on, its old reliable
@@ -143,6 +144,9 @@ impl<G: GameDll> Server<G> {
     pub fn change_map(&mut self, map: ServerMap) {
         // `maps/<old>_unload.cfg` runs while the old map is still current (`sub_1020C5F0`).
         let _ = self.exec_map_unload_config();
+        if std::mem::take(&mut self.outbox.new_server) && !self.listen_server {
+            self.send_everybody_away();
+        }
         self.inactivate_fake_clients();
         // From here on nobody is sent anything.
         let mut inside = Vec::new();
@@ -210,6 +214,14 @@ impl<G: GameDll> Server<G> {
                 *t = 0.0;
             }
         }
+        // `SV_ActivateServer` (swds.dll `0x10203c50`) leaves `host_frametime` at that of its last
+        // physics pass, and the frame in which the map changed goes on with it: the clock of a new
+        // map starts with a step of 0.8 seconds.
+        self.frametime = self.settle_step().1;
+        self.run_physics();
+        self.finish_frame_touches();
+        self.sv_time += self.frametime;
+        self.frametime = 0.0;
     }
 
     /// The map the game asked to change to with `EngineApi::change_level` since the last call,
@@ -286,6 +298,16 @@ impl<G: GameDll> Server<G> {
             .get(usize::from(slot))
             .filter(|c| !c.is_free())
             .map_or(0, |c| c.chan.pending_reliable_bytes())
+    }
+
+    /// `Host_ShutdownServer`, which `map` calls before it starts the new map.
+    fn send_everybody_away(&mut self) {
+        for slot in 0..self.cfg.max_clients {
+            self.release_slot(slot, Some("Server shutting down"));
+        }
+        self.drain_outbox();
+        self.log_line("Server shutdown");
+        self.flush_log_lines();
     }
 
     /// The one way a client leaves, whatever the cause. With a `farewell` reason the client is

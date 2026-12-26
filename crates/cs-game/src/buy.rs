@@ -1212,6 +1212,49 @@ pub(crate) fn buy_weapon_by_id(
     true
 }
 
+/// Sells a weapon of a plugin: the price is taken and the weapon of the same kind is dropped, as
+/// with a weapon of the game. Where and when it may be bought is the plugin's to say. `false`
+/// for the dead, for an unknown weapon and without the money.
+pub fn buy_custom_weapon(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    id_name: &str,
+) -> bool {
+    let Some(spec) = g.custom_weapons.get(id_name) else {
+        return false;
+    };
+    let (price, base) = (spec.cost, WeaponId::from_i32(spec.base_weapon.into()));
+    let Some(base) = base else {
+        return false;
+    };
+    let alive = eng
+        .ent(eng.client_edict(slot))
+        .is_some_and(|v| v.health > 0.0 && v.deadflag == 0);
+    let account = g
+        .players
+        .get(usize::from(slot))
+        .and_then(Option::as_ref)
+        .map(|p| p.money);
+    let Some(account) = account.filter(|_| alive) else {
+        return false;
+    };
+    if account < price {
+        not_enough_money(g, eng, slot);
+        return false;
+    }
+    if is_primary_weapon(base) {
+        inventory::drop_primary(g, eng, slot);
+    } else if base != WeaponId::Knife {
+        inventory::drop_secondary(g, eng, slot);
+    }
+    if !crate::mod_hooks::give_custom_weapon(g, eng, slot, id_name) {
+        return false;
+    }
+    money::add_account(g, eng, slot, -price, true);
+    true
+}
+
 /// `m_rgAmmo[ammo_type]` of the player (0 for no such type).
 fn held_ammo(p: &crate::player::Player, ammo_type: i32) -> i32 {
     usize::try_from(ammo_type)

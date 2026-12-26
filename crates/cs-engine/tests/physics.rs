@@ -181,11 +181,14 @@ fn sv_time_restarts_at_each_map() {
         h.server.game().activate_times,
         vec![SV_TIME_AT_MAP_START, SV_TIME_AT_MAP_START]
     );
-    h.step(&mut [], 1);
+    // The frame of the change goes on with the step of the last pass, 0.1 s with one slot.
     assert_eq!(*h.server.game().start_frame_times.last().unwrap(), 1.0);
     h.step(&mut [], 1);
     let times = &h.server.game().start_frame_times;
-    assert!((times[times.len() - 1] - 1.0 - FRAME).abs() < EPS);
+    assert!((times[times.len() - 1] - 1.1).abs() < EPS);
+    h.step(&mut [], 1);
+    let times = &h.server.game().start_frame_times;
+    assert!((times[times.len() - 1] - 1.1 - FRAME).abs() < EPS);
 }
 
 #[test]

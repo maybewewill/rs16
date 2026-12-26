@@ -2,8 +2,10 @@
 //! Rust. Each topic notes under its own key.
 
 use cs_mod_sdk::live::Answer;
+use cs_mod_sdk::live::custom::CustomWeapon;
 use cs_mod_sdk::live::round::{Round, time_left};
 use cs_mod_sdk::live::weapons::bomb;
+use cs_mod_sdk::live::{add_command, commands};
 use cs_mod_sdk::{Cvar, HookAction, HostBridge, Player};
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
@@ -14,7 +16,28 @@ fn init(host: &mut impl HostBridge) -> i32 {
         host.storage_set("cvars", &why);
     }
     host.timer_after(1500, 1, 0);
+    custom(host);
     0
+}
+
+/// A weapon of its own; what happens with it is noted.
+fn custom(host: &mut impl HostBridge) {
+    // 26 is `CSW_DEAGLE`.
+    CustomWeapon::new("wasm_gun", 26)
+        .name("Wasm")
+        .clip(4)
+        .damage(0.5)
+        .register(host);
+    let shot = CustomWeapon::on_shot(host, "wasm_gun", |host, p| {
+        host.storage_set("shot", &p.0.to_string());
+    });
+    let hit = CustomWeapon::on_hit(host, "wasm_gun", |host, hit| {
+        let what = format!("{} {}", hit.victim.0, hit.damage > 1.0);
+        host.storage_set("hit", &what);
+    });
+    if let Err(why) = shot.and(hit) {
+        host.storage_set("shot", &why);
+    }
 }
 
 fn cvars(host: &mut impl HostBridge) -> Answer<String> {
@@ -58,7 +81,11 @@ fn weapons(host: &mut impl HostBridge) -> Answer<String> {
     ak.set_clip(host, 7)?;
     ak.set_reserve(host, 40)?;
     let clip = ak.clip(host)?;
-    Ok(format!("{clip} {} {}", ak.reserve(host)?, bomb(host)?.is_none()))
+    Ok(format!(
+        "{clip} {} {}",
+        ak.reserve(host)?,
+        bomb(host)?.is_none()
+    ))
 }
 
 fn round(host: &mut impl HostBridge) -> Answer<String> {
@@ -66,6 +93,17 @@ fn round(host: &mut impl HostBridge) -> Answer<String> {
     let freeze = Round.freeze(host)?;
     let score = Round.ct_score(host)?;
     Ok(format!("{number} {freeze} {score} {}", time_left(host)?))
+}
+
+fn command(host: &mut impl HostBridge) -> Answer<String> {
+    add_command(host, "wasm_cmd", true, "does things", 0)?;
+    let all = commands(host)?.len();
+    let p = Player(0);
+    Ok(format!(
+        "{all} {} {}",
+        p.has_access(host, 0)?,
+        p.has_access(host, 1 << 30)?
+    ))
 }
 
 fn on_timer(host: &mut impl HostBridge, _: i32, _: i32) -> HookAction {
@@ -77,6 +115,8 @@ fn on_timer(host: &mut impl HostBridge, _: i32, _: i32) -> HookAction {
     host.storage_set("weapons", &said);
     let said = round(host).unwrap_or_else(|why| why);
     host.storage_set("round", &said);
+    let said = command(host).unwrap_or_else(|why| why);
+    host.storage_set("commands", &said);
     HookAction::Continue
 }
 

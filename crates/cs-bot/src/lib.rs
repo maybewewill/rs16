@@ -9,4 +9,6 @@ pub mod nav_gen;
 pub mod nav_mesh;
 pub mod path;
 pub mod profile;
+pub mod smart;
+pub mod steps;
 pub mod tactics;

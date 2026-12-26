@@ -29,6 +29,8 @@ struct Weapon {
     bool burst() const { return number("weapon_burst") != 0; }
     /// The number AMX Mod X plugins know it by.
     int32_t entity_number() const { return number("weapon_number"); }
+    /// `text()`: the id given to `register_custom_weapon`; nothing for a weapon of the game.
+    live::Answer custom() const { return {"weapon_custom", of()}; }
 
     bool set_clip(int32_t clip) const { return set("weapon_set_clip", clip); }
     bool set_reserve(int32_t amount) const { return set("weapon_set_reserve", amount); }

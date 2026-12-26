@@ -18,7 +18,9 @@ mod bots;
 mod camera;
 mod classes;
 mod clients;
+mod commands;
 mod control;
+mod custom;
 mod cvars;
 mod data;
 mod entities;
@@ -54,6 +56,8 @@ const TOPICS: &[&[Function]] = &[
     clients::READS,
     camera::FUNCTIONS,
     clients::FUNCTIONS,
+    commands::FUNCTIONS,
+    custom::FUNCTIONS,
     control::FUNCTIONS,
     cvars::FUNCTIONS,
     data::FUNCTIONS,
@@ -174,6 +178,7 @@ impl LiveHost for HostLive<'_, '_> {
                 (
                     f,
                     clients::is_read(name)
+                        || commands::is_read(name)
                         || weapons::is_read(name)
                         || round::is_read(name)
                         || allowed(f.1),

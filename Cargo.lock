@@ -658,6 +658,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cs-arena"
+version = "2.0.0"
+dependencies = [
+ "cs-assets",
+ "cs-bot",
+ "cs-cvar",
+ "cs-engine",
+ "cs-game",
+ "cs-mod-api",
+ "cs-platform",
+ "cs-pm",
+ "cs-proto48",
+ "cs-transport",
+ "cs-vfs",
+ "glam",
+]
+
+[[package]]
 name = "cs-assets"
 version = "2.0.0"
 dependencies = [

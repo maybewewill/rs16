@@ -199,6 +199,8 @@ private:
 #include "live/call.hpp"
 #include "live/camera.hpp"
 #include "live/clients.hpp"
+#include "live/commands.hpp"
+#include "live/custom.hpp"
 #include "live/control.hpp"
 #include "live/cvars.hpp"
 #include "live/data.hpp"

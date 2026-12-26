@@ -512,6 +512,11 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
             })
             .unwrap_or(0.75);
 
+        if let Some(snd) = custom.as_ref().and_then(|s| s.deploy_sound.as_deref()) {
+            let id = self.edict();
+            self.eng
+                .emit_sound(id, CHAN_ITEM, snd, 1.0, ATTN_NORM, PITCH_NORM);
+        }
         self.tabulate_ammo();
         let view = self.eng.model_index(effective_view).unwrap_or(0);
         let weapon = self.eng.model_index(effective_weapon).unwrap_or(0);
@@ -607,6 +612,13 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         let j = (clip_size - self.weapon.clip).min(reserve);
         if j == 0 {
             return false;
+        }
+        let custom = self.g.custom_weapons.active_for(self.slot, self.weapon.id);
+        let delay = custom.and_then(|s| s.reload_time).unwrap_or(delay);
+        if let Some(snd) = custom.and_then(|s| s.reload_sound.clone()) {
+            let id = self.edict();
+            self.eng
+                .emit_sound(id, CHAN_ITEM, &snd, 1.0, ATTN_NORM, PITCH_NORM);
         }
         self.player_mut().next_attack = delay;
         self.reload_sound();
@@ -1040,6 +1052,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
     ) -> Vec3 {
         let shooter = self.edict();
         let (_, v_right, v_up) = self.view_vectors(shooter);
+        let spread = spread * self.spread_of_plugin();
         let shot = crate::bullets::Bullet {
             src,
             dir,
@@ -1082,6 +1095,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
     ) {
         let shooter = self.edict();
         let (_, v_right, v_up) = self.view_vectors(shooter);
+        let spread = spread * self.spread_of_plugin();
         crate::bullets::fire_bullets(
             self.g,
             self.eng,
@@ -1098,6 +1112,34 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
             bullet,
             damage,
         );
+    }
+
+    /// How a weapon of a plugin spreads its bullets, against the weapon it is made of.
+    fn spread_of_plugin(&self) -> f32 {
+        let custom = self.g.custom_weapons.active_for(self.slot, self.weapon.id);
+        custom.map_or(1.0, |spec| spec.spread_mult)
+    }
+
+    /// A shot of a weapon of a plugin: the server holds the time until the next one.
+    fn shot_of_plugin(&mut self, spec: &cs_mod_api::CustomWeaponSpec) {
+        let w = &mut *self.weapon;
+        for wait in [&mut w.next_primary_attack, &mut w.next_secondary_attack] {
+            if *wait > 0.0 {
+                *wait /= spec.fire_rate;
+            }
+        }
+        if w.time_weapon_idle > 0.0 {
+            w.time_weapon_idle /= spec.fire_rate;
+        }
+        let id = spec.id_name.trim().to_ascii_lowercase();
+        let slot = self.slot;
+        let shot = crate::mod_hooks::CustomWeaponEvent::Shot { id, slot };
+        self.g.custom_weapons.note(shot);
+        if let Some(snd) = spec.fire_sound.as_deref().filter(|s| !s.is_empty()) {
+            let id = self.edict();
+            self.eng
+                .emit_sound(id, CHAN_WEAPON, snd, 1.0, ATTN_NORM, PITCH_NORM);
+        }
     }
 
     /// `UTIL_MakeVectors(pev->v_angle + pev->punchangle)` of the player: `gpGlobals->v_forward`,
@@ -1525,7 +1567,15 @@ pub fn item_post_frame(b: &mut dyn WeaponBehavior, w: &mut WeaponCtx<'_, '_>) {
             sink.on_weapon_secondary_attack(g, eng, cs_mod_api::HookPhase::Pre, &mut sec_ctx)
         }) != cs_mod_api::HookAction::Supercede
         {
+            let next = w.weapon.next_secondary_attack;
             b.secondary_attack(w);
+            // The stab of a knife is its second kind of shot; a scope or a silencer is none.
+            if w.max_clip() == WEAPON_NOCLIP
+                && w.weapon.next_secondary_attack != next
+                && let Some(spec) = w.g.custom_weapons.active_for(w.slot, w.weapon.id).cloned()
+            {
+                w.shot_of_plugin(&spec);
+            }
             let _ = crate::mod_hooks::fire_hook(w.g, w.eng, |sink, g, eng| {
                 sink.on_weapon_secondary_attack(g, eng, cs_mod_api::HookPhase::Post, &mut sec_ctx)
             });
@@ -1563,13 +1613,15 @@ pub fn item_post_frame(b: &mut dyn WeaponBehavior, w: &mut WeaponCtx<'_, '_>) {
                 {
                     let prev_punch = w.eng.ent(id).map_or(Vec3::ZERO, |v| v.punchangle);
                     let custom = w.g.custom_weapons.active_for(w.slot, w.weapon.id).cloned();
+                    let (clip, next) = (w.weapon.clip, w.weapon.next_primary_attack);
                     b.primary_attack(w);
                     if let Some(spec) = custom {
-                        if let Some(ref snd) = spec.fire_sound
-                            && !snd.is_empty()
-                        {
-                            w.eng
-                                .emit_sound(id, CHAN_WEAPON, snd, 1.0, ATTN_NORM, PITCH_NORM);
+                        // A click of an empty gun is not a shot; a knife has no clip to count.
+                        let shot = w.weapon.clip < clip
+                            || (w.max_clip() == WEAPON_NOCLIP
+                                && w.weapon.next_primary_attack != next);
+                        if shot {
+                            w.shot_of_plugin(&spec);
                         }
                         if (spec.recoil_mult - 1.0).abs() > f32::EPSILON
                             && spec.recoil_mult.is_finite()

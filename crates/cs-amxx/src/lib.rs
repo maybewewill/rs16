@@ -55,6 +55,7 @@ mod textparse;
 pub mod vm;
 
 pub use amxxfile::AmxError;
+pub use chat::client_print;
 pub use clients::aim;
 pub use cstrike::{set_plant, zoom_of};
 pub use csx::map_objectives;

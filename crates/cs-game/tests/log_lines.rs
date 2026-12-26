@@ -6,8 +6,12 @@
 mod common;
 
 use common::{Bench, command, enter, join, log_lines, log_on, spawn_at, spawns};
-use cs_engine::GameDll;
+use cs_cvar::CVarRegistry;
+use cs_engine::{GameDll, Server, ServerConfig, ServerMap};
+use cs_game::CsGame;
 use cs_game::player::dmg;
+use cs_proto48::delta::DeltaRegistry;
+use cs_transport::LoopbackHub;
 
 fn two_teams() -> Bench {
     let mut entities = spawns(4, 4);
@@ -17,6 +21,47 @@ fn two_teams() -> Bench {
     b.step(6);
     b.run(|_, eng| eng.set_cvar("mp_freezetime", "1"));
     b
+}
+
+/// Measured on the original (build 10210), without the freeze time and with nobody there: 1.77 s
+/// after `Started map` on the first map, and 0.63 to 0.95 s after a change of the map.
+#[test]
+fn the_first_round_begins_sooner_after_a_change_of_the_map() {
+    let map = |name: &str| ServerMap::stub_with_entities(name, spawns(2, 2));
+    let mut cvars = CVarRegistry::new_with_defaults();
+    cvars.set("mp_freezetime", "0");
+    let cfg = ServerConfig {
+        max_clients: 4,
+        ..ServerConfig::default()
+    };
+    let deltas = DeltaRegistry::cs16_default();
+    let mut server = Server::new(cfg, map("de_one"), CsGame::new(), deltas, cvars);
+    server.logger_mut().enabled = true;
+    let mut hub = LoopbackHub::new();
+    let mut now = 0.0;
+    let mut wait = |server: &mut Server<CsGame>| {
+        server.logger_mut().history.clear();
+        // Loading a map takes longer than a frame can be.
+        now += 1.0;
+        let started = now;
+        server.frame(&mut hub, now);
+        while !server
+            .logger()
+            .history
+            .iter()
+            .any(|l| l.contains("Round_Start"))
+        {
+            now += 0.01;
+            server.frame(&mut hub, now);
+            assert!(now < started + 5.0, "no round");
+        }
+        now - started
+    };
+    let first = wait(&mut server);
+    assert!((1.7..1.8).contains(&first), "{first}");
+    server.change_map(map("de_two"));
+    let next = wait(&mut server);
+    assert!((0.6..1.0).contains(&next), "{next}");
 }
 
 #[test]

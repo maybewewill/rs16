@@ -1,0 +1,55 @@
+# Bots
+
+Two brains play the bots. `bot_brain 0` is the classic one, after the bots of Condition Zero. `bot_brain 1` thinks with its team: it plans the round, learns during the match where the enemies come from, throws grenades with a purpose, shares money and weapons, brings hostages home and answers the radio. Each team can have its own: `bot_brain_t` and `bot_brain_ct` (-1 = like `bot_brain`). All settings work at once, for bots that already play as well, and belong to the settings of the server.
+
+## Settings of the second brain
+
+| Setting | Values | Meaning |
+| --- | --- | --- |
+| `bot_difficulty` | 0 to 4 | easy, normal, hard, expert, elite (the classic brain plays 4 like 3) |
+| `bot_difficulty_t`, `bot_difficulty_ct` | -1 to 4 | for one team, -1 = `bot_difficulty` |
+| `bot_skill_aim` | -1 to 100 | how steady and how exact they aim |
+| `bot_skill_reaction` | -1 to 100 | how soon they notice somebody and shoot, never below 0.15 s |
+| `bot_skill_senses` | -1 to 100 | how well they see and hear |
+| `bot_skill_teamwork` | -1 to 100 | how much they tell each other and wait for each other |
+| `bot_skill_grenades` | -1 to 100 | how often and how well they throw |
+| `bot_skill_tactics` | -1 to 100 | how well they plan |
+| `bot_aggression` | 0 to 100 | 0 = careful, 100 = always forward |
+
+-1 takes the value from the difficulty. Every skill has one for each team, with `_t` or `_ct` at the end.
+
+How hard a level is comes from the hand, not from the head: also the easiest bots find their way, plant, defuse and lead hostages. From the moment somebody who strafes 800 units away can be seen until they are dead takes one bot with a rifle this long (the middle of about 35 deaths):
+
+| | easy | normal | hard | expert | elite |
+| --- | --- | --- | --- | --- | --- |
+| second brain | 3.1 s | 1.9 s | 1.3 s | 0.7 s | 0.7 s |
+| classic brain | 1.9 s | 1.3 s | 1.3 s | 1.1 s | 1.1 s |
+
+The brain gets only what a player could perceive: enemies in sight that are not behind smoke, sounds within hearing, the radio and the display. A test (`crates/cs-game/tests/bot_brain/fair.rs`) plays the same game twice with a hidden enemy in another place and compares every command.
+
+## Any map
+
+A bot knows a map from its floor: the server makes a navigation mesh in the background when a map has none, and keeps it. From the mesh the brain makes its own picture: places, what one sees from each, ways and good posts at the goals of the map, and where the teams meet when there is no goal. On a map without a way to walk (`surf_`, some `kz_`) the bots stand, look around and fight whom they see, and the log of the server says so once.
+
+Doors that only a button opens count as walls until they are open. When there is no other way a bot goes and presses the button.
+
+A way costs what one really walks: it is measured from where a bot enters each piece of floor, not from middle to middle. Whoever leads hostages takes a way without jumps, falls, ladders and low places, because hostages cannot follow there. When one does not get on, the others are brought home first and somebody comes back for it.
+
+Glass and other things that break are hit when they are in the way. What is still there after a few seconds, and a door that does not open, closes that piece of the way for a while, and the bot looks for another one. In a vent only one body wide one of two who meet goes back, and pushes back those behind.
+
+When the time that is left is hardly enough to walk to the goal and do the work there, the side that would lose by time goes in, all together and by the shortest way.
+
+Bots pick up a better weapon that lies in their sight, and who has money for two rifles throws one to a mate without any, bot or person.
+
+## Where things are
+
+- `crates/cs-bot/src/smart/`: the brain, without anything of the server. `map.rs` the picture of the map, `team.rs` the plan and who does what, `board.rs` what the team knows, `mind.rs` and `mind/` one player, `legs.rs` walking, `hand.rs` the hand on the mouse, `throw.rs` how grenades fly, `money.rs` buying.
+- `crates/cs-game/src/bots/smart.rs`: what a player perceives on the server, and the commands back.
+- `crates/cs-bot/src/nav_gen.rs`: the mesh, for both brains; `nav_gen/narrow.rs` adds the ways that are only one body wide, such as vents and steep stairs. Whoever changes it raises `NAV_MAKER_VERSION` in `crates/cs-platform/src/xdg.rs`, or the servers go on with the old files.
+
+## Tests
+
+- `cargo test -p cs-bot --test smart`: the brain on a small made-up map.
+- `cargo test -p cs-game --test bot_brain`: orders, rewinding, settings and fairness on the server. With `--release -- --ignored --nocapture --test-threads 1` and the maps in `BOT_MAPS`: `frames_with_31_bots` (time of the frames), `ways_over_ladders_and_far` (whether bots get everywhere), `hostages_get_home_everywhere` (`BOT_LUCK=3` for three rounds of each map, `BOT_TRACE=2` prints every two seconds what each CT does), `foreign_maps_are_played_with_sense` (maps nobody made for these bots).
+- `how_dangerous_each_level_is` in the same place measures the table of the levels above.
+- [The arena](bot-arena.md): one brain or level against another, over many rounds.

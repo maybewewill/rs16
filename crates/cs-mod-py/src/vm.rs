@@ -155,6 +155,9 @@ pub struct RegisteredPyHook {
 pub struct RegisteredChatCmd {
     pub commands: Vec<String>,
     pub suppress: bool,
+    pub description: String,
+    /// Admin flags of which the player needs one; 0 is anybody.
+    pub flags: u32,
     pub func: PyVal,
 }
 
@@ -162,6 +165,8 @@ pub struct RegisteredChatCmd {
 #[derive(Debug, Clone)]
 pub struct RegisteredConsoleCmd {
     pub commands: Vec<String>,
+    pub description: String,
+    pub flags: u32,
     pub func: PyVal,
 }
 

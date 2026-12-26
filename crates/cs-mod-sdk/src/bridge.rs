@@ -51,6 +51,22 @@ pub fn encode_custom_weapon_spec(spec: &CustomWeaponSpec) -> String {
     if let Some(clip) = spec.clip_size {
         out.push_str(&format!("clip_size={clip}\n"));
     }
+    out.push_str(&format!(
+        "fire_rate={}\nspread={}\n",
+        spec.fire_rate, spec.spread_mult
+    ));
+    let numbers = [
+        ("reload_time", spec.reload_time.map(|x| x.to_string())),
+        ("reserve", spec.reserve.map(|x| x.to_string())),
+        ("speed", spec.speed.map(|x| x.to_string())),
+        ("reload_sound", spec.reload_sound.clone()),
+        ("deploy_sound", spec.deploy_sound.clone()),
+    ];
+    for (key, value) in numbers {
+        if let Some(value) = value {
+            out.push_str(&format!("{key}={value}\n"));
+        }
+    }
     out
 }
 
