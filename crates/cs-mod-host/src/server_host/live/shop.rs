@@ -18,6 +18,10 @@ pub(super) const FUNCTIONS: &[Function] = &[
 const MAX_ITEMS: usize = 200;
 const MAX_PRICE: i64 = 1_000_000_000;
 
+/// What players pay with: a field of PlayerData, the store before the name; `None` is the money of
+/// the game.
+pub(super) type Currency = Option<(String, String)>;
+
 struct Item {
     name: String,
     price: i64,
@@ -37,12 +41,16 @@ struct Shop {
     title: String,
     /// What players write in the chat, and the name of the shop.
     command: String,
-    /// A field of PlayerData that is the money, the store before the name; `None` for the money
-    /// of the game.
-    currency: Option<(String, String)>,
+    currency: Currency,
     /// The dead may buy, too.
     dead: bool,
     items: Vec<Item>,
+}
+
+impl Shop {
+    fn pays(&self) -> (&str, &Currency) {
+        (&self.mod_id, &self.currency)
+    }
 }
 
 #[derive(Default)]
@@ -109,28 +117,28 @@ impl Order {
     }
 }
 
-fn price_tag(shop: &Shop, price: i64) -> String {
-    match &shop.currency {
+pub(super) fn price_tag(currency: &Currency, price: i64) -> String {
+    match currency {
         None => format!("${price}"),
         Some((_, field)) => format!("{price} {field}"),
     }
 }
 
 /// What the player has to pay with.
-fn purse(
+pub(super) fn purse(
     core: &ServerModHostCore,
     game: Option<&GameState>,
     eng: &EngineApi<'_>,
-    shop: &Shop,
+    (mod_id, currency): (&str, &Currency),
     slot: u8,
 ) -> i64 {
-    match &shop.currency {
+    match currency {
         None => {
             let player = game.and_then(|g| g.players.get(usize::from(slot))?.as_ref());
             player.map_or(0, |p| p.money.into())
         }
         Some((store, field)) => {
-            let place = Place::find(core, eng, &shop.mod_id, store, slot, field);
+            let place = Place::find(core, eng, mod_id, store, slot, field);
             match place.map(|place| place.read(core)) {
                 Ok(LiveValue::Int(x)) => x,
                 _ => 0,
@@ -171,7 +179,7 @@ fn why_not(
         ("SHOP_MAP_LIMIT", "no more on this map")
     } else if full(0) {
         ("SHOP_ROUND_LIMIT", "no more in this round")
-    } else if purse(core, game, eng, shop, slot) < item.price {
+    } else if purse(core, game, eng, shop.pays(), slot) < item.price {
         ("SHOP_TOO_DEAR", "too expensive")
     } else {
         return None;
@@ -191,46 +199,41 @@ pub(super) fn open(
         return;
     };
     let line = |item: &Item| {
-        let price = price_tag(shop, item.price);
+        let price = price_tag(&shop.currency, item.price);
         match why_not(core, game, eng, shop, item, slot) {
             None => Line::new(format!("{} \\y{price}", item.name), item.name.clone()),
             Some(why) => Line::grey(format!("{} {price} ({why})", item.name)),
         }
     };
     let lines: Vec<Line> = shop.items.iter().map(line).collect();
-    let have = price_tag(shop, purse(core, game, eng, shop, slot));
+    let have = price_tag(&shop.currency, purse(core, game, eng, shop.pays(), slot));
     let title = format!("{} \\w{have}", shop.title);
     let owner = shop.mod_id.clone();
     menus::show(core, eng, slot, (Menu::Shop, command, &owner), title, lines);
 }
 
-/// Takes `amount`, or gives it when it is less than nothing.
-fn pay(
-    core_arc: &Arc<Mutex<ServerModHostCore>>,
+/// Takes `amount`, or gives it when it is less than nothing. After an error nothing is paid.
+pub(super) fn pay(
+    core: &mut ServerModHostCore,
     game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
-    (mod_id, currency): (&str, &Option<(String, String)>),
+    (mod_id, currency): (&str, &Currency),
     slot: u8,
     amount: i64,
-) {
+) -> Result<(), String> {
     let Some((store, field)) = currency else {
         if let Some(game) = game
             && amount != 0
         {
             cs_hooks::add_player_money(game, eng, slot, -amount as i32, true);
         }
-        return;
+        return Ok(());
     };
-    let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-    let paid = Place::find(&core, eng, mod_id, store, slot, field).and_then(|place| {
-        let LiveValue::Int(have) = place.read(&core) else {
-            return Err(format!("`{field}` is no whole number"));
-        };
-        place.write(&mut core, eng, &have.saturating_sub(amount).into())
-    });
-    if let Err(why) = paid {
-        warn!("[{mod_id}] a price was not paid: {why}");
-    }
+    let place = Place::find(core, eng, mod_id, store, slot, field)?;
+    let LiveValue::Int(have) = place.read(core) else {
+        return Err(format!("`{field}` is no whole number"));
+    };
+    place.write(core, eng, &have.saturating_sub(amount).into())
 }
 
 /// Sells the item: takes the price, calls the function of the plugin, and gives the price back
@@ -262,12 +265,18 @@ pub(super) fn buy(
             menus::tell(eng, slot, &format!("{}: {why}", order.item));
             return;
         }
+        let purse = (found.0.as_str(), &found.1);
+        if let Err(why) = pay(&mut core, game.as_deref_mut(), eng, purse, slot, found.3) {
+            warn!("[{}] a price was not paid: {why}", found.0);
+            let why = words(&core, slot, "SHOP_REFUSED", "not now, you keep your money");
+            drop(core);
+            menus::tell(eng, slot, &format!("{}: {why}", order.item));
+            return;
+        }
         core.classes.shops.count(order, |n| n + 1);
         found
     };
     let (mod_id, currency, func, price) = found;
-    let purse = (mod_id.as_str(), &currency);
-    pay(core_arc, game.as_deref_mut(), eng, purse, slot, price);
     // Nothing: the function has failed, which is a no, too.
     let answer = Plugins::new(core_arc, game.as_deref_mut(), eng).call(
         &mod_id,
@@ -276,10 +285,10 @@ pub(super) fn buy(
         &[player_value(slot)],
     );
     let no = matches!(&answer, None | Some(LiveValue::Int(0) | LiveValue::Text(_)));
-    if no {
-        pay(core_arc, game, eng, purse, slot, -price);
-    }
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if no && let Err(why) = pay(&mut core, game, eng, (&mod_id, &currency), slot, -price) {
+        warn!("[{mod_id}] a price was not given back: {why}");
+    }
     let text = match answer {
         Some(LiveValue::Text(why)) => why,
         _ if no => {
@@ -307,25 +316,35 @@ impl Call<'_, '_> {
         }
     }
 
-    /// `title, command, currency, dead`; the currency is a list of the name of the data (or
-    /// nothing) and the field.
-    fn shop_open(&mut self) -> Answer {
-        let (title, command) = (self.text(0)?, self.command(1)?);
-        let currency = match self.arg(2) {
+    /// A price, 0 when it is left out.
+    pub(super) fn price(&self, at: usize) -> Result<i64, LiveError> {
+        let price = match self.arg(at) {
+            LiveValue::None => 0,
+            _ => self.int(at)?,
+        };
+        match (0..=MAX_PRICE).contains(&price) {
+            true => Ok(price),
+            false => Err(self.wrong(at, "a price from 0 to 1000000000")),
+        }
+    }
+
+    /// A list of the name of the data (or nothing) and the field; nothing is the money of the game.
+    pub(super) fn currency(&self, at: usize) -> Result<Currency, LiveError> {
+        let currency = match self.arg(at) {
             LiveValue::None => None,
             LiveValue::List(parts) => {
                 let (name, field) = match parts.as_slice() {
                     [LiveValue::List(name), field] => (name.first(), field),
                     [name, field] => (Some(name), field),
-                    _ => return Err(self.wrong(2, "the data and the name of a field")),
+                    _ => return Err(self.wrong(at, "the data and the name of a field")),
                 };
                 let store = data::store(self.mod_id, name.unwrap_or(&LiveValue::None));
                 let LiveValue::Text(field) = field else {
-                    return Err(self.wrong(2, "the data and the name of a field"));
+                    return Err(self.wrong(at, "the data and the name of a field"));
                 };
                 Some((store.map_err(LiveError::value)?, field.clone()))
             }
-            _ => return Err(self.wrong(2, "the data and the name of a field")),
+            _ => return Err(self.wrong(at, "the data and the name of a field")),
         };
         if let Some((store, field)) = &currency {
             let default = self.classes(|c| c.data.default(self.mod_id, store, field));
@@ -334,11 +353,17 @@ impl Call<'_, '_> {
                 return Err(LiveError::value(why));
             }
         }
+        Ok(currency)
+    }
+
+    /// `title, command, currency, dead`
+    fn shop_open(&mut self) -> Answer {
+        let (title, command) = (self.text(0)?, self.command(1)?);
         let shop = Shop {
             mod_id: self.mod_id.to_string(),
             title,
             command: command.clone(),
-            currency,
+            currency: self.currency(2)?,
             dead: self.yes(3)?,
             items: Vec::new(),
         };
@@ -352,12 +377,8 @@ impl Call<'_, '_> {
     /// `command, name, price, func, per_round, per_map, team, access, class`
     fn shop_item(&mut self) -> Answer {
         let (command, name) = (self.command(0)?, self.text(1)?);
-        let price = self.int(2)?;
         if name.is_empty() || name.len() > 48 {
             return Err(self.wrong(1, "a name of 1 to 48 bytes"));
-        }
-        if !(0..=MAX_PRICE).contains(&price) {
-            return Err(self.wrong(2, "a price from 0 to 1000000000"));
         }
         let class = match self.arg(8) {
             LiveValue::None => None,
@@ -372,7 +393,7 @@ impl Call<'_, '_> {
         }
         let item = Item {
             name: name.clone(),
-            price,
+            price: self.price(2)?,
             func: self.func(3)?,
             limits: [self.times(4)?, self.times(5)?],
             team: self.team(6)?,

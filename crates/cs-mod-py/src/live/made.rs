@@ -229,7 +229,12 @@ pub(super) fn give(
     };
     if !matches!(
         object,
-        Some(HeapObj::Function(_) | HeapObj::BoundMethod { .. })
+        Some(
+            HeapObj::Function(_)
+                | HeapObj::BoundMethod { .. }
+                // `tasks.after(3, player.slay)`
+                | HeapObj::BoundNativeMethod { .. }
+        )
     ) {
         let why = format!(
             "{}() needs a function, not {}",

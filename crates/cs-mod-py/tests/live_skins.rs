@@ -212,6 +212,6 @@ fn rust_and_go_plugins_have_skins() {
         b.run(2.0);
         assert!(b.active(id));
         let told = b.stored(id, "skins").unwrap();
-        assert_eq!(told, "none Arctic refused ", "{id}");
+        assert_eq!(told, "none Arctic refused own ", "{id}");
     }
 }

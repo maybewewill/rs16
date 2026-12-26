@@ -272,12 +272,14 @@ impl<G: GameDll> Server<G> {
     pub fn shutdown(&mut self, net: &mut dyn PacketTransport, reason: &str) {
         let first = !self.shutting_down;
         self.shutting_down = true;
+        self.outbox.going_down = true;
         for slot in 0..self.cfg.max_clients {
             self.release_slot(slot, Some(reason));
         }
         self.drain_outbox();
         if first {
             self.with_game(|game, eng| game.server_deactivate(eng));
+            self.log_line("Server shutdown");
             self.close_log_file();
             self.logger.flush(net);
         }
@@ -302,12 +304,13 @@ impl<G: GameDll> Server<G> {
 
     /// `Host_ShutdownServer`, which `map` calls before it starts the new map.
     fn send_everybody_away(&mut self) {
+        self.outbox.going_down = true;
         for slot in 0..self.cfg.max_clients {
             self.release_slot(slot, Some("Server shutting down"));
         }
         self.drain_outbox();
         self.log_line("Server shutdown");
-        self.flush_log_lines();
+        self.outbox.going_down = false;
     }
 
     /// The one way a client leaves, whatever the cause. With a `farewell` reason the client is

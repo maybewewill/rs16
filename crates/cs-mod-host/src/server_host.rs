@@ -8331,6 +8331,8 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
 
     fn server_command(&mut self, eng: &mut EngineApi<'_>, argv: &[String]) -> Option<String> {
         let cmd = argv.first()?.as_str();
+        // The timers of a plugin that is loaded here count from now, not from the last frame.
+        self.host.core().now_secs = eng.clock();
         match cmd {
             "mod_list" | "amx_plugins" => {
                 return Some(self.host.list_plugins_table());

@@ -225,11 +225,22 @@ pub(super) fn tick(
             let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
             answer(&mut core, game.as_deref(), eng, event)
         };
-        // It calls the plugin, so nothing may be locked.
-        if let Some(order) = order {
-            shop::buy(core_arc, game.as_deref_mut(), eng, &order);
+        match order {
+            // It calls the plugin, so nothing may be locked.
+            Some(Deal::Item(order)) => shop::buy(core_arc, game.as_deref_mut(), eng, &order),
+            Some(Deal::Skin(order)) => {
+                let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+                skins::buy(&mut core, game.as_deref_mut(), eng, &order);
+            }
+            None => {}
         }
     }
+}
+
+/// What somebody wants to buy.
+enum Deal {
+    Item(shop::Order),
+    Skin(skins::Order),
 }
 
 /// Opens menus and does what was chosen in them. What somebody wants to buy comes back.
@@ -238,9 +249,9 @@ fn answer(
     game: Option<&GameState>,
     eng: &mut EngineApi<'_>,
     event: Event,
-) -> Option<shop::Order> {
+) -> Option<Deal> {
     let (slot, what) = match event {
-        Event::Buy(order) => return Some(order),
+        Event::Buy(order) => return Some(Deal::Item(order)),
         Event::Said { slot, command } => {
             let classes = &core.classes;
             if classes.skins.owner_of(&command).is_some() {
@@ -263,9 +274,9 @@ fn answer(
     }
     let what = what?;
     match kind {
-        Kind::Skins => skins::chose(core, game, eng, slot, &of, &what),
+        Kind::Skins => return skins::chose(core, game, eng, slot, &of, &what).map(Deal::Skin),
         Kind::Class => player_class::chose(core, game, eng, slot, &of, &what),
-        Kind::Shop => return Some(shop::Order::from_menu(&of, slot, &what)),
+        Kind::Shop => return Some(Deal::Item(shop::Order::from_menu(&of, slot, &what))),
     }
     None
 }

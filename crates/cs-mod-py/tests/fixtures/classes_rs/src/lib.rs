@@ -88,13 +88,24 @@ fn values(host: &mut impl HostBridge) -> Answer<()> {
 const SKINS: Skins = Skins("/skins");
 
 fn skins(host: &mut impl HostBridge) -> Answer<()> {
-    SKINS.open(host, "Skins")?;
+    let currency = Currency {
+        data: "",
+        field: "points",
+    };
+    SKINS.open_with(host, "Skins", currency)?;
     let arctic = Skin {
         name: "Arctic",
         model: "arctic",
         ..Skin::default()
     };
     SKINS.add(host, arctic)?;
+    let vip = Skin {
+        name: "Vip",
+        model: "vip",
+        price: 5000,
+        ..Skin::default()
+    };
+    SKINS.add(host, vip)?;
     Scheduler::after(0.8).run(host, |host| {
         let done = choose(host);
         told(host, "skins", done);
@@ -116,6 +127,9 @@ fn choose(host: &mut impl HostBridge) -> Answer<()> {
         "skins",
         if refused.is_err() { "refused" } else { "done" },
     );
+    let given = SKINS.give(host, p, "Vip", "")? && SKINS.owns(host, p, "Vip", "")?;
+    let taken = SKINS.take(host, p, "Vip", "")? && !SKINS.owns(host, p, "Vip", "")?;
+    note(host, "skins", if given && taken { "own" } else { "bad" });
     Ok(())
 }
 

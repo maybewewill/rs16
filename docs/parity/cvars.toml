@@ -4875,3 +4875,133 @@ evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 register
 id = "_tutor_hint_interval_time"
 status = "implemented"
 evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "bot_brain"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_brain_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_brain_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_difficulty_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_difficulty_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_aim"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_aim_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_aim_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_reaction"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_reaction_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_reaction_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_senses"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_senses_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_senses_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_teamwork"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_teamwork_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_teamwork_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_grenades"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_grenades_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_grenades_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_tactics"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_tactics_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_skill_tactics_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_aggression"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_aggression_t"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"
+
+[[item]]
+id = "bot_aggression_ct"
+status = "implemented"
+evidence = "an addition (not in CS 1.6): docs/dev/bots.md; crates/cs-cvar/src/defaults.rs::register_bot_brain_cvars"

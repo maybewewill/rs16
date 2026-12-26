@@ -811,6 +811,9 @@ impl<G: GameDll> Server<G> {
                 self.set_peer_ip(from, ip);
             }
             self.handle_datagram(net, from, &data);
+            if self.shutting_down {
+                return;
+            }
         }
         if !self.paused {
             if self.outbox.past.is_going_back() {

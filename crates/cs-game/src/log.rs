@@ -24,7 +24,7 @@ fn player_of(eng: &EngineApi<'_>, slot: u8, team: Team) -> String {
 }
 
 fn named(eng: &EngineApi<'_>, slot: u8, team: Team, name: &str) -> String {
-    let (id, auth) = (eng.client_userid(slot), eng.client_auth_id(slot));
+    let (id, auth) = eng.log_ids(slot);
     format!("\"{name}<{id}><{auth}><{}>\"", team_word(team))
 }
 

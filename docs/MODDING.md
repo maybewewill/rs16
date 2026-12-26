@@ -286,24 +286,61 @@ def no_headshots(ev):
 
 What AMX Mod X never had, with the same names in every language. The server does the work, so a feature needs a few lines. What a class has made belongs to the plugin and ends with it: when the plugin is unloaded, loaded anew or stopped by an error. Each class has a small example in `mods/examples/`, off in `configs/plugins.toml`.
 
+| You want | Class |
+|---|---|
+| something to happen later, or every few seconds | `Scheduler` |
+| points, levels, settings that a player finds again | `PlayerData` |
+| player models and weapon skins, free, for sale or as prizes | `Skins` |
+| a menu where players buy things | `Shop` |
+| zombies, heroes, classes with a special ability | `PlayerClass` |
+| an own mode with sides, a countdown and a winner | `GameMode` |
+| a place that heals, starts a run or closes in | `Zone` |
+| crates, doors, a plane: things to touch, use and move | `Prop` |
+| a text that stays on the screen | `Hud` |
+| a flight over the map | `Camera` |
+| the last seconds once more | `Rewind` |
+
+Each example below is a whole plugin when these lines stand above it. Save it as `my_plugin.py` in the folder that the server gets with `--mods-dir`, and write its commands in the chat. A real plugin asks only for the permissions it needs; they are named with each class.
+
+```python
+from cs16 import mod
+
+@mod.info(id="my_plugin", version="1.0.0",
+          permissions=["entities", "menus", "messages", "storage", "timers"])
+def _meta(): pass
+```
+
 **`Scheduler`** (permission `timers`): functions that run later. A function cannot wait in its middle: one with a `yield` is named in the log when the plugin is loaded, and never runs.
 
 ```python
 from cs16 import Scheduler
 tasks = Scheduler()
 
-tasks.after(5, open_door)                       # once, in five seconds
-tasks.every(1, count_down, times=10)            # ten times; without `times` it has no end
-tasks.next_frame(look)                          # once, with the next frame
-tasks.after(3, protect_end, player=player)      # the function gets the player
-task = tasks.after(60, boom, name="bomb")       # takes the place of the older task "bomb"
-task.change(5)                                  # now in five seconds
-task.cancel(); task.exists(); task.left()       # or tasks.cancel("bomb") by its name
+@tasks.every(120)                               # again and again, from the start of the map
+def tip():
+    mod.print_all("Write /bomb in the chat")
 
-@tasks.every(120)                               # as a decorator
-def tip(): ...
+@mod.chat_command("/bomb")
+def bomb(player, args):
+    tasks.every(1, tick, times=3, name="tick")          # three times; without `times` it has no end
+    tasks.after(4, boom, player=player, name="bomb")    # once, in four seconds; the function gets
+                                                        # the player, and takes the place of an
+                                                        # older task "bomb"
+def tick():
+    mod.print_all(f"{tasks.left('bomb'):.0f} seconds")
+
+def boom(player):
+    player.chat("Boom!")
+    tasks.next_frame(player.slay)
+
+@mod.chat_command("/defuse")
+def defuse(player, args):
+    tasks.cancel("tick")
+    if tasks.cancel("bomb"):                            # False: there is no such task
+        player.chat("Defused")
 ```
 
+- `tasks.after(60, boom)` gives the task: `task.change(5)` (now in five seconds), `task.cancel()`, `task.exists()`, `task.left()`. The same functions of `tasks` take the name.
 - A task with a player ends when they leave. All tasks end with the map; `keep=True` goes on after it with the time that was left. What is asked for while the plugin is loaded starts again with every map.
 - A task that is late runs once, it does not catch up. An error in one ends this run only. A plugin can have 512; one more is an error.
 - Rust: `Scheduler::after(5.0).run(host, |host| ...)`, `Scheduler::every(1.0, 10).name("x").run_for(host, player, |host, player| ...)`. Go: `Scheduler{}.After(5, fn)`, `Scheduler{Name: "x"}.EveryFor(player, 1, 10, fn)`. C++: `Scheduler().after(5.0f, fn)`, `Scheduler{.name = "x"}.every(player, 1.0f, 10, fn)`, where the function is one without captures.
@@ -312,15 +349,23 @@ def tip(): ...
 
 ```python
 from cs16 import PlayerData
-data = PlayerData(points=0, skin="", quiet=False)   # names, and what a new player has
+data = PlayerData(points=0, motto="", quiet=False)      # names, and what a new player has
+bank = PlayerData("bank", money=100)                    # every plugin can open this one by its name
 
-me = data[player]
-me.points += 10
-me.skin = "pirate"
+@mod.hook("player_killed", phase="post")
+def killed(ev):
+    if ev.attacker and ev.attacker != ev.victim:
+        data[ev.attacker].points += 10
 
-bank = PlayerData("bank", money=100)                # every plugin can open this one by its name
-bank.add(player, "money", 50)                       # the same as bank[player].money += 50
-data.saved(player)                                  # are they there when the player comes again?
+@mod.chat_command("/me")
+def about(player, args):
+    me = data[player]
+    if args:
+        me.motto = args
+    bank.add(player, "money", 50)                       # the same as bank[player].money += 50
+    player.chat(f"{me.points} points, {bank[player].money} in the bank: {me.motto}")
+    if not data.saved(player):
+        player.chat("This ends when you leave")         # a bot, a LAN server, this machine
 ```
 
 - The default gives the kind: a whole number, a number, a text of at most 255 bytes, or yes and no (which come back as 1 and 0). Another kind, or a name that was not declared, is an error. A value whose kind has changed since the last version of the plugin starts with its default.
@@ -338,17 +383,24 @@ skins.add("Arctic", model="arctic", team="t")   # models/player/arctic/arctic.md
 skins.add("VIP", model="vip", access="t")       # only for admins with this flag
 skins.add("Gold", weapon="ak47", view="models/v_gold.mdl", hand="models/p_gold.mdl", world="models/w_gold.mdl")
 
-skins.show(player)                              # opens the menu
-skins.choose(player, "Gold", weapon="ak47")     # without a name: the usual look
-skins.chosen(player, weapon="ak47")             # "Gold", or None
+@mod.chat_command("/gold")
+def gold(player, args):                         # the plugin can choose, too
+    if skins.chosen(player, weapon="ak47") == "Gold":
+        skins.choose(player, weapon="ak47")     # without a name: the usual look
+    else:
+        skins.choose(player, "Gold", weapon="ak47")
+    skins.show(player)                          # opens the menu
 ```
 
+- **A shop of skins.** With `price=` a skin is for sale: the menu shows the price, and who chooses the skin pays once and has it for good, on every map and after a restart of the server. `Skins("/skins", currency=(data, "points"))` takes the price from a whole number in `PlayerData`; without it players pay with the money of the game. All of it in one plugin: [`mods/examples/skin_shop.py`](../mods/examples/skin_shop.py).
+- With `prize=True` nobody can buy the skin. `skins.give(player, "Gold", weapon="ak47")` makes one theirs, `skins.take(...)` takes it away, `skins.owns(...)` tells. The first two answer whether that has changed something.
+- What a player has is kept as the values of `PlayerData` are, by the name and by the files that the skin had when they got it. So it is still theirs when the price changes, and when the skin gets another name or new files; change only one of these two. Of a skin that is not in the plugin any more, `owns` and `take` still know by its name: `if skins.take(player, "Old"): data[player].points += 500` gives the points back.
 - `view` is the weapon as its owner sees it, `hand` as the others see it, `world` on the ground; each may be left out. A shield in the hand keeps its own models.
 - The files go into the folder of the server. Players with the original game download them (`sv_allowdownload 1`, or `sv_downloadurl` for a fast one). A file the server does not have is named in the log, and its skin is left out. A skin that is new in the middle of a map is there with the next one.
 - A player model needs the 111 sequences of a Counter-Strike player model in the same order. The original client looks for it in `models/player/NAME/NAME.mdl` only.
 - A map can have 511 models with those of the game and the map; from 450 on the log warns.
 - Who chose a skin of another team wears the usual model until they are back. A model that another plugin sets with `player.set_model` stays.
-- Rust: `Skins("/skins")` with `open(host, title)`, `add(host, Skin { name, model, ..Skin::default() })`, `show`, `choose`, `chosen`. Go: `Skins{Command: "/skins"}`, `Skin{Name: ...}`. C++: `Skins{"/skins"}`, `skins.add({.name = "Arctic", .model = "arctic"})`.
+- Rust: `Skins("/skins")` with `open(host, title)` (`open_with` for a `Currency`), `add(host, Skin { name, model, ..Skin::default() })`, `show`, `choose`, `chosen`, `give`, `take`, `owns`. Go: `Skins{Command: "/skins", Field: "points"}`, `Skin{Name: ..., Price: 500}`. C++: `Skins{"/skins"}`, `skins.add({.name = "Arctic", .model = "arctic"})`.
 
 **`Zone`** (permission `entities`): places on the map that know who is in them.
 
@@ -357,22 +409,30 @@ from cs16 import Zone
 heal = Zone("heal")
 
 @heal.on_enter                                  # and @heal.on_leave
-def enter(player): player.chat("You are healed here")
+def enter(player):
+    player.chat("You are healed here")
 
 @heal.on_inside(every=1.0)                      # again and again for each player inside
-def inside(player): player.health = min(player.health + 5, 100)
+def inside(player):
+    player.health = min(player.health + 5, 100)
 
-box = heal.add((0, 0, 0), (128, 128, 96))       # two corners, in a callback; gives a number
-ring = heal.add_round((0, 0, 0), 2000)          # round, without an end up and down; height=100 gives it one
-heal.resize(ring, 300, seconds=60, center=(500, 0, 0))   # shrinks and wanders in this time
-heal.show(player, seconds=1.0, color=(0, 255, 0))        # draws the edges near this player
-heal.has(player), heal.players(), heal.remove(box)
-heal.time()                                     # in on_enter and on_leave: when it was, exactly
-for number, a, b in heal.places(): ...          # the corners, or the middle and the radius
+@mod.chat_command("/box")                       # a box around the player
+def box(player, args):
+    x, y, z = player.origin
+    heal.add((x - 64, y - 64, z - 40), (x + 64, y + 64, z + 60))    # two corners; gives a number
+    heal.show(player, seconds=5, color=(0, 255, 0))     # draws the edges near this player
+
+@mod.chat_command("/ring")                      # a ring that shrinks to nothing
+def ring(player, args):
+    for number, *place in heal.places():        # the corners, or the middle and the radius
+        heal.remove(number)
+    ring = heal.add_round(player.origin, 2000)  # without an end up and down; height=100 gives it one
+    heal.resize(ring, 100, seconds=60)          # center=(500, 0, 0) lets it wander, too
+    player.chat(f"{len(heal.players())} inside, you too: {heal.has(player)}")
 ```
 
 - A zone may have many places. Who goes from one into another of the same zone neither leaves nor enters.
-- The server follows the way of each player, not only where they are: nobody is too fast for a thin place, on a map to surf as well. `heal.time()` is the time of `mod.time` in seconds, exact to a thousandth, so the difference of two is the time for a run. Who is put elsewhere (a teleport, a new life) was not in the places between.
+- The server follows the way of each player, not only where they are: nobody is too fast for a thin place, on a map to surf as well. In `on_enter` and `on_leave` `heal.time()` says when it was: the time of `mod.time` in seconds, exact to a thousandth, so the difference of two is the time for a run. Who is put elsewhere (a teleport, a new life) was not in the places between.
 - In a box a part of the player is enough, in a round place it is their middle. Who dies or goes away leaves.
 - Boxes that `configs/places/<map>.toml` has under the name of the zone belong to it on that map, without a line of code (see [tools for plugin authors](MODDING-TOOLS.md#named-places-of-a-map)). They have numbers below 0, and `remove` and `resize` do not change them.
 - Places are there until the map ends, 512 for each plugin. Make them in the hook `server_activate` or when they are needed.
@@ -385,9 +445,18 @@ for number, a, b in heal.places(): ...          # the corners, or the middle and
 from cs16 import Hud
 score = Hud("score", x=0.02, y=0.2, color=(0, 255, 0), priority=5)
 
-score.show(player, "3 : 1", seconds=5)          # True: it is on the screen
-score.show(None, "3 : 1")                       # all players; without a time it stays
-score.clear(player)                             # None: all players
+@mod.chat_command("/score")
+def show(player, args):
+    r = mod.round
+    score.show(player, f"CT {r.ct_score} : {r.t_score} T", seconds=5)   # True: it is on the screen
+
+@mod.chat_command("/all")
+def show_all(player, args):
+    score.show(None, args or "Hello")           # all players; without a time it stays
+
+@mod.chat_command("/noscore")
+def hide(player, args):
+    score.clear(player)                         # None: all players
 ```
 
 - `x` and `y` go from 0 (left, top) to 1; -1 is the middle. More to choose: `effect="flicker"` or `"type"` (letter by letter, `fade_in` is the time of one), `fade_in`, `fade_out`.
@@ -403,19 +472,25 @@ score.clear(player)                             # None: all players
 from cs16 import Prop
 crate = Prop("models/w_c4.mdl", solid=True, size=(32, 32, 32))   # a kind of thing
 
+@mod.chat_command("/crate")
+def drop(player, args):
+    x, y, z = player.origin
+    box = crate.add((x + 60, y, z + 200), yaw=90)               # one of them: an entity
+    crate.move(box, [(x + 80, y, z + 100), (x + 60, y, z)], seconds=2)    # a curve through these places
+
+@crate.on_arrive
+def landed(box):
+    crate.animate(box, 0)                       # an animation of the model by its number or name
+
 @crate.on_use                                   # the key E; and @crate.on_touch
 def opened(player, box):
     player.add_money(1000)
     box.remove()
 
-box = crate.add((100, 0, 64), yaw=90)           # one of them, in a callback: an entity
-crate.move(box, [(200, 0, 64), (300, 100, 0)], seconds=4)   # a curve through these places
-
-@crate.on_arrive
-def landed(box): ...
-
-crate.animate(box, "open")                      # an animation of the model by its name or number
-crate.stop(box); crate.all(); crate.clear()
+@mod.chat_command("/nocrates")
+def clear(player, args):
+    player.chat(f"{len(crate.all())} crates")
+    crate.clear()                               # crate.stop(box) only holds one that moves
 ```
 
 - The kind is made while the plugin is loaded, because the clients must know the model before the map starts. `add` then puts one into the world, as often as you like (512 for each plugin).
@@ -430,12 +505,19 @@ crate.stop(box); crate.all(); crate.clear()
 from cs16 import Camera
 camera = Camera()                               # with a name when a plugin has more than one
 
-way = [(0, 0, 500), (800, 0, 400), (900, 600, 300)]
-camera.fly(player, way, seconds=8, look_at=(400, 0, 0))   # or an entity; without it: ahead
-camera.stop(player)
+@mod.chat_command("/tour")
+def tour(player, args):
+    x, y, z = player.origin
+    way = [(x, y, z + 300), (x + 300, y, z + 200), (x, y + 300, z + 100)]
+    camera.fly(player, way, seconds=4, look_at=player.origin)   # or an entity; without it: ahead
+
+@mod.chat_command("/stop")
+def stop(player, args):
+    camera.stop(player)
 
 @camera.on_end                                  # the way is over, they have their own eyes again
-def end(player): ...
+def end(player):
+    player.chat("That was the map")
 ```
 
 - With one place in the list the camera stays there; `loop=True` flies until `stop`. 1 to 64 places.
@@ -445,18 +527,26 @@ def end(player): ...
 **`Shop`** (permission `menus`): a menu of things with prices.
 
 ```python
-from cs16 import Shop
+from cs16 import PlayerData, Shop
 shop = Shop("Shop", command="/shop")            # the title, and what players write in the chat
 
-@shop.item("100 health", 1500, per_round=1)     # the function gives what was paid for
+@shop.item("Full health", 700, per_round=1)     # the function gives what was paid for
 def health(player):
     if player.health >= 100:
         return "You are healthy"                # a text or False: they keep the money
     player.health = 100
 
-points = Shop("Points", command="/points", currency=(data, "points"))   # a number in PlayerData
-shop.show(player)
-shop.buy(player, "100 health")                  # as if they had chosen it
+data = PlayerData(points=100)
+points = Shop("Points", command="/points", currency=(data, "points"))   # pays with this number
+
+@points.item("Low gravity", 60, per_map=1)
+def gravity(player):
+    player.gravity = 0.5
+
+@mod.chat_command("/fly")
+def fly(player, args):
+    points.buy(player, "Low gravity")           # as if they had chosen it
+    points.show(player)                         # opens the menu
 ```
 
 - More for an item: `per_map=`, `team="ct"`, `access="t"` (letters of admin flags), `player_class=zombie` (a `PlayerClass` of this plugin). The menu shows the price, what the player has, and why something is closed.
@@ -475,9 +565,11 @@ zombie = PlayerClass("Zombie", health=1500, speed=290, gravity=0.7, model="gueri
 def leap(player):
     return player.leap(600, up=300)             # False in the air: then there is no need to wait
 
-zombie.give(player)                             # at once, and in each new life
-zombie.take(player)                             # as in the game again; False: was no zombie
-zombie.has(player), zombie.players()
+@mod.chat_command("/zombie")
+def change(player, args):
+    if not zombie.take(player):                 # as in the game again; False: was no zombie
+        zombie.give(player)                     # at once, and in each new life
+    player.chat(f"{len(zombie.players())} zombies, you too: {zombie.has(player)}")
 ```
 
 - What is left out is as in the game. `weapons=["scout", "deagle"]` are all the weapons they can have besides the knife; others cannot be picked up or bought, and are gone when the class begins. Who has nothing but the knife when the class ends gets what a new life begins with, the pistol of the team for instance.
@@ -490,13 +582,25 @@ zombie.has(player), zombie.players()
 **`GameMode`** (permission `entities`): who plays on which side, when it begins, who wins, and what happens to the dead. An infection:
 
 ```python
-from cs16 import GameMode
+from cs16 import GameMode, PlayerClass
+zombie = PlayerClass("Zombie", health=1500, glow=(0, 255, 0), weapons=[])
+
 mode = GameMode("Infection", countdown=15, infect=True, time_wins="humans")
 mode.side("humans", team="ct", text="The humans live!")
 mode.side("zombies", zombie, team="t", first=1, text="No human is left!", sound="zombie/zo_alert10.wav")
 
-mode.start()                                    # with a new round; auto=True: with every map
-mode.stop()                                     # the game has its rounds back; False: it did not run
+@mod.chat_command("/infection")
+def switch(player, args):
+    if not mode.stop():                         # the game has its rounds back; False: it did not run
+        mode.start()                            # with a new round; auto=True: with every map
+
+@mode.on_begin
+def begin():
+    mod.print_all(f"{len(mode.players('zombies'))} zombies, {len(mode.players('humans'))} humans")
+
+@mode.on_infect
+def infected(player, by):
+    mod.print_all(f"{by.name} has bitten {player.name}")
 ```
 
 - `first` is how many players begin on a side, or below 1 which part of them (`0.125` is one in eight, at least one). All others begin on the first side without it. The server chooses them when the `countdown` after the freeze time is over; until then players cannot hurt each other.

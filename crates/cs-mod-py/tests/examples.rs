@@ -21,6 +21,13 @@ def kill(player, args):
         if p.name == args:
             p.damage(500, player)
     return HookAction.SUPERCEDE
+
+@mod.chat_command("/up")
+def up(player, args):
+    for p in mod.players():
+        if p.name == args:
+            p.respawn()
+    return HookAction.SUPERCEDE
 "#;
 
 fn with_helper(path: &str) -> Bench {
@@ -63,6 +70,29 @@ fn skins_are_chosen_in_a_menu() {
     b.expect(admin, "menuselect 6", "menu", "VIP \\r*");
     b.expect(other, "say /skins", "menu", "VIP (you have no access)");
     b.expect(other, "menuselect 4", "menu", "SAS \\r*");
+    b.finish();
+}
+
+#[test]
+fn skins_are_bought_with_points_for_kills() {
+    let mut b = with_helper("mods/examples/skin_shop.py");
+    let killer = b.join("Killer", 1, false);
+    let _victim = b.join("Victim", 2, false);
+    b.expect(
+        killer,
+        "say /skins",
+        "menu",
+        "Guerilla 50 points (too expensive)",
+    );
+    for _ in 0..5 {
+        b.send(killer, "say /kill Victim");
+        b.run(0.5);
+        b.send(killer, "say /up Victim");
+        b.run(0.5);
+    }
+    b.expect_seen(killer, "the kills", "hud", "50 points: /skins");
+    b.expect(killer, "say /skins", "menu", "Guerilla \\y50 points");
+    b.expect(killer, "menuselect 3", "chat", "You bought: Guerilla");
     b.finish();
 }
 

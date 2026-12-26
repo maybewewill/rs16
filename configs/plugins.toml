@@ -104,6 +104,11 @@ enabled = false
 runtime = "python"
 
 [[plugins]]
+path = "../mods/examples/skin_shop.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
 path = "../mods/examples/zone.py"
 enabled = false
 runtime = "python"

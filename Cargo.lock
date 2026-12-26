@@ -905,6 +905,7 @@ dependencies = [
  "cs-game",
  "cs-mod-api",
  "cs-mod-host",
+ "cs-platform",
  "cs-pm",
  "cs-probe",
  "cs-proto48",

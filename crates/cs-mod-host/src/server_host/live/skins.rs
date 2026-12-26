@@ -8,11 +8,15 @@ use cs_mod_api::Permission::Entities;
 use super::classes::Classes;
 use super::data::{self, Place};
 use super::menus::{self, Event, Kind as Menu, Line, words};
+use super::shop::{self, Currency};
 use super::*;
 
 pub(super) const FUNCTIONS: &[Function] = &[
     ("skins_open", Entities, Load, |c| c.skins_open()),
     ("skins_add", Entities, Load, |c| c.skins_add()),
+    ("skins_give", Entities, Live, |c| c.skins_give()),
+    ("skins_take", Entities, Live, |c| c.skins_take()),
+    ("skins_owns", Entities, Live, |c| c.skins_owns()),
     ("skins_show", Entities, Live, |c| c.skins_show()),
     ("skins_choose", Entities, Live, |c| c.skins_choose()),
     ("skins_chosen", Entities, Live, |c| c.skins_chosen()),
@@ -23,6 +27,7 @@ const PLAYER: &str = "player";
 /// From this many models on there is a warning: a map cannot have more than 511.
 const MANY_MODELS: usize = 450;
 
+#[derive(Clone)]
 struct Skin {
     name: String,
     /// `player`, or the name of the weapon as in `weapon_ak47`.
@@ -37,6 +42,17 @@ struct Skin {
     world: String,
     team: Option<Team>,
     access: AdminFlags,
+    sale: Sale,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sale {
+    /// Everybody has it.
+    Free,
+    /// Who has paid this once has it for good.
+    Price(i64),
+    /// Who gets it from the plugin has it.
+    Prize,
 }
 
 /// The skins behind one command.
@@ -44,7 +60,16 @@ struct Rack {
     mod_id: String,
     title: String,
     command: String,
+    currency: Currency,
     skins: Vec<Skin>,
+}
+
+/// Somebody has chosen a skin that is not theirs yet.
+pub(super) struct Order {
+    command: String,
+    slot: u8,
+    kind: String,
+    name: String,
 }
 
 #[derive(Default)]
@@ -67,6 +92,82 @@ impl Skins {
 
 fn field(kind: &str) -> String {
     format!("skin_{kind}")
+}
+
+/// The places where it is kept that a player has the skin: by its name, and by its files. So it is
+/// still theirs when the plugin gives it another name or new files, and a skin that is not in the
+/// plugin any more can be asked for by its name.
+fn marks(
+    core: &ServerModHostCore,
+    eng: &EngineApi<'_>,
+    (mod_id, slot): (&str, u8),
+    (kind, name): (&str, &str),
+    skin: Option<&Skin>,
+) -> Vec<Place> {
+    let mut fields = vec![format!("own_{kind}_{name}")];
+    if let Some(s) = skin {
+        let files = [&*s.model, &*s.view, &*s.hand, &*s.world].join("|");
+        fields.push(format!("files_{kind}_{:08x}", data::hash(&files)));
+    }
+    let store = data::store(mod_id, &LiveValue::None).unwrap_or_default();
+    let place = |field: &String| Place::of(core, eng, &store, slot, field, LiveValue::Int(0));
+    fields.iter().map(place).collect()
+}
+
+fn marked(core: &ServerModHostCore, marks: &[Place]) -> bool {
+    marks.iter().any(|m| m.read(core) != LiveValue::Int(0))
+}
+
+/// Writes all marks, or none of them when one cannot be written.
+fn mark(
+    core: &mut ServerModHostCore,
+    eng: &EngineApi<'_>,
+    marks: &[Place],
+    has: bool,
+) -> Result<(), String> {
+    let before: Vec<LiveValue> = marks.iter().map(|m| m.read(core)).collect();
+    let wrote: Result<Vec<()>, String> = marks
+        .iter()
+        .map(|m| m.write(core, eng, &i64::from(has).into()))
+        .collect();
+    if wrote.is_err() {
+        for (mark, old) in marks.iter().zip(&before) {
+            let _ = mark.write(core, eng, old);
+        }
+    }
+    wrote.map(|_| ())
+}
+
+fn owns(
+    core: &ServerModHostCore,
+    eng: &EngineApi<'_>,
+    mod_id: &str,
+    skin: &Skin,
+    slot: u8,
+) -> bool {
+    let which = (skin.kind.as_str(), skin.name.as_str());
+    skin.sale == Sale::Free || marked(core, &marks(core, eng, (mod_id, slot), which, Some(skin)))
+}
+
+/// Why the player can neither have the skin nor buy it now.
+fn closed(
+    core: &ServerModHostCore,
+    game: Option<&GameState>,
+    eng: &EngineApi<'_>,
+    (rack, skin): (&Rack, &Skin),
+    slot: u8,
+) -> Option<String> {
+    if let Some(why) = why_not(core, team_of(game, slot), skin, slot) {
+        return Some(why);
+    }
+    let purse = || shop::purse(core, game, eng, (&rack.mod_id, &rack.currency), slot);
+    let (key, english) = match skin.sale {
+        _ if owns(core, eng, &rack.mod_id, skin, slot) => return None,
+        Sale::Prize => ("SKINS_PRIZE", "a prize, not for sale"),
+        Sale::Price(price) if purse() < price => ("SHOP_TOO_DEAR", "too expensive"),
+        _ => return None,
+    };
+    Some(words(core, slot, key, english))
 }
 
 /// The file of a player model.
@@ -122,7 +223,8 @@ fn worn<'a>(
         let name = chosen(core, eng, &rack.mod_id, kind, slot)?;
         let mut skins = rack.skins.iter();
         let skin = skins.find(|s| s.kind == kind && s.name == name)?;
-        why_not(core, team, skin, slot).is_none().then_some(skin)
+        let can = why_not(core, team, skin, slot).is_none();
+        (can && owns(core, eng, &rack.mod_id, skin, slot)).then_some(skin)
     })
 }
 
@@ -230,27 +332,43 @@ pub(super) fn open(
             let mark = |is: bool| if is { " \\r*" } else { "" };
             let first = format!("{usual}{}", mark(now.is_none()));
             let mut lines = vec![Line::new(first, "skin ")];
-            let team = team_of(game, slot);
+            let mut sells = false;
             for skin in rack.skins.iter().filter(|s| s.kind == kind) {
                 let is = now.as_deref() == Some(skin.name.as_str());
                 let label = format!("{}{}", skin.name, mark(is));
-                lines.push(match why_not(core, team, skin, slot) {
-                    None => Line::new(label, format!("skin {}", skin.name)),
-                    Some(why) => Line::grey(format!("{label} ({why})")),
+                let price = match skin.sale {
+                    Sale::Price(price) if !owns(core, eng, &rack.mod_id, skin, slot) => {
+                        sells = true;
+                        Some(shop::price_tag(&rack.currency, price))
+                    }
+                    _ => None,
+                };
+                lines.push(match (closed(core, game, eng, (rack, skin), slot), price) {
+                    (None, None) => Line::new(label, format!("skin {}", skin.name)),
+                    (None, Some(price)) => {
+                        Line::new(format!("{label} \\y{price}"), format!("skin {}", skin.name))
+                    }
+                    (Some(why), None) => Line::grey(format!("{label} ({why})")),
+                    (Some(why), Some(price)) => Line::grey(format!("{label} {price} ({why})")),
                 });
             }
             if kinds.len() > 1 {
                 let back = words(core, slot, "MENU_BACK", "Back to the list");
                 lines.push(Line::new(back, "back"));
             }
-            let title = format!("{}: {}", rack.title, of_kind(kind));
+            let mut title = format!("{}: {}", rack.title, of_kind(kind));
+            if sells {
+                let purse = shop::purse(core, game, eng, (&rack.mod_id, &rack.currency), slot);
+                title += &format!(" \\w{}", shop::price_tag(&rack.currency, purse));
+            }
             (title, format!("{command} {kind}"), lines)
         }
     };
     menus::show(core, eng, slot, (Menu::Skins, &of, &owner), title, lines);
 }
 
-/// A line of the menu. `of`: the command, and the kind when one is open.
+/// A line of the menu. `of`: the command, and the kind when one is open. What the player has to
+/// pay for comes back.
 pub(super) fn chose(
     core: &mut ServerModHostCore,
     game: Option<&GameState>,
@@ -258,7 +376,7 @@ pub(super) fn chose(
     slot: u8,
     of: &str,
     what: &str,
-) {
+) -> Option<Order> {
     let (command, kind) = match of.split_once(' ') {
         Some((command, kind)) => (command, Some(kind)),
         None => (of, None),
@@ -266,10 +384,18 @@ pub(super) fn chose(
     let kind = match (what.strip_prefix("kind "), what.strip_prefix("skin "), kind) {
         (Some(kind), ..) => Some(kind),
         (_, Some(name), Some(kind)) => {
-            let owner = core.classes.skins.owner_of(command).map(str::to_string);
-            if let Some(mod_id) = owner
-                && let Err(why) = put_on(core, eng, &mod_id, slot, kind, name)
-            {
+            let rack = core.classes.skins.0.iter().find(|r| r.command == command)?;
+            let skin = rack.find(kind, name);
+            if skin.is_some_and(|skin| !owns(core, eng, &rack.mod_id, skin, slot)) {
+                return Some(Order {
+                    command: command.to_string(),
+                    slot,
+                    kind: kind.to_string(),
+                    name: name.to_string(),
+                });
+            }
+            let mod_id = rack.mod_id.clone();
+            if let Err(why) = put_on(core, eng, &mod_id, slot, kind, name) {
                 warn!("[{mod_id}] a skin was not chosen: {why}");
             }
             // The menu stays open to look at the others.
@@ -278,6 +404,55 @@ pub(super) fn chose(
         _ => None,
     };
     open(core, game, eng, slot, command, kind);
+    None
+}
+
+/// Sells a skin and puts it on. The money goes and the skin comes in one step, or neither does.
+pub(super) fn buy(
+    core: &mut ServerModHostCore,
+    mut game: Option<&mut GameState>,
+    eng: &mut EngineApi<'_>,
+    order: &Order,
+) {
+    let (slot, kind, name) = (order.slot, order.kind.as_str(), order.name.as_str());
+    let mut racks = core.classes.skins.0.iter();
+    let Some(rack) = racks.find(|r| r.command == order.command) else {
+        return;
+    };
+    let Some(skin) = rack.find(kind, name) else {
+        return;
+    };
+    let mod_id = rack.mod_id.clone();
+    let mut said = closed(core, game.as_deref(), eng, (rack, skin), slot);
+    if said.is_none()
+        && let Sale::Price(price) = skin.sale
+        && !owns(core, eng, &mod_id, skin, slot)
+    {
+        let currency = rack.currency.clone();
+        let marks = marks(core, eng, (&mod_id, slot), (kind, name), Some(skin));
+        let sold = mark(core, eng, &marks, true).and_then(|()| {
+            let purse = (mod_id.as_str(), &currency);
+            shop::pay(core, game.as_deref_mut(), eng, purse, slot, price)
+                .inspect_err(|_| drop(mark(core, eng, &marks, false)))
+        });
+        if let Err(why) = sold {
+            warn!("[{mod_id}] a skin was not sold: {why}");
+            let english = "not now, you keep your money";
+            said = Some(words(core, slot, "SHOP_REFUSED", english));
+        }
+    }
+    let text = match said {
+        Some(why) => format!("{name}: {why}"),
+        None => {
+            if let Err(why) = put_on(core, eng, &mod_id, slot, kind, name) {
+                warn!("[{mod_id}] a skin was not chosen: {why}");
+            }
+            let got = words(core, slot, "SHOP_BOUGHT", "You bought");
+            format!("{got}: {name}")
+        }
+    };
+    menus::tell(eng, slot, &text);
+    open(core, game.as_deref(), eng, slot, &order.command, Some(kind));
 }
 
 /// Keeps the choice; the look changes with this frame.
@@ -296,16 +471,24 @@ fn put_on(
     Ok(())
 }
 
+impl Rack {
+    fn find(&self, kind: &str, name: &str) -> Option<&Skin> {
+        self.skins.iter().find(|s| s.kind == kind && s.name == name)
+    }
+}
+
 impl Call<'_, '_> {
-    /// `command, title`
+    /// `command, title, currency`
     fn skins_open(&mut self) -> Answer {
         let (command, title) = (self.command(0)?, self.text(1)?);
+        let currency = self.currency(2)?;
         self.classes(|classes| {
             classes.free_command(&command)?;
             classes.skins.0.push(Rack {
                 mod_id: self.mod_id.to_string(),
                 title,
                 command,
+                currency,
                 skins: Vec::new(),
             });
             Ok(LiveValue::None)
@@ -404,6 +587,12 @@ impl Call<'_, '_> {
         if name.is_empty() || name.len() > 48 {
             return Err(self.wrong(1, "a name of 1 to 48 bytes"));
         }
+        let sale = match (self.price(9)?, self.yes(10)?) {
+            (0, false) => Sale::Free,
+            (0, true) => Sale::Prize,
+            (price, false) => Sale::Price(price),
+            _ => return Err(self.wrong(10, "a skin with a price or a prize, not both")),
+        };
         let skin = Skin {
             name: name.clone(),
             kind: self.skin_kind(3)?,
@@ -413,6 +602,7 @@ impl Call<'_, '_> {
             world: self.model_file(6)?,
             team: self.team(7)?,
             access: self.access(8)?,
+            sale,
         };
         let of_player = skin.kind == PLAYER;
         let of_weapon = [&skin.view, &skin.hand, &skin.world]
@@ -468,16 +658,77 @@ impl Call<'_, '_> {
             LiveValue::None => String::new(),
             _ => self.text(2)?,
         };
-        let there = self.rack(|classes, at| {
-            let skins = &classes.skins.0[at].skins;
-            skins.iter().any(|s| s.name == name && s.kind == kind)
-        })?;
-        if !there && !name.is_empty() {
+        let skin = self.skin(&kind, &name)?;
+        if skin.is_none() && !name.is_empty() {
             return Err(LiveError::value(format!("there is no skin `{name}`")));
         }
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        if skin.is_some_and(|skin| !owns(&core, self.eng, self.mod_id, &skin, slot)) {
+            let why = format!("the player does not have the skin `{name}`: give it to them first");
+            return Err(LiveError::value(why));
+        }
         put_on(&mut core, self.eng, self.mod_id, slot, &kind, &name).map_err(LiveError::value)?;
         Ok(LiveValue::None)
+    }
+
+    /// The skin with this name in the rack of the call.
+    fn skin(&self, kind: &str, name: &str) -> Result<Option<Skin>, LiveError> {
+        self.rack(|classes, at| classes.skins.0[at].find(kind, name).cloned())
+    }
+
+    /// `command, player, name, weapon`: whether they did not have it before.
+    fn skins_give(&mut self) -> Answer {
+        let (slot, name, kind) = (self.player(1)?, self.text(2)?, self.skin_kind(3)?);
+        let Some(skin) = self.skin(&kind, &name)? else {
+            return Err(LiveError::value(format!("there is no skin `{name}`")));
+        };
+        self.mark_skin(slot, (&kind, &name), Some(&skin), true)
+    }
+
+    /// `command, player, name, weapon`: whether they had it. Also for a skin that the plugin had
+    /// once.
+    fn skins_take(&mut self) -> Answer {
+        let (slot, name, kind) = (self.player(1)?, self.text(2)?, self.skin_kind(3)?);
+        let skin = self.skin(&kind, &name)?;
+        let had = self.mark_skin(slot, (&kind, &name), skin.as_ref(), false)?;
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let lost = skin.is_some_and(|skin| skin.sale != Sale::Free);
+        if lost && chosen(&core, self.eng, self.mod_id, &kind, slot) == Some(name) {
+            put_on(&mut core, self.eng, self.mod_id, slot, &kind, "").map_err(LiveError::value)?;
+        }
+        Ok(had)
+    }
+
+    fn mark_skin(
+        &mut self,
+        slot: u8,
+        which: (&str, &str),
+        skin: Option<&Skin>,
+        has: bool,
+    ) -> Answer {
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let marks = marks(&core, self.eng, (self.mod_id, slot), which, skin);
+        let changes = marked(&core, &marks) != has;
+        if changes {
+            mark(&mut core, self.eng, &marks, has).map_err(LiveError::value)?;
+        }
+        Ok(changes.into())
+    }
+
+    /// `command, player, name, weapon`
+    fn skins_owns(&mut self) -> Answer {
+        let (slot, name, kind) = (self.player(1)?, self.text(2)?, self.skin_kind(3)?);
+        let skin = self.skin(&kind, &name)?;
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let marks = marks(
+            &core,
+            self.eng,
+            (self.mod_id, slot),
+            (&kind, &name),
+            skin.as_ref(),
+        );
+        let free = skin.is_some_and(|skin| skin.sale == Sale::Free);
+        Ok((free || marked(&core, &marks)).into())
     }
 
     /// `command, player, weapon`: the name, or nothing for the usual one.

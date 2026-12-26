@@ -91,6 +91,8 @@ pub(crate) struct Outbox {
     pub(crate) change_level: Option<String>,
     /// The next map is one of the command `map`: it shuts the server down first.
     pub(crate) new_server: bool,
+    /// The server is being shut down: for the log its players have no number and no id any more.
+    pub(crate) going_down: bool,
     /// The events queued for each client, waiting for its next update (see `events.rs`).
     pub(crate) events: Vec<crate::events::EventQueue>,
     /// The `event_t` delta schema `svc_event_reliable` is encoded with; `None` where the
@@ -179,6 +181,7 @@ impl Outbox {
             dropped: 0,
             change_level: None,
             new_server: false,
+            going_down: false,
             events: vec![crate::events::EventQueue::default(); slots],
             event_schema: None,
             discard_direct: None,
@@ -512,6 +515,15 @@ impl EngineApi<'_> {
     /// `client_t::userid` of `slot` (0 for a free slot).
     pub fn client_userid(&self, slot: u8) -> i32 {
         self.clients.get(usize::from(slot)).map_or(0, |c| c.userid)
+    }
+
+    /// The number and the id of `slot` for a line of the log. A server that goes down has none, as
+    /// `GETPLAYERUSERID` and `GETPLAYERAUTHID` of the original, which ask whether it is active.
+    pub fn log_ids(&self, slot: u8) -> (i32, &str) {
+        if self.outbox.going_down {
+            return (-1, "");
+        }
+        (self.client_userid(slot), self.client_auth_id(slot))
     }
 
     /// Average round trip of `slot` in milliseconds.

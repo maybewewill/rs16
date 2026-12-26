@@ -25,6 +25,7 @@ cs-clientcore = { workspace = true }
 cs-cvar = { workspace = true }
 cs-engine = { workspace = true }
 cs-game = { workspace = true }
+cs-platform = { workspace = true }
 cs-probe = { workspace = true }
 cs-proto48 = { workspace = true }
 cs-transport = { workspace = true }

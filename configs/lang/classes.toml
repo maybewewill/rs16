@@ -15,6 +15,7 @@ SHOP_REFUSED = "not now, you keep your money"
 SHOP_BOUGHT = "You bought"
 SKINS_USUAL = "Usual"
 SKINS_PLAYER = "Player model"
+SKINS_PRIZE = "a prize, not for sale"
 
 [ru]
 MENU_BACK = "Назад к списку"
@@ -32,3 +33,4 @@ SHOP_REFUSED = "не сейчас, деньги остаются у вас"
 SHOP_BOUGHT = "Куплено"
 SKINS_USUAL = "Обычный"
 SKINS_PLAYER = "Модель игрока"
+SKINS_PRIZE = "приз, не продаётся"

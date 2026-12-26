@@ -57,7 +57,8 @@ fn a_change_of_the_map_does_not_make_a_timer_late() {
     let mut b = bench("before");
     reload(&mut b);
     b.change_map();
-    assert_eq!(new(&mut b, 1.8), "", "the plugin is loaded on the old map");
+    // Timers count on the clock of the map, and that begins with a step of 0.8 seconds.
+    assert_eq!(new(&mut b, 1.0), "", "the plugin is loaded on the old map");
     assert_eq!(new(&mut b, 0.4), "once again ");
 
     let mut b = bench("after");

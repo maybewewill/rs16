@@ -190,3 +190,53 @@ fn nothing_is_written_while_nobody_reads_the_log() {
     command(&mut b, 0, "say hello all");
     assert!(b.server.logger().history.is_empty());
 }
+
+/// Recorded with `quit` and with `map` over rcon: the players of a server that goes down have
+/// neither number nor id any more (`"name<-1><><TERRORIST>"`), "Server shutdown" is the last line
+/// of the old server, and no new round begins in it.
+#[test]
+fn the_end_of_a_server_reads_like_the_original() {
+    let lines = |b: &Bench| -> Vec<String> {
+        let all = b.server.logger().history.iter();
+        all.map(|l| l.split_once(": ").map_or(l.as_str(), |(_, text)| text))
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    };
+    let playing = || {
+        let mut b = two_teams();
+        join(&mut b, 0, 1, 1);
+        b.step(450);
+        log_on(&mut b);
+        b
+    };
+    let end = [
+        r#""p<-1><><TERRORIST>" triggered "Dropped_The_Bomb""#,
+        r#""p<-1><><TERRORIST>" disconnected"#,
+        r#"World triggered "Round_Draw" (CT "0") (T "0")"#,
+        r#"World triggered "Round_End""#,
+        "Server shutdown",
+    ];
+
+    let mut b = playing();
+    b.server.shutdown(&mut b.hub, "Server shutting down");
+    b.step(5);
+    assert_eq!(lines(&b), end);
+
+    let mut b = playing();
+    let _ = b.server.console_command("map de_two");
+    b.server
+        .change_map(ServerMap::stub_with_entities("de_two", spawns(2, 2)));
+    let told = lines(&b);
+    assert_eq!(told[..end.len()], end);
+    assert_eq!(told[end.len()], r#"Loading map "de_two""#);
+
+    // The players of the next server have both again.
+    enter(&mut b, 1);
+    log_on(&mut b);
+    join(&mut b, 1, 1, 1);
+    let told = lines(&b);
+    assert!(
+        !told.is_empty() && told.iter().all(|l| !l.contains("<-1>")),
+        "{told:?}"
+    );
+}

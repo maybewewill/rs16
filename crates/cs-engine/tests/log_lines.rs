@@ -325,7 +325,7 @@ fn the_command_map_sends_everybody_away() {
     let mut h = Harness::new(4);
     say(&mut h, "mp_logfile 0");
     say(&mut h, "log on");
-    let mut change = |h: &mut Harness, p: &mut Probe, line: &str| {
+    let change = |h: &mut Harness, p: &mut Probe, line: &str| {
         for _ in 0..200 {
             h.step(&mut [&mut *p], 1);
         }

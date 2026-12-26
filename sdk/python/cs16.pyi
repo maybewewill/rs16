@@ -1139,9 +1139,15 @@ class PlayerData:
 
 class Skins:
     """Models for players and weapons, chosen in a menu that ``command`` opens. The server keeps
-    what each player chooses."""
+    what each player chooses and has bought. ``currency=(data, "points")``: skins are paid with a
+    whole number in `PlayerData`; without it with the money of the game."""
 
-    def __init__(self, command: str = "/skins", title: str = "Skins") -> None: ...
+    def __init__(
+        self,
+        command: str = "/skins",
+        title: str = "Skins",
+        currency: Optional[tuple[PlayerData, str]] = None,
+    ) -> None: ...
     def add(
         self,
         name: str,
@@ -1152,10 +1158,13 @@ class Skins:
         world: Optional[str] = None,
         team: Optional[str] = None,
         access: Optional[str] = None,
+        price: int = 0,
+        prize: bool = False,
     ) -> None:
         """While the plugin is loaded. ``model``: a folder in models/player. For a ``weapon`` like
         ``"ak47"``: the model as its owner sees it, as the others see it, and on the ground.
-        ``team``: ``"t"`` or ``"ct"``. ``access``: letters of admin flags."""
+        ``team``: ``"t"`` or ``"ct"``. ``access``: letters of admin flags. ``price``: players buy
+        it once in the menu and keep it. ``prize``: only ``give`` hands it out."""
         ...
     def show(self, player: Union["Player", int]) -> None:
         """Opens the menu."""
@@ -1171,6 +1180,22 @@ class Skins:
     def chosen(
         self, player: Union["Player", int], weapon: Optional[str] = None
     ) -> Optional[str]: ...
+    def give(
+        self, player: Union["Player", int], name: str, weapon: Optional[str] = None
+    ) -> bool:
+        """The skin is theirs from now on. ``False``: it was before."""
+        ...
+    def take(
+        self, player: Union["Player", int], name: str, weapon: Optional[str] = None
+    ) -> bool:
+        """The skin is not theirs any more. ``False``: it was not. Works also for the name of a
+        skin that the plugin does not have any more."""
+        ...
+    def owns(
+        self, player: Union["Player", int], name: str, weapon: Optional[str] = None
+    ) -> bool:
+        """Always ``True`` for a skin without a price."""
+        ...
 
 
 class Zone:

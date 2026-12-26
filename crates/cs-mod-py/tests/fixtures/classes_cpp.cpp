@@ -32,9 +32,12 @@ void tasks() {
 }
 
 void open_skins() {
-    skins.open("Skins");
+    skins.open("Skins", {}, "points");
     skins.add({.name = "Arctic", .model = "arctic", .team = "t"});
-    skins.add({.name = "Gold", .weapon = "ak47", .view = "models/v_gold.mdl"});
+    skins.add({.name = "Gold", .weapon = "ak47", .view = "models/v_gold.mdl", .price = 500});
+    if (skins.give(Player(0), "Gold", "ak47") && !skins.owns(Player(0), "Gold", "ak47")) {
+        skins.take(Player(0), "Gold", "ak47");
+    }
     if (skins.chosen(Player(0)).text().empty() && skins.choose(Player(0), "Gold", "ak47")) {
         skins.show(Player(0));
     }

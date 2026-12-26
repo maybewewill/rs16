@@ -86,11 +86,12 @@ func values() {
 	}
 }
 
-var skins = sdk.Skins{Command: "/skins"}
+var skins = sdk.Skins{Command: "/skins", Field: "points"}
 
 func openSkins() {
 	told("skins", skins.Open("Skins"))
 	told("skins", skins.Add(sdk.Skin{Name: "Arctic", Model: "arctic"}))
+	told("skins", skins.Add(sdk.Skin{Name: "Vip", Model: "vip", Price: 5000}))
 	_, err := sdk.Scheduler{}.After(0.8, func() {
 		p := sdk.NewPlayer(0)
 		if name, err := skins.Chosen(p, ""); err == nil && name == "" {
@@ -103,6 +104,14 @@ func openSkins() {
 		told("skins", skins.Show(p))
 		if skins.Choose(p, "Arctic", "ak47") != nil {
 			note("skins", "refused")
+		}
+		given, _ := skins.Give(p, "Vip", "")
+		owns, _ := skins.Owns(p, "Vip", "")
+		taken, _ := skins.Take(p, "Vip", "")
+		left, err := skins.Owns(p, "Vip", "")
+		told("skins", err)
+		if given && owns && taken && !left {
+			note("skins", "own")
 		}
 	})
 	told("skins", err)

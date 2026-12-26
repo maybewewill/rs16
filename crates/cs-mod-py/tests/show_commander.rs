@@ -246,10 +246,16 @@ fn a_commander_leads_the_bots_from_above() {
     assert_eq!(rings(&mut b, ann, 1.0).len(), 2);
     click(&mut b, ann, ATTACK2, Vec3::new(0.0, 0.0, 216.0));
     assert_eq!(told(&mut b, "tasks"), "go go");
-    b.run(9.0);
+    // One of them was free until now and may be anywhere, also behind the wall.
     for name in told(&mut b, "bots").split(' ') {
+        let there = |at: Vec3| at.length() < 160.0 && at.z < 60.0;
+        for _ in 0..20 {
+            if !there(place(&mut b, name)) {
+                b.run(1.0);
+            }
+        }
         let at = place(&mut b, name);
-        assert!(at.length() < 160.0 && at.z < 60.0, "{name} is at {at}");
+        assert!(there(at), "{name} is at {at}");
     }
     b.expect(ann, "menuselect 2", "menu", "Everybody");
     assert!(!told(&mut b, "tasks").contains("go"));

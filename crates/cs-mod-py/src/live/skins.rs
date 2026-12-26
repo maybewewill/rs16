@@ -12,7 +12,8 @@ pub(super) const TOPIC: Topic = Topic {
                 "add",
                 "skins_add",
                 &[
-                    "name", "model", "weapon", "view", "hand", "world", "team", "access",
+                    "name", "model", "weapon", "view", "hand", "world", "team", "access", "price",
+                    "prize",
                 ],
                 from_live,
             ),
@@ -24,20 +25,27 @@ pub(super) const TOPIC: Topic = Topic {
                 from_live,
             ),
             Method("chosen", "skins_chosen", &["player", "weapon"], from_live),
+            Method("give", "skins_give", &["player", "name", "weapon"], yes_no),
+            Method("take", "skins_take", &["player", "name", "weapon"], yes_no),
+            Method("owns", "skins_owns", &["player", "name", "weapon"], yes_no),
         ],
         ..Class::EMPTY
     }],
     ..Topic::EMPTY
 };
 
-/// `Skins(command="/skins", title="Skins")`
+/// `Skins(command="/skins", title="Skins", currency=None)`
 fn new(
     vm: &mut PyVm,
     args: Vec<PyVal>,
     kwargs: BTreeMap<String, PyVal>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<LiveValue, PyError> {
-    let params = [("command", Some("/skins")), ("title", Some("Skins"))];
+    let params = [
+        ("command", Some("/skins")),
+        ("title", Some("Skins")),
+        ("currency", None),
+    ];
     let args = fields(vm, "Skins", &params, args, kwargs)?;
     call(vm, host, "skins_open", &args)?;
     Ok(args[0].clone())

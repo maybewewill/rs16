@@ -58,6 +58,12 @@ pub struct Currency<'a> {
     pub field: &'a str,
 }
 
+impl From<Currency<'_>> for LiveValue {
+    fn from(c: Currency<'_>) -> Self {
+        vec![or_none(c.data), c.field.into()].into()
+    }
+}
+
 impl Shop {
     /// Without a currency players pay with the money of the game. `dead`: the dead may buy, too.
     pub fn open(
@@ -67,9 +73,7 @@ impl Shop {
         currency: Option<Currency<'_>>,
         dead: bool,
     ) -> Answer<()> {
-        let currency = currency.map_or(LiveValue::None, |c| {
-            vec![or_none(c.data), c.field.into()].into()
-        });
+        let currency = currency.map_or(LiveValue::None, LiveValue::from);
         let args = [title.into(), self.0.into(), currency, dead.into()];
         ask(host, "shop_open", &args)
     }

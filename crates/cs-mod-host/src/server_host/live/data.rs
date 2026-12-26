@@ -170,7 +170,7 @@ fn same_id(record: &str) -> String {
 }
 
 /// FNV-1a: the same with every version of the server.
-fn hash(name: &str) -> u32 {
+pub(super) fn hash(name: &str) -> u32 {
     let step = |hash: u32, byte: u8| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
     name.bytes().fold(0x811c_9dc5, step)
 }
@@ -210,18 +210,31 @@ impl Place {
         slot: u8,
         field: &str,
     ) -> Result<Self, String> {
+        let default = core.classes.data.default(mod_id, store, field)?;
+        Ok(Self::of(core, eng, store, slot, field, default))
+    }
+
+    /// Of a value that nobody has to declare.
+    pub fn of(
+        core: &ServerModHostCore,
+        eng: &EngineApi<'_>,
+        store: &str,
+        slot: u8,
+        field: &str,
+        default: LiveValue,
+    ) -> Self {
         let data = &core.classes.data;
         let (id, connection) = (eng.client_auth_id(slot), eng.client_userid(slot));
         let record = data.records.get(&slot).filter(|(of, _)| *of == connection);
         let id = record.map_or(id, |(_, record)| record);
-        Ok(Self {
+        Self {
             slot,
             connection,
             id: (record.is_some() || is_player_id(id)).then(|| id.to_string()),
             store: store.to_string(),
             field: field.to_string(),
-            default: data.default(mod_id, store, field)?,
-        })
+            default,
+        }
     }
 
     fn key(&self) -> String {
