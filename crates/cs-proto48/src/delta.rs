@@ -1820,7 +1820,7 @@ pub fn read_delta_description(r: &mut MsgReader<'_>) -> Result<DeltaSchema, Prot
     let mut fields = Vec::with_capacity(count);
     for _ in 0..count {
         let rec = read_delta(r, &meta, &null_rec, 0.0)?;
-        fields.push(DeltaFieldDesc {
+        let field = DeltaFieldDesc {
             field_type: rec.get_u32(&meta, "fieldType"),
             name: rec.get_str(&meta, "fieldName").to_string(),
             field_offset: rec.get_u32(&meta, "fieldOffset") as u16,
@@ -1828,7 +1828,16 @@ pub fn read_delta_description(r: &mut MsgReader<'_>) -> Result<DeltaSchema, Prot
             significant_bits: rec.get_u32(&meta, "significant_bits") as u8,
             premultiply: rec.get_f32(&meta, "premultiply"),
             postmultiply: rec.get_f32(&meta, "postmultiply"),
-        });
+        };
+        // No number has more bits, and one with a sign has a bit for it.
+        let bits = field.significant_bits;
+        if bits > 32 || (bits == 0 && field.is_signed()) {
+            return Err(ProtoError::Delta(format!(
+                "{bits} bits in {} of {name}",
+                field.name
+            )));
+        }
+        fields.push(field);
     }
     r.end_bit_reading()?;
     Ok(DeltaSchema::new(name, None, fields))
@@ -2911,6 +2920,31 @@ event_t none
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_has_no_more_bits_than_a_number() {
+        for (field_type, significant_bits, fine) in [
+            (DT_INTEGER, 32, true),
+            (DT_INTEGER, 33, false),
+            (DT_FLOAT, 255, false),
+            (DT_FLOAT | DT_SIGNED, 0, false),
+        ] {
+            let field = DeltaFieldDesc {
+                field_type,
+                name: "health".into(),
+                field_offset: 0,
+                field_size: 4,
+                significant_bits,
+                premultiply: 1.0,
+                postmultiply: 1.0,
+            };
+            let mut w = MsgWriter::new();
+            write_delta_description(&mut w, &DeltaSchema::new("x_t".into(), None, vec![field]));
+            let bytes = w.into_bytes();
+            let read = read_delta_description(&mut MsgReader::new(&bytes));
+            assert_eq!(read.is_ok(), fine, "{significant_bits} bits");
+        }
+    }
 
     /// What a `DT_FLOAT` field of `bits` bits scaled by `pre` puts on the wire.
     fn float_bits(v: f32, signed: bool, bits: u32, pre: f64) -> u32 {

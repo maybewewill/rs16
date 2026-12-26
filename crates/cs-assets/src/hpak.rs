@@ -142,6 +142,7 @@ impl HpakArchive {
         }
 
         let mut lumps = Vec::with_capacity(count);
+        let mut room = data.len();
         for i in 0..count {
             let off = info_ofs + 4 + i * HPAK_LUMP_BYTES;
             let res_slice = &data[off..off + HPAK_RESOURCE_BYTES];
@@ -175,6 +176,9 @@ impl HpakArchive {
             if filepos < HPAK_HEADER_BYTES || lump_end > data.len() {
                 return Err(HpakError::Truncated("lump payload"));
             }
+            room = room
+                .checked_sub(disksize)
+                .ok_or(HpakError::Truncated("lumps over each other"))?;
             lumps.push(HpakLump {
                 resource: HpakResource {
                     filename,
@@ -270,6 +274,26 @@ impl HpakArchive {
 mod tests {
     use super::*;
     use crate::wad::DECAL_MIPTEX_TYPE;
+
+    /// A list of thousands that all name the same place would be gigabytes in memory.
+    #[test]
+    fn lumps_over_each_other_are_no_archive() {
+        let payload = vec![7; 200_000];
+        let list = HPAK_HEADER_BYTES + payload.len();
+        let mut file = HPAK_MAGIC.to_vec();
+        file.extend(HPAK_VERSION.to_le_bytes());
+        file.extend((list as i32).to_le_bytes());
+        file.extend(&payload);
+        file.extend(3000i32.to_le_bytes());
+        for _ in 0..3000 {
+            let mut lump = [0; HPAK_LUMP_BYTES];
+            lump[136..140].copy_from_slice(&(HPAK_HEADER_BYTES as i32).to_le_bytes());
+            lump[140..144].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+            file.extend(lump);
+        }
+        let read = HpakArchive::parse(&file).map(|archive| archive.lumps.len());
+        assert!(matches!(read, Err(HpakError::Truncated(_))), "{read:?}");
+    }
 
     fn build_synthetic_spray_wad(width: u32, height: u32) -> Vec<u8> {
         let mip0 = (width * height) as usize;

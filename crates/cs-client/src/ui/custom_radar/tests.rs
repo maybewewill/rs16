@@ -1172,6 +1172,21 @@ fn the_places_of_a_map_have_names() {
     assert_eq!(places.name_at(Vec3::ZERO), Some("Rescue zone"));
 }
 
+/// Its outline is cut into short pieces: not into as many as such a size has.
+#[test]
+fn a_place_larger_than_the_world_costs_no_memory() {
+    for size in [1.0e9, f32::MAX, f32::INFINITY, f32::NAN] {
+        let map = map_with(
+            "huge",
+            &[BOMB_1],
+            &[[[-size, 0.0, 0.0], [size, 100.0, 50.0]]],
+        );
+        let places = MapPlaces::of(&map, None);
+        let points = places.zones[0].outline.iter().map(Vec::len);
+        assert!(points.sum::<usize>() < 5000, "{size}");
+    }
+}
+
 #[test]
 fn an_outline_goes_around_all_parts_of_a_place() {
     // An L of two brushes.

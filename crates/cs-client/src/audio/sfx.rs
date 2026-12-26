@@ -169,8 +169,9 @@ pub fn load_sfx(name: &str, wav: &[u8], hisound: bool, load_as_8bit: bool) -> Op
     let src = &wav[info.data_at..];
     let avail = src.len() as i32;
     let n = usize::try_from(len).ok()?;
-    // The sample count comes from the file; more than the file could hold is not a sound.
-    if n > src.len().saturating_mul(512) {
+    // The rate and the sample count come from the file; more than the file could hold at any
+    // rate of a sound (345 Hz and up) would only fill the memory.
+    if n > src.len().saturating_mul(32) {
         return None;
     }
     let wide = info.width == 2;

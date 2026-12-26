@@ -250,10 +250,8 @@ impl RelayServer {
                             h2.handle_http_upgrade(&req, stream, peer_addr);
                         });
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => break,
+                    // Nobody waits, or an error of one visitor or one that passes.
+                    Err(_) => std::thread::sleep(Duration::from_millis(15)),
                 }
             }
         });

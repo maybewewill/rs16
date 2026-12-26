@@ -271,20 +271,8 @@ impl MasterServer {
                                             run_http_worker(stream, peer.ip(), &tx, &origins);
                                         });
                                 }
-                                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                }
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        ErrorKind::Interrupted
-                                            | ErrorKind::ConnectionAborted
-                                            | ErrorKind::ConnectionReset
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                Err(_) => break,
+                                // Nobody waits, or an error that passes: too many open files.
+                                Err(_) => std::thread::sleep(Duration::from_millis(5)),
                             }
                         }
                     })?;
@@ -355,7 +343,7 @@ impl MasterServer {
         self.lobbies.expire_stale(now_secs);
 
         let mut handled = 0usize;
-        handled += self.poll_udp(now_secs)?;
+        handled += self.poll_udp(now_secs);
         handled += self.poll_http(now_secs)?;
         Ok(handled)
     }
@@ -376,7 +364,7 @@ impl MasterServer {
         Ok(())
     }
 
-    fn poll_udp(&mut self, now_secs: f64) -> Result<usize, MasterError> {
+    fn poll_udp(&mut self, now_secs: f64) -> usize {
         let mut buf = [0u8; 4096];
         let mut count = 0usize;
 
@@ -391,21 +379,13 @@ impl MasterServer {
                     debug!(%peer, "ignoring IPv6 master UDP packet");
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(MasterError::Io(e)),
+                // About one datagram: longer than `buf` (Windows), or an earlier answer that did
+                // not arrive.
+                Err(err) => debug!(%err, "skipping a master UDP packet"),
             }
         }
 
-        Ok(count)
+        count
     }
 
     fn handle_udp_datagram(&mut self, peer: std::net::SocketAddrV4, data: &[u8], now_secs: f64) {
@@ -1157,6 +1137,31 @@ mod tests {
             }
         }
         String::from_utf8(out).unwrap()
+    }
+
+    /// Windows says that a datagram was longer than the buffer with an error.
+    #[test]
+    fn no_datagram_of_any_length_ends_the_master() {
+        let mut server = MasterServer::bind(MasterConfig {
+            udp_addr: "127.0.0.1:0".parse().unwrap(),
+            http_addr: None,
+            ..MasterConfig::default()
+        })
+        .unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        for len in [0, 1, 4095, 4096, 4097, 20_000, 65_000] {
+            sock.send_to(&vec![b'q'; len], server.udp_addr()).unwrap();
+        }
+        sock.send_to(&encode_heartbeat_challenge_request(), server.udp_addr())
+            .unwrap();
+        let mut buf = [0u8; 128];
+        let answered = (0..100).any(|n| {
+            server.step(f64::from(n) * 0.02).unwrap();
+            sock.recv_from(&mut buf).is_ok()
+        });
+        assert!(answered);
     }
 
     fn register_udp_server(

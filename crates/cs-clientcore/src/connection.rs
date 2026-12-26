@@ -76,8 +76,12 @@ use glam::Vec3;
 pub const MAX_RELIABLE_BACKLOG: usize = 64 * 1024;
 /// Console commands waiting for the shell before the connection gives up on it.
 pub const MAX_SHELL_COMMANDS: usize = 1024;
+/// Sprays of players kept at most, of 64 KB each.
+const MAX_CUSTOM_SPRAYS: usize = 1024;
 /// Opcodes [`Connection::opcode_log`] keeps at least (it drops the oldest half past twice this).
 pub const OPCODE_LOG_CAPACITY: usize = 65536;
+/// Datagrams read in one frame. The rest wait for the next.
+const MAX_DATAGRAMS_PER_FRAME: usize = 2048;
 /// Seconds a sign-on may go without the server taking a step (server info, resource list,
 /// sign-on number, a file) before the client leaves; any datagram counts while a download
 /// is pending.
@@ -741,7 +745,10 @@ impl<T: PacketTransport> Connection<T> {
     fn receive(&mut self, now: f64) {
         let frametime = std::mem::take(&mut self.frametime);
         self.frames.clock.advance(frametime);
-        while let Some((from, data)) = self.transport.recv() {
+        for _ in 0..MAX_DATAGRAMS_PER_FRAME {
+            let Some((from, data)) = self.transport.recv() else {
+                break;
+            };
             if from != self.server {
                 continue;
             }
@@ -2817,7 +2824,14 @@ impl<T: PacketTransport> Connection<T> {
         if let Some(md5) = parse_md5_filename(&file.name) {
             self.signon_progress = Some(now);
             if md5_digest(&file.data) == md5 {
-                self.fx.hud.custom_sprays.insert(md5, file.data);
+                let sprays = &mut self.fx.hud.custom_sprays;
+                // Any one makes room. It is asked for again when it is shown again.
+                if sprays.len() >= MAX_CUSTOM_SPRAYS
+                    && let Some((old, _)) = sprays.pop_first()
+                {
+                    self.requested_sprays.remove(&old);
+                }
+                sprays.insert(md5, file.data);
             }
             return;
         }
@@ -4069,6 +4083,45 @@ mod gap_107_tests {
         let hub = LoopbackHub::new();
         let cfg = ConnectionConfig::new("t", 1, "0123456789abcdef0123456789abcdef");
         Connection::new(hub.connect(), PeerAddr::Loopback(0), cfg)
+    }
+
+    /// A sender who is faster than the reader would keep the program in one frame for ever.
+    #[test]
+    fn a_flood_of_packets_does_not_keep_a_frame() {
+        struct Flood(u32);
+        impl PacketTransport for Flood {
+            fn recv(&mut self) -> Option<(PeerAddr, Vec<u8>)> {
+                self.0 += 1;
+                (self.0 < 100_000).then(|| (PeerAddr::Loopback(self.0 % 2), vec![9; 3]))
+            }
+            fn send(&mut self, _: PeerAddr, _: &[u8]) -> Result<(), cs_transport::TransportError> {
+                Ok(())
+            }
+        }
+        let cfg = ConnectionConfig::new("t", 1, "0123456789abcdef0123456789abcdef");
+        let mut conn = Connection::new(Flood(0), PeerAddr::Loopback(0), cfg);
+        conn.connect();
+        conn.pump(1.0);
+        let first = conn.transport.0;
+        assert!((1000..5000).contains(&first), "{first}");
+        conn.pump(1.1);
+        assert!(conn.transport.0 > first);
+    }
+
+    /// A packed file of nothing is a hundred bytes on the way and 64 KB here.
+    #[test]
+    fn sprays_nobody_asked_for_fill_no_memory() {
+        let mut c = connection();
+        for n in 0..3000u32 {
+            let data = n.to_le_bytes();
+            let name = format!("!MD5{}", cs_proto48::crypto::md5_hex(&data));
+            let mut stream = format!("{name}\0uncompressed\0").into_bytes();
+            stream.extend(4u32.to_le_bytes());
+            stream.extend(data);
+            c.on_file_stream(&stream, 1.0);
+        }
+        let kept = c.fx.hud.custom_sprays.len();
+        assert!((1..=1024).contains(&kept), "{kept}");
     }
 
     #[test]

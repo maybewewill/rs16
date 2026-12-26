@@ -15,6 +15,9 @@
 /// below; the engine's GL upload path refuses anything above its own texture limit.
 pub const MAX_IMAGE_DIM: usize = 4096;
 
+/// Blocks that may stand in each other in a text file. Retail's go four deep.
+pub(crate) const MAX_DEPTH: usize = 64;
+
 /// Total decoded texture pixels one model may carry (64 MiB of RGBA).
 const MAX_TOTAL_PIXELS: usize = 16 * 1024 * 1024;
 /// Total decoded frame pixels one sprite may carry.

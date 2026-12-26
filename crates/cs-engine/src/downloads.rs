@@ -748,23 +748,27 @@ impl<G: GameDll> Server<G> {
         }
     }
 
+    /// What the map has precached, with the sizes of the files. They are read once per map
+    /// (`spawn_count`) and not at every join (`GAP-272`).
+    pub(crate) fn base_resources(&mut self) -> Vec<ResourceEntry> {
+        if let Some((spawn_count, cached)) = &self.base_resource_list
+            && *spawn_count == self.spawn_count
+        {
+            return cached.clone();
+        }
+        let list = self.precache.resource_list(&|path| {
+            self.file_provider
+                .as_ref()
+                .and_then(|p| p.file_size(path))
+                .unwrap_or(0)
+        });
+        self.base_resource_list = Some((self.spawn_count, list.clone()));
+        list
+    }
+
     pub(crate) fn on_stage_sendres(&mut self, slot: u8) {
         let dlurl = self.cvars.get_str("sv_downloadurl").trim().to_string();
-        // Cache precached resource file sizes once per map (`spawn_count`) instead of re-reading
-        // every precached file on every client join (`GAP-272`).
-        let mut resources = match &self.base_resource_list {
-            Some((sc, cached)) if *sc == self.spawn_count => cached.clone(),
-            _ => {
-                let list = self.precache.resource_list(&|path| {
-                    self.file_provider
-                        .as_ref()
-                        .and_then(|p| p.file_size(path))
-                        .unwrap_or(0)
-                });
-                self.base_resource_list = Some((self.spawn_count, list.clone()));
-                list
-            }
-        };
+        let mut resources = self.base_resources();
         // Retail `swds.dll:0x1021cb10..0x1021cb6a` (`SV_SendConsistencyList`): exempt singleplayer
         // (`maxclients == 1`) and HLTV proxies (`host_client->proxy != 0`, `*hltv\1`) from
         // `mp_consistency` checks so HLTV proxies can sign on without submitting `clc_fileconsistency`.

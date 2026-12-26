@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use cs_vfs::Vfs;
 
+use crate::bounds::MAX_DEPTH;
 use crate::scheme::decode_valve_text;
 
 /// `overviews/<map>.txt` tactical map projection specification.
@@ -230,14 +231,12 @@ fn parse_scr_option(cvar: String, tokens: &[String], i: &mut usize) -> Option<Sc
         match ty.as_str() {
             "BOOL" => kind = ScrOptionKind::Bool,
             "NUMBER" => {
-                let min = tokens
-                    .get(*i)
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.0);
-                let max = tokens
-                    .get(*i + 1)
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(-1.0);
+                let number = |at: usize| {
+                    let value = tokens.get(at)?.parse::<f32>().ok()?;
+                    value.is_finite().then_some(value)
+                };
+                let min = number(*i).unwrap_or(0.0);
+                let max = number(*i + 1).unwrap_or(-1.0);
                 *i += 2;
                 kind = ScrOptionKind::Number { min, max };
             }
@@ -321,12 +320,17 @@ impl CommandMenuTree {
         let tokens = tokenize_scr(text);
         let mut cursor = 0usize;
         Self {
-            items: parse_cmd_items(&tokens, &mut cursor),
+            items: parse_cmd_items(&tokens, &mut cursor, 0),
         }
     }
 }
 
-fn parse_cmd_items(tokens: &[String], cursor: &mut usize) -> Vec<CommandMenuItem> {
+/// `depth` is the number of menus around these. A file with more of them than [`MAX_DEPTH`] ends
+/// there: each takes a piece of the stack.
+fn parse_cmd_items(tokens: &[String], cursor: &mut usize, depth: usize) -> Vec<CommandMenuItem> {
+    if depth > MAX_DEPTH {
+        *cursor = tokens.len();
+    }
     let mut out = Vec::new();
     while *cursor < tokens.len() {
         if tokens[*cursor] == "}" {
@@ -365,7 +369,7 @@ fn parse_cmd_items(tokens: &[String], cursor: &mut usize) -> Vec<CommandMenuItem
         *cursor += 1;
         if tokens.get(*cursor).map(String::as_str) == Some("{") {
             *cursor += 1;
-            let children = parse_cmd_items(tokens, cursor);
+            let children = parse_cmd_items(tokens, cursor, depth + 1);
             out.push(CommandMenuItem {
                 key,
                 label,
@@ -708,6 +712,12 @@ mod tests {
     }
 
     #[test]
+    fn menus_in_each_other_without_end_stop_no_reader() {
+        let tree = CommandMenuTree::parse(&"\"1\" \"a\" { ".repeat(200_000));
+        assert_eq!(tree.items.len(), 1);
+    }
+
+    #[test]
     fn parses_overview_scr_cmdmenu_and_titles() {
         let ov = OverviewSpec::parse(
             "global { ZOOM 1.50 ORIGIN -223 1097 -192 ROTATED 0 } layer { IMAGE \"overviews/de_dust2.bmp\" HEIGHT -192 }",
@@ -722,6 +732,16 @@ mod tests {
         );
         assert_eq!(scr.options.len(), 2);
         assert_eq!(scr.options[1].kind, ScrOptionKind::Bool);
+        // A limit that is no number is none.
+        let odd = SettingsScript::parse(
+            r#"DESCRIPTION X { "a" { "A" { NUMBER nan inf } { "5" } } "b" { "B" { NUMBER -inf nan } { "5" } } }"#,
+        );
+        let none = ScrOptionKind::Number {
+            min: 0.0,
+            max: -1.0,
+        };
+        assert!(odd.options.iter().all(|o| o.kind == none), "{odd:?}");
+        assert_eq!(odd.options.len(), 2);
 
         let cm = CommandMenuTree::parse(
             r#""1" "Help" { CUSTOM "1" "Brief" "!MAPBRIEFING" } "2" "Team" "chooseteam""#,

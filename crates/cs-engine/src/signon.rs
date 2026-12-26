@@ -246,7 +246,6 @@ impl ClientSwitches {
 }
 
 /// Answer to `sendres`: the resource request and the resource list.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_sendres_stage(
     w: &mut MsgWriter,
     spawn_count: u32,

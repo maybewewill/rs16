@@ -7,11 +7,14 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// RFC 6455 §1.3 globally unique WebSocket handshake GUID.
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Maximum HTTP request head size accepted by the built-in server.
 pub const MAX_HTTP_HEAD: usize = 16 * 1024;
+/// The longest time that a visitor may take to send it.
+const MAX_HTTP_HEAD_TIME: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -385,9 +388,13 @@ pub fn read_http_request_with_leftover(
 ) -> Result<(HttpRequest, Vec<u8>), WsProtoError> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 512];
+    let start = Instant::now();
     loop {
         if let Some((req, head_len)) = parse_http_request(&buf)? {
             return Ok((req, buf[head_len..].to_vec()));
+        }
+        if start.elapsed() > MAX_HTTP_HEAD_TIME {
+            return Err(WsProtoError::InvalidHttp("header takes too long"));
         }
         let n = stream.read(&mut tmp)?;
         if n == 0 {
@@ -557,6 +564,23 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Each letter came in time, so a visitor could keep a place for hours.
+    #[test]
+    fn a_request_has_to_end_in_time() {
+        struct Slow(u32);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(10));
+                self.0 += 1;
+                buf[0] = b'a';
+                Ok(usize::from(self.0 < 300))
+            }
+        }
+        let mut slow = Slow(0);
+        assert!(read_http_request(&mut slow).is_err());
+        assert!(slow.0 < 100, "{} letters", slow.0);
+    }
 
     #[test]
     fn rfc6455_accept_key_matches_standard_test_vector() {

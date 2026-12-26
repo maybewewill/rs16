@@ -146,8 +146,11 @@ fn normalize_mat_key(name: &str) -> String {
     if let Some(rest) = s.strip_prefix(['{', '!', '~', ' ']) {
         s = rest;
     }
-    if (s.starts_with('+') || s.starts_with('-')) && s.len() >= 2 {
-        s = &s[2..];
+    if let Some(rest) = s.strip_prefix(['+', '-']) {
+        let mut rest = rest.chars();
+        if rest.next().is_some() {
+            s = rest.as_str();
+        }
     }
     s.chars()
         .take(MAX_MATERIAL_TEXTURE_CHARS)
@@ -181,6 +184,9 @@ mod tests {
         assert_eq!(table.lookup("CRETE2_FLR03A"), SurfaceMaterial::Tile);
         assert_eq!(table.lookup("FIFT_BLOODFLRA"), SurfaceMaterial::Grate);
         assert_eq!(table.lookup("+0pl_out_shell_dr2"), SurfaceMaterial::Wood);
+        // A map may name its textures in any letters.
+        assert_eq!(table.lookup("+\u{e9}crete2_flr03a"), SurfaceMaterial::Tile);
+        assert_eq!(table.lookup("+"), SurfaceMaterial::Concrete);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

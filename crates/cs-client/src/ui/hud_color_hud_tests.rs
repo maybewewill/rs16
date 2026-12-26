@@ -42,7 +42,7 @@ const BOT_BAR: &str = r#""Resource/UI/CSProgressBar.res" {
 }"#;
 
 /// Sprites with a place for everything the HUD draws.
-fn sprites(ctx: &egui::Context) -> HudSprites {
+pub(super) fn sprites(ctx: &egui::Context) -> HudSprites {
     let names = [
         "cross",
         "suit_empty",

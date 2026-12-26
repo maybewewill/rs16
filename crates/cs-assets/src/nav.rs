@@ -33,6 +33,11 @@ const MAX_PLACE_NAME_LEN: usize = 256;
 const MAX_AREA_COUNT: usize = 65_536;
 const MAX_CONNECTIONS_PER_DIR: usize = 4096;
 const MAX_ENCOUNTERS_PER_AREA: usize = 4096;
+/// No map reaches further from the middle of the world.
+const MAX_COORD: f32 = 32_768.0;
+/// Ground all areas may cover together, in square units: many times the world. The bots keep a
+/// list of areas for each piece of ground.
+const MAX_GROUND: f64 = 1.0e11;
 
 /// Errors returned while parsing, validating, or loading a `.nav` file.
 #[derive(Debug, Error)]
@@ -65,6 +70,8 @@ pub enum NavError {
     InvalidPlaceEntry { entry: u16, dict_len: usize },
     #[error("unexpected {0} trailing bytes at end of .nav file")]
     TrailingData(usize),
+    #[error("area {0} is inside out or larger than the world")]
+    InvalidArea(u32),
     #[error("VFS error: {0}")]
     Vfs(#[from] cs_vfs::VfsError),
 }
@@ -691,8 +698,13 @@ impl NavFile {
 
         let mut next_v1_spot_id: u32 = 1;
         let mut areas = Vec::with_capacity(area_count);
+        let mut ground = 0.0;
         for _ in 0..area_count {
             let area = Self::parse_area(&mut r, version, places.len(), &mut next_v1_spot_id)?;
+            ground += f64::from(area.size_x()) * f64::from(area.size_y());
+            if ground > MAX_GROUND {
+                return Err(NavError::InvalidArea(area.id));
+            }
             areas.push(area);
         }
 
@@ -720,6 +732,10 @@ impl NavFile {
         let attributes = NavAttribute::from_bits_truncate(attr_byte as u32);
         let nw_corner = r.read_vec3("nw_corner")?;
         let se_corner = r.read_vec3("se_corner")?;
+        let far = nw_corner.abs().max(se_corner.abs());
+        if nw_corner.x > se_corner.x || nw_corner.y > se_corner.y || far.max_element() > MAX_COORD {
+            return Err(NavError::InvalidArea(id));
+        }
         let ne_z = r.read_f32("ne_z")?;
         let sw_z = r.read_f32("sw_z")?;
 
@@ -1232,6 +1248,29 @@ mod tests {
         assert!((area.z_at(50.0, 50.0) - 20.0).abs() < 1e-4);
         let cp = area.closest_point(Vec3::new(-10.0, 50.0, 0.0));
         assert_eq!(cp, Vec3::new(0.0, 50.0, 15.0));
+    }
+
+    /// The nearest point of such an area would be none, and the grid of the bots over it larger
+    /// than any memory.
+    #[test]
+    fn an_area_inside_out_or_out_of_the_world_is_refused() {
+        let with = |nw: [f32; 2], se: [f32; 2]| {
+            let mut nav = sample_nav_file();
+            nav.areas[1].nw_corner = Vec3::new(nw[0], nw[1], 0.0);
+            nav.areas[1].se_corner = Vec3::new(se[0], se[1], 0.0);
+            NavFile::parse(&nav.to_bytes().unwrap())
+        };
+        for (nw, se) in [
+            ([100.0, 0.0], [99.0, 100.0]),
+            ([0.0, 100.0], [100.0, 99.0]),
+            ([0.0, 0.0], [1.0e9, 1.0]),
+            ([-3.0e38, 0.0], [3.0e38, 1.0]),
+        ] {
+            let read = with(nw, se);
+            assert!(matches!(read, Err(NavError::InvalidArea(2))), "{read:?}");
+        }
+        assert!(with([5.0, 5.0], [5.0, 5.0]).is_ok());
+        assert!(with([-8192.0, -8192.0], [8192.0, 8192.0]).is_ok());
     }
 
     #[test]

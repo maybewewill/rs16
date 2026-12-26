@@ -14,6 +14,9 @@ use cs_assets::vgui_res::TextAlignment;
 use cs_vfs::Vfs;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, TextureHandle, Vec2};
 
+/// Every graphics card takes a texture of this height. Letters that find no place stay blank.
+const MAX_ATLAS_HEIGHT: u32 = 8192;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TtfCacheKey {
     family: String,
@@ -193,6 +196,10 @@ impl FontTierAtlas {
         }
         if self.pen_y + bmp.height + 1 >= self.atlas_h {
             let new_h = (self.atlas_h * 2).max(self.pen_y + bmp.height + 2);
+            if new_h > MAX_ATLAS_HEIGHT {
+                self.missing_glyphs.insert(ch);
+                return;
+            }
             self.pixels.resize((self.atlas_w * new_h * 4) as usize, 0);
             let old_h = self.atlas_h;
             self.atlas_h = new_h;
@@ -1350,6 +1357,35 @@ mod tests {
         );
         assert_eq!(atlas.tiers.len(), 1, "the size the HUD asks for");
         assert_eq!(letters(&atlas), warm);
+    }
+
+    /// Each letter that a font does not have takes a place of its own, and a chat has them all.
+    #[test]
+    fn new_letters_without_end_fit_the_texture() {
+        let mut set = SchemeFontSet::default();
+        let variant = SchemeFontVariant {
+            name: "Tahoma".into(),
+            tall: 100.0,
+            ..SchemeFontVariant::default()
+        };
+        set.fonts_mut().insert("enginefont".into(), vec![variant]);
+        let mut atlas = VguiFontAtlas::new();
+        let ctx = egui::Context::default();
+        atlas.warm(&ctx, None, &set, "tracker", "EngineFont", 800);
+        if !atlas.report.missing.is_empty() {
+            return;
+        }
+        let tier = atlas.tiers.values_mut().next().expect("one size");
+        let warm = tier.glyphs.len();
+        for letter in '\u{4e00}'..'\u{5a00}' {
+            tier.ensure_glyph(letter);
+        }
+        assert!(tier.glyphs.len() > warm + 100);
+        assert!(tier.atlas_h <= 8192, "{}", tier.atlas_h);
+        assert_eq!(
+            tier.pixels.len(),
+            (tier.atlas_w * tier.atlas_h * 4) as usize
+        );
     }
 
     #[test]

@@ -698,6 +698,12 @@ struct TrackedPlayerMeta {
     is_bot: bool,
 }
 
+/// Second body of the player models: the bomb on the back of a terrorist, on a
+/// counter-terrorist the defuse kit.
+fn carries_c4(team: u8, body: u8, weapon_id: u8) -> bool {
+    weapon_id == 6 || (team == 1 && body == 1)
+}
+
 fn weapon_id_from_p_model(path: &str) -> u8 {
     let norm = path.replace('\\', "/").to_ascii_lowercase();
     let file = norm.rsplit('/').next().unwrap_or(&norm);
@@ -1421,7 +1427,7 @@ impl Phase13Runtime {
                     TeamSide::Spectator => 3,
                     TeamSide::Unassigned => 0,
                 });
-                let has_c4 = v.body == 1 || weapon_id == 6;
+                let has_c4 = carries_c4(team, v.body, weapon_id);
                 let flashed_alpha = if slot_idx < 32 && alive {
                     self.flashed_alpha[slot_idx]
                 } else {
@@ -4430,6 +4436,63 @@ def on_hang(player, args):
         assert_eq!(FramePacer::margin(0.0006, Some(2)), 0.004);
         assert_eq!(FramePacer::margin(0.0006, Some(3)), f64::INFINITY);
         assert!((0.016..=0.020).contains(&FramePacer::margin(0.0146, None)));
+    }
+
+    /// Without the list of models nobody holds a weapon in the replay on the web page, and a
+    /// downloaded recording has no models and sounds.
+    #[test]
+    fn a_round_recording_knows_the_models_of_the_map() {
+        let world = cs_assets::bsp::Entity {
+            properties: vec![("classname".into(), "worldspawn".into())],
+        };
+        let mut server = Server::new(
+            ServerConfig::default(),
+            ServerMap::stub_with_entities("de_dust2", vec![world]),
+            CsGame::new(),
+            DeltaRegistry::cs16_default(),
+            CVarRegistry::new_with_defaults(),
+        );
+        let mut runtime = Phase13Runtime::new("de_dust2", 4, 0.0, 27015, None, vec![], None);
+        runtime.begin_round_recording(&mut server, 0.0);
+        for (model, weapon) in [
+            ("models/p_ak47.mdl", 28),
+            ("models/p_usp.mdl", 16),
+            ("models/p_c4.mdl", 6),
+        ] {
+            let index = server.precache().model_index(model).expect(model);
+            assert_eq!(
+                runtime.p_model_weapons.get(&index),
+                Some(&weapon),
+                "{model}"
+            );
+        }
+
+        let winner = RoundWinner::Terrorist;
+        runtime
+            .replays
+            .finish_round(winner, "#Terrorists_Win", 20.0, 0, 1, None)
+            .unwrap()
+            .expect("a recording");
+        let demo = runtime.replays.get_demo("r0001-de_dust2").unwrap();
+        let demo = cs_proto48::demo::parse_demo(demo).unwrap();
+        let signon = demo.directory[0].frames.iter().find_map(|f| match &f.data {
+            cs_proto48::demo::DemoFrameData::NetMsg(packet) => Some(&packet.msg),
+            _ => None,
+        });
+        let (msgs, _) = parse_svc_stream_partial(signon.unwrap(), &mut SvcParseContext::new());
+        let has = |name: &str| {
+            msgs.iter().any(|msg| match msg {
+                SvcMessage::ResourceList { resources, .. } => {
+                    resources.iter().any(|r| r.filename == name)
+                }
+                _ => false,
+            })
+        };
+        assert!(has("models/p_ak47.mdl") && has("models/player/urban/urban.mdl"));
+
+        // The second body of a counter-terrorist is a defuse kit.
+        assert!(carries_c4(1, 1, 28) && carries_c4(1, 0, 6));
+        assert!(!carries_c4(2, 1, 22) && !carries_c4(1, 0, 28));
     }
 
     #[test]

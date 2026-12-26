@@ -381,6 +381,8 @@ pub fn parse_demo(data: &[u8]) -> Result<DemoFile, ProtoError> {
         });
     }
 
+    // Sections may lie over each other, but a demo is not a thousand times as long as its file.
+    let mut room = data.len().saturating_mul(4);
     for entry in &mut entries {
         let off = usize::try_from(entry.offset)
             .map_err(|_| ProtoError::InvalidPayload("negative section offset".into()))?;
@@ -398,6 +400,9 @@ pub fn parse_demo(data: &[u8]) -> Result<DemoFile, ProtoError> {
                 "section offset {off}..{end} out of bounds"
             )));
         }
+        room = room
+            .checked_sub(end - off)
+            .ok_or_else(|| ProtoError::InvalidPayload("sections longer than the file".into()))?;
         entry.frames = parse_section_frames(&data[off..end])?;
     }
 
@@ -1094,6 +1099,47 @@ mod tests {
         } else {
             panic!("expected netmsg");
         }
+    }
+
+    /// Each section of the list may point at the same frames: a small file would fill the memory.
+    #[test]
+    fn a_demo_holds_no_more_than_its_file() {
+        let frame = DemoFrame {
+            frame_type_raw: 9,
+            time: 0.0,
+            frame: 0,
+            data: DemoFrameData::DemoBuffer(vec![0; 60_000]),
+        };
+        let section = |frames| DemoDirectoryEntry {
+            entry_type: 1,
+            description: "Playback".into(),
+            flags: 0,
+            cd_track: 0,
+            track_time: 0.0,
+            frame_count: 1,
+            offset: 0,
+            file_length: 0,
+            frames,
+        };
+        let mut directory = vec![section(vec![frame])];
+        directory.extend((1..MAX_DIRECTORY_ENTRIES).map(|_| section(Vec::new())));
+        let header = DemoHeader {
+            demo_protocol: DEMO_PROTOCOL,
+            net_protocol: 48,
+            map_name: "de_dust2".into(),
+            game_dir: "cstrike".into(),
+            map_crc: 1,
+            directory_offset: 0,
+        };
+        let mut bytes = write_demo(&DemoFile { header, directory }).unwrap();
+        assert!(parse_demo(&bytes).is_ok());
+        let dir_off = i32::from_le_bytes(bytes[540..544].try_into().unwrap()) as usize;
+        let entries = bytes[dir_off + 4..]
+            .as_chunks_mut::<DEMO_DIR_ENTRY_BYTES>()
+            .0;
+        let first = entries[0];
+        entries.fill(first);
+        assert!(parse_demo(&bytes).is_err());
     }
 
     #[test]

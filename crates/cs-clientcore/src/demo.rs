@@ -31,6 +31,8 @@ use crate::tempents::{FxWorld, NoWorld};
 use crate::weapons_predict::DEFAULT_FOV;
 
 const KEYFRAME_INTERVAL_SECS: f64 = 2.0;
+/// With more, every second one goes and the next ones are twice as far apart.
+const MAX_KEYFRAMES: usize = 256;
 const MAX_DEMO_CONSOLE_LINES: usize = 256;
 
 /// Live `.dem` recorder fed from inbound `svc_*` packets.
@@ -706,6 +708,7 @@ pub struct DemoPlayer {
     timeline: Vec<TimelineFrame>,
     state: DemoSnapshotState,
     keyframes: Vec<DemoSnapshotState>,
+    keyframe_interval: f64,
     /// The viewer's own settings, as a connection has them.
     cvars: ClientCvars,
     /// `cl_righthand`: to which side the shells leave.
@@ -817,6 +820,7 @@ impl DemoPlayer {
             timeline,
             state: DemoSnapshotState::default(),
             keyframes: Vec::new(),
+            keyframe_interval: KEYFRAME_INTERVAL_SECS,
             cvars: ClientCvars::new(),
             right_hand: true,
             fx_world: Box::new(NoWorld),
@@ -1278,8 +1282,16 @@ impl DemoPlayer {
             .last()
             .map(|k| k.playback_time)
             .unwrap_or(-10.0);
-        if self.state.playback_time - last_t >= KEYFRAME_INTERVAL_SECS {
+        if self.state.playback_time - last_t >= self.keyframe_interval {
             self.keyframes.push(self.state.clone());
+        }
+        if self.keyframes.len() > MAX_KEYFRAMES {
+            let mut odd = false;
+            self.keyframes.retain(|_| {
+                odd = !odd;
+                odd
+            });
+            self.keyframe_interval *= 2.0;
         }
     }
 
@@ -1838,6 +1850,22 @@ mod tests {
 
     fn next_section(time: f32) -> DemoFrame {
         frame(time, DemoFrameData::NextSection)
+    }
+
+    /// Each frame of a demo may say that it is much later than the last, and a keyframe holds all
+    /// the player knows.
+    #[test]
+    fn a_demo_of_many_hours_has_few_keyframes() {
+        let frames = (0..5000).map(|n| command(n as f32 * 60.0, "echo"));
+        let mut player = player_of(vec![vec![], frames.collect()]);
+        player.seek(f64::MAX);
+        assert!(player.is_finished());
+        assert!((64..=257).contains(&player.keyframes.len()));
+        let times = player.keyframes.iter().map(|k| k.playback_time);
+        let last = times.clone().fold(0.0, f64::max);
+        assert!(times.is_sorted() && last > 4000.0 * 60.0, "{last}");
+        player.seek(150_000.0);
+        assert_eq!(player.state.cursor, 2501);
     }
 
     /// hw.dll `0x10199cc0`: a frame is read once its time is past, not when it is reached, and the

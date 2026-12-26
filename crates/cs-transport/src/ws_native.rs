@@ -20,6 +20,14 @@ use crate::{MAX_UDP_PACKET, PacketTransport, PeerAddr, TransportError, check_len
 
 const MAX_INBOUND_QUEUE: usize = 1024;
 const WS_READ_TIMEOUT: Duration = Duration::from_millis(150);
+/// The longest one write waits for a visitor who reads nothing.
+const WS_VISITOR_TIMEOUT: Duration = Duration::from_secs(20);
+/// The same for a server: who leaves it waits as long.
+const WS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frames that wait for a peer. What comes when there are more is lost like any datagram.
+const MAX_OUTBOUND_QUEUE: usize = 1024;
+/// Connections answered at a time, players and all others.
+const MAX_CONNECTIONS: usize = if cfg!(test) { 40 } else { 1024 };
 
 /// Optional upgrade handler invoked for non-default WebSocket paths (such as `/relay`).
 pub type UpgradeHook = Arc<dyn Fn(&HttpRequest, TcpStream, SocketAddr) + Send + Sync>;
@@ -112,7 +120,43 @@ pub fn send_http_redirect(
     stream.flush()
 }
 
-type PeerSenderMap = Arc<Mutex<HashMap<PeerAddr, mpsc::Sender<Vec<u8>>>>>;
+/// Hands connections to `serve` until `running` ends. No error ends it: it is about one visitor
+/// (gone before the call was taken) or passes (too many open files).
+fn accept_while(
+    running: &AtomicBool,
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    mut serve: impl FnMut(TcpStream, SocketAddr),
+) {
+    while running.load(Ordering::Relaxed) {
+        match accept() {
+            Ok((stream, addr)) => serve(stream, addr),
+            Err(_) => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+}
+
+/// One of the [`MAX_CONNECTIONS`].
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(taken: &Arc<AtomicUsize>) -> Option<Self> {
+        let place = Self(Arc::clone(taken));
+        (taken.fetch_add(1, Ordering::Relaxed) < MAX_CONNECTIONS).then_some(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Queues a frame. `false` when the connection is over.
+fn queue_frame(tx: &mpsc::SyncSender<Vec<u8>>, frame: Vec<u8>) -> bool {
+    !matches!(tx.try_send(frame), Err(mpsc::TrySendError::Disconnected(_)))
+}
+
+type PeerSenderMap = Arc<Mutex<HashMap<PeerAddr, mpsc::SyncSender<Vec<u8>>>>>;
 type PeerIpMap = Arc<Mutex<HashMap<PeerAddr, std::net::IpAddr>>>;
 type PacketQueue = Arc<Mutex<VecDeque<(PeerAddr, Vec<u8>)>>>;
 
@@ -144,28 +188,27 @@ impl WsServerTransport {
         let p_map = Arc::clone(&peers);
         let ip_map = Arc::clone(&peer_ips);
         let acceptor = std::thread::spawn(move || {
-            while r_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, addr)) => {
-                        let cfg = cfg.clone();
-                        let r_flag = Arc::clone(&r_flag);
-                        let q = Arc::clone(&q);
-                        let p_map = Arc::clone(&p_map);
-                        let ip_map = Arc::clone(&ip_map);
-                        let next_id = Arc::clone(&next_id);
-                        let active = Arc::clone(&active_clients);
-                        std::thread::spawn(move || {
-                            handle_incoming_tcp(
-                                stream, addr, cfg, r_flag, q, p_map, ip_map, next_id, active,
-                            );
-                        });
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => break,
-                }
-            }
+            let taken = Arc::new(AtomicUsize::new(0));
+            let serve = |stream, addr| {
+                let Some(place) = Place::take(&taken) else {
+                    return;
+                };
+                let cfg = cfg.clone();
+                let r_flag = Arc::clone(&r_flag);
+                let q = Arc::clone(&q);
+                let p_map = Arc::clone(&p_map);
+                let ip_map = Arc::clone(&ip_map);
+                let next_id = Arc::clone(&next_id);
+                let active = Arc::clone(&active_clients);
+                // Without a thread for it the connection is dropped.
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _place = place;
+                    handle_incoming_tcp(
+                        stream, addr, cfg, r_flag, q, p_map, ip_map, next_id, active,
+                    );
+                });
+            };
+            accept_while(&r_flag, || listener.accept(), serve);
         });
 
         Ok(Self {
@@ -225,7 +268,7 @@ impl PacketTransport for WsServerTransport {
             },
             None,
         );
-        if tx.send(frame).is_err() {
+        if !queue_frame(&tx, frame) {
             if let Ok(mut map) = self.peers.lock() {
                 map.remove(&to);
             }
@@ -408,7 +451,8 @@ fn pump_ws_peer(
         return;
     };
     let _ = stream.set_read_timeout(Some(WS_READ_TIMEOUT));
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let _ = stream.set_write_timeout(Some(WS_VISITOR_TIMEOUT));
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(MAX_OUTBOUND_QUEUE);
     if let Ok(mut map) = peer_ips.lock() {
         map.insert(peer, remote_ip);
     }
@@ -456,7 +500,7 @@ fn pump_ws_peer(
                             },
                             None,
                         );
-                        if tx.send(pong).is_err() {
+                        if !queue_frame(&tx, pong) {
                             break;
                         }
                     }
@@ -469,7 +513,7 @@ fn pump_ws_peer(
                             },
                             None,
                         );
-                        let _ = tx.send(close);
+                        queue_frame(&tx, close);
                         break;
                     }
                     _ => {}
@@ -518,7 +562,7 @@ pub struct WsClientTransport {
     remote: PeerAddr,
     running: Arc<AtomicBool>,
     inbound: Arc<Mutex<VecDeque<Vec<u8>>>>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::SyncSender<Vec<u8>>,
     closed: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     writer_thread: Option<JoinHandle<()>>,
@@ -583,8 +627,9 @@ impl WsClientTransport {
         let running = Arc::new(AtomicBool::new(true));
         let closed = Arc::new(AtomicBool::new(false));
         let inbound = Arc::new(Mutex::new(VecDeque::new()));
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(MAX_OUTBOUND_QUEUE);
 
+        let _ = stream.set_write_timeout(Some(WS_SERVER_TIMEOUT));
         let mut write_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let w_run = Arc::clone(&running);
         let w_closed = Arc::clone(&closed);
@@ -633,7 +678,7 @@ impl WsClientTransport {
                                     },
                                     Some(random_mask_key()),
                                 );
-                                if r_tx.send(pong).is_err() {
+                                if !queue_frame(&r_tx, pong) {
                                     break;
                                 }
                             }
@@ -682,7 +727,7 @@ impl Drop for WsClientTransport {
             },
             Some(random_mask_key()),
         );
-        let _ = self.tx.send(close);
+        queue_frame(&self.tx, close);
         if let Some(h) = self.reader_thread.take() {
             let _ = h.join();
         }
@@ -711,7 +756,11 @@ impl PacketTransport for WsClientTransport {
             },
             Some(random_mask_key()),
         );
-        self.tx.send(frame).map_err(|_| TransportError::Closed)
+        if queue_frame(&self.tx, frame) {
+            Ok(())
+        } else {
+            Err(TransportError::Closed)
+        }
     }
 }
 
@@ -786,6 +835,133 @@ mod tests {
         assert_eq!(from_srv, Some((PeerAddr::Web(0), b"pong-proto48".to_vec())));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server and a visitor who took the upgrade by hand.
+    fn upgraded() -> (WsServerTransport, TcpStream) {
+        let srv = WsServerTransport::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            ..WsServerConfig::default()
+        })
+        .unwrap();
+        let mut raw = TcpStream::connect(srv.local_addr()).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let key = generate_ws_key();
+        let head = format!(
+            "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        raw.write_all(head.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            raw.read_exact(&mut byte).unwrap();
+            answer.push(byte[0]);
+        }
+        (srv, raw)
+    }
+
+    /// The server has to keep what a visitor does not read, but not all of it.
+    #[test]
+    fn a_visitor_who_reads_nothing_fills_no_memory() {
+        let (mut srv, mut raw) = upgraded();
+        let hello = WsFrame {
+            fin: true,
+            opcode: WsOpcode::Binary,
+            payload: b"hello".to_vec(),
+        };
+        let hello = encode_frame(&hello, Some([1, 2, 3, 4]));
+        raw.write_all(&hello).unwrap();
+        let peer = (0..500).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            srv.recv()
+        });
+        let (peer, _) = peer.expect("the visitor's packet");
+        let packet = [7; 1400];
+        let sent = 20_000;
+        for _ in 0..sent {
+            let _ = srv.send(peer, &packet);
+        }
+        let (mut got, mut buf) = (0, vec![0; 1 << 16]);
+        while let Ok(n @ 1..) = raw.read(&mut buf) {
+            got += n;
+        }
+        assert!(got > 0 && got < sent * packet.len() / 2, "{got} bytes");
+    }
+
+    /// Leaving a server that reads nothing.
+    #[test]
+    fn a_server_that_reads_nothing_lets_the_client_go() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut stream).unwrap();
+            let key = req.header("sec-websocket-key").unwrap();
+            complete_ws_handshake(&mut stream, key).unwrap();
+            stream
+        });
+        let mut client = WsClientTransport::connect(&format!("ws://{addr}/ws")).unwrap();
+        let _stream = server.join().unwrap();
+        for _ in 0..20_000 {
+            let _ = client.send(PeerAddr::Web(0), &[7; 1400]);
+        }
+        let (left, gone) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(client);
+            let _ = left.send(());
+        });
+        assert!(gone.recv_timeout(Duration::from_secs(15)).is_ok());
+    }
+
+    #[test]
+    fn idle_visitors_do_not_take_a_thread_each_without_end() {
+        let srv = WsServerTransport::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            ..WsServerConfig::default()
+        })
+        .unwrap();
+        let visitors: Vec<_> = (0..MAX_CONNECTIONS + 20)
+            .map(|_| TcpStream::connect(srv.local_addr()).unwrap())
+            .collect();
+        // Who is one too many is sent away before the others have been silent for too long.
+        let sent_away = visitors.iter().rev().take(20).filter(|visitor| {
+            let _ = visitor.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut visitor = *visitor;
+            match visitor.read(&mut [0]) {
+                Ok(n) => n == 0,
+                Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+            }
+        });
+        assert!(sent_away.count() >= 10);
+    }
+
+    /// Who hangs up before the server takes the call is an error of `accept`, as is one open file
+    /// too many. Both pass.
+    #[test]
+    fn an_error_of_a_visitor_does_not_close_the_door() {
+        let running = AtomicBool::new(true);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _visitor = TcpStream::connect(addr).unwrap();
+        let mut errors = vec![
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::Other,
+        ];
+        let mut served = 0;
+        accept_while(
+            &running,
+            || match errors.pop() {
+                Some(kind) => Err(kind.into()),
+                None => listener.accept(),
+            },
+            |_, _| {
+                served += 1;
+                running.store(false, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(served, 1);
     }
 
     #[test]

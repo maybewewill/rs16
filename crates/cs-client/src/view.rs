@@ -1280,11 +1280,10 @@ pub fn studio_process_gait(
 pub fn normalize_mdl_event_sound(raw: &str) -> String {
     let replaced = raw.trim().replace('\\', "/");
     let stripped = replaced.trim_start_matches('/');
-    if stripped.len() >= 6 && stripped[..6].eq_ignore_ascii_case("sound/") {
-        stripped[6..].to_string()
-    } else {
-        stripped.to_string()
-    }
+    let in_sound = stripped
+        .get(..6)
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("sound/"));
+    stripped[if in_sound { 6 } else { 0 }..].to_string()
 }
 
 /// Builds frames. Keeps what outlives one: the model registry, running beams, particles, dlights,
@@ -12530,6 +12529,19 @@ mod gap_152_view_tests {
             let mut out = Vec::new();
             vb.beam_sys.emit_fx(1.0, &mut out);
             assert_eq!(out.len(), beams, "{effect:?}, seen: {seen}");
+        }
+    }
+
+    #[test]
+    fn the_sound_of_a_model_may_have_any_name() {
+        for (raw, name) in [
+            ("\\weapons\\ak47_clipout.wav", "weapons/ak47_clipout.wav"),
+            ("Sound/weapons/x.wav", "weapons/x.wav"),
+            ("aaaaa\u{e9}.wav", "aaaaa\u{e9}.wav"),
+            ("soun\u{20ac}", "soun\u{20ac}"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_mdl_event_sound(raw), name);
         }
     }
 

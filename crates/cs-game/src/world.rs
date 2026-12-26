@@ -450,15 +450,17 @@ pub(crate) fn atof_byte(text: &str) -> u8 {
 /// C `atof`: the number a string starts with, 0 when it starts with none.
 pub(crate) fn atof(text: &str) -> f32 {
     let text = text.trim_start();
-    let mut end = 0;
+    let (mut end, mut point) = (0, false);
     for (i, c) in text.char_indices() {
-        let ok = c.is_ascii_digit() || c == '.' || (i == 0 && (c == '-' || c == '+'));
+        let ok = c.is_ascii_digit()
+            || (c == '.' && !std::mem::replace(&mut point, true))
+            || (i == 0 && (c == '-' || c == '+'));
         if !ok {
             break;
         }
-        end = i + c.len_utf8();
+        end = i + 1;
     }
-    // The longest prefix that parses (`1.2.3` is 1.2).
+    // The longest prefix that parses: only a sign or a point alone does not.
     (1..=end)
         .rev()
         .find_map(|n| text[..n].parse::<f32>().ok())
@@ -1542,6 +1544,13 @@ mod tests {
         assert_eq!(atof(""), 0.0);
         assert_eq!(atof("16 sky"), 16.0);
         assert_eq!(atof("1x"), 1.0);
+        assert_eq!(atof("-.5."), -0.5);
+        assert_eq!(atof("-."), 0.0);
+        // A map may have a value as long as it likes.
+        let long = format!("1.{}.{}", "0".repeat(300_000), "1".repeat(300_000));
+        let start = std::time::Instant::now();
+        assert_eq!(atof(&long), 1.0);
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]

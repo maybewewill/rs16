@@ -66,6 +66,8 @@ const REACH: Vec3 = Vec3::new(16.0, 16.0, 36.0);
 /// How far from a corner the outline of a zone begins to turn, and its longest straight piece.
 const CORNER: f32 = 56.0;
 const PIECE: f32 = 48.0;
+/// Pieces of one side at most: a map may say that a place is larger than the world.
+const MOST_PIECES: f32 = 1000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -329,7 +331,7 @@ fn rounded(corners: &[Vec2]) -> Vec<[Vec2; 2]> {
         let next = corners[(i + 2) % count];
         let cut = (at.distance(after).min(after.distance(next)) * 0.3).min(CORNER);
         let end = after - b * cut;
-        let pieces = (to.distance(end) / PIECE).ceil().max(1.0) as usize;
+        let pieces = (to.distance(end) / PIECE).ceil().clamp(1.0, MOST_PIECES) as usize;
         out.extend((1..pieces).map(|n| [to.lerp(end, n as f32 / pieces as f32), outer(b)]));
     }
     out

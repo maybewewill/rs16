@@ -512,6 +512,9 @@ mod native {
             let src_rate = sanitize_opus_rate(u32::from(parsed.sample_rate));
 
             for chunk in parsed.chunks {
+                if combined_pcm.len() >= MAX_ADPCM_SAMPLES_PER_PACKET {
+                    break;
+                }
                 match chunk {
                     SteamChunk::OpusFrame {
                         seq,
@@ -613,6 +616,35 @@ mod native {
             }
             let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
             (sum_sq / (samples.len() as f64)).sqrt()
+        }
+
+        /// Four kilobytes hold hundreds of tiny frames; to decode them all takes the server
+        /// longer than the time until the next packet.
+        #[test]
+        fn frames_a_packet_has_no_room_for_are_not_decoded() {
+            let rate = VOICE_SAMPLE_RATE;
+            let mut enc =
+                opus::Encoder::new(rate, opus::Channels::Mono, opus::Application::Voip).unwrap();
+            let pcm = sine_440_i16(VOICE_FRAME_SAMPLES * 32);
+            let mut frames = Vec::new();
+            for (seq, frame) in pcm.as_chunks::<VOICE_FRAME_SAMPLES>().0.iter().enumerate() {
+                let mut buf = vec![0u8; 512];
+                let len = enc.encode(frame, &mut buf).unwrap();
+                buf.truncate(len);
+                frames.push((seq as u16, buf));
+            }
+            // What the listener gets, and what of the decoder is seen in the packet after it.
+            let heard = |first: &[(u16, Vec<u8>)]| {
+                let mut bridge = ServerVoiceBridge::new();
+                [first, &frames[30..]].map(|frames| {
+                    let id = SYNTHETIC_STEAM_ID_BASE + 99;
+                    let packet = encode_steam_opus_frames(id, rate as u16, frames);
+                    let (from, to) = (VoiceSlotKind::NativeOrRetail, VoiceSlotKind::WebBrowser);
+                    bridge.bridge_packet(0, from, to, &packet)
+                })
+            };
+            let fit = MAX_ADPCM_SAMPLES_PER_PACKET / VOICE_FRAME_SAMPLES;
+            assert_eq!(heard(&frames[..fit]), heard(&frames[..29]));
         }
 
         #[test]

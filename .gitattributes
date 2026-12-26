@@ -1,0 +1,3 @@
+# The language bar on GitHub counts the engine, which is Rust. The rest is shaders, plugin examples and headers, web pages and scripts.
+* linguist-detectable=false
+*.rs linguist-detectable=true

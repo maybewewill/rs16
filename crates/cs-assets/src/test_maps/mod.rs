@@ -6,7 +6,7 @@ mod damage;
 mod maps;
 
 pub use compiler::{Block, Fill, MapSource, Thing};
-pub use damage::damage;
+pub use damage::{damage, damage_any};
 pub use maps::*;
 
 use cs_vfs::{Vfs, VfsConfig};

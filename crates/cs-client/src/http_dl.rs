@@ -408,8 +408,7 @@ fn fetch_with_tls(
     let mut header_bytes = 0usize;
     let mut status_line = String::new();
     loop {
-        let n = reader
-            .read_line(&mut status_line)
+        let n = read_line(&mut reader, &mut status_line)
             .map_err(|e| format!("read status line: {e}"))?;
         if n == 0 {
             return Err("empty HTTP response".to_string());
@@ -434,9 +433,7 @@ fn fetch_with_tls(
     let mut location: Option<String> = None;
     loop {
         let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
+        let n = read_line(&mut reader, &mut line).map_err(|e| format!("read header: {e}"))?;
         if n == 0 {
             return Err("truncated HTTP headers".to_string());
         }
@@ -506,6 +503,11 @@ fn fetch_with_tls(
     }
 }
 
+/// A line, or the first piece of one that is longer than all headers may be.
+fn read_line(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<usize> {
+    reader.take(MAX_HEADER_BYTES as u64 + 1).read_line(line)
+}
+
 fn read_exact_cancellable(
     reader: &mut impl Read,
     len: usize,
@@ -548,9 +550,7 @@ fn read_chunked_body(reader: &mut impl BufRead, cancel: &Cancel) -> Result<Vec<u
     loop {
         cancel.check()?;
         let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("read chunk size: {e}"))?;
+        let n = read_line(reader, &mut size_line).map_err(|e| format!("read chunk size: {e}"))?;
         if n == 0 {
             return Err("truncated chunked body".to_string());
         }
@@ -560,7 +560,7 @@ fn read_chunked_body(reader: &mut impl BufRead, cancel: &Cancel) -> Result<Vec<u
         if chunk_len == 0 {
             break;
         }
-        if out.len() + chunk_len > MAX_BODY_BYTES {
+        if chunk_len > MAX_BODY_BYTES - out.len() {
             return Err("chunked HTTP body exceeds 64 MiB cap".to_string());
         }
         let start = out.len();
@@ -622,6 +622,46 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         results
+    }
+
+    /// A line of a server may have no end.
+    #[test]
+    fn a_line_without_end_fills_no_memory() {
+        for head in [
+            "",
+            "HTTP/1.1 200 OK\r\nX: ",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/x", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let mut s = listener.accept().unwrap().0;
+                let _ = s.write_all(head.as_bytes());
+                let block = [b'0'; 1 << 16];
+                (0..1024)
+                    .take_while(|_| s.write_all(&block).is_ok())
+                    .count()
+            });
+            let cancel = Cancel {
+                counter: Arc::default(),
+                gen_at_start: 0,
+            };
+            let _ = fetch_http_url(&url, 0, &cancel);
+            let blocks = server.join().unwrap();
+            assert!(blocks < 512, "{} MB behind {head:?}", blocks >> 4);
+        }
+    }
+
+    #[test]
+    fn a_chunk_of_any_length_stops_no_download() {
+        let cancel = Cancel {
+            counter: Arc::default(),
+            gen_at_start: 0,
+        };
+        for len in ["ffffffffffffffff", "fffffffffffffffe", "4000000", "-1"] {
+            let body = format!("4\r\nRIFF\r\n{len}\r\nRIFF\r\n0\r\n\r\n");
+            assert!(read_chunked_body(&mut body.as_bytes(), &cancel).is_err());
+        }
     }
 
     #[test]

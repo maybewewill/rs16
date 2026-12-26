@@ -5664,3 +5664,7 @@ mod gap_regress_d4_hud;
 #[cfg(test)]
 #[path = "hud_color_hud_tests.rs"]
 mod hud_color_hud_tests;
+
+#[cfg(test)]
+#[path = "hud_hostile_tests.rs"]
+mod hud_hostile_tests;

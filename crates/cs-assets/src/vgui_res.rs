@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use cs_vfs::Vfs;
 
+use crate::bounds::MAX_DEPTH;
 use crate::scheme::decode_valve_text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,7 +449,7 @@ fn parse_block_controls(tokens: &[String], cursor: &mut usize) -> Vec<VguiContro
         *cursor += 1;
         if *cursor < tokens.len() && tokens[*cursor] == "{" {
             *cursor += 1;
-            controls.push(parse_one_control(key, tokens, cursor));
+            controls.push(parse_one_control(key, tokens, cursor, 0));
         } else if *cursor < tokens.len() {
             // Skip stray key/value pair at root level
             *cursor += 1;
@@ -465,7 +466,17 @@ fn parse_block_controls(tokens: &[String], cursor: &mut usize) -> Vec<VguiContro
     controls
 }
 
-fn parse_one_control(key: String, tokens: &[String], cursor: &mut usize) -> VguiControlSpec {
+/// `depth` is the number of blocks around the control. A file with more of them than
+/// [`MAX_DEPTH`] ends there: each takes a piece of the stack.
+fn parse_one_control(
+    key: String,
+    tokens: &[String],
+    cursor: &mut usize,
+    depth: usize,
+) -> VguiControlSpec {
+    if depth > MAX_DEPTH {
+        *cursor = tokens.len();
+    }
     let mut props: HashMap<String, String> = HashMap::new();
     let mut children = Vec::new();
     while *cursor < tokens.len() {
@@ -478,7 +489,7 @@ fn parse_one_control(key: String, tokens: &[String], cursor: &mut usize) -> Vgui
         *cursor += 1;
         if *cursor < tokens.len() && tokens[*cursor] == "{" {
             *cursor += 1;
-            children.push(parse_one_control(k, tokens, cursor));
+            children.push(parse_one_control(k, tokens, cursor, depth + 1));
         } else if *cursor < tokens.len() {
             let v = tokens[*cursor].clone();
             *cursor += 1;
@@ -655,6 +666,14 @@ fn tokenize_kv(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stack of the program is not longer than such a file.
+    #[test]
+    fn blocks_in_each_other_without_end_stop_no_reader() {
+        let doc = VguiResDocument::parse("x.res", &"a { ".repeat(200_000));
+        assert_eq!(doc.controls.len(), 1);
+        assert!(doc.find("b").is_none());
+    }
 
     #[test]
     fn parses_res_coords_controls_and_nested_children() {

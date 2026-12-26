@@ -172,7 +172,12 @@ pub(super) struct SurfaceTree {
     marked: Vec<bool>,
     /// Every leaf may be seen from everywhere.
     all: bool,
+    /// Nodes the walk may still go through: a broken map may lead to one of them again and again.
+    left: usize,
 }
+
+/// Nodes above each other the walk goes through; no real tree is as deep.
+const MAX_WALK_DEPTH: usize = 1024;
 
 impl SurfaceTree {
     /// `faces` are indices into [`BspMap::faces`].
@@ -225,6 +230,7 @@ impl SurfaceTree {
             visible: Vec::new(),
             marked: vec![false; faces.len()],
             all: false,
+            left: 0,
         }
     }
 
@@ -250,6 +256,7 @@ impl SurfaceTree {
             }
         }
         self.marked.fill(false);
+        self.left = self.nodes.len();
         self.walk(self.pvs.head_node, 0, eye, &Frustum::new(view_proj), draw);
     }
 
@@ -282,13 +289,14 @@ impl SurfaceTree {
         let Some(node) = self.nodes.get(index as usize) else {
             return;
         };
-        // A broken map may loop; no real tree is as deep as it has nodes.
         if !self.used[index as usize]
-            || depth > self.nodes.len()
+            || depth > MAX_WALK_DEPTH
+            || self.left == 0
             || frustum.culls_box(node.mins, node.maxs)
         {
             return;
         }
+        self.left -= 1;
         let back = node.normal.dot(eye) - node.dist < 0.0;
         let children = node.children;
         self.walk(children[usize::from(back)], depth + 1, eye, frustum, draw);
@@ -570,6 +578,26 @@ pub(super) mod tests {
         tree.used.fill(true);
         assert!(!pruned.is_empty());
         assert_eq!(pruned, visits(&mut tree));
+    }
+
+    /// Every node of this map leads to the next one on both sides, or on one.
+    #[test]
+    fn a_broken_tree_is_not_walked_without_end() {
+        for (count, sides) in [(60, 2), (30_000, 1)] {
+            let mut map = two_waters();
+            let last = map.nodes[1];
+            map.nodes = (1..count)
+                .map(|next| {
+                    let mut node = map.nodes[0];
+                    node.children = if sides == 2 { [next; 2] } else { [next, -1] };
+                    node
+                })
+                .collect();
+            map.nodes.push(last);
+            let mut tree = SurfaceTree::new(&map, &[0]);
+            let eye = Vec3::new(50.0, 0.0, 100.0);
+            tree.visit(eye, view(eye, eye + Vec3::X), &mut |_| {});
+        }
     }
 
     /// The cut written down plainly, with new lists for the pieces.

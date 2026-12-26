@@ -13,5 +13,8 @@ glam.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+cs-assets = { workspace = true, features = ["test-fixtures"] }
+
 [lints]
 workspace = true

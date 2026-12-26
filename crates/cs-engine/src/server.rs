@@ -28,8 +28,8 @@ use crate::oob::{ChallengeIssuer, OOB_GLOBAL_REPLIES_PER_SEC, OobLimiter, QueryR
 use crate::precache::PrecacheTables;
 use crate::signon::{
     ClientSwitches, MAX_SIGNON_BUFFER, SPAWN_TAIL_MAX, UserInfoEntry, move_vars, munged_map_crc,
-    public_userinfo, write_new_stage, write_spawn_baselines, write_spawn_stage,
-    write_spawn_tail_with_voice,
+    public_userinfo, write_new_stage, write_sendres_stage, write_spawn_baselines,
+    write_spawn_stage, write_spawn_tail_with_voice,
 };
 use crate::usercmd::{TokenBucket, uncovered_drops};
 use crate::world::WorldLinks;
@@ -1213,6 +1213,7 @@ impl<G: GameDll> Server<G> {
         };
         let userinfos = self.userinfo_entries(|_| true);
         let movevars = move_vars(&self.cvars, &self.map.entities);
+        let resources = self.base_resources();
         let mut w = MsgWriter::new();
         write_new_stage(
             &mut w,
@@ -1225,6 +1226,7 @@ impl<G: GameDll> Server<G> {
             ClientSwitches::of(&self.cvars),
             &userinfos,
         );
+        write_sendres_stage(&mut w, self.spawn_count, &resources);
         w.write_bytes(&self.outbox.init);
         write_spawn_baselines(
             &mut w,

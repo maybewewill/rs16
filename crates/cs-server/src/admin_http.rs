@@ -653,14 +653,7 @@ pub fn handle_lobby_request(
 
     let header_token = req
         .authorization
-        .and_then(|v| {
-            let trimmed = v.trim();
-            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                Some(trimmed[7..].trim())
-            } else {
-                None
-            }
-        })
+        .and_then(bearer_token)
         .or(req.x_admin_token)
         .filter(|t| !t.is_empty());
 
@@ -1020,12 +1013,17 @@ impl AdminRouter {
     }
 }
 
+/// The token of an `Authorization: Bearer <token>` header.
+fn bearer_token(header: &str) -> Option<&str> {
+    let header = header.trim();
+    let word = header.get(..7)?;
+    word.eq_ignore_ascii_case("bearer ")
+        .then(|| header[7..].trim())
+}
+
 fn extract_auth_token<'a>(req: &'a AdminHttpRequest<'a>) -> Option<&'a str> {
-    if let Some(auth) = req.authorization {
-        let trimmed = auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            return Some(trimmed[7..].trim());
-        }
+    if let Some(token) = req.authorization.and_then(bearer_token) {
+        return Some(token);
     }
     req.x_admin_token.map(str::trim).filter(|t| !t.is_empty())
 }
@@ -2095,6 +2093,41 @@ mod tests {
             read_http_request_with_body(&mut cursor2, MAX_API_BODY_BYTES),
             Err(HttpReadError::PayloadTooLarge)
         ));
+    }
+
+    /// The seventh byte of these is inside a letter.
+    #[test]
+    fn an_odd_authorization_header_is_no_token() {
+        let mut backend = StubBackend {
+            rcon_password: "hunter2".to_string(),
+            last_cmd: None,
+            replay: Vec::new(),
+        };
+        let mut lobbies = LobbyRegistry::default();
+        for odd in [
+            "aaaaaa\u{e9}aaaa",
+            "beare\u{20ac}x",
+            "bear\u{1f4a3}",
+            "\u{e9}",
+        ] {
+            let raw = format!("GET /lobbies HTTP/1.1\r\nAuthorization: {odd}\r\n\r\n");
+            let mut stream = Cursor::new(raw.into_bytes());
+            let read = read_http_request_with_body(&mut stream, MAX_API_BODY_BYTES).unwrap();
+            let mut req = AdminHttpRequest {
+                method: "GET",
+                path: "/lobbies",
+                query: None,
+                authorization: read.head.header("authorization"),
+                x_admin_token: None,
+                host: None,
+                body: b"",
+            };
+            assert_eq!(req.authorization, Some(odd));
+            let lobby = handle_lobby_request(&req, &mut lobbies, 1.0);
+            assert_eq!(lobby.status_code, 200);
+            req.path = "/api/status";
+            assert_eq!(AdminRouter::handle(&req, &mut backend).status_code, 401);
+        }
     }
 
     #[test]

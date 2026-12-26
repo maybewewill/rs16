@@ -2163,7 +2163,8 @@ impl CVarRegistry {
                     return;
                 }
                 let cur = f64::from(self.get_f32(&key));
-                let next = (cur * factor).clamp(min_v.min(max_v), min_v.max(max_v));
+                // Not `clamp`: a limit may be "nan", which is none.
+                let next = (cur * factor).max(min_v.min(max_v)).min(min_v.max(max_v));
                 let formatted = format_cvar_number(next);
                 self.console_set(&key, formatted);
             }
@@ -4068,6 +4069,16 @@ mod tests {
         assert_eq!(reg.get_str("sensitivity"), "3");
         let _ = reg.execute_script("multvar sensitivity 1 5 3");
         assert_eq!(reg.get_str("sensitivity"), "5");
+        for (line, value) in [
+            ("multvar sensitivity nan nan 1", "5"),
+            ("multvar sensitivity 1 nan 0.5", "1"),
+            ("multvar sensitivity -inf inf 2", "2"),
+            ("multvar sensitivity 1 6 nan", "1"),
+            ("incrementvar sensitivity nan nan nan", "0"),
+        ] {
+            let _ = reg.execute_script(line);
+            assert_eq!(reg.get_str("sensitivity"), value, "{line}");
+        }
 
         assert_eq!(
             reg.execute_script("condump ../mylog.txt"),

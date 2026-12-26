@@ -39,6 +39,9 @@ const PAINT_SIZE: i32 = 512;
 const VOICE_LEN: i32 = 0x4000_0000;
 /// Seconds between a speaker's first packet and the sound of it.
 const VOICE_START_DELAY: f32 = 0.2;
+/// Samples of a pitched sound that are played. The place in it is a 24.8 number, and a jump over
+/// an eighth of it has to fit too.
+const SLIDE_LEN: i32 = 7 << 20;
 /// Samples a voice channel holds before the oldest are dropped (one second).
 const VOICE_RING: usize = DMA_SPEED as usize;
 
@@ -911,7 +914,8 @@ impl SndMix {
             if high {
                 end += (sfx.len() >> 1) - sfx.len();
             }
-            let n = (end.min(to) - t) << shift;
+            // The end is long ago for a loop that starts behind its sound.
+            let n = end.min(to).saturating_sub(t).max(0) << shift;
             let mut done = false;
             if n > 0 {
                 idle = 0;
@@ -992,7 +996,7 @@ impl SndMix {
         if step <= 0 {
             return true;
         }
-        let len = w.trimmed_len.min(data.len() as i32);
+        let len = w.trimmed_len.min(data.len() as i32).min(SLIDE_LEN);
         let want = dst.len() / 2;
         let (mut n, mut frac) = (0usize, w.frac);
         let mut pos = frac >> 8;
@@ -1241,5 +1245,93 @@ fn add(dst: &mut [i32], src: impl Iterator<Item = [i32; 2]>) {
     for (frame, [l, r]) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
         frame[0] = frame[0].wrapping_add(l);
         frame[1] = frame[1].wrapping_add(r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_assets::test_maps::damage_any;
+
+    use super::*;
+    use crate::audio::sfx::load_sfx;
+    use crate::audio::wav::{decode_wav, encode_test_wav_pcm16};
+
+    fn start(pitch: i32, sfx: Sfx) -> SndMix {
+        let mut mix = SndMix::new();
+        let start = Start {
+            entity: 3,
+            channel: CHAN_VOICE,
+            origin: Vec3::ZERO,
+            volume: 1.0,
+            attenuation: 0.0,
+            flags: 0,
+            pitch,
+            stream: false,
+        };
+        mix.start_static(&start, &Sample::Sfx(Arc::new(sfx)));
+        mix
+    }
+
+    /// The place in a pitched sound has 24 bits before its point: a sound of a quarter of an
+    /// hour is longer.
+    #[test]
+    fn a_pitched_sound_of_any_length_ends() {
+        let mut mix = start(
+            255,
+            Sfx {
+                name: "long.wav".into(),
+                loop_start: -1,
+                speed: DMA_SPEED,
+                data: SfxData::I8(vec![9; 9 << 20].into()),
+            },
+        );
+        let channel = &mut mix.channels[FIRST_STATIC];
+        (channel.pos, channel.end) = (7 << 20, 9 << 20);
+        mix.slots[0][0].frac = 7 << 28;
+        let mut out = Vec::new();
+        for _ in 0..900 {
+            let to = mix.painted() + PAINT_SIZE;
+            mix.paint(to, &mut out);
+            out.clear();
+        }
+        assert_eq!(mix.channels().count(), 0);
+    }
+
+    /// A file with a very low rate is stretched to the rate of the mixer.
+    #[test]
+    fn a_slow_sound_fills_no_memory() {
+        let mut wav = encode_test_wav_pcm16(40, 1, &[0; 1 << 19], None, None);
+        wav[34] = 8;
+        let len = load_sfx("slow.wav", &wav, true, false).map_or(0, |sfx| sfx.len());
+        assert!(len <= 1 << 26, "{len} samples");
+    }
+
+    /// A map or a server brings its own sounds.
+    #[test]
+    fn no_broken_sound_stops_the_mixer() {
+        let samples: Vec<i16> = (0..900).map(|n| (n * 37 % 9000) as i16 - 4000).collect();
+        let wide = encode_test_wav_pcm16(22_050, 1, &samples, Some(100), Some((50, 800)));
+        // The same bytes as 8 bit samples.
+        let mut narrow = encode_test_wav_pcm16(11_025, 1, &samples, Some(100), None);
+        narrow[34] = 8;
+        let (mut played, mut decoded) = (0, 0);
+        for seed in 0..4000 {
+            let whole = if seed % 2 == 0 { &wide } else { &narrow };
+            let wav = damage_any(whole, seed);
+            decoded += u32::from(decode_wav(&wav).is_ok());
+            let Some(sfx) = load_sfx("x.wav", &wav, seed % 3 != 0, seed % 5 == 0) else {
+                continue;
+            };
+            assert!(sfx.len() <= 1 << 20, "{seed}: {} samples", sfx.len());
+            played += 1;
+            let mut mix = start([100, 255, 1, 60][seed as usize / 2 % 4], sfx);
+            let mut out = Vec::new();
+            for _ in 0..4 {
+                let to = mix.painted() + PAINT_SIZE;
+                mix.paint(to, &mut out);
+            }
+        }
+        println!("{played} played, {decoded} decoded of 4000");
+        assert!(played > 400 && decoded > 400, "{played} {decoded}");
     }
 }
