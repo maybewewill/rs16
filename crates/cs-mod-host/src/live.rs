@@ -5,6 +5,7 @@
 //! A module cannot hold a table of functions of the game, so there is one entry for all of them:
 //! a name and a list of [`LiveValue`]s in, one value out.
 
+pub use cs_amxx::TOO_LOW;
 pub use cs_mod_api::LiveValue;
 use cs_mod_api::Permission;
 

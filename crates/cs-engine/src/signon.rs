@@ -24,7 +24,7 @@ use crate::oob::MAX_INFO_STRING;
 
 /// Light styles sent in the `spawn` stage: the HLDS table size (`MAX_LIGHTSTYLES`), the limit
 /// of the `svc_lightstyle` index.
-pub(crate) const MAX_LIGHTSTYLES: u8 = 64;
+pub const MAX_LIGHTSTYLES: u8 = 64;
 
 /// Bytes of the sign-on data a client is sent at once in the `spawn` stage: the init messages
 /// and the spawn baselines the engine keeps for it, plus [`SPAWN_TAIL_MAX`] of the rest. The

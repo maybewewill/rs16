@@ -10,7 +10,7 @@ use cs_proto48::query::{
 use cs_transport::{PacketTransport, PeerAddr};
 
 use crate::client::Client;
-use crate::game::{ClientView, GameDll};
+use crate::game::{ClientView, GameDll, Operator};
 use crate::oob::{ConnectRequest, MAX_NAME_BYTES, OobContext, OobOutcome, handle_oob};
 use crate::server::Server;
 
@@ -161,7 +161,7 @@ impl<G: GameDll> Server<G> {
                 crate::rcon::RconDecision::Execute(cmd) => {
                     self.logger
                         .log(self.real_time, &format!("Rcon: \"{cmd}\" from \"{from}\""));
-                    let reply_text = match self.console_command(&cmd) {
+                    let reply_text = match self.operator_command(&cmd, Operator::Rcon) {
                         crate::console::ConsoleOutcome::Output(text) => text,
                         crate::console::ConsoleOutcome::ChangeLevel(map) => {
                             self.outbox.change_level = Some(map.clone());

@@ -12,6 +12,7 @@ pub mod event;
 pub mod handshake;
 pub mod info;
 pub mod messages;
+pub mod msgcheck;
 pub mod netchan;
 pub mod query;
 pub mod tempent;

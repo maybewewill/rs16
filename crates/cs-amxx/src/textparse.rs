@@ -99,7 +99,7 @@ const SMC_ERRORS: [Option<&str>; 12] = [
 ];
 
 #[derive(Debug, PartialEq, Eq)]
-enum Event {
+pub(crate) enum Event {
     RawLine(Vec<u8>),
     Section(Vec<u8>),
     Pair(Vec<u8>, Vec<u8>),
@@ -169,8 +169,15 @@ fn strip_comments(line: &[u8], block: &mut bool) -> Vec<u8> {
     out
 }
 
+/// What an error of [`read_smc`] means.
+pub(crate) fn smc_error_text(error: i32) -> String {
+    let known = usize::try_from(error).ok();
+    let text = known.and_then(|e| *SMC_ERRORS.get(e)?);
+    text.unwrap_or("Unknown error").to_string()
+}
+
 /// Reads an SMC file; `event` returns `false` to stop. Result: error, last line, last column.
-fn read_smc(
+pub(crate) fn read_smc(
     data: &[u8],
     mut event: impl FnMut(Event, i32) -> Result<bool, i32>,
 ) -> (i32, i32, i32) {

@@ -34,16 +34,75 @@ bool scenario() {
     bool miss = !cs16::trace_line(start, end, Ignore::Nothing, e).entity;
     bool box = cs16::trace_hull(start, end, 1).fraction < 1.0f;
 
+    int32_t shops = 0;
+    cs16::Place gate;
+    gate.kind = "box";
+    gate.name = "gate";
+    gate.max = {8.0f, 8.0f, 64.0f};
+    gate.id = cs16::add_place(gate);
+    if (cs16::note_place(gate.id, "opens at noon") && cs16::change_place(gate) &&
+        cs16::unsaved_places() && cs16::save_places().ok) {
+        cs16::remove_place(gate.id);
+    }
+    cs16::places("shop", [&](const cs16::Place &p) {
+        if (p.kind == "box" && p.at.x < p.max.x) {
+            ++shops;
+        }
+    });
+
     e.remove();
     auto gone = e.set("netname", "ghost");
-    return same && near == 1 && all > 0 && hit && miss && box && !e.valid() && !gone.ok &&
+    return shops == 0 && same && near == 1 && all > 0 && hit && miss && box && !e.valid() && !gone.ok &&
            !gone.error().empty();
+}
+
+bool sounds() {
+    cs16::Sound sound("own/a.wav");
+    sound.channel(3).volume(0.5f).attenuation(2.0f).pitch(140);
+    return sound.emit(cs16::Player(0)).ok && sound.emit(cs16::Entity{1}).ok;
+}
+
+bool messages() {
+    cs16::Player p(0);
+    bool sent = cs16::Message("ScreenFade").values({4096, 1024, 0, 255, 0, 0, 120}).to(p).send().ok;
+    cs16::Message light("temp_entity");
+    light.value(27).value(Vec3{0, 0, 0}).values({20, 255, 0, 0, 50, 10}).near(Vec3{0, 0, 0});
+    sent = sent && light.unreliable().send().ok;
+    auto icon = cs16::Message("StatusIcon").value(1).value("dmg_cold").with_hooks().send();
+    cs16::set_lights("b");
+    cs16::reset_lights();
+    return sent && icon.ok && cs16::message_only("StatusIcon").ok;
 }
 
 } // namespace
 
+CS16_ON_HOOK(cs16::HookId::LogEvent, cs16::HookPhase::Post, on_log) {
+    auto parts = cs16::log_parts();
+    bool start = parts.list() == 2 && !parts.text().empty() && parts.text() == "Round_Start";
+    return start && cs16::class_only("think", "lamp").ok ? cs16::HookAction::Handled
+                                                         : cs16::HookAction::Continue;
+}
+
+CS16_ON_HOOK(cs16::HookId::MapKeyValues, cs16::HookPhase::Pre, on_map_keys) {
+    auto keys = cs16::map_keys();
+    if (keys.list() > 2 && keys.text() == "classname") {
+        cs16::set_map_key("targetname", "first");
+        cs16::remove_map_key("gravity");
+    }
+    return cs16::HookAction::Continue;
+}
+
+CS16_ON_HOOK(cs16::HookId::UserMessage, cs16::HookPhase::Pre, on_message) {
+    auto values = cs16::message_values();
+    if (values.list() == 5 && values.integer() == 1 && values.text() == "dmg_cold") {
+        cs16::set_message_value(1, "dmg_heat");
+        cs16::set_message_value(0, 2);
+    }
+    return cs16::HookAction::Continue;
+}
+
 CS16_ON_HOOK(cs16::HookId::RoundStart, cs16::HookPhase::Post, on_round) {
-    return scenario() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
+    return scenario() && messages() && sounds() ? cs16::HookAction::Continue : cs16::HookAction::Handled;
 }
 
 CS16_EXPORT_PLUGIN()

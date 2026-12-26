@@ -4,6 +4,7 @@ Place `sdk/python` on your editor's `python.analysis.extraPaths` (VS Code / Pyla
 mark it as a Sources Root in PyCharm for full IntelliSense and static type checking.
 """
 
+import builtins
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Tuple, TypeVar, Union
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -112,6 +113,7 @@ class HookId:
     TEAM_CHANGE: int = 66
     SPAWN_POINT: int = 67
     WEAPON_BOX_DROPPED: int = 68
+    REWOUND: int = 71
     ENG_EMIT_SOUND: int = 100
     ENG_SEND_USERMSG: int = 101
     ENG_CLIENT_PRINT: int = 102
@@ -289,6 +291,36 @@ class Menu:
 # One class per topic and kind of object, so that each topic is in one place; `Mod`, `Player` and
 # `Entity` are made of them.
 
+class Cvar:
+    """One cvar of the server. Reading its value costs no call: it comes from the copy the callback
+    has. While the plugin is loaded the value is the default given to ``register_cvar``."""
+
+    name: str
+    value: str
+    float: "builtins.float"
+    int: "builtins.int"
+    bool: "builtins.bool"
+    default: str
+    description: str
+    flags: "builtins.int"
+    min: Optional["builtins.float"]
+    max: Optional["builtins.float"]
+
+    def set(self, value: Any) -> None: ...
+    def set_bounds(
+        self, min: Optional["builtins.float"] = None, max: Optional["builtins.float"] = None
+    ) -> None: ...
+    def set_flags(self, flags: "builtins.int") -> "builtins.bool":
+        """Replaces the flags; ``False`` for a cvar whose flags no plugin may change."""
+        ...
+    def add_flags(self, flags: "builtins.int") -> "builtins.bool": ...
+    def remove_flags(self, flags: "builtins.int") -> "builtins.bool": ...
+    def on_change(self, func: Callable[[str, str, str], Any]) -> "builtins.int":
+        """``func(name, old, new)`` whenever the value is another one. Permission ``cvars``."""
+        ...
+    def off_change(self, watch: "builtins.int") -> "builtins.bool": ...
+
+
 class Trace:
     """What a trace hit."""
 
@@ -346,16 +378,227 @@ class _ModFiles:
 class _ModClients: ...
 
 
-class _ModCvars: ...
+class _ModCvars:
+    def register_cvar(
+        self,
+        name: str,
+        default: Any = "",
+        description: str = "",
+        min: Optional[float] = None,
+        max: Optional[float] = None,
+        flags: int = 0,
+    ) -> "Cvar":
+        """Makes a cvar; one that is there keeps its value. A value set outside ``min`` and ``max``
+        becomes the limit, whoever sets it. ``flags`` are ``FCVAR_*`` numbers. Works while the
+        plugin is loaded."""
+        ...
+    def get_cvar(self, name: str) -> Optional["Cvar"]:
+        """The cvar of this name, or ``None``."""
+        ...
 
 
-class _ModMessages: ...
+class _ModMap:
+    def set_map_key(self, key: str, value: Optional[str]) -> None:
+        """Changes, adds or, with ``None``, takes away a key of the entity in the hook
+        ``map_key_values``, before it is made. ``ev.keys`` has them all."""
+        ...
+    def set_lights(self, pattern: Optional[str], style: int = 0) -> None:
+        """The light of the map from ``a``, dark, to ``z``, bright, one letter for a tenth of a
+        second. ``None`` gives the map its own back. Lamps can have their own ``style``, 1 to
+        63."""
+        ...
 
 
-class _ModRound: ...
+class _ModMessages:
+    def send_message(
+        self,
+        name: str,
+        values: Sequence[object] = (),
+        to: Union["Player", Sequence["Player"], Vec3, None] = None,
+        reliable: bool = True,
+        heard: bool = False,
+        hooks: bool = False,
+    ) -> None:
+        """Sends a message of the game by its name, or one of the engine: ``temp_entity``,
+        ``weapon_anim``, ``room_type``, ``intermission``.
+
+        ``values``: numbers, texts, a place for its three coordinates, the name of a precached model
+        for its number. ``to``: a player, several, a place for everybody who can see it (with
+        ``heard`` hear it), or nothing for everybody. ``hooks``: other plugins hear of it as if the
+        game had sent it. What the original client could not read is a ``ValueError``."""
+        ...
+    def set_message_value(self, index: int, value: Union[int, float, str]) -> None:
+        """Changes a value of the message in the hook ``user_message``, before it is sent."""
+        ...
 
 
-class _ModWeapons: ...
+class Place:
+    """A named place of the map, see `mod.places`. A box has `min` and `max`; a point, a spawn and a
+    model have `at` and `yaw`."""
+
+    id: int
+    kind: str
+    """`"box"`, `"point"`, `"spawn"` or `"model"`."""
+    name: str
+    note: str
+    """What it is for, in the words of who made it; may be empty."""
+    min: Vec3
+    max: Vec3
+    at: Vec3
+    yaw: float
+    team: str
+    """Of a spawn: `"t"`, `"ct"`, or `""` for both."""
+    model: str
+    """Of a model: its file."""
+
+
+class CallTime:
+    """The calls of one plugin for one reason in the last whole second, see `mod.call_times`."""
+
+    plugin: str
+    what: str
+    """The name of the hook, `timer`, `command`, `menu`, `callback`; of an AMXX plugin the public
+    function."""
+    calls: int
+    ms: float
+    """Milliseconds for each frame, without what other plugins did meanwhile."""
+    worst: float
+    """Milliseconds of the longest call."""
+
+
+class Test:
+    """The `t` of a function `test_something(t)`, which `cs-server --test-plugin FILE` runs. Every
+    test has a server of its own. `player` is what `t.player` gave; it has the original client."""
+
+    def player(self, name: str = "Tester", team: str = "ct", admin: bool = False) -> "Player":
+        """Lets a player join: team "t", "ct" or "spectator"; `admin` gives every flag. Goes on
+        when the player can move."""
+        ...
+    def bot(self, team: str = "") -> "Player":
+        """Lets a bot join: team "t" or "ct"."""
+        ...
+    def wait(self, seconds: float) -> None:
+        """Lets the server run for seconds of game time, which take far less real time."""
+        ...
+    def wait_until(self, func: Callable[[], Any], seconds: float = 5) -> Any:
+        """Waits until `func()` is true and gives what it gave; an error after `seconds`."""
+        ...
+    def say(self, player: "Player", text: str) -> None:
+        """The player writes a line in the chat. This and the next three forget what the player
+        was told before."""
+        ...
+    def command(self, player: "Player", line: str) -> None:
+        """The player types a line in the console."""
+        ...
+    def choose(self, player: "Player", number: int) -> None:
+        """The player presses 0 to 9 in a menu."""
+        ...
+    def press(self, player: "Player", keys: str, seconds: float = 0.1) -> None:
+        """The player holds keys: "attack", "attack2", "jump", "duck", "use", "reload",
+        "forward", "back", "left", "right", or several with a space between them."""
+        ...
+    def look_at(self, player: "Player", target: Union[Vec3, "Entity", "Player"]) -> None:
+        """The player turns to a place, an entity or another player."""
+        ...
+    def expect(self, player: "Player", text: str, seconds: float = 2) -> str:
+        """The first line with `text` that the player is told: chat, menu, HUD, console. When none
+        comes in time the test fails and shows what the player was told."""
+        ...
+    def saw(self, player: "Player", text: str) -> bool:
+        """Whether the player was told `text` already; does not wait."""
+        ...
+    def texts(self, player: "Player") -> list[str]:
+        """Everything the player was told."""
+        ...
+    def clear(self, player: "Player") -> None:
+        """Forgets what the player was told."""
+        ...
+    def console(self, line: str) -> str:
+        """Types a line in the console of the server and gives the answer."""
+        ...
+    def new_round(self) -> None:
+        """Starts the match anew, as `sv_restartround 1` does: the first round, money and scores
+        as at the beginning."""
+        ...
+    def change_map(self, name: str) -> None: ...
+
+
+class _ModLooking:
+    def trace_texture(
+        self, start: Vec3, end: Vec3, entity: Optional["Entity"] = None
+    ) -> Optional[str]:
+        """The texture that the line from `start` to `end` meets, as the map calls it: of the
+        world, or of `entity` if that has a brush model. Needs `traces`."""
+        ...
+    def call_times(self) -> Optional[list[CallTime]]:
+        """How long the plugins take, the most expensive call first. The server measures from the
+        first question on, so the answer is `None` for a second, and stops 5 seconds after the
+        last one. Needs `entities`."""
+        ...
+
+
+class _ModPlaces:
+    def places(self, name: Optional[str] = None, kind: Optional[str] = None) -> list[Place]:
+        """The places of the map that `configs/places/<map>.toml` names, in the order of the file:
+        those with this name, of this kind, or all."""
+    def add_place(
+        self,
+        kind: str,
+        name: str,
+        at: Vec3,
+        to: Optional[Vec3] = None,
+        yaw: float = 0.0,
+        what: str = "",
+    ) -> int:
+        """Makes a place and gives its `id`. `to`: the other corner of a box. `what`: the team of a
+        spawn or the file of a model. Needs the permission `files`, as everything that changes
+        places."""
+    def change_place(
+        self,
+        id: int,
+        kind: str,
+        name: str,
+        at: Vec3,
+        to: Optional[Vec3] = None,
+        yaw: float = 0.0,
+        what: str = "",
+    ) -> None:
+        """Puts something else under the number of a place. The note stays."""
+    def note_place(self, id: int, note: str) -> None:
+        """Writes down what a place is for: at most 96 characters."""
+    def remove_place(self, id: int) -> bool: ...
+    def save_places(self) -> str:
+        """Writes the file of the map and gives its name."""
+    def unsaved_places(self) -> bool: ...
+
+
+class Round:
+    """The round being played. Reading asks the server."""
+
+    time_left: float
+    """Seconds left on the round clock."""
+    freeze: bool
+    number: int
+    ct_score: int
+    t_score: int
+    winner: Optional[int]
+    """1 terrorists, 2 counter-terrorists, 0 draw; ``None`` while the round is played."""
+    bomb: Optional[str]
+    """``carried``, ``dropped``, ``planted``, ``defused``, ``exploded`` or ``None``."""
+
+
+class _ModRound:
+    round: Round
+    time_left: int
+    """Seconds until ``mp_timelimit`` ends the map; 0 without a limit."""
+    objectives: int
+    """What the map has to do: 1 bomb, 2 hostages, 4 VIP, 8 escape."""
+
+
+class _ModWeapons:
+    def bomb(self) -> Optional["Entity"]:
+        """The planted bomb."""
+        ...
 
 
 class _PlayerEntities:
@@ -366,7 +609,11 @@ class _PlayerEntities:
 class _PlayerClients: ...
 
 
-class _PlayerCvars: ...
+class _PlayerCvars:
+    def query_cvar(self, name: str, func: Callable[["Player", str, str], Any]) -> None:
+        """``func(player, name, value)`` when the client has told what ``name`` is set to.
+        Permission ``client_cmd``."""
+        ...
 
 
 class _PlayerFiles: ...
@@ -378,7 +625,22 @@ class _PlayerMessages: ...
 class _PlayerRound: ...
 
 
-class _PlayerWeapons: ...
+class Weapon:
+    """One weapon a player carries. Reading asks the server."""
+
+    id: int
+    clip: int
+    reserve: int
+    silenced: bool
+    burst: bool
+    entity_number: int
+    """The number AMX Mod X plugins know it by; not an ``Entity``."""
+
+
+class _PlayerWeapons:
+    def weapon(self, id: Optional["builtins.int"] = None) -> Optional[Weapon]:
+        """The carried weapon with this ``CSW_*`` number, or the one in the hands."""
+        ...
 
 
 class Task:
@@ -493,6 +755,82 @@ class Skins:
     ) -> Optional[str]: ...
 
 
+class Zone:
+    """The places of a plugin with one name: they know who is in them."""
+
+    def __init__(self, name: str) -> None: ...
+    def on_enter(self, func: _F) -> _F:
+        """Decorator: the function gets the player."""
+        ...
+    def on_leave(self, func: _F) -> _F:
+        """Also when the player dies or leaves the server."""
+        ...
+    def on_inside(self, every: float = 1.0) -> Callable[[_F], _F]:
+        """Again and again for each player inside, the first time when they come."""
+        ...
+    def add(self, corner: Sequence[float], other: Sequence[float]) -> int:
+        """A box until the map ends; gives its number."""
+        ...
+    def add_round(
+        self, center: Sequence[float], radius: float, height: Optional[float] = None
+    ) -> int:
+        """A round place, ``height`` units down and up from its middle, or without an end."""
+        ...
+    def resize(
+        self,
+        place: int,
+        radius: float,
+        seconds: float = 0.0,
+        center: Optional[Sequence[float]] = None,
+    ) -> bool:
+        """A round place grows, shrinks and wanders in this time. False when it is gone."""
+        ...
+    def remove(self, place: int) -> bool: ...
+    def has(self, player: Union["Player", int]) -> bool: ...
+    def players(self) -> list["Player"]: ...
+    def places(self) -> list[Any]:
+        """Of each place the number and the corners, or the number, the middle and the radius."""
+        ...
+    def time(self) -> float:
+        """In ``on_enter`` and ``on_leave``: when the player crossed the edge, exact to a
+        thousandth of a second however fast they are. Elsewhere it is ``mod.time``."""
+        ...
+    def show(
+        self,
+        player: Union["Player", int],
+        seconds: float = 1.0,
+        color: Sequence[int] = (0, 255, 0),
+    ) -> None:
+        """Draws the edges that are near the player, for nobody else."""
+        ...
+
+
+class Hud:
+    """A text on the screen that does not overwrite those of other plugins. ``x`` and ``y`` go
+    from 0 to 1, -1 is the middle. ``effect``: ``"flicker"`` or ``"type"``."""
+
+    def __init__(
+        self,
+        name: str,
+        x: float = -1.0,
+        y: float = -1.0,
+        color: Sequence[int] = (255, 255, 255),
+        priority: int = 0,
+        effect: Optional[str] = None,
+        fade_in: float = 0.0,
+        fade_out: float = 0.0,
+    ) -> None: ...
+    def show(
+        self,
+        player: Union["Player", int, None],
+        text: str,
+        seconds: Optional[float] = None,
+    ) -> bool:
+        """To a player, or to all. Without a time it stays. False while it waits for a place."""
+        ...
+    def clear(self, player: Union["Player", int, None] = None) -> None: ...
+
+
 class Entity:
     """One entity. When it is gone, ``valid`` is false and writes are a ``ValueError``, also when
     its place in the server's table has a new entity.
@@ -550,6 +888,15 @@ class Entity:
         """Lets the game start the entity; false if it did not want to live."""
         ...
     def remove(self) -> None: ...
+    def maker(self) -> Optional[str]:
+        """The plugin that made it; `None` for what is of the map or of the game."""
+        ...
+
+    def explode_time(self) -> "builtins.float":
+        """When a planted bomb goes off, in server time. Only of the bomb."""
+        ...
+    def set_explode_time(self, time: "builtins.float") -> None: ...
+    def defuser(self) -> Optional["Player"]: ...
 
 
 class Player(
@@ -603,8 +950,41 @@ class Player(
     noclip: bool
     footsteps: bool
     model: Optional[str]
+    submodel: "builtins.int"
+    rendering: Tuple["builtins.int", Rgb, "builtins.int", "builtins.int"]
+    userid: "builtins.int"
+    authorized: bool
+    connecting: bool
+    time_connected: "builtins.float"
+    time_in_game: "builtins.float"
+    is_hltv: bool
+    in_buyzone: bool
+    zones: "builtins.int"
+    can_plant: bool
+    fov: "builtins.int"
+    zoom: "builtins.int"
+    has_primary: bool
+    has_shield: bool
+    has_bomb: bool
+    vip: bool
+    team_killer: bool
+    hostage_kills: "builtins.int"
+    last_activity: "builtins.float"
+    last_attacker: Tuple[Optional["Player"], "builtins.int", "builtins.int"]
 
     def __init__(self, slot: int) -> None: ...
+
+    def aiming_at(
+        self, distance: "builtins.float" = 9999.0
+    ) -> Tuple[Optional["Entity"], "builtins.int", "builtins.float"]: ...
+    def hears(self, other: "Player") -> bool: ...
+    def set_hears(self, other: "Player", listen: bool = True) -> bool: ...
+    def info(self, key: str) -> str: ...
+    def set_info(self, key: str, value: str) -> None: ...
+    def set_flags(self, flags: Union[str, "builtins.int"]) -> None: ...
+    def add_flags(self, flags: Union[str, "builtins.int"]) -> None: ...
+    def remove_flags(self, flags: Union[str, "builtins.int"]) -> None: ...
+    def set_team_killer(self, on: bool = True, subtract: "builtins.int" = 1) -> None: ...
 
     def tr(self, key: str, *args: Any, **kwargs: Any) -> str:
         """Translates `key` in this player's active language (`LangCatalog`)."""
@@ -715,7 +1095,15 @@ class Player(
     ) -> None: ...
     def bar_time(self, seconds: int) -> None: ...
     def show_menu(self, menu: Menu, page: int = 0, time: int = -1) -> int: ...
-    def emit_sound(self, sample: str, channel: int = 0, volume: float = 1.0) -> None: ...
+    def emit_sound(
+        self,
+        sample: str,
+        channel: int = 0,
+        volume: float = 1.0,
+        attenuation: float = 0.8,
+        pitch: int = 100,
+    ) -> None:
+        """``attenuation``: 0 is heard everywhere, 4 only close by. ``pitch``: 1 to 255."""
     def kick(self, reason: str = "") -> None: ...
 
 
@@ -753,7 +1141,7 @@ class Event:
     menu_id: int
     item_index: int
     info: str
-    round_num: int
+    round_num: int  # the round that starts, 1 for the first of a match
     winner: int
     reason: int
     bonus: int
@@ -764,6 +1152,12 @@ class Event:
     arg1: str
     args: str
     frametime: float
+    # `eng_emit_sound`
+    sample: str
+    channel: int
+    volume: float
+    attenuation: float
+    pitch: int
     map_name: str
     max_clients: int
     classname: str
@@ -795,6 +1189,21 @@ class Event:
     value: str
     old: str
     new: str
+    # `user_message`: `place` is where it is seen or heard, `values` what it says
+    name: str
+    place: Optional[Vec3]
+    values: list[Union[int, float, str]]
+    # `map_key_values`
+    keys: dict[str, str]
+    # `entity_use`: 0 off, 1 on, 2 set, 3 toggle
+    activator: Optional["Entity"]
+    caller: Optional["Entity"]
+    use_type: int
+    # `set_model`
+    model: str
+    # `log_event`: the line, and its parts split at quotes and brackets
+    line: str
+    parts: list[str]
 
 
 class Vfx:
@@ -935,7 +1344,10 @@ class Mod(
     _ModCvars,
     _ModEntities,
     _ModFiles,
+    _ModMap,
     _ModMessages,
+    _ModLooking,
+    _ModPlaces,
     _ModRound,
     _ModWeapons,
 ):
@@ -969,7 +1381,12 @@ class Mod(
         priority: int = 0,
         *,
         post: Optional[bool] = None,
-    ) -> Callable[[_F], _F]: ...
+        only: Union[str, Sequence[str], None] = None,
+    ) -> Callable[[_F], _F]:
+        """``only``: the names the hook is for. For ``user_message`` those of messages, for
+        ``think``, ``touch``, ``entity_use``, ``set_model``, ``spawn_entity`` and
+        ``map_key_values`` classes of entities, for ``log_event`` a part of the line."""
+        ...
 
     def chat_command(
         self, *commands: Union[str, Sequence[str]], suppress: bool = True
@@ -1107,6 +1524,8 @@ class Mod(
         sample: str,
         channel: int = 0,
         volume: float = 1.0,
+        attenuation: float = 0.8,
+        pitch: int = 100,
     ) -> None: ...
     def change_level(self, map_name: str) -> None: ...
     def server_exec(self, line: str) -> None: ...

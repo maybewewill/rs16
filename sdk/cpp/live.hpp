@@ -43,6 +43,9 @@ public:
         return handle == 0 ? none() : tag(6).raw(&handle, sizeof handle);
     }
 
+    /// The next `n` values are one list.
+    Args &list(uint32_t n) { return tag(5).raw(&n, sizeof n); }
+
     /// All of `other` behind these.
     Args &append(const Args &other) {
         fits_ = fits_ && other.fits_;
@@ -102,6 +105,15 @@ public:
         cs16_live_result(bytes_, static_cast<int32_t>(kAnswer));
         ok = len >= 0 && static_cast<size_t>(len) <= kAnswer;
         len_ = ok ? static_cast<size_t>(len) : 0;
+    }
+
+    /// The list that comes with the event of a hook.
+    static Answer event() {
+        Answer answer(-1);
+        int32_t n = cs16_hook_arg_bytes(answer.bytes_, static_cast<int32_t>(kAnswer));
+        answer.ok = n > 0 && static_cast<size_t>(n) <= kAnswer;
+        answer.len_ = answer.ok ? static_cast<size_t>(n) : 0;
+        return answer;
     }
 
     StrView error() const {
@@ -189,8 +201,15 @@ private:
 #include "live/data.hpp"
 #include "live/skins.hpp"
 #include "live/entities.hpp"
+#include "live/events.hpp"
 #include "live/files.hpp"
+#include "live/map.hpp"
+#include "live/huds.hpp"
+#include "live/looking.hpp"
 #include "live/messages.hpp"
+#include "live/places.hpp"
 #include "live/round.hpp"
+#include "live/sounds.hpp"
 #include "live/tasks.hpp"
 #include "live/weapons.hpp"
+#include "live/zones.hpp"

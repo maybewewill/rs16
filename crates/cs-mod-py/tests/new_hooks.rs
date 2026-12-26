@@ -231,7 +231,7 @@ fn a_changed_cvar_is_told_once_and_the_password_never() {
 
 #[test]
 fn a_hook_that_never_comes_is_named_in_the_log() {
-    let body = "@mod.hook('log_event', 1)\ndef a(e):\n    pass\n\n\
+    let body = "@mod.hook('log_event', 0)\ndef a(e):\n    pass\n\n\
                 @mod.hook('team_change', 0)\ndef b(e):\n    pass\n\n\
                 @mod.hook('team_change', 1)\ndef c(e):\n    pass\n";
     let source = plugin("deaf", body);

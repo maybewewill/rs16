@@ -5,7 +5,8 @@ pub mod wasm;
 
 use std::sync::{Arc, Mutex};
 
-use cs_assets::bsp::Entity;
+use cs_assets::bsp::{BspMap, Entity};
+use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
 use cs_cvar::CVarRegistry;
 use cs_engine::{Server, ServerConfig, ServerMap};
 use cs_game::CsGame;
@@ -40,6 +41,14 @@ pub fn map() -> ServerMap {
     ServerMap::stub_with_entities("de_dust2", entities)
 }
 
+/// A map with walls and textures, which is made here.
+pub fn walls() -> ServerMap {
+    let files = build_instant_demo_pack().to_vfs();
+    let raw = files.read_bytes(&format!("maps/{DEMO_MAP_NAME}.bsp"));
+    let bsp = BspMap::load(&files, DEMO_MAP_NAME).unwrap();
+    ServerMap::from_bsp(DEMO_MAP_NAME, &raw.unwrap(), Arc::new(bsp)).unwrap()
+}
+
 /// A host with the Python plugins `(name, source)`.
 pub fn host_with(plugins: &[(&str, &str)]) -> ServerModHost {
     let mut host = ServerModHost::new();
@@ -57,6 +66,10 @@ impl Bench {
     }
 
     pub fn with_host(host: ServerModHost) -> Self {
+        Self::on_map(host, map())
+    }
+
+    pub fn on_map(host: ServerModHost, map: ServerMap) -> Self {
         let mut cvars = CVarRegistry::new_with_defaults();
         cvars.set("mp_freezetime", "0");
         let server = Server::new(
@@ -64,7 +77,7 @@ impl Bench {
                 max_clients: 32,
                 ..ServerConfig::default()
             },
-            map(),
+            map,
             ModdedGame::new(CsGame::new(), host),
             DeltaRegistry::cs16_default(),
             cvars,
@@ -102,9 +115,12 @@ impl Bench {
     }
 
     pub fn active(&self, id: &str) -> bool {
+        self.status(id) == Some(ModStatus::Active)
+    }
+
+    pub fn status(&self, id: &str) -> Option<ModStatus> {
         let mods = self.server.game().host.list_mods();
-        mods.iter()
-            .any(|m| m.id == id && m.status == ModStatus::Active)
+        mods.into_iter().find(|m| m.id == id).map(|m| m.status)
     }
 }
 
@@ -152,7 +168,7 @@ from cs16 import mod, HookId, HookAction
 
 @mod.info(id="{id}", version="1.0.0",
           permissions=["entities", "timers", "storage", "traces", "cvars", "commands",
-                       "messages"])
+                       "messages", "raw_messages", "sound"])
 def _meta():
     pass
 

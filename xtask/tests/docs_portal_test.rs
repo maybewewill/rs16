@@ -193,7 +193,7 @@ fn docs_portal_and_mods_hub_are_complete_valid_and_link_checked() {
     // 1. Every HookId variant in cs-mod-api is a structured Mintlify/Rustdoc card in hooks.html & search-index.json.
     let hooks_in_api = all_cs_mod_api_hooks();
     // The pages name this number in their text.
-    assert_eq!(hooks_in_api.len(), 68);
+    assert_eq!(hooks_in_api.len(), 73);
     assert_eq!(docs_stats.hooks, hooks_in_api.len());
 
     let hooks_html =

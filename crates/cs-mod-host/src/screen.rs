@@ -90,6 +90,11 @@ impl Screens {
         Some(message)
     }
 
+    /// Whether a status line is on this channel of a player.
+    pub fn has_line(&self, slot: u8, channel: u8) -> bool {
+        self.lines.contains_key(&(slot, channel))
+    }
+
     /// The client of a player has asked for the panel of a mod, so the lines of that mod go.
     /// Before that, or when the player says no to the mod, they show as in the original client.
     pub fn take_panel(&mut self, slot: u8, mod_id: &str) -> Vec<HudMessageSpec> {

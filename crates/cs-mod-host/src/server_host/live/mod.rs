@@ -13,31 +13,50 @@ use super::*;
 use crate::live::{LiveError, LiveHost, LiveValue};
 use crate::natives::entity_handle;
 
+mod asks;
 mod classes;
 mod clients;
 mod cvars;
 mod data;
 mod entities;
 mod files;
+mod huds;
+mod looking;
 mod looks;
+pub(super) mod map;
 mod menus;
-mod messages;
+pub(super) mod messages;
+mod places;
 mod round;
 mod skins;
+mod sounds;
 mod tasks;
 mod weapons;
+mod zones;
+
+pub(super) use clients::PlayerTracks;
+pub(super) use cvars::PluginCvars;
 
 const TOPICS: &[&[Function]] = &[
+    asks::FUNCTIONS,
+    clients::READS,
     clients::FUNCTIONS,
     cvars::FUNCTIONS,
     data::FUNCTIONS,
     entities::FUNCTIONS,
     files::FUNCTIONS,
+    map::FUNCTIONS,
+    huds::FUNCTIONS,
+    looking::FUNCTIONS,
     messages::FUNCTIONS,
+    places::FUNCTIONS,
     round::FUNCTIONS,
+    sounds::FUNCTIONS,
     skins::FUNCTIONS,
     tasks::FUNCTIONS,
+    weapons::READS,
     weapons::FUNCTIONS,
+    zones::FUNCTIONS,
 ];
 
 /// What plugins can call: the name, what they need to be allowed for it, when, and what it does.
@@ -59,8 +78,11 @@ use When::{Live, Load};
 
 pub(super) use classes::{Classes, tick as tick_classes};
 pub(super) use data::joined as player_joined;
+pub(super) use huds::other_text;
+pub(super) use looking::{CallWatch, tick_watch};
 pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as player_spawned};
 pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
+pub(super) use zones::{after_move, before_move};
 
 type Answer = Result<LiveValue, LiveError>;
 
@@ -124,7 +146,15 @@ impl LiveHost for HostLive<'_, '_> {
             let permissions = core.mods.get(self.mod_id);
             let permissions = permissions.map(|m| m.package.manifest.permissions);
             let allowed = |p| permissions.is_some_and(|all| all.contains(p));
-            let function = function(name).map(|f| (f, allowed(f.1)));
+            let function = function(name).map(|f| {
+                (
+                    f,
+                    clients::is_read(name)
+                        || weapons::is_read(name)
+                        || round::is_read(name)
+                        || allowed(f.1),
+                )
+            });
             (function, Arc::clone(&core.entities))
         };
         let result = match function {

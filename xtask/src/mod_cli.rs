@@ -12,11 +12,14 @@ use std::process::{Command, ExitCode};
 use cs_mod_api::manifest::is_valid_id;
 use cs_mod_api::{ABI_VERSION, CsModArchive, ModManifest, ModSide, sha256_hex};
 
+use crate::mod_kinds::{Kind, PLAIN_TEST, TESTS, find};
+
 pub const DEFAULT_MOD_OUT: &str = "dist/mods";
 
 const MOD_USAGE: &str = "\
-usage: cargo xtask mod new <id> --lang rust|cpp|go|py [--dir <parent>] [--name <title>] [--side server|client|both]
+usage: cargo xtask mod new <id> --lang rust|cpp|go|py [--kind weapon|gamemode|menu|entity|command] [--dir <parent>] [--name <title>] [--side server|client|both]
        cargo xtask mod build [dir] [--out <dir>]
+       cargo xtask mod test <plugin> [--release] [--test <name>] [--map <name>]
        cargo xtask mod replay <dump.json> [--mod-path <override>] [--json]
        cargo xtask mod-build [--out <dir>]";
 
@@ -54,6 +57,7 @@ pub fn run_mod_cli(mut args: impl Iterator<Item = String>) -> Result<ExitCode, S
     match args.next().as_deref() {
         Some("new") => run_mod_new(args),
         Some("build") => run_mod_build_args(args),
+        Some("test") => crate::mod_test::run(args),
         Some("replay") => run_mod_replay_args(args),
         Some(other) => Err(format!("unknown `mod` subcommand `{other}`\n{MOD_USAGE}")),
         None => Err(MOD_USAGE.to_string()),
@@ -71,9 +75,11 @@ fn run_mod_new(mut args: impl Iterator<Item = String>) -> Result<ExitCode, Strin
     let mut parent_dir = PathBuf::from("mods");
     let mut display_name: Option<String> = None;
     let mut side = ModSide::Server;
+    let mut kind = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--kind" => kind = Some(find(&args.next().ok_or("--kind needs a value")?)?),
             "--lang" => {
                 let raw = args.next().ok_or("--lang needs a value (rust|cpp|go|py)")?;
                 lang = Some(ModLang::parse(&raw).ok_or_else(|| {
@@ -112,7 +118,10 @@ fn run_mod_new(mut args: impl Iterator<Item = String>) -> Result<ExitCode, Strin
     let target = parent_dir.join(&id);
     let root = workspace_root();
 
-    let created = scaffold_project(&target, &id, &title, lang, side, &root)?;
+    let created = match kind {
+        Some(kind) => scaffold_kind(&target, &id, &title, lang, kind, &root)?,
+        None => scaffold_project(&target, &id, &title, lang, side, &root)?,
+    };
     println!(
         "Created {} mod `{}` at {} ({} files)",
         lang.as_str(),
@@ -120,6 +129,7 @@ fn run_mod_new(mut args: impl Iterator<Item = String>) -> Result<ExitCode, Strin
         target.display(),
         created.len()
     );
+    println!("Its tests: cargo xtask mod test {}", target.display());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -293,6 +303,50 @@ pub struct BuiltModArtifact {
     pub sha256: String,
 }
 
+/// Makes a plugin of a kind: the folder of the plain one with another plugin and other tests.
+pub fn scaffold_kind(
+    target_dir: &Path,
+    id: &str,
+    display_name: &str,
+    lang: ModLang,
+    kind: &Kind,
+    repo_root: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let (file, source) = match lang {
+        ModLang::Python => ("main.py", kind.python),
+        ModLang::Rust => ("src/lib.rs", kind.rust),
+        _ => return Err("--kind is there for --lang py and --lang rust".to_string()),
+    };
+    let side = ModSide::Server;
+    let mut written = scaffold_project(target_dir, id, display_name, lang, side, repo_root)?;
+    let write = |file: &str, text: &str| {
+        let path = target_dir.join(file);
+        fs::write(&path, text).map_err(|e| io_err(&path, &e))
+    };
+    let source = source.replace("{{id}}", id);
+    write(file, &source.replace("{{name}}", display_name))?;
+    write(TESTS, kind.test)?;
+    let manifest = fs::read_to_string(target_dir.join("mod.toml")).unwrap_or_default();
+    let mut lines: Vec<String> = manifest.lines().map(str::to_string).collect();
+    for line in lines.iter_mut().filter(|l| l.starts_with("permissions")) {
+        *line = format!("permissions = [{}]", kind.permissions);
+    }
+    write("mod.toml", &(lines.join("\n") + "\n"))?;
+    let at = target_dir.display();
+    let readme = format!(
+        "# {display_name}\n\nIt started as {}.\n\n\
+         - Its tests are in `{TESTS}`: `cargo xtask mod test {at}`\n\
+         - Build and pack it: `cargo xtask mod build {at}`\n",
+        kind.about
+    );
+    write("README.md", &readme)?;
+    // These plugins say what they say in one language.
+    let texts = target_dir.join("lang.toml");
+    fs::remove_file(&texts).map_err(|e| io_err(&texts, &e))?;
+    written.retain(|path| *path != texts);
+    Ok(written)
+}
+
 /// Scaffolds a ready-to-edit polyglot mod directory under `target_dir`.
 pub fn scaffold_project(
     target_dir: &Path,
@@ -352,6 +406,7 @@ fn generate_template_files(
          HELLO_REPLY = \"\\x04[{name}]\\x01 Привет, {{player}}!\"\n"
     );
     files.insert("lang.toml".to_string(), lang_toml);
+    files.insert(TESTS.to_string(), PLAIN_TEST.to_string());
 
     let side_str = side.as_str();
     // The garbage collector of Go can run inside any call.
@@ -686,6 +741,12 @@ def on_hello(player, args):
             );
         }
     }
+    if let Some(readme) = files.get_mut("README.md") {
+        let at = target_dir.display();
+        readme.push_str(&format!(
+            "\nIts tests are in `{TESTS}`: `cargo xtask mod test {at}`.\n"
+        ));
+    }
 
     files
 }
@@ -786,7 +847,7 @@ fn collect_mod_targets(
     paths.sort();
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.') || name == "target" {
+        if name.starts_with('.') || name == "target" || name.ends_with(cs_mod_host::TEST_FILE) {
             continue;
         }
         if path.is_dir() {
@@ -1224,7 +1285,7 @@ fn title_case_id(id: &str) -> String {
         .join(" ")
 }
 
-fn workspace_root() -> PathBuf {
+pub fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .map(Path::to_path_buf)
@@ -1240,6 +1301,7 @@ const FALLBACK_CS16_PYI: &str = include_str!("../../sdk/python/cs16.pyi");
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mod_kinds::KINDS;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let base =
@@ -1274,6 +1336,7 @@ mod tests {
             let lang_raw = fs::read_to_string(dir.join("lang.toml")).unwrap();
             assert!(lang_raw.contains("[en]") && lang_raw.contains("[ru]"));
             assert!(dir.join(expected_ide_file).is_file());
+            assert!(dir.join(TESTS).is_file());
         }
 
         // Rejects unsafe IDs
@@ -1288,6 +1351,40 @@ mod tests {
             )
             .is_err()
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn every_kind_is_a_plugin_of_its_own_name() {
+        let tmp = temp_test_dir("kinds");
+        let root = workspace_root();
+        for kind in &KINDS {
+            for (lang, file) in [(ModLang::Python, "main.py"), (ModLang::Rust, "src/lib.rs")] {
+                let id = format!("my_{}_{}", kind.name, lang.as_str());
+                let dir = tmp.join(&id);
+                let written = scaffold_kind(&dir, &id, "My Own", lang, kind, &root).unwrap();
+                assert!(written.iter().all(|path| path.is_file()), "{written:?}");
+                let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+                let manifest = read("mod.toml");
+                assert_eq!(ModManifest::parse_toml(&manifest).unwrap().id, id);
+                assert!(manifest.contains(kind.permissions), "{manifest}");
+                let source = read(file);
+                assert!(
+                    source.contains("My Own") && !source.contains("{{"),
+                    "{source}"
+                );
+                assert!(read(TESTS).contains("def test_"));
+            }
+            let id = format!("my_{}_py", kind.name);
+            let built = build_mods_in(&tmp.join(&id), &tmp.join("dist"), &root).unwrap();
+            assert_eq!(built.len(), 1);
+            assert_eq!(built[0].mod_id, id);
+        }
+
+        let (dir, kind) = (tmp.join("go"), &KINDS[0]);
+        let go = scaffold_kind(&dir, "go", "Go", ModLang::Go, kind, &root);
+        assert!(go.is_err() && !dir.exists());
+        assert!(find("wepon").err().unwrap().contains("weapon "));
         let _ = fs::remove_dir_all(&tmp);
     }
 

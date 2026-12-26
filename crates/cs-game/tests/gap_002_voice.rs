@@ -168,6 +168,25 @@ fn gap_002_without_alltalk_only_the_own_team_hears() {
 }
 
 #[test]
+fn rules_of_plugins_go_before_those_of_the_game() {
+    let mut t = table();
+    t.b.run(|_, eng| {
+        eng.set_cvar("sv_alltalk", "0");
+        eng.set_speak_flags(0, 1); // Nobody hears it.
+        eng.set_speak_flags(1, 2); // Everybody hears it.
+        eng.set_speak_flags(3, 4); // It hears everybody.
+    });
+    t.step(SETTLE);
+    assert_eq!(t.talk(0), Vec::<usize>::new());
+    assert_eq!(t.talk(1), [0, 2, 3]);
+    assert_eq!(t.talk(2), [3]);
+    t.b.run(|_, eng| (0..4).for_each(|slot| eng.set_speak_flags(slot, 0)));
+    t.step(SETTLE);
+    assert_eq!(t.talk(0), [1, 3]);
+    assert_eq!(t.talk(2), Vec::<usize>::new());
+}
+
+#[test]
 fn gap_002_alltalk_lets_everybody_hear_everybody() {
     let mut t = table();
     t.b.run(|_, eng| eng.set_cvar("sv_alltalk", "1"));

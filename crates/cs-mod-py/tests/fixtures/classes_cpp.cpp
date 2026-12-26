@@ -40,6 +40,26 @@ void open_skins() {
     }
 }
 
+const Zone zone{"home"};
+const Hud hello{.name = "hello", .y = 0.1f, .color = {0, 255, 0}, .effect = "type"};
+
+void zones() {
+    zone.on_enter([](Player player) { hello.show(player, "hello", 5.0f); });
+    zone.on_leave([](Player player) {
+        if (zone.time() > 1.0) {
+            hello.clear(player);
+        }
+    });
+    zone.on_inside(1.0f, [](Player player) { zone.show(player); });
+    int64_t ring = zone.add_round({0, 0, 0}, 1000.0f);
+    if (zone.resize(ring, 10.0f, 60.0f, {5, 5, 5}) && zone.has(Player(0))) {
+        zone.remove(zone.add({0, 0, 0}, {1, 1, 1}));
+        zone.resize(ring, 10.0f, 60.0f);
+        hello.show_all("bye");
+        hello.clear_all();
+    }
+}
+
 } // namespace
 
 CS16_ON_HOOK(HookId::RoundStart, HookPhase::Post, on_round) {
@@ -47,6 +67,7 @@ CS16_ON_HOOK(HookId::RoundStart, HookPhase::Post, on_round) {
     bank.open(live::Args().text("share").number(0.25f));
     tasks();
     open_skins();
+    zones();
     return HookAction::Continue;
 }
 

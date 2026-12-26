@@ -64,6 +64,7 @@ use crate::entity::{FCAP_CONTINUOUS_USE, FCAP_IMPULSE_USE, FCAP_ONOFF_USE, UseTy
 use crate::intro;
 use crate::menus::{self, Menu};
 use crate::messages;
+use crate::mod_hooks::CallValues;
 use crate::money;
 use crate::observer::{self, ObserverState};
 use crate::player_anim;
@@ -483,6 +484,13 @@ pub struct Player {
     pub(crate) client_fov: u8,
     /// `m_iTrain & TRAIN_NEW`: the train HUD has not been sent yet.
     pub(crate) train_new: bool,
+    /// The rest of `m_iTrain`: the gear of the vehicle the player drives, 0 for none.
+    pub(crate) train: u8,
+    /// `PFLAG_ONTRAIN`: the player drives the `func_tracktrain` it stands on.
+    pub(crate) on_train: bool,
+    /// The field of view a plugin holds against the game until the HUD starts over
+    /// (`cs_set_user_zoom`); 0 for none.
+    pub(crate) held_zoom: u8,
     /// Chat, the name and `ignoremsg` ([`crate::chat`]).
     pub chat: crate::chat::ChatState,
     /// `m_bHasNightVision`: the player bought night vision goggles ([`crate::buy`]).
@@ -664,6 +672,9 @@ impl Player {
             fov: 90,
             client_fov: 0,
             train_new: true,
+            on_train: false,
+            train: 0,
+            held_zoom: 0,
             chat: Default::default(),
             has_night_vision: false,
             night_vision_on: false,
@@ -851,6 +862,18 @@ impl Player {
         self.fov = 90;
         self.client_fov = 0;
         self.train_new = true;
+        self.train = 0;
+        self.on_train = false;
+    }
+
+    /// Whether a plugin holds another zoom than the one the player has now, which it then gets
+    /// back.
+    pub(crate) fn back_to_held_zoom(&mut self) -> bool {
+        let lost = self.held_zoom != 0 && self.fov != self.held_zoom;
+        if lost {
+            self.fov = self.held_zoom;
+        }
+        lost
     }
 
     /// `CBasePlayer::IsArmored`.
@@ -958,6 +981,26 @@ fn send_room_type(eng: &mut EngineApi<'_>, slot: u8) {
     let room_type = eng.cvar_f32("room_type") as i32 as i16 as u16;
     let [lo, hi] = room_type.to_le_bytes();
     eng.send_engine_message(MsgDest::One(slot), svc::ROOMTYPE, &[lo, hi]);
+}
+
+/// Makes the player of `slot` look along `angles` at once, for plugins. The engine sends a client
+/// `angles` as they are (`svc_setangle`), and its next command makes the model lean a third of
+/// the pitch. Nobody does that for a bot: its model leans at once, and a bot of the game goes on
+/// looking from there.
+pub fn turn_view(g: Option<&mut GameState>, eng: &mut EngineApi<'_>, slot: u8, angles: Vec3) {
+    let bot = eng.is_fake_client(slot);
+    if let Some(v) = eng.ent_mut(eng.client_edict(slot)) {
+        v.v_angle = angles;
+        v.angles = angles;
+        if bot {
+            v.angles.x = -angles.x / 3.0;
+        } else {
+            v.fixangle = 1;
+        }
+    }
+    if let Some(g) = g.filter(|_| bot) {
+        crate::bots::look_along(g, slot, angles);
+    }
 }
 
 /// `ClientPutInServer` of a multiplayer game (ReGameDLL `client.cpp`, read 2026-11-22): the
@@ -2010,6 +2053,7 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
         check_time_based_damage(g, eng, slot);
         // `CheckSuitUpdate`: the Geiger counter.
         crate::suit::check_suit_update(g, eng, slot);
+        crate::tracktrain::mark_driver(g, eng, slot);
     }
     let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
         return;
@@ -2040,6 +2084,8 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
         // When the death camera has just started, the player is an observer now and the
         // movement below is `PM_SpectatorMove` (`PM_Move` follows `PreThink` in `SV_RunCmd`).
     }
+    // Whoever loses the controls of a train here thinks no further in this command.
+    let alive = alive && !crate::tracktrain::drive(g, eng, slot);
     if alive {
         if let Some(view_ent) = eng.view_entity(slot)
             && view_ent != id
@@ -2408,9 +2454,11 @@ const VIEW_FIELD_NARROW: f32 = 0.7;
 /// USE_SET, 1)`), and a release of the key on an on-off entity does so with value 0 ("This is an
 /// 'off' use"). If none is found, a press plays `common/wpn_denyselect.wav` (`UseEmpty`).
 ///
-/// Not ported (gaps): `DetachTank` and the train control (`func_tank` and `func_train` are not
-/// ported, so `m_pTank` is always empty and `PFLAG_ONTRAIN` never set), `PFLAG_USING` (nothing
-/// reads it), and the hostage branch of `useNewHostages` (`!TheNavAreaList.empty() &&
+/// Before all that, a press takes or leaves the controls of a train
+/// ([`crate::tracktrain::use_controls`]).
+///
+/// Not ported (gaps): `DetachTank` (`func_tank` is not ported, so `m_pTank` is always empty),
+/// `PFLAG_USING` (nothing reads it), and the hostage branch of `useNewHostages` (`!TheNavAreaList.empty() &&
 /// cv_hostage_ai_enable`: it needs the Condition Zero navigation areas, which the classic hostage
 /// of this port does not have). QUIRK kept: `ImpulseCommands`, which calls this, runs from
 /// `ItemPostFrame`, and that returns before it while `m_flNextAttack` is above 0, so the use key
@@ -2429,6 +2477,12 @@ pub(crate) fn player_use(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     if (button | pressed | released) & IN_USE == 0 {
         return;
     }
+    if pressed & IN_USE != 0 && crate::tracktrain::use_controls(g, eng, slot) {
+        return;
+    }
+    let Some(v) = eng.ent(id) else {
+        return;
+    };
     let (origin, view_ofs, v_angle) = (v.origin, v.view_ofs, v.v_angle);
     // So we know which way we are facing.
     let (forward, _, _) = cs_pm::pm::math::angle_vectors(v_angle);
@@ -2758,12 +2812,16 @@ pub(crate) fn trace_attack(
     bits: u32,
 ) {
     let victim = eng.client_edict(slot as u8);
-    let hit_group = tr.trace.hitgroup;
     let attacker_slot = attacker.and_then(|a| player_slot(g, eng, a));
     let mut damage = damage;
     let mut dir = dir;
     let mut bits = bits;
-    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+    let mut call = CallValues {
+        attacker,
+        trace: Some(*tr),
+        ..CallValues::default()
+    };
+    if crate::mod_hooks::fire_call(g, eng, &mut call, |sink, g, eng| {
         sink.on_player_trace_attack(
             g,
             eng,
@@ -2773,12 +2831,16 @@ pub(crate) fn trace_attack(
             &mut damage,
             &mut dir,
             &mut bits,
-            hit_group,
+            tr.trace.hitgroup,
         )
     }) == cs_mod_api::HookAction::Supercede
     {
         return;
     }
+    let attacker = call.attacker;
+    let attacker_slot = attacker.and_then(|a| player_slot(g, eng, a));
+    let tr = &call.trace.unwrap_or(*tr);
+    let hit_group = tr.trace.hitgroup;
     let friendly_fire = eng.cvar_f32("mp_friendlyfire") != 0.0;
     let attacker_team = attacker_slot
         .and_then(|a| g.players[a].as_ref())
@@ -2869,7 +2931,7 @@ pub(crate) fn trace_attack(
         eng.send_temp_entity(MsgDest::Pvs(end_pos), &te);
     }
     bullets::add_multi_damage(g, eng, mm, attacker, victim, damage, bits);
-    let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+    let _ = crate::mod_hooks::fire_call(g, eng, &mut call, |sink, g, eng| {
         sink.on_player_trace_attack(
             g,
             eng,
@@ -3063,41 +3125,24 @@ pub(crate) fn take_damage_with(
     if !damage.is_finite() {
         return false;
     }
-    let id = eng.client_edict(slot);
-    let attacker_slot = attacker.and_then(|a| player_slot(g, eng, a));
-    let friendly_fire = eng.cvar_f32("mp_friendlyfire") != 0.0;
-    let Some(victim_team) = g
-        .players
-        .get(index)
-        .and_then(Option::as_ref)
-        .map(|p| p.team)
-    else {
+    let Some(victim) = g.players.get(index).and_then(Option::as_ref) else {
         return false;
     };
-    let attacker_team = attacker_slot
-        .and_then(|a| g.players[a].as_ref())
-        .map(|p| p.team);
+    let (victim_team, initial_hitgroup) = (victim.team, victim.last_hit_group);
     // `PlayerRelationship` is `GR_TEAMMATE` for oneself and for the same team.
-    let teammate = attacker_slot == Some(index) || attacker_team == Some(victim_team);
-    let inflictor_is_grenade = inflictor
-        .and_then(|i| eng.ent(i))
-        .is_some_and(|v| v.classname == "grenade");
-
+    let team_attack = |g: &GameState, by: Option<usize>| {
+        by.filter(|&a| a != index)
+            .and_then(|a| g.players[a].as_ref())
+            .is_some_and(|p| p.team == victim_team)
+    };
+    let attacker_slot = attacker.and_then(|a| player_slot(g, eng, a));
     let mut damage = damage;
-    let mut bits = bits;
-    let custom_weapon_spec = attacker_slot
-        .zip(attacker_weapon)
-        .and_then(|(a, w)| g.custom_weapons.active_for(a as u8, w).cloned());
-    if let Some(ref spec) = custom_weapon_spec
+    if let Some(spec) = custom_weapon(g, attacker_slot, attacker_weapon)
         && spec.damage_mult.is_finite()
         && spec.damage_mult >= 0.0
     {
         damage *= spec.damage_mult;
     }
-
-    let initial_hitgroup = g.players[index]
-        .as_ref()
-        .map_or(HITGROUP_GENERIC, |p| p.last_hit_group);
     let mut dmg_ctx = cs_mod_api::PlayerTakeDamageCtx {
         victim: slot,
         inflictor: inflictor.map_or(0, |e| e.index),
@@ -3106,26 +3151,107 @@ pub(crate) fn take_damage_with(
         damage_bits: bits,
         hitgroup: initial_hitgroup.clamp(0, 255) as u8,
         weapon_id: attacker_weapon.map_or(0, |w| w as i32 as u8),
-        team_attack: attacker_slot.is_some() && teammate && attacker_slot != Some(index),
+        team_attack: team_attack(g, attacker_slot),
     };
-    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+    let mut call = CallValues {
+        attacker,
+        inflictor,
+        ..CallValues::default()
+    };
+    if crate::mod_hooks::fire_call(g, eng, &mut call, |sink, g, eng| {
         sink.on_player_take_damage(g, eng, cs_mod_api::HookPhase::Pre, &mut dmg_ctx)
     }) == cs_mod_api::HookAction::Supercede
     {
-        return false;
+        return call.result.is_some_and(|r| r != 0);
     }
     if dmg_ctx.damage.is_finite() {
         damage = dmg_ctx.damage;
     }
-    bits = dmg_ctx.damage_bits;
     if let Some(p) = g.players[index].as_mut() {
         p.last_hit_group = i32::from(dmg_ctx.hitgroup);
     }
+    let mut attacker_weapon = attacker_weapon;
+    if call.attacker != attacker {
+        let by = call.attacker.and_then(|a| player_slot(g, eng, a));
+        attacker_weapon = by.and_then(|a| active_weapon_id(g, a));
+        dmg_ctx.attacker = by.map(|a| a as u8);
+        dmg_ctx.weapon_id = attacker_weapon.map_or(0, |w| w as i32 as u8);
+        dmg_ctx.team_attack = team_attack(g, by);
+    }
+    dmg_ctx.inflictor = call.inflictor.map_or(0, |e| e.index);
+    let done = hurt_player(
+        g,
+        eng,
+        slot,
+        call.inflictor,
+        inflictor_team,
+        call.attacker,
+        attacker_weapon,
+        damage,
+        dmg_ctx.damage_bits,
+    );
+    let took = done.is_some_and(|(_, took)| took);
+    call.returned = Some(i32::from(took));
+    match done {
+        Some((damage, _)) => {
+            dmg_ctx.damage = damage;
+            crate::mod_hooks::fire_call(g, eng, &mut call, |sink, g, eng| {
+                sink.on_player_take_damage(g, eng, cs_mod_api::HookPhase::Post, &mut dmg_ctx)
+            });
+        }
+        None => {
+            crate::mod_hooks::fire_call(g, eng, &mut call, |sink, g, eng| {
+                sink.on_player_damage_refused(g, eng, &mut dmg_ctx);
+                cs_mod_api::HookAction::Continue
+            });
+        }
+    }
+    call.result.map_or(took, |r| r != 0)
+}
+
+/// The custom weapon a player attacks with.
+fn custom_weapon(
+    g: &GameState,
+    slot: Option<usize>,
+    weapon: Option<WeaponId>,
+) -> Option<cs_mod_api::CustomWeaponSpec> {
+    let (slot, weapon) = slot.zip(weapon)?;
+    g.custom_weapons.active_for(slot as u8, weapon).cloned()
+}
+
+/// [`take_damage_with`] between its hooks: the damage that was left and the result; `None` when
+/// the damage is refused.
+#[allow(clippy::too_many_arguments)]
+fn hurt_player(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    inflictor: Option<EdictId>,
+    inflictor_team: Option<i32>,
+    attacker: Option<EdictId>,
+    attacker_weapon: Option<WeaponId>,
+    damage: f32,
+    bits: u32,
+) -> Option<(f32, bool)> {
+    let index = usize::from(slot);
+    let id = eng.client_edict(slot);
+    let mut damage = damage;
+    let attacker_slot = attacker.and_then(|a| player_slot(g, eng, a));
+    let friendly_fire = eng.cvar_f32("mp_friendlyfire") != 0.0;
+    let victim_team = g.players[index].as_ref()?.team;
+    let attacker_team = attacker_slot
+        .and_then(|a| g.players[a].as_ref())
+        .map(|p| p.team);
+    let teammate = attacker_slot == Some(index) || attacker_team == Some(victim_team);
+    let inflictor_is_grenade = inflictor
+        .and_then(|i| eng.ent(i))
+        .is_some_and(|v| v.classname == "grenade");
+    let custom_weapon_spec = custom_weapon(g, attacker_slot, attacker_weapon);
     if eng
         .ent(id)
         .is_some_and(|v| v.flags & cs_engine::consts::FL_GODMODE != 0)
     {
-        return false;
+        return None;
     }
 
     let mut ratio = ARMOR_RATIO;
@@ -3138,18 +3264,16 @@ pub(crate) fn take_damage_with(
     }
     let bonus = ARMOR_BONUS;
 
-    let Some(p) = g.players[index].as_mut() else {
-        return false;
-    };
+    let p = g.players[index].as_mut()?;
     if bits & (dmg::EXPLOSION | dmg::BLAST | dmg::FALL) != 0 {
         p.last_hit_group = HITGROUP_GENERIC;
     } else if p.last_hit_group == HITGROUP_SHIELD && bits & dmg::BULLET != 0 {
-        return false;
+        return None;
     }
 
     if bits & (dmg::EXPLOSION | dmg::BLAST) != 0 {
         if !p.alive {
-            return false;
+            return None;
         }
         // `pGrenade->m_iTeam == m_iTeam`: the team the grenade was thrown by, whoever the attacker
         // is now (a thrower that left or changed team does not make its grenade an enemy's).
@@ -3160,7 +3284,7 @@ pub(crate) fn take_damage_with(
             && attacker_slot != Some(index)
         {
             // If cvar friendlyfire is disabled and the victim is a teammate, ignore this damage.
-            return false;
+            return None;
         }
         if let Some(i) = inflictor {
             let origin = eng.ent(id).map(|v| v.origin);
@@ -3171,9 +3295,7 @@ pub(crate) fn take_damage_with(
                 p.blast_vector = o - io;
             }
         }
-        let Some(p) = g.players[index].as_mut() else {
-            return false;
-        };
+        let p = g.players[index].as_mut()?;
         let hit_group = p.last_hit_group;
         let armored = p.armor != 0.0 && p.is_armored(hit_group);
         if armored {
@@ -3217,11 +3339,7 @@ pub(crate) fn take_damage_with(
             false,
         );
         reset_time_based_damage(g, index, bits);
-        dmg_ctx.damage = damage.trunc();
-        let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
-            sink.on_player_take_damage(g, eng, cs_mod_api::HookPhase::Post, &mut dmg_ctx)
-        });
-        return took;
+        return Some((damage.trunc(), took));
     }
 
     // `FPlayerCanTakeDamage`; a grenade's damage is never refused here.
@@ -3231,11 +3349,11 @@ pub(crate) fn take_damage_with(
         && !friendly_fire
         && !inflictor_is_grenade
     {
-        return false;
+        return None;
     }
     // Already dead, and `pev->takedamage == DAMAGE_NO`.
     if !p.takes_damage || !p.alive {
-        return false;
+        return None;
     }
     // `if ((bitsDamageType & DMG_BLAST) && IsMultiplayer()) flBonus *= 2;` is unreachable (see above).
     if let Some(a) = attacker_slot
@@ -3263,9 +3381,7 @@ pub(crate) fn take_damage_with(
         let ducking = eng.ent(id).is_some_and(|v| v.flags & FL_DUCKING != 0);
         let attacker_origin = eng.ent(eng.client_edict(a as u8)).map(|v| v.origin);
         let victim_vars = eng.ent(id).map(|v| (v.origin, v.velocity));
-        let Some(p) = g.players[index].as_mut() else {
-            return false;
-        };
+        let p = g.players[index].as_mut()?;
         let flinch = if !should_do_large_flinch(ducking, hit_group, attacker_weapon) {
             // `TakeDamageImpulse(pAttack, 0.0f, 0.5f)`.
             p.velocity_modifier = 0.5;
@@ -3294,9 +3410,7 @@ pub(crate) fn take_damage_with(
     }
 
     // Armor. It doesn't protect against fall or drown damage!
-    let Some(p) = g.players[index].as_mut() else {
-        return false;
-    };
+    let p = g.players[index].as_mut()?;
     let hit_group = p.last_hit_group;
     let armored = p.armor != 0.0 && bits & (dmg::DROWN | dmg::FALL) == 0 && p.is_armored(hit_group);
     if armored {
@@ -3367,11 +3481,7 @@ pub(crate) fn take_damage_with(
             false,
         );
     }
-    dmg_ctx.damage = damage.trunc();
-    let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
-        sink.on_player_take_damage(g, eng, cs_mod_api::HookPhase::Post, &mut dmg_ctx)
-    });
-    took
+    Some((damage.trunc(), took))
 }
 
 /// Reset the damage time countdown for each type of time-based damage the player just sustained.
@@ -3502,7 +3612,7 @@ pub(crate) fn disappear(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     messages::health(eng, slot, 0);
     messages::cur_weapon_dead(eng, slot);
     // `SendFOV(0)`.
-    messages::set_fov(eng, slot, 0);
+    messages::set_fov(g, eng, slot, 0);
     rules::check_win_conditions(g, eng);
     let (has_c4, has_defuser) = g.players[index].as_mut().map_or((false, false), |p| {
         p.not_killed = false;
@@ -3571,7 +3681,12 @@ fn killed(
         headshot: hitgroup == HITGROUP_HEAD,
         team_kill,
     };
-    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+    let mut call = CallValues {
+        attacker,
+        inflictor,
+        ..CallValues::default()
+    };
+    if crate::mod_hooks::fire_call(g, eng, &mut call, |sink, g, eng| {
         sink.on_player_killed(g, eng, cs_mod_api::HookPhase::Pre, &mut kill_ctx)
     }) == cs_mod_api::HookAction::Supercede
     {
@@ -3582,6 +3697,19 @@ fn killed(
             v.health = v.health.max(1.0);
         }
         return;
+    }
+    let (mut attacker, mut killer_slot, mut attacker_weapon) =
+        (attacker, killer_slot, attacker_weapon);
+    if call.attacker != attacker {
+        attacker = call.attacker;
+        killer_slot = attacker.and_then(|a| player_slot(g, eng, a));
+        attacker_weapon = killer_slot.and_then(|a| active_weapon_id(g, a));
+        kill_ctx.killer = killer_slot.map(|k| k as u8);
+        kill_ctx.weapon_id = attacker_weapon.map_or(0, |w| w as i32 as u8);
+        kill_ctx.weapon_name = score::killer_weapon_name(eng, inflictor, attacker, attacker_weapon);
+        kill_ctx.team_kill = killer_slot.is_some_and(|k| {
+            k != index && g.players[k].as_ref().map(|p| p.team) == Some(victim_team)
+        });
     }
     // `PlayerKilled` with `DeathNotice`: the death notice, deaths, frags, money, scoreboard.
     // Vanilla (`player.cpp:2317`): a player killed by the C4 blast gets no `PlayerKilled`.
@@ -3656,7 +3784,7 @@ fn killed(
         p.client_fov = 0;
         p.fov = 0;
     }
-    messages::set_fov(eng, slot, 0);
+    messages::set_fov(g, eng, slot, 0);
     // A team may be out of players now (`CheckWinConditions` of `Killed`).
     rules::check_win_conditions(g, eng);
     let (has_c4, has_defuser) = g.players[index].as_mut().map_or((false, false), |p| {
@@ -3681,29 +3809,34 @@ fn killed(
     }
     // The buy zone icon goes (and a buy menu that is open closes).
     crate::buy::buy_zone_icon_clear(g, eng, slot);
-    // `DeathSound`: one of four, `RANDOM_LONG(1, 4)`.
-    let sample = match g.random_range(1, 4) {
-        1 => "player/die1.wav",
-        2 => "player/die2.wav",
-        3 => "player/die3.wav",
-        _ => "player/death6.wav",
-    };
-    eng.emit_sound(id, CHAN_VOICE, sample, 1.0, ATTN_NORM, PITCH_NORM);
-    // `pev->angles.x = 0; pev->angles.z = 0;` (player.cpp 2631): after the throw above, which
-    // takes its direction from the angles with the pitch the player died with.
-    if let Some(v) = eng.ent_mut(id) {
-        v.angles.x = 0.0;
-        v.angles.z = 0.0;
-    }
-    // `Killed` ends (player.cpp:2634, read 2026-11-22), for a player that was not gibbed, by
-    // telling the dead how to change the view, once.
-    if crate::hint::first_time(g, slot, crate::hint::dhf::SPEC_DUCK) {
-        crate::hint::hint_message(g, eng, slot, "#Spec_Duck", true, true);
+    // `GIB_ALWAYS`: no corpse and no death sound.
+    if call.gib == 2 {
+        crate::gibs::gib_player(g, eng, id);
+    } else {
+        // `DeathSound`: one of four, `RANDOM_LONG(1, 4)`.
+        let sample = match g.random_range(1, 4) {
+            1 => "player/die1.wav",
+            2 => "player/die2.wav",
+            3 => "player/die3.wav",
+            _ => "player/death6.wav",
+        };
+        eng.emit_sound(id, CHAN_VOICE, sample, 1.0, ATTN_NORM, PITCH_NORM);
+        // `pev->angles.x = 0; pev->angles.z = 0;` (player.cpp 2631): after the throw above, which
+        // takes its direction from the angles with the pitch the player died with.
+        if let Some(v) = eng.ent_mut(id) {
+            v.angles.x = 0.0;
+            v.angles.z = 0.0;
+        }
+        // `Killed` ends (player.cpp:2634, read 2026-11-22), for a player that was not gibbed, by
+        // telling the dead how to change the view, once.
+        if crate::hint::first_time(g, slot, crate::hint::dhf::SPEC_DUCK) {
+            crate::hint::hint_message(g, eng, slot, "#Spec_Duck", true, true);
+        }
     }
     if eng.cvar_f32("sv_damage_print") != 0.0 {
         print_round_damage_summary(g, eng, slot);
     }
-    let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+    let _ = crate::mod_hooks::fire_call(g, eng, &mut call, |sink, g, eng| {
         sink.on_player_killed(g, eng, cs_mod_api::HookPhase::Post, &mut kill_ctx)
     });
 }

@@ -46,7 +46,8 @@ pub mod walk_game;
 mod world;
 
 pub use api_messages::{
-    MAX_MESSAGE_TEXT, MsgDest, SoundCall, UserMsgIntercept, UserMsgInterceptor,
+    MAX_LIGHT_STYLE_BYTES, MAX_MESSAGE_TEXT, MsgDest, SoundCall, UserMsgIntercept,
+    UserMsgInterceptor,
 };
 pub use client::{ClientState, MAX_CLIENT_INCOMING_STREAM, MAX_REFUSED_STREAMS, SignonStage};
 pub use collision::WorldCollision;
@@ -61,7 +62,7 @@ pub use frame::{
     clamp_rate, update_interval,
 };
 pub use game::{
-    EngineApi, FullPackCtx, GameDll, GameStatEvent, baseline_state_from_vars,
+    EngineApi, FullPackCtx, GameDll, GameStatEvent, LogReader, Operator, baseline_state_from_vars,
     entity_state_from_vars,
 };
 pub use lifecycle::{
@@ -88,7 +89,9 @@ pub use server::{
     MAX_DATAGRAMS_PER_FRAME, MAX_FRAMETIME, MAX_RELIABLE_BACKLOG, NetStats, SV_TIME_AT_MAP_START,
     Server, ServerAssets, ServerClientInfo, ServerConfig,
 };
-pub use signon::{INIT_BUFFER_BUDGET, MAX_SIGNON_BUFFER, SIGNON_BASELINE_RESERVE, SPAWN_TAIL_MAX};
+pub use signon::{
+    INIT_BUFFER_BUDGET, MAX_LIGHTSTYLES, MAX_SIGNON_BUFFER, SIGNON_BASELINE_RESERVE, SPAWN_TAIL_MAX,
+};
 pub use touch::MAX_TOUCHES_PER_FRAME;
 pub use trace_ents::{EntTrace, FMOVE_IGNORE_GLASS, MoveFilter};
 pub use usercmd::{

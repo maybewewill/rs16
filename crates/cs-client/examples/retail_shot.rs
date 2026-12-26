@@ -203,7 +203,7 @@ fn before_clear(map: &BspMap, collision: &WorldCollision) -> Vec<(String, Vec3, 
         }
         let middle = brush.map_or_else(
             || e.get_vec3("origin").unwrap_or_default(),
-            |m| (Vec3::from(m.mins) + Vec3::from(m.maxs)) * 0.5,
+            |m| (m.mins + m.maxs) * 0.5,
         );
         let kind = format!(
             "{} {mode} {} {}",

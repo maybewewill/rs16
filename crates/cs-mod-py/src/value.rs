@@ -1,6 +1,7 @@
 //! Runtime value representation and mark-and-sweep GC heap (`Send`, zero `unsafe`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use cs_mod_api::{CustomWeaponSpec, HookId, HookPhase, MenuItemSpec};
 
@@ -166,6 +167,8 @@ pub struct PyPluginMeta {
 #[derive(Debug, Clone)]
 pub struct PyFunc {
     pub name: String,
+    /// The file it was written in, for tracebacks.
+    pub file: Arc<str>,
     pub params: Params,
     pub defaults: Vec<Option<PyVal>>,
     pub body: Vec<Stmt>,
@@ -225,6 +228,8 @@ pub enum PyDecoratorKind {
         hook: HookId,
         phase: HookPhase,
         priority: i32,
+        /// The messages it is for; none is all of them.
+        only: Vec<String>,
     },
     ChatCommand {
         commands: Vec<String>,
@@ -265,6 +270,18 @@ pub enum NativeObjKind {
     Event(PyEventObj),
     Menu(PyMenuObj),
     CustomWeapon(CustomWeaponSpec),
+    /// A cvar by its name; `fallback` is its value while the plugin is loaded.
+    Cvar {
+        name: String,
+        fallback: String,
+    },
+    /// `mod.round`.
+    Round,
+    /// One weapon a player carries.
+    Weapon {
+        slot: u8,
+        id: u8,
+    },
     Module {
         name: String,
         attrs: BTreeMap<String, PyVal>,
@@ -503,6 +520,13 @@ impl Heap {
 
     pub fn get_mut(&mut self, id: ObjId) -> Option<&mut HeapObj> {
         self.slots.get_mut(id.0).and_then(Option::as_mut)
+    }
+
+    /// Every value that is there.
+    pub fn all(&self) -> Vec<PyVal> {
+        let slots = self.slots.iter().enumerate();
+        let there = slots.filter(|(_, slot)| slot.is_some());
+        there.map(|(at, _)| PyVal::Handle(ObjId(at))).collect()
     }
 
     /// Recomputes live bytes and sweeps unreachable objects when called between top-level calls.

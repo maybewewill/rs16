@@ -26,7 +26,7 @@ use crate::messages::{
 };
 use crate::natives::{
     AmxxCsHooks, AmxxExternalRpc, AmxxHostState, AmxxNativeDispatch, HAM_IGNORED, HAM_SUPERCEDE,
-    HamFunction, HamReturn, PLUGIN_CONTINUE, PLUGIN_HANDLED, PluginMeta, PureRpcDispatch,
+    HamFunction, PLUGIN_CONTINUE, PLUGIN_HANDLED, PluginMeta, PureRpcDispatch,
 };
 use crate::plugins::{Arg, NativeFrame, Options, report_fault};
 use crate::vm::{AmxError, ExecEntry, PawnVm};
@@ -296,6 +296,9 @@ fn invoke(
     let us = timer.elapsed_us();
     let profiler = &mut slots[idx].profiler;
     profiler.record_call(us, vm.last_steps());
+    if let Some(heard) = &mut state.heard {
+        heard.push((idx, func_name.to_string(), us));
+    }
     if let Err(error) = &result {
         if *error != AmxError::Exit(0) {
             profiler.record_fault();
@@ -394,6 +397,16 @@ impl AmxxRuntime {
         self.state.services.clone()
     }
 
+    /// The admin flags of a client as `get_user_flags` gives them.
+    pub fn user_flags(&self, slot: u8) -> i32 {
+        self.state.effective_user_flags(slot)
+    }
+
+    /// Replaces the admin flags of a client, for its plugins and for the server.
+    pub fn set_user_flags(&mut self, slot: u8, flags: i32) {
+        self.state.set_user_flags(slot, flags);
+    }
+
     pub fn set_external_rpc(&mut self, rpc: Arc<dyn AmxxExternalRpc>) {
         self.state.external_rpc = Some(rpc);
     }
@@ -479,6 +492,19 @@ impl AmxxRuntime {
         } else {
             false
         }
+    }
+
+    /// The calls since the last time: the file of the plugin, the function and the microseconds.
+    /// They are kept only while `go_on` was said the last time.
+    pub fn hear_calls(&mut self, go_on: bool) -> Vec<(String, String, u64)> {
+        let next = go_on.then(Vec::new);
+        let heard = std::mem::replace(&mut self.state.heard, next);
+        let named = |(plugin, function, us): (usize, String, u64)| {
+            let meta = self.state.plugin_metas.get(plugin);
+            let file = meta.map(|m| m.file_name.clone()).unwrap_or_default();
+            (file, function, us)
+        };
+        heard.unwrap_or_default().into_iter().map(named).collect()
     }
 
     /// Returns live per-plugin ResMon metrics for every loaded `.amxx` plugin.
@@ -1079,6 +1105,7 @@ impl AmxxRuntime {
         hooks: &mut dyn AmxxCsHooks,
         planter: u8,
     ) {
+        self.state.record_objective(eng, planter, 2);
         self.dispatch_forward_all(eng, hooks, "bomb_planted", &[i32::from(planter) + 1]);
     }
 
@@ -1089,6 +1116,9 @@ impl AmxxRuntime {
         planter: Option<u8>,
         defuser: Option<u8>,
     ) {
+        if let Some(planter) = planter {
+            self.state.record_objective(eng, planter, 3);
+        }
         let p = planter.map_or(0, |s| i32::from(s) + 1);
         let d = defuser.map_or(0, |s| i32::from(s) + 1);
         self.dispatch_forward_all(eng, hooks, "bomb_explode", &[p, d]);
@@ -1100,6 +1130,7 @@ impl AmxxRuntime {
         hooks: &mut dyn AmxxCsHooks,
         defuser: u8,
     ) {
+        self.state.record_objective(eng, defuser, 0);
         self.dispatch_forward_all(eng, hooks, "bomb_defusing", &[i32::from(defuser) + 1]);
     }
 
@@ -1109,6 +1140,7 @@ impl AmxxRuntime {
         hooks: &mut dyn AmxxCsHooks,
         defuser: u8,
     ) {
+        self.state.record_objective(eng, defuser, 1);
         self.dispatch_forward_all(eng, hooks, "bomb_defused", &[i32::from(defuser) + 1]);
     }
 
@@ -1155,129 +1187,6 @@ impl AmxxRuntime {
             classname,
             post,
             &[i32::from(edict_index)],
-        )
-    }
-
-    /// Dispatches registered `Ham_Killed` pre/post hooks for `classname`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_ham_killed(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        victim: u16,
-        classname: &str,
-        attacker: u16,
-        should_gib: i32,
-        post: bool,
-    ) -> i32 {
-        self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::Killed,
-            classname,
-            post,
-            &[i32::from(victim), i32::from(attacker), should_gib],
-        )
-    }
-
-    /// Dispatches registered `Ham_TakeDamage` pre/post hooks for `classname`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_ham_take_damage(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        victim: u16,
-        classname: &str,
-        inflictor: u16,
-        attacker: u16,
-        damage: f32,
-        damage_bits: i32,
-        post: bool,
-    ) -> i32 {
-        self.dispatch_ham_take_damage_mut(
-            eng,
-            hooks,
-            victim,
-            classname,
-            inflictor,
-            attacker,
-            damage,
-            damage_bits,
-            post,
-        )
-        .0
-    }
-
-    /// Dispatches `Ham_TakeDamage` and returns `(ham_result, overridden_damage, overridden_bits)`
-    /// populated by `SetHamParamFloat(4, ...)` / `SetHamParamInteger(5, ...)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_ham_take_damage_mut(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        victim: u16,
-        classname: &str,
-        inflictor: u16,
-        attacker: u16,
-        damage: f32,
-        damage_bits: i32,
-        post: bool,
-    ) -> (i32, Option<f32>, Option<i32>) {
-        self.state.ham_param_overrides.clear();
-        let ret = self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::TakeDamage,
-            classname,
-            post,
-            &[
-                i32::from(victim),
-                i32::from(inflictor),
-                i32::from(attacker),
-                damage.to_bits() as i32,
-                damage_bits,
-            ],
-        );
-        let overrides = std::mem::take(&mut self.state.ham_param_overrides);
-        let new_dmg = overrides.get(&4).map(|&bits| f32::from_bits(bits as u32));
-        let new_bits = overrides.get(&5).copied();
-        (ret, new_dmg, new_bits)
-    }
-
-    pub fn dispatch_ham_touch(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        toucher: u16,
-        classname: &str,
-        other: u16,
-        post: bool,
-    ) -> i32 {
-        self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::Touch,
-            classname,
-            post,
-            &[i32::from(toucher), i32::from(other)],
-        )
-    }
-
-    pub fn dispatch_ham_item_deploy(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        ent_index: u16,
-        classname: &str,
-        post: bool,
-    ) -> i32 {
-        self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::ItemDeploy,
-            classname,
-            post,
-            &[i32::from(ent_index)],
         )
     }
 
@@ -1351,99 +1260,6 @@ impl AmxxRuntime {
         )
     }
 
-    pub fn dispatch_ham_blocked(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        pusher: u16,
-        classname: &str,
-        other: u16,
-        post: bool,
-    ) -> i32 {
-        self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::Blocked,
-            classname,
-            post,
-            &[i32::from(pusher), i32::from(other)],
-        )
-    }
-
-    /// `Ham_TraceAttack`; each hook sees the damage, the direction and the damage bits as the
-    /// hooks before it left them.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_ham_trace_attack(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        victim: u16,
-        classname: &str,
-        attacker: u16,
-        damage: &mut f32,
-        dir: &mut Vec3,
-        damage_bits: &mut u32,
-        post: bool,
-    ) -> i32 {
-        let matching: Vec<(usize, String)> = self
-            .state
-            .ham_hooks
-            .iter()
-            .filter(|h| {
-                h.enabled
-                    && h.function == Some(HamFunction::TraceAttack)
-                    && h.post == post
-                    && h.classname == classname
-            })
-            .map(|h| (h.plugin_idx, h.callback.clone()))
-            .collect();
-        let mut highest = HAM_IGNORED;
-        for (plugin_idx, callback) in matching {
-            let Some(plugin) = self.plugins.get_mut(plugin_idx) else {
-                continue;
-            };
-            if !plugin.is_running() {
-                continue;
-            }
-            self.state.ham_param_overrides.clear();
-            self.state.ham_vector_overrides.clear();
-            let heap_mark = plugin.vm.heap_mark();
-            let dir_cells = dir.to_array().map(|f| f.to_bits() as i32);
-            let dir_addr = plugin.vm.allot_array(&dir_cells).unwrap_or(0);
-            let args = [
-                i32::from(victim),
-                i32::from(attacker),
-                damage.to_bits() as i32,
-                dir_addr,
-                0, // global TraceResult handle 0
-                *damage_bits as i32,
-            ];
-            let res = self.call_public(plugin_idx, eng, hooks, &callback, &args);
-            if let Some(plugin) = self.plugins.get_mut(plugin_idx) {
-                plugin.vm.release_heap(heap_mark);
-            }
-            if let Some(&bits) = self.state.ham_param_overrides.get(&3) {
-                *damage = f32::from_bits(bits as u32).max(0.0);
-            }
-            if let Some(&v) = self.state.ham_vector_overrides.get(&4) {
-                *dir = v;
-            }
-            if let Some(&bits) = self.state.ham_param_overrides.get(&6) {
-                *damage_bits = bits as u32;
-            }
-            match res {
-                Ok(ret) => highest = highest.max(ret.unwrap_or(HAM_IGNORED)),
-                Err(err) => {
-                    warn!(plugin_idx, callback = %callback, error = %err, "Ham_TraceAttack error");
-                }
-            }
-            if !post && highest >= HAM_SUPERCEDE {
-                break;
-            }
-        }
-        highest
-    }
-
     pub fn dispatch_ham_cs_round_respawn(
         &mut self,
         eng: &mut EngineApi<'_>,
@@ -1494,37 +1310,6 @@ impl AmxxRuntime {
             post,
             &[i32::from(ent_index), 0],
         )
-    }
-
-    pub fn dispatch_ham_item_attach_to_player(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        ent_index: u16,
-        classname: &str,
-        player_ent: u16,
-        post: bool,
-    ) -> i32 {
-        let r1 = self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::ItemAttachToPlayer,
-            classname,
-            post,
-            &[i32::from(ent_index), i32::from(player_ent)],
-        );
-        if !post && r1 >= HAM_SUPERCEDE {
-            return HAM_SUPERCEDE;
-        }
-        let r2 = self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::ItemAddToPlayer,
-            classname,
-            post,
-            &[i32::from(ent_index), i32::from(player_ent)],
-        );
-        r1.max(r2)
     }
 
     pub fn dispatch_ham_weapon_secondary_attack(
@@ -1579,84 +1364,6 @@ impl AmxxRuntime {
             post,
             &[i32::from(ent_index)],
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_ham_weapon_send_anim(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        ent_index: u16,
-        classname: &str,
-        anim: i32,
-        skiplocal: i32,
-        post: bool,
-    ) -> i32 {
-        let r1 = self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::WeaponSendWeaponAnim,
-            classname,
-            post,
-            &[i32::from(ent_index), anim, skiplocal],
-        );
-        if !post && r1 >= HAM_SUPERCEDE {
-            return HAM_SUPERCEDE;
-        }
-        let r2 = self.dispatch_ham(
-            eng,
-            hooks,
-            HamFunction::CsWeaponSendWeaponAnim,
-            classname,
-            post,
-            &[i32::from(ent_index), anim, skiplocal],
-        );
-        r1.max(r2)
-    }
-
-    fn dispatch_ham(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        function: HamFunction,
-        classname: &str,
-        post: bool,
-        args: &[i32],
-    ) -> i32 {
-        if self.state.ham_hooks.is_empty() {
-            return HAM_IGNORED;
-        }
-        let matching: Vec<(usize, String)> = self
-            .state
-            .ham_hooks
-            .iter()
-            .filter(|h| {
-                h.enabled
-                    && h.function == Some(function)
-                    && h.post == post
-                    && h.classname == classname
-            })
-            .map(|h| (h.plugin_idx, h.callback.clone()))
-            .collect();
-
-        if !post {
-            self.state.ham_return = HamReturn::default();
-        }
-        let mut highest = HAM_IGNORED;
-        for (plugin_idx, callback) in matching {
-            match self.call_public(plugin_idx, eng, hooks, &callback, args) {
-                Ok(Some(ret)) => {
-                    highest = highest.max(ret);
-                    let status = &mut self.state.ham_return.status;
-                    *status = (*status).max(ret);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(plugin_idx, callback = %callback, error = %err, "Ham callback error");
-                }
-            }
-        }
-        highest
     }
 
     /// Returns true if any plugin has registered a `register_message` hook or `set_msg_block` for `msg_id`.
@@ -2171,17 +1878,16 @@ impl<G: GameDll + AmxxCsHooks> AmxxGame<G> {
         damage_bits: i32,
         post: bool,
     ) -> i32 {
-        self.runtime.dispatch_ham_take_damage(
-            eng,
-            &mut self.inner,
-            victim,
-            classname,
-            inflictor,
-            attacker,
-            damage,
+        let args = [
+            i32::from(victim),
+            i32::from(inflictor),
+            i32::from(attacker),
+            damage.to_bits() as i32,
             damage_bits,
-            post,
-        )
+        ];
+        let function = HamFunction::TakeDamage;
+        self.runtime
+            .dispatch_ham(eng, &mut self.inner, function, classname, post, &args)
     }
 
     /// Helper to dispatch `Ham_Killed` pre/post hooks.
@@ -2195,15 +1901,10 @@ impl<G: GameDll + AmxxCsHooks> AmxxGame<G> {
         should_gib: i32,
         post: bool,
     ) -> i32 {
-        self.runtime.dispatch_ham_killed(
-            eng,
-            &mut self.inner,
-            victim,
-            classname,
-            attacker,
-            should_gib,
-            post,
-        )
+        let args = [i32::from(victim), i32::from(attacker), should_gib];
+        let function = HamFunction::Killed;
+        self.runtime
+            .dispatch_ham(eng, &mut self.inner, function, classname, post, &args)
     }
 }
 
@@ -2422,25 +2123,25 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
             &other_cls,
             false,
         );
-        let pre = self.runtime.dispatch_ham_touch(
+        let pre = self.runtime.dispatch_ham(
             eng,
             &mut self.inner,
-            toucher.index,
+            HamFunction::Touch,
             &classname,
-            other.index,
             false,
+            &[i32::from(toucher.index), i32::from(other.index)],
         );
         if pre_eng >= HAM_SUPERCEDE || pre >= HAM_SUPERCEDE {
             return;
         }
         self.inner.touch(eng, toucher, other);
-        let _ = self.runtime.dispatch_ham_touch(
+        let _ = self.runtime.dispatch_ham(
             eng,
             &mut self.inner,
-            toucher.index,
+            HamFunction::Touch,
             &classname,
-            other.index,
             true,
+            &[i32::from(toucher.index), i32::from(other.index)],
         );
         let _ = self.runtime.dispatch_engine_touch(
             eng,
@@ -2459,23 +2160,23 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
             .ent(pusher)
             .map(|v| v.classname.clone())
             .unwrap_or_default();
-        let pre = self.runtime.dispatch_ham_blocked(
+        let pre = self.runtime.dispatch_ham(
             eng,
             &mut self.inner,
-            pusher.index,
+            HamFunction::Blocked,
             &classname,
-            other.index,
             false,
+            &[i32::from(pusher.index), i32::from(other.index)],
         );
         if pre < HAM_SUPERCEDE {
             self.inner.blocked(eng, pusher, other);
-            let _ = self.runtime.dispatch_ham_blocked(
+            let _ = self.runtime.dispatch_ham(
                 eng,
                 &mut self.inner,
-                pusher.index,
+                HamFunction::Blocked,
                 &classname,
-                other.index,
                 true,
+                &[i32::from(pusher.index), i32::from(other.index)],
             );
         }
         self.flush_pending_events(eng);

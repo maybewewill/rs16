@@ -44,6 +44,7 @@ use super::info::{
 use super::weapon::{MAX_ITEM_TYPES, Weapon, WeaponBehavior, WeaponSlotItem, item_slot};
 use crate::GameState;
 use crate::messages;
+use crate::mod_hooks::CallValues;
 use crate::player::{ATTN_NORM, CHAN_ITEM, HIDEHUD_CROSSHAIR, PITCH_NORM, Player};
 
 /// `CHAN_WEAPON`.
@@ -409,20 +410,18 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
     pub fn send_weapon_anim(&mut self, anim: i32, skiplocal: bool) {
         let wid = self.weapon.id as i32 as u8;
         let slot = self.slot;
-        if crate::mod_hooks::fire_hook(self.g, self.eng, |sink, g, eng| {
-            sink.on_weapon_send_anim(
-                g,
-                eng,
-                cs_mod_api::HookPhase::Pre,
-                slot,
-                wid,
-                anim,
-                skiplocal,
-            )
+        let mut call = CallValues {
+            anim,
+            skiplocal,
+            ..CallValues::default()
+        };
+        if crate::mod_hooks::fire_call(self.g, self.eng, &mut call, |sink, g, eng| {
+            sink.on_weapon_send_anim(g, eng, cs_mod_api::HookPhase::Pre, slot, wid)
         }) == cs_mod_api::HookAction::Supercede
         {
             return;
         }
+        let (anim, skiplocal) = (call.anim, call.skiplocal);
         let id = self.edict();
         if let Some(v) = self.eng.ent_mut(id) {
             v.weaponanim = anim;
@@ -431,16 +430,8 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         if !(skiplocal && self.eng.client_lw(self.slot)) {
             self.eng.weapon_anim(self.slot, anim, self.weapon.body);
         }
-        let _ = crate::mod_hooks::fire_hook(self.g, self.eng, |sink, g, eng| {
-            sink.on_weapon_send_anim(
-                g,
-                eng,
-                cs_mod_api::HookPhase::Post,
-                slot,
-                wid,
-                anim,
-                skiplocal,
-            )
+        let _ = crate::mod_hooks::fire_call(self.g, self.eng, &mut call, |sink, g, eng| {
+            sink.on_weapon_send_anim(g, eng, cs_mod_api::HookPhase::Post, slot, wid)
         });
     }
 
@@ -462,19 +453,37 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         anim_ext: &str,
         skiplocal: bool,
     ) -> bool {
-        if !me.can_deploy(self) {
-            return false;
-        }
         let mut deploy_ctx = cs_mod_api::WeaponEventCtx {
             slot: self.slot,
             weapon_id: self.weapon.id as i32 as u8,
         };
-        if crate::mod_hooks::fire_hook(self.g, self.eng, |sink, g, eng| {
+        let mut call = CallValues::default();
+        if crate::mod_hooks::fire_call(self.g, self.eng, &mut call, |sink, g, eng| {
             sink.on_weapon_deploy(g, eng, cs_mod_api::HookPhase::Pre, &mut deploy_ctx)
         }) == cs_mod_api::HookAction::Supercede
         {
-            return false;
+            return call.result.is_some_and(|r| r != 0);
         }
+        let done = me.can_deploy(self);
+        if done {
+            self.show_deployed(view_model, weapon_model, anim, anim_ext, skiplocal);
+        }
+        call.returned = Some(i32::from(done));
+        let _ = crate::mod_hooks::fire_call(self.g, self.eng, &mut call, |sink, g, eng| {
+            sink.on_weapon_deploy(g, eng, cs_mod_api::HookPhase::Post, &mut deploy_ctx)
+        });
+        call.result.map_or(done, |r| r != 0)
+    }
+
+    /// The part of [`default_deploy`](Self::default_deploy) that puts the weapon in the hands.
+    fn show_deployed(
+        &mut self,
+        view_model: &str,
+        weapon_model: &str,
+        anim: i32,
+        anim_ext: &str,
+        skiplocal: bool,
+    ) {
         let custom = self
             .g
             .custom_weapons
@@ -527,10 +536,6 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         if let Some(v) = self.eng.ent_mut(id) {
             v.fov = f32::from(DEFAULT_FOV);
         }
-        let _ = crate::mod_hooks::fire_hook(self.g, self.eng, |sink, g, eng| {
-            sink.on_weapon_deploy(g, eng, cs_mod_api::HookPhase::Post, &mut deploy_ctx)
-        });
-        true
     }
 
     /// `CBasePlayerWeapon::Holster` (`weapons.cpp` 1680): cancels a reload in progress and
@@ -1301,7 +1306,12 @@ pub(crate) fn with_weapon<R>(
             .iter()
             .position(|x| x.vacant && x.weapon.id == id);
         match (at, remove) {
-            (Some(at), false) => p.items[s][at] = item,
+            (Some(at), false) => {
+                if let Some(clip) = p.items[s][at].new_clip {
+                    item.weapon.clip = clip;
+                }
+                p.items[s][at] = item;
+            }
             (Some(at), true) => {
                 p.items[s].remove(at);
                 forget_item(p, id);

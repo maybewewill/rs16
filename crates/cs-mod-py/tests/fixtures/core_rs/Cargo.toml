@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "core_rs"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cs-mod-sdk = { path = "../../../../cs-mod-sdk" }
+
+[profile.dev]
+opt-level = "s"
+debug = false
+strip = "symbols"

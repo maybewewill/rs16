@@ -191,6 +191,7 @@ fn update_masks(g: &mut GameState, eng: &mut EngineApi<'_>) {
         // And the engine is told who the client listens to.
         for talker in 0..players {
             let hears = rules_mask & (1 << talker) != 0 && ban_mask & (1 << talker) == 0;
+            let hears = eng.hears_by_flags(slot, talker as u8, hears);
             eng.voice_set_client_listening(slot, talker as u8, hears);
         }
     }

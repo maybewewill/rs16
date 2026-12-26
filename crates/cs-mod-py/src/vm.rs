@@ -15,6 +15,7 @@ use crate::ast::{
 };
 use crate::bindings;
 use crate::error::{CallFrame, PyError};
+use crate::runtime::testing::Loan;
 use crate::stdlib;
 use crate::value::{
     Heap, HeapObj, NativeObjKind, ObjId, PyClass, PyFunc, PyInstance, PyKey, PyPluginMeta, PyVal,
@@ -141,6 +142,8 @@ pub struct RegisteredPyHook {
     pub hook: HookId,
     pub phase: HookPhase,
     pub priority: i32,
+    /// The messages it is for; none is all of them.
+    pub only: Vec<String>,
     pub func: PyVal,
 }
 
@@ -174,6 +177,8 @@ pub struct HostBridge<'a> {
     pub mod_id: String,
     pub snapshot: View<'a>,
     pub live: Option<&'a dyn LiveHost>,
+    /// Only in a test.
+    pub lent: Option<&'a dyn Loan>,
     pub event: &'a ActiveEvent,
     pub storage_read: &'a BTreeMap<String, String>,
     pub storage_overlay: BTreeMap<String, Option<String>>,
@@ -241,6 +246,14 @@ impl<'a> HostBridge<'a> {
         existed
     }
 
+    /// What is stored has become `now`.
+    pub fn stored_now(&mut self, now: BTreeMap<String, String>) {
+        let gone = self.storage_read.keys().map(|k| (k.clone(), None));
+        self.storage_overlay = gone.collect();
+        let there = now.into_iter().map(|(k, v)| (k, Some(v)));
+        self.storage_overlay.extend(there);
+    }
+
     pub fn storage_snapshot_map(&self) -> BTreeMap<String, String> {
         let mut merged = self.storage_read.clone();
         for (k, v) in &self.storage_overlay {
@@ -276,7 +289,8 @@ pub enum Flow {
 
 /// Self-contained pure-Rust Python 3 VM for a single plugin instance.
 pub struct PyVm {
-    pub file_name: String,
+    /// The file of the code that is being loaded.
+    pub file_name: Arc<str>,
     pub mod_id: String,
     pub heap: Heap,
     pub tracked_growth_bytes: usize,
@@ -286,9 +300,14 @@ pub struct PyVm {
     pub modules: BTreeMap<String, PyVal>,
     pub scopes: Vec<LocalScope>,
     pub frames: Vec<CallFrame>,
+    /// Values that a function which stands still has in its hands, see `runtime::testing`.
+    pub pinned: Vec<PyVal>,
     pub fuel_remaining: u64,
     pub fuel_budget: u64,
     pub rng_state: u64,
+    /// What stands for players and entities (by their number in a live call) where a value is
+    /// shown to a person.
+    pub labels: BTreeMap<i64, String>,
     pub active_exc: Option<PyError>,
     pub pending_logs: Vec<String>,
 
@@ -315,7 +334,7 @@ pub struct PyVm {
 impl PyVm {
     pub fn new(mod_id: &str, file_name: &str, max_memory_bytes: usize) -> Result<Self, PyError> {
         let mut vm = Self {
-            file_name: file_name.to_string(),
+            file_name: file_name.into(),
             mod_id: mod_id.to_string(),
             heap: Heap::new(max_memory_bytes),
             tracked_growth_bytes: 0,
@@ -325,9 +344,11 @@ impl PyVm {
             modules: BTreeMap::new(),
             scopes: Vec::new(),
             frames: Vec::new(),
+            pinned: Vec::new(),
             fuel_remaining: 500_000,
             fuel_budget: 500_000,
             rng_state: 0x2545_F491_4F6C_DD1D,
+            labels: BTreeMap::new(),
             active_exc: None,
             pending_logs: Vec::new(),
             meta: PyPluginMeta::default(),
@@ -549,6 +570,7 @@ impl PyVm {
         }
         roots.extend(self.webhook_callbacks.values().cloned());
         roots.extend(self.callbacks.values().cloned());
+        roots.extend(self.pinned.iter().cloned());
         self.heap.gc_collect(&roots);
         self.tracked_growth_bytes = 0;
         self.recompute_globals_bytes();
@@ -579,6 +601,58 @@ impl PyVm {
                 Err(self.runtime_err("SyntaxError", "'continue' not properly in loop"))
             }
         }
+    }
+
+    /// Runs statements at the end of a program that is loaded already. The value of the last one,
+    /// if it is an expression, is the answer, and has the name `_` from then on.
+    pub fn exec_typed(
+        &mut self,
+        file: &str,
+        program: &Program,
+        host: &mut HostBridge<'_>,
+    ) -> Result<PyVal, PyError> {
+        let (last, body) = match program.body.split_last() {
+            Some((
+                Stmt {
+                    line,
+                    kind: StmtKind::Expr(expr),
+                },
+                body,
+            )) => (Some((line, expr)), body),
+            _ => (None, program.body.as_slice()),
+        };
+        self.frames.clear();
+        self.scopes.clear();
+        self.frames.push(CallFrame {
+            file: file.into(),
+            func_name: "<module>".to_string(),
+            line: 1,
+        });
+        let mut result = match self.exec_block(body, Some(&mut *host)) {
+            Ok(Flow::None) => Ok(PyVal::None),
+            Ok(_) => Err(self.runtime_err("SyntaxError", "this stands only in a function or loop")),
+            Err(e) => Err(e),
+        };
+        if let (Ok(value), Some((line, expr))) = (&mut result, last) {
+            if let Some(frame) = self.frames.last_mut() {
+                frame.line = *line;
+            }
+            match self.eval_expr(expr, Some(host)) {
+                Ok(v) => *value = v,
+                Err(e) => result = Err(e),
+            }
+        }
+        self.frames.pop();
+        let value = result?;
+        if !matches!(value, PyVal::None) {
+            self.set_var("_", value.clone())?;
+        }
+        Ok(value)
+    }
+
+    fn current_file(&self) -> Arc<str> {
+        let frame = self.frames.last();
+        Arc::clone(frame.map_or(&self.file_name, |f| &f.file))
     }
 
     pub fn exec_block(
@@ -822,6 +896,7 @@ impl PyVm {
                 let closure = self.scopes.last().map(|s| s.env_id);
                 let func_id = self.alloc(HeapObj::Function(PyFunc {
                     name: name.clone(),
+                    file: self.current_file(),
                     params: params.clone(),
                     defaults,
                     body: body.clone(),
@@ -990,6 +1065,18 @@ impl PyVm {
                 }
             },
             StmtKind::Assert { test, msg } => {
+                if let (
+                    ExprKind::Compare {
+                        left,
+                        ops,
+                        comparators,
+                    },
+                    None,
+                ) = (&test.kind, msg)
+                    && let ([op], [right]) = (&ops[..], &comparators[..])
+                {
+                    return self.assert_compare(left, *op, right, host);
+                }
                 let cond = self.eval_expr(test, host.as_deref_mut())?;
                 if !self.is_truthy(&cond) {
                     let text = match msg {
@@ -1004,6 +1091,30 @@ impl PyVm {
                 Ok(Flow::None)
             }
         }
+    }
+
+    /// `assert a == b` says what both sides were.
+    fn assert_compare(
+        &mut self,
+        left: &Expr,
+        op: CmpOp,
+        right: &Expr,
+        mut host: Option<&mut HostBridge<'_>>,
+    ) -> Result<Flow, PyError> {
+        let left = self.eval_expr(left, host.as_deref_mut())?;
+        let right = self.eval_expr(right, host.as_deref_mut())?;
+        if self.eval_cmp(op, &left, &right, host)? {
+            return Ok(Flow::None);
+        }
+        let [left, right] = [left, right].map(|v| {
+            let text = self.val_to_repr(&v);
+            match text.char_indices().nth(200) {
+                Some((end, _)) => format!("{}...", &text[..end]),
+                None => text,
+            }
+        });
+        let why = format!("assertion failed: {left} {} {right}", op.sign());
+        Err(self.runtime_err("AssertionError", why))
     }
 
     pub fn eval_expr(
@@ -1417,6 +1528,7 @@ impl PyVm {
                 };
                 let id = self.alloc(HeapObj::Function(PyFunc {
                     name: "<lambda>".to_string(),
+                    file: self.current_file(),
                     params: params.clone(),
                     defaults,
                     body: vec![ret_stmt],
@@ -1733,7 +1845,7 @@ impl PyVm {
             nonlocals_declared: BTreeSet::new(),
         });
         self.frames.push(CallFrame {
-            file: self.file_name.clone(),
+            file: Arc::clone(&func.file),
             func_name: func.name.clone(),
             line: func.line,
         });
@@ -3527,6 +3639,9 @@ impl PyVm {
                     NativeObjKind::Event(_) => "Event".to_string(),
                     NativeObjKind::Menu(_) => "Menu".to_string(),
                     NativeObjKind::CustomWeapon(_) => "CustomWeapon".to_string(),
+                    NativeObjKind::Cvar { .. } => "Cvar".to_string(),
+                    NativeObjKind::Round => "Round".to_string(),
+                    NativeObjKind::Weapon { .. } => "Weapon".to_string(),
                     NativeObjKind::Module { name, .. } => format!("module '{name}'"),
                     NativeObjKind::Decorator(_) => "decorator".to_string(),
                     NativeObjKind::Made { class, .. } => class.to_string(),
@@ -3665,11 +3780,15 @@ impl PyVm {
                     }
                 }
                 Some(HeapObj::Native(NativeObjKind::Player(slot))) => {
-                    out.push_str(&format!("<Player slot={slot}>"));
+                    match self.labels.get(&(i64::from(*slot) + 1)) {
+                        Some(label) => out.push_str(label),
+                        None => out.push_str(&format!("<Player slot={slot}>")),
+                    }
                 }
-                Some(HeapObj::Native(NativeObjKind::Entity(idx))) => {
-                    out.push_str(&format!("<Entity index={}>", idx & 0xffff));
-                }
+                Some(HeapObj::Native(NativeObjKind::Entity(idx))) => match self.labels.get(idx) {
+                    Some(label) => out.push_str(label),
+                    None => out.push_str(&format!("<Entity index={}>", idx & 0xffff)),
+                },
                 Some(HeapObj::Native(NativeObjKind::ExceptionObj { message, .. })) => {
                     out.push_str(message);
                 }

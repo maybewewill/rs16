@@ -1,0 +1,389 @@
+use super::*;
+
+use cs_mod_api::CsModArchive;
+
+/// A folder with the files of a plugin.
+struct Files(Folder);
+
+impl Files {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let dir = std::env::temp_dir().join(format!("runner-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        Self(Folder(dir))
+    }
+
+    /// The report without the milliseconds, and how many passed and failed.
+    fn run(&self, file: &str, more: &[&str]) -> (Vec<String>, Result<(usize, usize), String>) {
+        let file = self.0.0.join(file).to_string_lossy().into_owned();
+        let mut args = vec!["--test-plugin".to_string(), file];
+        args.extend(more.iter().map(|a| a.to_string()));
+        let mut lines = Vec::new();
+        let done = run(&args, &mut |line| lines.push(line));
+        (lines, done)
+    }
+}
+
+/// A plugin with everything a test has to get along with: a timer in every frame that makes many
+/// new values, hooks, a menu, stored values.
+const SHOP: &str = r#"
+from cs16 import mod
+
+@mod.info(id="shop", permissions=["entities", "messages", "menus", "timers"])
+def info():
+    pass
+
+ticks = [0]
+
+@mod.timer(0.01)
+def busy():
+    ticks[0] += 1
+    many = [[i, str(i)] for i in range(300)]
+
+@mod.chat_command("/shop")
+def shop(player, args):
+    menu = mod.menu("Shop", callback=pick)
+    menu.add_item("Armor", "armor")
+    menu.add_item("Nothing", "nothing")
+    player.show_menu(menu)
+
+def pick(player, info):
+    if info == "armor":
+        player.set_armor(100)
+        player.print("You bought armor")
+"#;
+
+#[test]
+fn a_test_waits_while_the_server_calls_its_plugin() {
+    let files = Files::new(
+        "good",
+        &[
+            ("shop.py", SHOP),
+            (
+                "shop_test.py",
+                r#"from cs16 import mod
+
+def far(a, b):
+    return sum([(a.origin[i] - b.origin[i]) ** 2 for i in range(3)]) ** 0.5
+
+def test_a_loop_goes_on_after_every_wait(t):
+    seen = []
+    for i in [1, 2, 3]:
+        name = "round " + str(i)
+        t.wait(1)
+        seen.append(name)
+    assert seen == ["round 1", "round 2", "round 3"]
+
+def test_the_menu_sells_armor(t):
+    p = t.player("Ann")
+    p.set_armor(0)
+    t.say(p, "/shop")
+    t.expect(p, "Armor")
+    t.choose(p, 1)
+    assert "You bought armor" in t.expect(p, "bought")
+    assert p.armor == 100
+    assert not t.saw(p, "Shop")
+
+def test_players_move_and_look(t):
+    p, bot = t.player("Ann", "ct"), t.bot("t")
+    assert bot.team != p.team
+    t.look_at(p, bot)
+    before = far(p, bot)
+    t.press(p, "forward", 0.5)
+    assert far(p, bot) < before - 50
+    t.wait(0.1)
+    t.wait_until(lambda: p.is_alive, 1)
+    assert t.console("mp_freezetime").count("0") > 0
+    t.new_round()
+    t.change_map("other_room")
+    assert mod.map_name == "other_room"
+    t.say(p, "/shop")
+    t.expect(p, "Armor")
+"#,
+            ),
+        ],
+    );
+    let (lines, done) = files.run("shop.py", &[]);
+    assert_eq!(done, Ok((4, 0)), "{lines:#?}");
+    assert!(lines[3].starts_with("ok      a server with 32 bots: the plugin takes "));
+    let (lines, done) = files.run("shop.py", &["--test", "menu"]);
+    assert_eq!(done, Ok((2, 0)), "{lines:#?}");
+}
+
+/// The tests are in the plugin itself, and each of them is red in its own way.
+#[test]
+fn a_red_test_says_what_is_wrong_and_where() {
+    let files = Files::new(
+        "bad",
+        &[(
+            "bad.py",
+            r#"from cs16 import mod
+
+@mod.chat_command("/boom")
+def boom(player, args):
+    return {}["nothing"]
+
+def test_compares(t):
+    assert 1 + 1 == 3
+
+def test_misses_a_text(t):
+    p = t.player("Ann")
+    p.print("something else")
+    t.expect(p, "hello", 1)
+
+def test_the_plugin_makes_an_error(t):
+    p = t.player("Ann")
+    t.say(p, "/boom")
+
+def test_never_ends(t):
+    t.wait(1)
+    while True: pass
+
+def test_waits_for_ever(t):
+    while True:
+        t.wait(100)
+
+def test_catches_the_end(t):
+    while True:
+        try:
+            t.wait(100)
+        except AssertionError:
+            pass
+
+def test_a_bot_has_no_menu(t):
+    t.choose(t.bot(), 1)
+
+def test_loads_itself_anew(t):
+    t.console("mod_reload bad")
+    t.wait(1)
+"#,
+        )],
+    );
+    let (lines, done) = files.run("bad.py", &[]);
+    let report = lines.join("\n");
+    assert_eq!(done, Ok((1, 8)), "{report}");
+    for part in [
+        "FAILED  test_compares\n        bad.py, line 8: assertion failed: 2 == 3",
+        "FAILED  test_misses_a_text\n        bad.py, line 13: Ann saw no \"hello\"; they were told:",
+        "something else",
+        "bad made an error in ",
+        "KeyError",
+        "FAILED  test_never_ends\n        bad.py, line 21: stopped, it does not end by itself",
+        "FAILED  test_waits_for_ever\n        bad.py, line 25: stopped: the test runs for too long",
+        "FAILED  test_catches_the_end\n",
+        "only for players that `t.player` made, not for bots",
+        "bad was loaded anew or stopped during the test",
+        "ok      a server with 32 bots",
+    ] {
+        assert!(report.contains(part), "{part:?} is not in\n{report}");
+    }
+}
+
+#[test]
+fn what_cannot_run_says_why() {
+    let files = Files::new(
+        "none",
+        &[
+            ("empty.py", "from cs16 import mod\n"),
+            ("broken.py", "def f(:\n"),
+        ],
+    );
+    let why = |file: &str, more: &[&str]| files.run(file, more).1.unwrap_err();
+    assert!(why("empty.py", &[]).contains("has no test: write `def test_something(t):`"));
+    assert!(why("missing.py", &[]).starts_with("there is no "));
+    let broken = why("broken.py", &[]);
+    assert!(
+        broken.contains("broken.py") && broken.contains("SyntaxError"),
+        "{broken}"
+    );
+    assert!(why("empty.py", &["--tset", "x"]).starts_with("unknown option --tset"));
+}
+
+/// In a folder and packed; the plugin itself does not load them.
+#[test]
+fn the_texts_of_a_package_come_with_it() {
+    let parts = [
+        (
+            "mod.toml",
+            "id = \"polite\"\nversion = \"1.0.0\"\napi_version = 2\nentry_server = \"main.py\"\n\
+             permissions = [\"messages\"]\n",
+        ),
+        ("lang.toml", "[en]\nPOLITE_HI = \"Hello, {player}!\"\n"),
+        (
+            "main.py",
+            "from cs16 import mod\n\n@mod.chat_command(\"/hi\")\ndef hi(player, args):\n    \
+             player.chat(player.tr(\"POLITE_HI\", player=player.name))\n",
+        ),
+        (
+            "polite_test.py",
+            "def test_says_hello(t):\n    p = t.player(\"Ann\")\n    t.say(p, \"/hi\")\n    \
+             t.expect(p, \"Hello, Ann!\")\n",
+        ),
+    ];
+    let files = Files::new("polite", &parts);
+    let (lines, done) = files.run("", &[]);
+    assert_eq!(done, Ok((2, 0)), "{lines:#?}");
+
+    let entries = parts.map(|(name, text)| (name, text.as_bytes()));
+    let packed = CsModArchive::write_zip(entries).unwrap();
+    std::fs::write(files.0.0.join("polite.csmod"), packed).unwrap();
+    let (lines, done) = files.run("polite.csmod", &[]);
+    assert_eq!(done, Ok((2, 0)), "{lines:#?}");
+}
+
+/// The number of the hook is that of the round that starts, before and after the restart.
+#[test]
+fn rounds_are_counted_from_one() {
+    let source = r#"from cs16 import mod
+
+@mod.info(id="rounds", permissions=["entities"])
+def info():
+    pass
+
+started = []
+
+@mod.hook("round_start", phase="pre")
+def before(ev):
+    started.append(("pre", ev.round_num))
+
+@mod.hook("round_start", phase="post")
+def after(ev):
+    started.append(("post", ev.round_num))
+
+def rounds(t, last):
+    bot = t.bot("t")
+    for number in range(2, last + 1):
+        bot.slay()
+        t.wait_until(lambda: ("post", number) in started, 15)
+        t.wait(0.5)
+    both = []
+    for number in range(1, last + 1):
+        both += [("pre", number), ("post", number)]
+    return both
+
+def test_four_rounds_and_a_restart(t):
+    t.player("Ann", "ct")
+    started.clear()
+    want = rounds(t, 4)
+    assert started == want
+    started.clear()
+    t.new_round()
+    assert started == [("pre", 1), ("post", 1)]
+
+def test_another_map_begins_with_one(t):
+    ann = t.player("Ann", "ct")
+    rounds(t, 3)
+    started.clear()
+    t.change_map("other_room")
+    t.command(ann, "jointeam 2")
+    t.command(ann, "joinclass 1")
+    t.bot("t")
+    assert started[:2] == [("pre", 1), ("post", 1)]
+"#;
+    let files = Files::new("rounds", &[("rounds.py", source)]);
+    let (lines, done) = files.run("rounds.py", &[]);
+    assert_eq!(done, Ok((3, 0)), "{lines:#?}");
+}
+
+#[test]
+fn the_vip_menu_opens_in_round_two_and_key_0_gives_nothing() {
+    let tests = r#"
+
+def test_the_menu(t):
+    ann, bot = t.player("Ann", "ct", admin=True), t.bot("t")
+    t.say(ann, "/vipmenu")
+    t.wait(0.3)
+    assert not t.saw(ann, "AK-47")
+    bot.slay()
+    t.wait_until(lambda: round_num == 2, 15)
+    t.wait(0.5)
+    ann.set_armor(5)
+    t.say(ann, "/vipmenu")
+    t.expect(ann, "AK-47")
+    t.choose(ann, 0)
+    t.wait(0.3)
+    assert ann.armor == 5
+    t.say(ann, "/vipmenu")
+    t.expect(ann, "AK-47")
+    t.choose(ann, 1)
+    t.wait(0.3)
+    assert ann.armor == 100
+"#;
+    let vip = include_str!("../../../../mods/community/vip_system.py");
+    let files = Files::new("vip", &[("vip_system.py", &format!("{vip}{tests}"))]);
+    let (lines, done) = files.run("vip_system.py", &["--test", "the_menu"]);
+    assert_eq!(done, Ok((2, 0)), "{lines:#?}");
+}
+
+/// What `cargo xtask mod new --kind` starts from.
+#[path = "../../../../xtask/src/mod_kinds.rs"]
+#[expect(dead_code, reason = "used by xtask")]
+mod mod_kinds;
+
+/// The folder of a new plugin of the kind.
+fn new_plugin(kind: &mod_kinds::Kind, server: &str, file: &str, source: &[u8]) -> Files {
+    let permissions = kind.permissions;
+    let manifest = format!(
+        "id = \"{}\"\nversion = \"1.0.0\"\napi_version = 2\nentry_server = \"{file}\"\n\
+         permissions = [{permissions}]\nfuel_per_frame = 500000\n",
+        kind.name
+    );
+    let files = Files::new(
+        &format!("{server}-{}", kind.name),
+        &[("mod.toml", &manifest), (mod_kinds::TESTS, kind.test)],
+    );
+    std::fs::write(files.0.0.join(file), source).unwrap();
+    files
+}
+
+fn all_green(files: &Files, what: &str) {
+    let (lines, done) = files.run("", &[]);
+    let (passed, bad) = done.unwrap_or_else(|why| panic!("{what}: {why}"));
+    assert!(bad == 0 && passed > 1, "{what}: {lines:#?}");
+}
+
+#[test]
+fn every_new_python_plugin_passes_its_tests() {
+    for kind in &mod_kinds::KINDS {
+        let source = kind.python.replace("{{id}}", kind.name);
+        let source = source.replace("{{name}}", kind.name);
+        let files = new_plugin(kind, "py", "main.py", source.as_bytes());
+        all_green(&files, kind.name);
+    }
+}
+
+/// The same tests for the same plugins in Rust.
+#[test]
+fn every_new_rust_plugin_passes_its_tests() {
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cs-mod-sdk");
+    let sdk = sdk.to_string_lossy().replace('\\', "/");
+    let target = std::env::temp_dir().join(format!("runner-wasm-{}", std::process::id()));
+    let target = Folder(target);
+    for kind in &mod_kinds::KINDS {
+        let name = kind.name;
+        let manifest = format!(
+            "[workspace]\n[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncs-mod-sdk = {{ path = \"{sdk}\" }}\n"
+        );
+        let source = Files::new(
+            &format!("rs-src-{name}"),
+            &[("Cargo.toml", &manifest), ("lib.rs", kind.rust)],
+        );
+        let dir = &source.0.0;
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::rename(dir.join("lib.rs"), dir.join("src/lib.rs")).unwrap();
+        let mut cargo = std::process::Command::new(env!("CARGO"));
+        cargo.args(["build", "--offline", "--release", "--jobs", "2"]);
+        cargo.args(["--target", "wasm32-unknown-unknown", "--target-dir"]);
+        let out = cargo.arg(&target.0).current_dir(dir).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: {said}");
+        assert!(!said.contains("warning"), "{name}: {said}");
+        let wasm = target.0.join("wasm32-unknown-unknown/release");
+        let wasm = std::fs::read(wasm.join(format!("{name}.wasm"))).unwrap();
+        all_green(&new_plugin(kind, "rs", "server.wasm", &wasm), name);
+    }
+}

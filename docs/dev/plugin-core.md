@@ -29,18 +29,20 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | plugin_pause, plugin_unpause, plugin_log | 3 | not done | who is told of a pause: nothing needs it so far; `mod_pause` keeps the state |
 |  | server_changelevel, engine_changelevel | 2 | have | hook `eng_change_level`, `mod.change_level` |
 |  | client_infochanged, client_connect, client_disconnect, client_disconnected, client_remove, client_command, client_putinserver | 7 | have | hooks `client_connect`, `client_put_in_server`, `client_disconnect`, `client_userinfo_changed`, `client_command` |
-|  | client_connectex, client_authorized | 2 | tier 1 | address in the connect hook; hook for the id being known |
+|  | client_connectex | 1 | have | `e.address` in the connect hook |
+|  | client_authorized | 1 | have | hook `client_authorized`, `player.authorized` |
 |  | precache_sound | 1 | have | `mod.precache_sound` |
 |  | precache_model, precache_generic | 2 | have | `mod.precache_model`, `precache_generic` |
 |  | precache_event | 1 | tier 1 | `mod.precache_event` |
-|  | set_user_info, get_user_info, set_localinfo, get_localinfo | 4 | tier 1 | `player.info(key)`, `set_info`; server info |
+|  | set_user_info, get_user_info | 2 | have | `player.info(key)`, `set_info` |
+|  | set_localinfo, get_localinfo | 2 | tier 1 | server info |
 |  | show_motd, client_print, client_print_color, engclient_print, console_print, server_print | 6 | have | `show_motd`, `chat` with colours, `print`, `center_print`, `mod.log` |
 |  | set_hudmessage, show_hudmessage, set_dhudmessage, show_dhudmessage, show_menu | 5 | have | `hud`, `dhud`, `Menu`, `show_menu` |
-|  | next_hudchannel, CreateHudSyncObj, ShowSyncHudMsg, ClearSyncHud | 4 | tier 1 | class `Hud` (channels by itself) |
-|  | register_event, register_event_ex, enable_event, disable_event, read_data, read_datanum, read_datatype | 7 | tier 1 | message hook `@mod.on_message` with its arguments |
-|  | register_logevent, enable_logevent, disable_logevent, read_logdata, read_logargc, read_logargv, parse_loguser | 7 | tier 1 | log hook `@mod.on_log` |
+|  | next_hudchannel, CreateHudSyncObj, ShowSyncHudMsg, ClearSyncHud | 4 | have | class `Hud` (channels by itself) |
+|  | register_event, register_event_ex, enable_event, disable_event, read_data, read_datanum, read_datatype | 7 | have | `@mod.hook("user_message", only=...)` |
+|  | register_logevent, enable_logevent, disable_logevent, read_logdata, read_logargc, read_logargv, parse_loguser | 7 | have | `@mod.hook("log_event", only=...)`, `e.parts`. The game itself writes only the scores so far, not `Round_Start` or kills |
 |  | is_map_valid | 1 | tier 1 | `mod.is_map_valid` |
-|  | is_user_bot, is_user_hltv, is_user_authorized, is_user_connecting, get_user_attacker, get_user_aiming, get_user_time, get_user_userid | 8 | tier 1 | `player.is_bot`, `is_hltv`, `authorized`, `connecting`, `userid`, `time_connected`, `last_attacker`, `aiming_at` |
+|  | is_user_bot, is_user_hltv, is_user_authorized, is_user_connecting, get_user_attacker, get_user_aiming, get_user_time, get_user_userid | 8 | have | `player.is_bot`, `is_hltv`, `authorized`, `connecting`, `userid`, `time_connected`, `last_attacker`, `aiming_at` |
 |  | is_user_connected, is_user_alive, get_user_frags, get_user_armor, get_user_deaths, get_user_health, get_user_ip, user_has_weapon, get_user_weapon, get_user_ammo, get_user_team, get_user_ping, get_user_origin, get_user_weapons, get_user_name, get_user_authid | 16 | have | fields of `Player` |
 |  | get_weaponname, get_weaponid | 2 | have | `WeaponId`, `weapon_name` of events |
 |  | is_dedicated_server, is_linux_server, is_jit_enabled, get_amxx_verstring, get_modname, is_amd64_server | 6 | not done | always the same answer here |
@@ -53,12 +55,13 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | client_cmd | 1 | tier 1 | `player.client_cmd` (permission `client_cmd`) |
 |  | console_cmd, engclient_cmd, amxclient_cmd | 3 | tier 1 | `player.run_command` as that client on the server |
 |  | server_cmd, get_mapname, get_gametime, server_exec | 4 | have | `mod.server_exec`, `mod.map_name`, `mod.time` |
-|  | get_timeleft | 1 | tier 1 | `mod.time_left` |
+|  | get_timeleft | 1 | have | `mod.time_left` |
 |  | get_time, format_time, get_systime, parse_time | 4 | tier 1 | `mod.now()`, date fields |
 |  | set_task, remove_task | 2 | have | `mod.set_timer`, `@mod.timer`, `cancel_timer` |
 |  | change_task, task_exists, RequestFrame | 3 | have | class `Scheduler`: `after`, `every`, `next_frame`, change and look up |
 |  | get_user_flags, admins_num, admins_lookup | 3 | have | `admins.toml`, `users.ini`, `player.has_flag` |
-|  | set_user_flags, remove_user_flags, admins_push, admins_flush | 4 | tier 1 | `player.set_flags`, admins added by a plugin |
+|  | set_user_flags, remove_user_flags | 2 | have | `player.set_flags`, `add_flags`, `remove_flags` |
+|  | admins_push, admins_flush | 2 | tier 1 | admins added by a plugin |
 |  | register_clcmd, register_concmd, register_srvcmd | 3 | have | `@mod.chat_command`, `@mod.console_command` |
 |  | get_clcmd, get_clcmdsnum, get_srvcmd, get_srvcmdsnum, get_concmd, get_concmd_plid, get_concmdsnum | 7 | tier 1 | description and admin flag of a command; list of all commands |
 |  | register_menuid, register_menucmd | 2 | have | `Menu`, hook `menu_select` |
@@ -82,31 +85,33 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | colored_menus, cstrike_running, is_running, constraint_offset | 4 | not done | always the same answer here |
 |  | get_basedir, get_configsdir, get_datadir, get_customdir | 4 | tier 1 | `mod.files`: only the plugin's own folder |
 |  | register_menu, AddMenuItem, AddClientMenuItem, AddMenuItem_call, reset_menu, set_task_ex, get_players_ex, get_playersnum_ex | 8 | have | `Menu`, timers, `mod.players()` |
-| `fun` | get_client_listen, set_client_listen | 2 | tier 1 | `player.hears(other)`, `set_hears` |
+| `fun` | get_client_listen, set_client_listen | 2 | have | `player.hears(other)`, `set_hears` |
 |  | set_user_godmode, set_user_armor, set_user_health, set_user_origin, set_user_rendering, give_item, set_user_maxspeed, set_user_gravity, spawn, set_user_noclip, set_user_footsteps, strip_user_weapons, set_user_frags | 13 | have | methods of `Player` |
-|  | get_user_godmode, get_user_rendering, get_user_maxspeed, get_user_gravity, get_user_noclip, get_user_footsteps | 6 | tier 1 | reading: today `godmode`, `noclip`, `gravity`, `maxspeed`, `footsteps`, `model` can only be written |
+|  | get_user_godmode, get_user_rendering, get_user_maxspeed, get_user_gravity, get_user_noclip, get_user_footsteps | 6 | have | `godmode`, `noclip`, `gravity`, `maxspeed`, `footsteps`, `rendering`, `model` |
 |  | set_user_hitzones, get_user_hitzones | 2 | tier 2 | needs a mask in the bullet trace |
 | `cstrike` | cs_get_user_deaths, cs_set_user_deaths, cs_get_user_bpammo, cs_set_user_bpammo, cs_get_user_defuse, cs_set_user_defuse, cs_set_user_model, cs_reset_user_model, cs_get_user_money, cs_set_user_money, cs_get_user_nvg, cs_set_user_nvg, cs_set_user_team, cs_get_user_team, cs_get_user_armor, cs_set_user_armor, cs_user_spawn, cs_get_user_weapon | 18 | have | fields and methods of `Player` |
-|  | cs_get_user_buyzone, cs_get_user_hasprim, cs_get_user_model, cs_get_user_plant, cs_set_user_plant, cs_get_user_vip, cs_set_user_vip, cs_get_user_tked, cs_set_user_tked, cs_get_user_shield, cs_get_user_mapzones, cs_set_user_zoom, cs_get_user_zoom, cs_get_user_submodel, cs_set_user_submodel, cs_get_user_lastactivity, cs_set_user_lastactivity, cs_get_user_hostagekills, cs_set_user_hostagekills | 19 | tier 1 | `player.in_buyzone`, `zones`, `has_bomb`, `can_plant`, `has_shield`, `zoom`, `vip`, `has_primary`, `model`, `submodel`, `last_activity`, `team_kills`, `hostage_kills` |
+|  | cs_get_user_buyzone, cs_get_user_hasprim, cs_get_user_model, cs_get_user_plant, cs_set_user_plant, cs_get_user_vip, cs_set_user_vip, cs_get_user_tked, cs_set_user_tked, cs_get_user_shield, cs_get_user_mapzones, cs_get_user_zoom, cs_get_user_submodel, cs_set_user_submodel, cs_get_user_lastactivity, cs_set_user_lastactivity, cs_get_user_hostagekills, cs_set_user_hostagekills | 18 | have | `player.in_buyzone`, `zones`, `has_bomb`, `can_plant`, `has_shield`, `zoom`, `vip`, `has_primary`, `model`, `submodel`, `last_activity`, `team_killer`, `hostage_kills` |
+|  | cs_set_user_zoom | 1 | tier 1 | forcing a zoom |
 |  | cs_get_user_driving, cs_get_user_stationary | 2 | tier 2 | rarely used and not kept by the game here |
-|  | cs_get_weapon_burst, cs_set_weapon_burst, cs_get_weapon_silen, cs_set_weapon_silen, cs_get_weapon_ammo, cs_set_weapon_ammo, cs_get_weapon_id, cs_get_user_weapon_entity | 8 | tier 1 | `player.weapon(id)`: `clip`, `silenced`, `burst`, `id`, `entity` |
+|  | cs_get_weapon_burst, cs_set_weapon_burst, cs_get_weapon_silen, cs_set_weapon_silen, cs_get_weapon_ammo, cs_set_weapon_ammo, cs_get_weapon_id, cs_get_user_weapon_entity | 8 | have | `player.weapon(id)`: `clip`, `reserve`, `silenced`, `burst`, `id`, `entity_number` |
 |  | cs_get_hostage_foll, cs_set_hostage_foll, cs_get_hostage_id, cs_get_hostage_lastuse, cs_set_hostage_lastuse, cs_get_hostage_nextuse, cs_set_hostage_nextuse | 7 | tier 2 | hostages |
 |  | cs_get_no_knives, cs_set_no_knives, cs_get_armoury_type, cs_set_armoury_type, cs_get_weaponbox_item | 5 | tier 2 | armoury, weapon box, knives |
-|  | cs_get_c4_explode_time, cs_set_c4_explode_time, cs_get_c4_defusing, cs_set_c4_defusing | 4 | tier 1 | time of the bomb |
+|  | cs_get_c4_explode_time, cs_set_c4_explode_time | 2 | have | `mod.bomb()`: `explode_time()`, `set_explode_time(t)` |
+|  | cs_get_c4_defusing, cs_set_c4_defusing | 2 | tier 1 | `bomb.defuser()` says who defuses; setting it is not there |
 |  | cs_create_entity, cs_find_ent_by_class, cs_find_ent_by_owner, cs_set_ent_class | 4 | have | `mod.create_entity`, `mod.entities(class)`, `classname` |
 |  | cs_get_item_id, cs_get_item_alias, cs_get_translated_item_alias, cs_get_weapon_info, cs_get_weapon_class, cs_is_valid_itemid | 6 | tier 2 | table of weapons and items (price, slot, clip) |
 |  | CS_InternalCommand, CS_OnBuyAttempt, CS_OnBuy | 3 | have | hooks `buy_attempt`, `can_buy_item` and `client_command` |
 | `csx` | client_damage, client_death, grenade_throw, bomb_planting, bomb_planted, bomb_explode, bomb_defusing, bomb_defused | 8 | have | hooks `player_take_damage`, `player_killed`, `grenade_throw`, `bomb_*` |
 |  | custom_weapon_add, custom_weapon_dmg, custom_weapon_shot | 3 | have | `CustomWeapon` and damage hooks count for it |
 |  | xmod_is_melee_wpn, xmod_get_wpnname, xmod_get_wpnlogname, xmod_get_maxweapons, xmod_get_stats_size | 5 | have | `WeaponId` |
-|  | get_map_objectives | 1 | tier 1 | objectives of the map |
+|  | get_map_objectives | 1 | have | `mod.objectives` |
 | `csstats` | get_user_stats, get_stats, get_statsnum, get_user_stats2, get_stats2 | 5 | have | plugin `statsx`, `mod.leaderboard` |
 |  | get_user_wstats, get_user_wrstats, get_user_rstats, get_user_vstats, get_user_astats, reset_user_wstats | 6 | tier 1 | `player.stats` per weapon, round, victim and attacker (from cs-amxx `csx.rs`) |
 | `engine` | traceresult, trace_line, trace_normal, trace_hull, trace_forward | 5 | have | `mod.trace_line`, `trace_hull` give a `Trace` |
-|  | register_touch, register_think, unregister_touch, unregister_think | 4 | tier 1 | callbacks per class or entity: `@mod.on_touch`, `on_think`, `on_use` |
+|  | register_touch, register_think, unregister_touch, unregister_think | 4 | have | `@mod.hook("touch", only=classname)`, `think`, `entity_use` |
 |  | register_impulse, unregister_impulse, pfn_touch, server_frame, client_PreThink, client_PostThink, client_impulse, client_cmdStart, pfn_think, pfn_spawn | 10 | have | hooks `run_usercmd`, `touch`, `think`, `start_frame`, `player_pre_think`, `player_post_think`, `spawn_entity` |
 |  | client_kill | 1 | have | hook `client_command` sees `kill` |
-|  | DispatchKeyValue, get_keyvalue, copy_keyvalue, pfn_keyvalue | 4 | tier 1 | key values of the map: hook and `ent.key` |
+|  | DispatchKeyValue, get_keyvalue, copy_keyvalue, pfn_keyvalue | 4 | have | hook `map_key_values`, `ent.key_value` |
 |  | set_speak, get_speak | 2 | tier 1 | voice and `hears` |
 |  | drop_to_floor, force_use, call_think, fake_touch, DispatchSpawn | 5 | tier 1 | `ent.drop_to_floor`, `use`, `think`, `touch`, `spawn` |
 |  | get_info_keybuffer, get_global_float, get_global_int, get_global_string, get_global_vector, get_global_edict, get_global_edict2, eng_get_string | 8 | not done | globals of the engine library; each has its own function here |
@@ -117,7 +122,8 @@ Names in the right column of a tier 1 row are the names planned for Python.
 |  | remove_entity, entity_count, halflife_time | 3 | have | `mod.remove_entity`, `mod.entities()`, `mod.time` |
 |  | radius_damage | 1 | tier 1 | `mod.radius_damage` |
 |  | point_contents, is_in_viewcone, is_visible | 3 | tier 1 | `mod.point_contents`, `player.in_view_cone`, `can_see` |
-|  | set_lights, attach_view, set_view | 3 | tier 1 | `mod.light_style`, `player.view_entity` |
+|  | set_lights | 1 | have | `mod.set_lights` |
+|  | attach_view, set_view | 2 | tier 1 | `player.view_entity` |
 |  | playback_event, pfn_playbackevent | 2 | tier 2 | client events (`PLAYBACK_EVENT`) |
 |  | get_usercmd, set_usercmd | 2 | tier 1 | reading and changing the whole command |
 |  | get_decal_index | 1 | have | `vfx.world_decal` by name |
@@ -139,10 +145,11 @@ Names in the right column of a tier 1 row are the names planned for Python.
 | `fakemeta_stocks` | EF_PrecacheSound, EF_ChangeLevel, EF_RemoveEntity, EF_EmitSound, EF_DecalIndex, EF_Time, EF_SetClientMaxspeed, EF_NumberOfEntities, EF_StaticDecal, EF_InfoKeyValue, EF_ClientPrintf, EF_ServerPrint, DF_Blocked, DF_ClientConnect, DF_ClientDisconnect, DF_ClientKill, DF_ClientPutInServer, DF_ClientCommand, DF_ServerDeactivate, DF_PlayerPreThink, DF_PlayerPostThink, DF_StartFrame, DF_ClientUserInfoChanged, DF_UpdateClientData, DF_AddToFullPack, DF_CmdStart, DF_CmdEnd | 27 | have | already named above |
 |  | EF_VecToYaw, EF_VecToAngles, EF_MakeVectors, EF_AngleVectors | 4 | language | arithmetic |
 |  | EF_PrecacheModel, EF_SetModel, EF_ModelIndex, EF_ModelFrames, EF_SetSize, EF_MoveToOrigin, EF_FindEntityByString, EF_FindEntityInSphere, EF_FindClientInPVS, EF_EntitiesInPVS, EF_CreateEntity, EF_CreateNamedEntity, EF_EntIsOnFloor, EF_DropToFloor, EF_WalkMove, EF_SetOrigin, EF_EmitAmbientSound, EF_TraceLine, EF_TraceToss, EF_TraceMonsterHull, EF_TraceHull, EF_TraceModel, EF_GetAimVector, EF_LightStyle, EF_PointContents, EF_RegUserMsg, EF_SetView, EF_PrecacheGeneric, EF_BuildSoundMSG, EF_PrecacheEvent, EF_CheckVisibility, EF_GetClientListening, EF_SetClientListening, EF_MessageBegin, EF_WriteCoord, EF_WriteAngle, EF_SetKeyValue, EF_SetClientKeyValue, EF_GetInfoKeyBuffer, DF_Spawn, DF_Think, DF_Use, DF_Touch, DF_SetAbsBox | 44 | tier 1 | entities, traces, view, voice, messages, light, info keys |
-|  | EF_ChangeYaw, EF_ChangePitch, EF_GetEntityIllum, EF_MakeStatic, EF_TraceTexture, EF_TraceSphere, EF_ParticleEffect, EF_AnimationAutomove, EF_GetBonePosition, EF_GetAttachment, EF_CrosshairAngle, EF_FadeClientVolume, EF_CreateFakeClient, EF_RunPlayerMove, EF_GetPhysicsKeyValue, EF_SetPhysicsKeyValue, EF_GetPhysicsInfoString, EF_PlaybackEvent | 18 | tier 2 | fake clients, client events, bones, illumination, physics keys |
+|  | EF_ChangeYaw, EF_ChangePitch, EF_GetEntityIllum, EF_MakeStatic, EF_TraceSphere, EF_ParticleEffect, EF_AnimationAutomove, EF_GetBonePosition, EF_GetAttachment, EF_CrosshairAngle, EF_FadeClientVolume, EF_CreateFakeClient, EF_RunPlayerMove, EF_GetPhysicsKeyValue, EF_SetPhysicsKeyValue, EF_GetPhysicsInfoString, EF_PlaybackEvent | 17 | tier 2 | fake clients, client events, bones, illumination, physics keys |
+|  | EF_TraceTexture | 1 | have | `mod.trace_texture` |
 |  | EF_FreeEntPrivateData, EF_SzFromIndex, EF_AllocString, EF_GetCurrentPlayer, EF_CanSkipPlayer, EF_SetGroupMask, EF_CreateInstBaseline, DF_GameInit, DF_ParmsNewLevel, DF_ParmsChangeLevel, DF_GetGameDescription, DF_SpectatorConnect, DF_SpectatorDisconnect, DF_SpectatorThink, DF_Sys_Error, DF_PM_FindTextureType, DF_RegisterEncoders, DF_GetHullBounds, DF_CreateInstBaselines, DF_pfnAllowLagCompensation, DF_MetaFunc_CallGameEntity, DF_CreateBaseline | 22 | not done | duties of the engine itself; no plugin gains by calling them |
 | `hamsandwich` | RegisterHam, RegisterHamPlayer, DisableHamForward, EnableHamForward, IsHamValid | 5 | have | `@mod.hook` on spawn, damage, killed, weapon and touch events |
-|  | RegisterHamFromEntity | 1 | tier 1 | have: hooks for trace attack, duck, secondary attack, holster, idle, animation, reset max speed, respawn. Open: `entity_use` |
+|  | RegisterHamFromEntity | 1 | have | hooks for trace attack, duck, secondary attack, holster, idle, animation, reset max speed, respawn. And `entity_use` |
 |  | ExecuteHam, ExecuteHamB | 2 | tier 1 | calling a game function: named methods (`ent.use`, `ent.take_damage`, ...) |
 |  | GetHamReturnStatus, GetHamReturnInteger, GetHamReturnFloat, GetHamReturnVector, GetHamReturnEntity, GetHamReturnString, GetOrigHamReturnInteger, GetOrigHamReturnFloat, GetOrigHamReturnVector, GetOrigHamReturnEntity, GetOrigHamReturnString, SetHamReturnInteger, SetHamReturnFloat, SetHamReturnVector, SetHamReturnEntity, SetHamReturnString, SetHamParamInteger, SetHamParamFloat, SetHamParamVector, SetHamParamEntity, SetHamParamEntity2, SetHamParamString, SetHamParamTraceResult | 23 | have | fields of the event, `HookAction.OVERRIDE` |
 |  | SetHamParamItemInfo, GetHamItemInfo, SetHamItemInfo, CreateHamItemInfo, FreeHamItemInfo | 5 | tier 2 | item table, see `cstrike` |
@@ -153,47 +160,33 @@ Names in the right column of a tier 1 row are the names planned for Python.
 | `nvault` | nvault_open, nvault_get, nvault_set, nvault_close, nvault_remove | 5 | have | `mod.storage`; `nvault_*` in WASM |
 |  | nvault_lookup, nvault_pset, nvault_prune, nvault_touch | 4 | tier 1 | age of an entry, permanent entries, prune |
 | `vault` | get_vaultdata, set_vaultdata, remove_vaultdata, vaultdata_exists | 4 | have | `mod.storage` |
-| `messages` | message_begin, message_begin_f, message_end, write_byte, write_char, write_short, write_long, write_entity, write_angle, write_angle_f, write_coord, write_coord_f, write_string, emessage_begin, emessage_begin_f, emessage_end, ewrite_byte, ewrite_char, ewrite_short, ewrite_long, ewrite_entity, ewrite_angle, ewrite_angle_f, ewrite_coord, ewrite_coord_f, ewrite_string | 26 | tier 1 | `mod.send_message(name, fields, to=)`, temp entities included |
-|  | set_msg_block, get_msg_block, register_message, unregister_message, get_msg_args, get_msg_argtype, get_msg_arg_int, get_msg_arg_float, get_msg_arg_string, set_msg_arg_int, set_msg_arg_float, set_msg_arg_string, get_msg_origin | 13 | tier 1 | `@mod.on_message(name)`: read, change, block |
+| `messages` | message_begin, message_begin_f, message_end, write_byte, write_char, write_short, write_long, write_entity, write_angle, write_angle_f, write_coord, write_coord_f, write_string, emessage_begin, emessage_begin_f, emessage_end, ewrite_byte, ewrite_char, ewrite_short, ewrite_long, ewrite_entity, ewrite_angle, ewrite_angle_f, ewrite_coord, ewrite_coord_f, ewrite_string | 26 | have | `mod.send_message(name, fields, to=)`, temp entities included |
+|  | set_msg_block, get_msg_block, register_message, unregister_message, get_msg_args, get_msg_argtype, get_msg_arg_int, get_msg_arg_float, get_msg_arg_string, set_msg_arg_int, set_msg_arg_float, set_msg_arg_string, get_msg_origin | 13 | have | `@mod.hook("user_message", only=name)`: read, change, stop |
 | `message_stocks` | user_silentkill, client_printex | 2 | have | `slay`, `chat` |
-|  | make_deathmsg | 1 | tier 1 | with `send_message` |
+|  | make_deathmsg | 1 | have | with `send_message` |
 |  | dod_make_deathmsg | 1 | not done | another game |
 | `cvars` | cvar_exists, get_cvar_pointer, get_cvar_string, set_cvar_string, get_cvar_float, set_cvar_float, get_cvar_num, set_cvar_num, get_pcvar_num, get_pcvar_bool, set_pcvar_num, set_pcvar_bool, get_pcvar_float, set_pcvar_float, get_pcvar_string, set_pcvar_string | 16 | have | `mod.cvar`, `cvar_int`, `cvar_float`, `set_cvar` |
-|  | create_cvar, register_cvar, hook_cvar_change, disable_cvar_hook, enable_cvar_hook, get_cvar_flags, set_cvar_flags, remove_cvar_flags, get_pcvar_flags, set_pcvar_flags, get_pcvar_bounds, set_pcvar_bounds, bind_pcvar_num, bind_pcvar_float, bind_pcvar_string | 15 | tier 1 | `mod.register_cvar(name, default, description, min, max, flags)`, `on_change` |
+|  | create_cvar, register_cvar, get_cvar_flags, set_cvar_flags, remove_cvar_flags, get_pcvar_flags, set_pcvar_flags, get_pcvar_bounds, set_pcvar_bounds, bind_pcvar_num, bind_pcvar_float, bind_pcvar_string | 12 | have | `mod.register_cvar(name, default, description, min, max, flags)`, `mod.get_cvar`; a `Cvar` reads like a bound variable |
+|  | hook_cvar_change, disable_cvar_hook, enable_cvar_hook | 3 | have | `on_change` |
 |  | get_plugins_cvarsnum, get_plugins_cvar | 2 | tier 2 | list of the cvars of all plugins |
-|  | query_client_cvar | 1 | tier 1 | `player.query_cvar` |
+|  | query_client_cvar | 1 | have | `player.query_cvar` |
 | `lang` | get_langsnum, get_lang, register_dictionary, lang_exists, CreateLangKey, GetLangTransKey, AddTranslation, LookupLangKey, SetGlobalTransTarget | 9 | have | `load_lang_toml`, `load_lang_amxx`, `tr`, `player.lang` |
 | `file` | read_dir, read_file, write_file, delete_file, file_exists, rename_file, dir_exists, file_size, fopen, fclose, fread, fread_blocks, fread_raw, fwrite, fwrite_blocks, fwrite_raw, feof, fgets, fputs, fprintf, fseek, ftell, fgetc, fputc, fungetc, fflush, filesize, rmdir, mkdir, unlink, open_dir, next_file, close_dir, GetFileTime, FileReadInt8, FileReadUint8, FileReadInt16, FileReadUint16, FileReadInt32, FileWriteInt8, FileWriteInt16, FileWriteInt32 | 42 | tier 1 | `mod.files` in the plugin's data folder, permission `files`: read, write, append, lines, list, delete, rename, exists, size, time, folders |
 |  | LoadFileForMe, SetFilePermissions | 2 | not done | files outside the plugin's folder, rights of the system |
 | `sqlx` | all | 30 | tier 2 | needs a new dependency |
-| `dbi` | all | 14 | tier 2 | needs a new dependency (older form of `sqlx`) |
-| `sockets` | all | 8 | tier 2 | raw sockets: needs its own guard against the server's network; `http_post_json` is there |
-| `geoip` | all | 15 | tier 2 | needs a database and a new dependency |
-| `regex` | all | 10 | language | Rust, C++ and Go have it; the Python here gets module `re` from `cs-amxx/regex.rs` (tier 1 work, no dependency) |
-| `json` | all | 58 | language | `json` of the language; Rust, Go: their libraries |
 | `time` | get_time_length | 1 | language | text of a duration |
-| `float` | all | 59 | language | numbers of the language |
-| `string` | all | 50 | language | strings of the language |
-| `string_stocks` | all | 10 | language | strings of the language |
-| `sorting` | all | 6 | language | `sort` with a key of the language |
-| `cellarray` | all | 29 | language | lists of the language |
-| `cellstack` | all | 10 | language | lists of the language |
-| `celltrie` | all | 26 | language | dictionaries of the language |
-| `datapack` | all | 12 | language | a function keeps its values of the language |
 | `textparse_ini` | INI_CreateParser, INI_DestroyParser, INI_ParseFile, INI_SetParseStart, INI_SetParseEnd, INI_SetReaders, INI_SetRawLine | 7 | language | a few lines with `mod.files`; or TOML/JSON |
 | `textparse_smc` | SMC_CreateParser, SMC_DestroyParser, SMC_ParseFile, SMC_SetParseStart, SMC_SetParseEnd, SMC_SetReaders, SMC_SetRawLine, SMC_GetErrorString | 8 | language | a few lines with `mod.files`; or TOML/JSON |
 | `gameconfig` | LoadGameConfigFile, GameConfGetOffset, GameConfGetClassOffset, GameConfGetKeyValue, GameConfGetAddress, CloseGameConfigFile | 6 | not done | addresses and offsets of the original libraries |
 | `vector` | get_distance, get_distance_f, velocity_by_aim, vector_to_angle, angle_vector, vector_length, vector_distance, IVecFVec, FVecIVec | 9 | language | arithmetic; helpers in the SDK |
-| `xs` | all | 83 | language | arithmetic, strings, tasks with values |
-| `dodfun + dodstats + dodx + esf + ns + tfcstats + tfcx + tsfun + tsstats + tsx` | all | 323 | not done | other games (Day of Defeat, Natural Selection, Team Fortress, ...) |
 
 ### Counts
 
 | | have | language | tier 1 | tier 2 | not done | sum |
 |---|---|---|---|---|---|---|
 | natives and forwards | 249 | 284 | 315 | 104 | 396 | 1348 |
-| stocks | 65 | 143 | 96 | 32 | 45 | 381 |
-| together | 314 | 427 | 411 | 136 | 441 | 1729 |
+| stocks | 66 | 143 | 96 | 31 | 45 | 381 |
+| together | 315 | 427 | 411 | 135 | 441 | 1729 |
 
 All 1348 lines with `native` or `forward` of the include files are in the table. Of 394 lines with
 `stock`, 13 are variables and constants and are not counted. Of the 396 "not done" natives and
@@ -327,7 +320,7 @@ New ones beside `entities`, `traces`, `messages`, `cvars` and so on:
 | Permission | For |
 |---|---|
 | `client_cmd` | commands on a player's client, and in the name of a player on the server |
-| `files` | the folder `data/plugins/<id>/` of the plugin, nothing else |
+| `files` | the folder `data/plugins/<id>/` of the plugin, and changing the named places of the map (`configs/places/<map>.toml`), nothing else |
 | `raw_messages` | sending, changing and blocking messages by name, temp entities field by field |
 
 Messages are checked before they go out: name known to the client, fields as that message has them,
@@ -381,6 +374,20 @@ The names of the permissions `client_cmd`, `files` and `raw_messages` are there 
 Tier 2 is a list only: SQL, sockets and geoip need new dependencies; hostages, armoury, hit zones,
 client events and fake clients are rarely used.
 
+## Functions for tools
+
+`mod.trace_texture`, `entity.maker()` and `mod.call_times()` (topic `looking`), the named places of
+a map (topic `places`) and typed Python lines (`-pyconsole`) are described in
+[MODDING-TOOLS.md](../MODDING-TOOLS.md). Times are measured only while somebody asks for them:
+without that a call of a plugin costs one more look under the lock of the core.
+
+The runner of plugin tests (`crates/cs-server/src/test_plugin`) uses three functions that nothing on
+a running server calls: `Server::outside_frame` gives the game and the engine between two frames,
+`ModdedGame::call_for` does a live call as a plugin, and `ModdedGame::settle` does what a callback
+leaves behind. A test in Python stands still in the middle of a function while the server goes on:
+`cs_mod_py::runtime::testing` takes the interpreter out of the plugin for the test and puts it back
+for as long as the server runs, so timers and hooks of the same plugin work meanwhile.
+
 ## New classes
 
 Things AMX Mod X never had. The rules are the same for all of them:
@@ -421,15 +428,15 @@ Things AMX Mod X never had. The rules are the same for all of them:
 
 ### Zone (permission `entities`)
 
-1. `Zone("shop")` is a kind of box; a map has any number of boxes of a kind.
+1. `Zone("shop")` is a name; a map has any number of places with it.
 2. `on_enter(player)`, `on_leave(player)`, `on_inside(player)` once per second (`every=`).
-3. Boxes are made by admins with `/zones` in the game, or by `zone.add(mins, maxs)`.
-4. They are saved per map and are there after a restart.
-5. A player is inside when their box touches the box of the zone; looked at ten times a second.
-6. Death and disconnect count as leaving.
-7. `zone.has(player)`, `zone.players()`, `zone.boxes()`, `zone.remove(box)`, `zone.show(player, seconds)`.
-8. `/zones` shows a menu of all kinds of all plugins to admins with `ADMIN_CFG`: first corner, second corner, higher, lower, delete, show.
-9. Drawn with twelve beams, only to the admin that edits.
+3. `zone.add(corner, corner)` makes a box, `zone.add_round(center, radius, height)` a round place, both until the map ends.
+4. `zone.resize(place, radius, seconds, center)`: a round place shrinks, grows and wanders.
+5. The boxes with this name in the places file of the map belong to it, too. The editor in the game writes that file.
+6. A player is inside when their box touches the box, or their middle is in the round place. Their way in each command counts, with the exact time (`zone.time()`); a teleport is no way.
+7. Death and disconnect count as leaving.
+8. `zone.has(player)`, `zone.players()`, `zone.places()`, `zone.remove(place)`.
+9. `zone.show(player, seconds, color)` draws the nearest edges with beams for one player.
 10. A server without a zone does nothing for this.
 
 ### Shop (permission `menus`)
@@ -480,12 +487,12 @@ Things AMX Mod X never had. The rules are the same for all of them:
 9. `time_wins="humans"`: who wins when the round time is over.
 10. One mode runs at a time; a second `start` is an error that names the first.
 
-### Hud (permission `hud`)
+### Hud (permission `messages`)
 
 1. `Hud("score", x=0.02, y=0.2, color=(0, 255, 0), priority=5)` is a named text; `show(player, text, seconds=5)`, `player=None` is everybody.
 2. The client has four channels. The server gives them out per player, so two texts never take each other's place.
 3. A text that is shown again keeps its channel, so it does not blink.
-4. When all four are taken, a text with a higher priority takes the one with the lowest; the other gets `False`.
+4. When all four are taken, a text with a higher priority takes the one with the lowest; the other gets `False` and waits for a place.
 5. `clear(player)` frees the channel; so does the end of the time.
 6. `fade_in`, `fade_out`, `effect`.
 7. Plugins that name a channel themselves with the old functions keep it; the server gives out what they do not use.

@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+cs-assets.workspace = true
 cs-cvar.workspace = true
 cs-engine.workspace = true
 cs-mod-api = { workspace = true, features = ["services"] }
@@ -26,5 +27,4 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-cs-assets.workspace = true
 cs-transport.workspace = true

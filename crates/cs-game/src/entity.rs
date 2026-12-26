@@ -9,11 +9,13 @@
 
 use cs_engine::consts::{FL_KILLME, MOVETYPE_STEP, MOVETYPE_WALK, SOLID_NOT, SOLID_TRIGGER};
 use cs_engine::{EdictId, EngineApi, EntTrace};
+use cs_mod_api::{HookAction, HookPhase};
 use glam::Vec3;
 
 use crate::GameState;
 use crate::bullets::{self, MultiDamage};
 use crate::buy::BuyZone;
+use crate::mod_hooks;
 use crate::player::{DEAD_DEAD, DEAD_NO, player_slot};
 use crate::world::{
     BrushKind, FuncLadder, InfoPlayer, InfoTarget, StaticBrush, TriggerCamera, World,
@@ -204,6 +206,15 @@ pub trait GameEntity: Send + 'static {
         self.is_dropped_bomb().then_some(own_origin)
     }
 
+    /// The first weapon of a weapon box (`m_rgpPlayerItems` from slot 1 on).
+    fn packed_weapon(&self) -> Option<&crate::weapons::Weapon> {
+        None
+    }
+
+    fn packed_weapon_mut(&mut self) -> Option<&mut crate::weapons::Weapon> {
+        None
+    }
+
     /// Whether this entity is a planted C4 (`CGrenade::m_bIsC4`).
     fn is_planted_c4(&self) -> bool {
         false
@@ -215,12 +226,25 @@ pub trait GameEntity: Send + 'static {
     }
 
     /// A member by its name in the original, for plugins.
-    fn member(&self, _name: &str) -> Option<i32> {
+    /// `element`: of an array; a vector is an array of three.
+    fn member(&self, _name: &str, _element: usize) -> Option<i32> {
         None
     }
 
-    /// Changes such a member; `false` when a plugin may not.
-    fn set_member(&mut self, _name: &str, _cell: i32) -> bool {
+    /// The same for a member that holds an entity; `Some(None)` when it is empty.
+    fn entity_member(&self, _name: &str) -> Option<Option<EdictId>> {
+        None
+    }
+
+    /// Changes such a member; `false` when a plugin may not. `named`: the entity with the
+    /// number `cell`, if there is one.
+    fn set_member(
+        &mut self,
+        _name: &str,
+        _element: usize,
+        _cell: i32,
+        _named: Option<EdictId>,
+    ) -> bool {
         false
     }
 
@@ -497,9 +521,45 @@ pub(crate) fn use_entity(
     use_type: UseType,
     value: f32,
 ) {
+    let mut call = EntityUse {
+        entity: id,
+        activator,
+        caller,
+        use_type,
+        value,
+    };
+    let before = mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_entity_use(g, eng, HookPhase::Pre, &mut call)
+    });
+    if before == HookAction::Supercede {
+        return;
+    }
+    // The hooks may have changed it.
+    let EntityUse {
+        activator,
+        caller,
+        use_type,
+        value,
+        ..
+    } = call;
     with_entity(g, eng, id, |entity, g, eng| {
         entity.use_(g, eng, id, activator, caller, use_type, value);
     });
+    let _ = mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_entity_use(g, eng, HookPhase::Post, &mut call)
+    });
+}
+
+/// One call of [`use_entity`], as plugins see it.
+#[derive(Debug, Clone, Copy)]
+pub struct EntityUse {
+    pub entity: EdictId,
+    /// Who set it off, as the player at a button.
+    pub activator: Option<EdictId>,
+    /// What passes it on, as the button to its door.
+    pub caller: Option<EdictId>,
+    pub use_type: UseType,
+    pub value: f32,
 }
 
 /// `ObjectCaps()` of the entity `id`: a player's has no use bits (`CBasePlayer::ObjectCaps`

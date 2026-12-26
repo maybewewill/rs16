@@ -108,11 +108,49 @@ func openSkins() {
 	told("skins", err)
 }
 
+func yes(ok bool, err error) string {
+	if ok && err == nil {
+		return "true"
+	}
+	return "false"
+}
+
+func zones() {
+	zone := sdk.Zone{Name: "home"}
+	hello := sdk.NewHud("hello")
+	hello.X, hello.Y, hello.Priority = 0.5, 0.1, 3
+	told("zones", zone.OnEnter(func(sdk.Player) {
+		if at, _ := zone.Time(); at > 1 {
+			note("zones", "enter")
+		}
+	}))
+	told("zones", zone.OnLeave(func(sdk.Player) { note("zones", "leave") }))
+	told("zones", zone.OnInside(30, func(sdk.Player) { note("zones", "inside") }))
+	_, err := sdk.Scheduler{}.After(1, func() {
+		p := sdk.NewPlayer(0)
+		first, err := zone.AddRound(sdk.Vec3{}, 9000, 0)
+		told("zones", err)
+		note("zones", yes(zone.Has(p)))
+		far, err := zone.Add(sdk.Vec3{X: 1, Y: 1, Z: 1}, sdk.Vec3{X: 2, Y: 2, Z: 2})
+		told("zones", err)
+		note("zones", yes(zone.Remove(far)))
+		told("zones", zone.Show(p, 1, 255, 0, 0))
+		_, err = zone.Resize(first, 0, 1, &sdk.Vec3{})
+		told("zones", err)
+		_, err = hello.Show(p, "hello", 5)
+		told("zones", err)
+		_, err = sdk.Scheduler{}.After(0.5, func() { told("zones", hello.ClearAll()) })
+		told("zones", err)
+	})
+	told("zones", err)
+}
+
 func init() {
 	sdk.OnInit(func() int32 {
 		tasks()
 		data()
 		openSkins()
+		zones()
 		return 0
 	})
 }

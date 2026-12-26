@@ -96,8 +96,8 @@ def on_kill(ev):
 
 
 def on_vip_pick(player, info):
-    if not player.alive or player.slot in used_this_round:
-        return
+    if info == "" or not player.alive or player.slot in used_this_round:
+        return  # 0 ends the menu
     used_this_round.add(player.slot)
     player.give_item(info)
     player.give_item("weapon_deagle")

@@ -1,13 +1,14 @@
 //! Error types and Python-formatted tracebacks for `cs-mod-py`.
 
 use std::fmt;
+use std::sync::Arc;
 
 use cs_mod_host::RuntimeError;
 
 /// One stack frame recorded during Python execution for `ModFaultDump` diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallFrame {
-    pub file: String,
+    pub file: Arc<str>,
     pub func_name: String,
     pub line: usize,
 }

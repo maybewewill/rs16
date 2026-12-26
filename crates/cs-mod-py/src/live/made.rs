@@ -163,6 +163,9 @@ pub(crate) fn run_made(
     let Some((method, key)) = found else {
         return Err(vm.runtime_err("AttributeError", format!("no method '{name}'")));
     };
+    if method.1 == testing::WAIT_UNTIL {
+        return testing::wait_until(vm, args, kwargs, host);
+    }
     run(vm, method, key_values(key), args, kwargs, host)
 }
 
@@ -206,7 +209,7 @@ pub(crate) fn decorate(
 
 /// Keeps `func` under a new number and makes the live call with it. The answer of a call that is
 /// done later is the number.
-fn give(
+pub(super) fn give(
     vm: &mut PyVm,
     method: &'static Method,
     mut args: Vec<LiveValue>,

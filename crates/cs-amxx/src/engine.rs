@@ -3,9 +3,10 @@
 
 use cs_engine::MoveFilter;
 use cs_engine::collision::Hull;
+use cs_engine::consts::FL_GODMODE;
 use glam::Vec3;
 
-use crate::fakemeta::{store_ent_trace, vec_to_angles};
+use crate::fakemeta::{find_entity_in_sphere, store_ent_trace, vec_to_angles};
 use crate::natives::{AmxxHostState, AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
 use crate::players::put;
 use crate::plugins::Arg;
@@ -41,11 +42,103 @@ fn vector(vm: &PawnVm, p: i32, index: usize) -> Result<Vec3, AmxError> {
 }
 
 impl AmxxNativeDispatch<'_, '_> {
-    fn entity(&self, vm: &PawnVm, p: i32, index: usize) -> Result<cs_engine::EdictId, AmxError> {
+    pub(crate) fn entity(
+        &self,
+        vm: &PawnVm,
+        p: i32,
+        index: usize,
+    ) -> Result<cs_engine::EdictId, AmxError> {
         let ent = vm.param(p, index)?;
         match self.resolve_edict(ent) {
             Some(id) => Ok(id),
             None => fail(format!("Invalid entity {ent}")),
+        }
+    }
+
+    /// The player whose number is argument `index`; `None` for 0, which means everybody.
+    fn player_or_all(&self, vm: &PawnVm, p: i32, index: usize) -> Result<Option<u8>, AmxError> {
+        match vm.param_or(p, index, 0)? {
+            0 => Ok(None),
+            _ => self.player(vm, p, index).map(Some),
+        }
+    }
+
+    /// `radius_damage`: four spheres one inside the other. The health goes down directly, the
+    /// armour does not help and nobody gets the kill.
+    fn radius_damage(&mut self, vm: &PawnVm, p: i32) -> Res {
+        let origin = vector(vm, p, 1)?;
+        let (damage, radius) = (vm.param(p, 2)?, vm.param(p, 3)?);
+        for (times, least, share) in [(5, 10, 1), (4, 25, 2), (3, 50, 3), (2, 0, 0)] {
+            let reach = radius.saturating_mul(times) as f32;
+            let mut at = 0;
+            loop {
+                at = find_entity_in_sphere(self.eng, at, origin, reach);
+                if at <= 0 {
+                    break;
+                }
+                let Some(slot) = self.valid_slot(at) else {
+                    continue;
+                };
+                let Some(v) = self.eng.ent(self.eng.client_edict(slot)) else {
+                    continue;
+                };
+                if v.flags & FL_GODMODE != 0 || v.health <= 0.0 {
+                    continue;
+                }
+                let most = u64::from(damage.saturating_mul(share).unsigned_abs());
+                let extra = self.state.next_rng_u64() % (most + 1);
+                let left = v.health - (least as f32 + extra as f32);
+                if times == 2 || left < 1.0 {
+                    self.hooks.set_user_health(slot, self.eng, 0.0);
+                } else {
+                    self.hooks.set_pev_health(slot, self.eng, left);
+                }
+            }
+        }
+        Ok(1)
+    }
+
+    /// `trace_forward`: 73 lines one above the other find the nearest thing ahead and how high
+    /// it goes.
+    fn trace_forward(&self, vm: &mut PawnVm, p: i32) -> Res {
+        let (start, angles) = (vector(vm, p, 1)?, vector(vm, p, 2)?);
+        let give = match vm.param_f32(p, 3)? {
+            g if g < 0.0 => 20.0,
+            g => g,
+        };
+        let pass = match vm.param(p, 4)? {
+            i32::MIN..=0 => None,
+            _ => Some(self.entity(vm, p, 4)?),
+        };
+        let (ahead, ..) = cs_pm::pm::math::angle_vectors(angles);
+        let (mut near, mut low, mut high) = (999_999.9_f32, 0, 0);
+        let mut met = Vec3::ZERO;
+        for up in -36..=36 {
+            let z = start.z + up as f32;
+            let from = start.with_z(z);
+            // The end is a place of the map, as in the original, not one ahead of `start`.
+            let to = Vec3::new(ahead.x * 4000.0, ahead.y * 4000.0, z);
+            let end = self.eng.trace_line_fmove(from, to, 0, pass).trace.end_pos;
+            let far = (end - from).length();
+            if (far - near).abs() < give {
+                high = up;
+            } else if far < near {
+                (near, low, high, met) = (far, up, up, end);
+            }
+        }
+        let answers = [met.x, met.y, near, (low + 36) as f32, (high + 36) as f32];
+        for (i, value) in answers.into_iter().enumerate() {
+            vm.write_cell(vm.param(p, 5 + i)?, value.to_bits() as i32)?;
+        }
+        Ok(1)
+    }
+
+    /// The entity the last trace met; -1 without one.
+    fn global_edict(&self, vm: &PawnVm, p: i32) -> Res {
+        match vm.param(p, 1)? {
+            // `GL_trace_ent`.
+            0 => Ok(self.state.fakemeta.trace_ref(0).p_hit),
+            other => fail(format!("Undefined global_edict index {other}")),
         }
     }
 
@@ -165,6 +258,40 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         let angles = d.eng.ent(id).map_or(Vec3::ZERO, |v| v.v_angle);
         let (forward, ..) = cs_pm::pm::math::angle_vectors(angles);
         write_amx_vec3(vm, vm.param(p, 3)?, forward * vm.param(p, 2)? as f32)?;
+        Ok(1)
+    }),
+    ("radius_damage", |d, vm, p| d.radius_damage(vm, p)),
+    ("trace_forward", |d, vm, p| d.trace_forward(vm, p)),
+    ("get_global_edict", |d, vm, p| {
+        Ok(d.global_edict(vm, p)?.max(0))
+    }),
+    ("get_global_edict2", |d, vm, p| d.global_edict(vm, p)),
+    ("get_info_keybuffer", |d, vm, p| {
+        let of = match vm.param(p, 1)? {
+            of @ (-1 | 0) => of,
+            of if of <= i32::from(d.eng.max_clients()) => i32::from(d.player(vm, p, 1)?) + 1,
+            of => return fail(format!("Invalid entity {of}")),
+        };
+        let text = d.info_string(of);
+        put(vm, p, 2, text.as_bytes())
+    }),
+    ("get_speak", |d, vm, p| {
+        Ok(d.eng.speak_flags(d.player(vm, p, 1)?))
+    }),
+    ("set_speak", |d, vm, p| {
+        let slot = d.player(vm, p, 1)?;
+        d.eng.set_speak_flags(slot, vm.param(p, 2)?);
+        Ok(1)
+    }),
+    ("get_user_hitzones", |d, vm, p| {
+        let (attacker, target) = (d.player(vm, p, 1)?, d.player(vm, p, 2)?);
+        Ok(d.eng.hit_zones(attacker, target).into())
+    }),
+    ("set_user_hitzones", |d, vm, p| {
+        let (attacker, target) = (d.player_or_all(vm, p, 1)?, d.player_or_all(vm, p, 2)?);
+        // There are eight parts; the other bits mean nothing.
+        let zones = vm.param_or(p, 3, 255)? as u8;
+        d.eng.set_hit_zones(attacker, target, zones);
         Ok(1)
     }),
     ("get_client_listen", |d, vm, p| {

@@ -19,6 +19,8 @@ pub struct EntityMemory {
     pub(crate) created: HashMap<EdictId, (String, Vec<(String, String)>)>,
     /// Fields only plugins use, with the entity they were set on.
     pub(crate) vars: HashMap<(u16, Var), (EdictId, Value)>,
+    /// Which plugin made an entity.
+    makers: HashMap<EdictId, String>,
 }
 
 /// One for all plugins of a server.
@@ -33,18 +35,28 @@ pub fn forget(memory: &SharedEntityMemory) {
     *lock(memory) = EntityMemory::default();
 }
 
-/// Makes an entity and remembers it until it is spawned; `None` when there is no room.
+/// Makes an entity for the plugin `maker` and remembers it until it is spawned; `None` when there
+/// is no room.
 pub fn create(
     eng: &mut EngineApi<'_>,
     memory: &SharedEntityMemory,
     class: &str,
+    maker: &str,
 ) -> Option<EdictId> {
     let id = eng.create_entity(class)?;
     let keys = vec![("classname".to_string(), class.to_string())];
     let mut memory = lock(memory);
     memory.created.retain(|&old, _| eng.ent(old).is_some());
     memory.created.insert(id, (class.to_string(), keys));
+    memory.makers.retain(|&old, _| eng.ent(old).is_some());
+    memory.makers.insert(id, maker.to_string());
     Some(id)
+}
+
+/// The plugin that made this entity.
+pub fn maker(memory: &SharedEntityMemory, id: EdictId) -> Option<String> {
+    let maker = lock(memory).makers.get(&id).cloned();
+    maker.filter(|name| !name.is_empty())
 }
 
 /// `pfnKeyValue`: a key of an entity that is not spawned yet.

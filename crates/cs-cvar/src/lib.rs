@@ -247,6 +247,15 @@ pub fn q_atof(text: &str) -> f32 {
     (sign * value) as f32
 }
 
+/// A number as a limit writes it: `5.0`, `2.5`.
+pub fn float_text(value: f32) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value}")
+    }
+}
+
 impl CVar {
     pub fn as_f32(&self) -> f32 {
         let value = q_atof(&self.value);
@@ -1049,6 +1058,8 @@ impl Vars {
 pub struct CVarRegistry {
     vars: Vars,
     version: u64,
+    /// The lowest and the highest number a cvar may have, for those that have a limit.
+    bounds: HashMap<String, [Option<f32>; 2]>,
     binds: BTreeMap<String, String>,
     aliases: HashMap<String, String>,
     /// Local `setinfo` entries (`_vgui_menus`, `_ah`, `_pw`, ...) persisted in `config.cfg`
@@ -1110,6 +1121,7 @@ impl CVarRegistry {
         Self {
             vars: Vars::default(),
             version: next_version(),
+            bounds: HashMap::new(),
             binds: BTreeMap::new(),
             aliases: HashMap::new(),
             setinfo: BTreeMap::new(),
@@ -1252,6 +1264,47 @@ impl CVarRegistry {
         );
     }
 
+    /// The help text of a cvar.
+    pub fn set_description(&mut self, name: &str, text: &str) {
+        if let Some(cvar) = self.vars.get_mut(&name.to_ascii_lowercase()) {
+            cvar.description = text.to_string();
+        }
+    }
+
+    /// The lower and the upper limit of a cvar.
+    pub fn bounds(&self, name: &str) -> [Option<f32>; 2] {
+        if self.bounds.is_empty() {
+            return [None; 2];
+        }
+        let found = self.bounds.get(&name.to_ascii_lowercase());
+        found.copied().unwrap_or_default()
+    }
+
+    /// Sets the limits of a cvar and holds its value inside them, whoever sets it from now on.
+    /// `false` for a cvar that does not exist.
+    pub fn set_bounds(&mut self, name: &str, bounds: [Option<f32>; 2]) -> bool {
+        let key = name.to_ascii_lowercase();
+        let Some(value) = self.vars.get(&key).map(|c| c.value.clone()) else {
+            return false;
+        };
+        if bounds == [None; 2] {
+            self.bounds.remove(&key);
+        } else {
+            self.bounds.insert(key.clone(), bounds);
+            self.set(&key, value);
+        }
+        true
+    }
+
+    /// The limit that a value is beyond, as text.
+    fn beyond(&self, key: &str, value: &str) -> Option<String> {
+        let [low, high] = *self.bounds.get(key)?;
+        let number = q_atof(value);
+        let low = low.filter(|&limit| number < limit);
+        let limit = low.or_else(|| high.filter(|&limit| number > limit))?;
+        Some(float_text(limit))
+    }
+
     /// Replaces the `FCVAR_*` flags of a cvar.
     pub fn set_fcvar_flags(&mut self, name: &str, bits: i32) {
         if let Some(cvar) = self.vars.get_mut(&name.to_ascii_lowercase()) {
@@ -1286,7 +1339,12 @@ impl CVarRegistry {
 
     pub fn set(&mut self, name: &str, value: impl Into<String>) -> bool {
         let key = name.to_ascii_lowercase();
-        let value = value.into();
+        let mut value = value.into();
+        if !self.bounds.is_empty()
+            && let Some(limit) = self.beyond(&key, &value)
+        {
+            value = limit;
+        }
         if key == "cam_snapto" {
             self.snapto_flipped = false;
         }

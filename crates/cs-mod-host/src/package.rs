@@ -172,6 +172,20 @@ pub fn load_package_csmod(
     Ok(pkg)
 }
 
+/// The texts that a package brings in `lang.toml` beside its `mod.toml`.
+pub(crate) fn texts(pkg: &LoadedPackage) -> Option<String> {
+    const FILE: &str = "lang.toml";
+    let from = pkg.source_path.as_deref()?;
+    if from.is_dir() {
+        return fs::read_to_string(from.join(FILE)).ok();
+    }
+    if !from.extension()?.eq_ignore_ascii_case("csmod") {
+        return None;
+    }
+    let mut entries = CsModArchive::read_zip(&fs::read(from).ok()?).ok()?;
+    String::from_utf8(entries.remove(FILE)?).ok()
+}
+
 /// Scans `mods_dir` (including nested category folders such as `mods/std/` and `mods/gamemodes/`)
 /// for unpacked subdirectories (`<id>/mod.toml`) and `*.csmod` archives, returning packages sorted
 /// deterministically in dependency order.

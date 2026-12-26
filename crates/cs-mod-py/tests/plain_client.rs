@@ -9,6 +9,8 @@ use std::sync::Arc;
 use cs_engine::ServerAssets;
 use cs_mod_api::CMD_MOD_REQUEST;
 use cs_mod_api::services::MenuSelectOutcome;
+use cs_mod_host::ServerModHost;
+use cs_mod_py::attach_python_runtime;
 
 use plain::{Bench, FREE_PLACE, LONG_NAME, map, seen};
 
@@ -53,6 +55,44 @@ fn our_client_shows_the_text_until_its_player_takes_the_panel() {
     b.send(who, &format!("{CMD_MOD_REQUEST} 0 0"));
     b.run(3.0);
     assert_eq!(seen(&b, who, "hud 4"), ["hud 4 at -1.00 0.02: "], "gone");
+    b.finish();
+}
+
+/// The original client looks for a HUD text that begins with `#` in its language files.
+const HASH: &str = r##"
+from cs16 import mod
+
+@mod.info(id="hash", version="1.0.0", permissions=["messages", "commands"])
+def _meta():
+    pass
+
+@mod.chat_command("/hash")
+def cmd_hash(player, args):
+    player.hud("#1 of 5", channel=1)
+    player.hud("#clan_boss", channel=2)
+    player.hud("#Cstrike_TitlesTXT_Bomb_Planted", channel=3)
+    player.dhud("#3 wins")
+    player.center_print("#4 is out")
+    player.chat("#5 is back")
+"##;
+
+#[test]
+fn a_text_that_begins_with_a_hash_is_seen() {
+    let mut host = ServerModHost::new();
+    attach_python_runtime(&mut host);
+    host.load_python_source("hash", "hash.py", HASH, None)
+        .unwrap();
+    let mut b = Bench::with_host(host, &[], ServerAssets::default());
+    let who = b.join("Tester", 1, false);
+    b.send(who, "say /hash");
+    let line = |kind: &str| seen(&b, who, kind).last().unwrap().to_string();
+    assert!(line("hud 1").ends_with(":  #1 of 5"), "{}", line("hud 1"));
+    assert!(line("hud 2").ends_with(":  #clan_boss"));
+    assert!(line("hud 3").ends_with(": #Cstrike_TitlesTXT_Bomb_Planted"));
+    assert_eq!(line("dhud"), "dhud:  #3 wins");
+    assert_eq!(line("center"), "center: #4 is out");
+    assert!(line("chat").contains("#5 is back"));
+    // It sees to it that the client can read and show everything.
     b.finish();
 }
 
@@ -249,6 +289,53 @@ fn the_default_plugins_answer_in_messages_of_the_original_game() {
     b.finish();
 }
 
+/// The chat of plugins, of players (this plugin gives the line of a VIP colours) and of the console.
+#[test]
+fn a_long_word_behind_a_hash_is_divided_in_every_chat() {
+    let source = r##"
+from cs16 import mod
+
+@mod.info(id="long", version="1.0.0", permissions=["messages", "commands"])
+def _meta():
+    pass
+
+@mod.chat_command("/long")
+def cmd_long(player, args):
+    player.chat("#" + "p" * 150)
+    mod.chat_all("Read this:#" + "a" * 150)
+"##;
+    let mut host = ServerModHost::new();
+    attach_python_runtime(&mut host);
+    host.load_python_source("long", "long.py", source, None)
+        .unwrap();
+    let vip = ["mods/community/vip_system.py"];
+    let mut b = Bench::with_host(host, &vip, ServerAssets::default());
+    let who = b.join("Admin", 1, false);
+    let whole = |b: &Bench, letter: &str| {
+        let chat = seen(b, who, "chat");
+        let line = chat.iter().find(|l| l.contains(&letter.repeat(9)));
+        let line = line.unwrap_or_else(|| panic!("no {letter} in {chat:#?}"));
+        !line.contains(&format!("{} {letter}", letter.repeat(9)))
+    };
+    b.send(who, "say /long");
+    assert!(!whole(&b, "p") && !whole(&b, "a"));
+    b.run(1.0);
+    b.send(who, &format!("say #{}", "s".repeat(126)));
+    // The client reads each of these lines, or the bench stops here.
+    assert!(!seen(&b, who, "chat").is_empty());
+    let _ = b
+        .server
+        .console_command(&format!("say #{}", "c".repeat(150)));
+    b.run(0.5);
+    assert!(
+        !seen(&b, who, "chat")
+            .last()
+            .unwrap()
+            .contains(&"c".repeat(130))
+    );
+    b.finish();
+}
+
 #[test]
 fn a_tag_of_a_plugin_colours_the_whole_line() {
     let mut b = Bench::new(&["mods/community/vip_system.py"]);
@@ -434,6 +521,43 @@ fn a_plain_client_is_only_asked_for_files_that_the_server_has() {
     let mut b = Bench::with_files(&[path.to_str().unwrap()], files);
     let who = b.join("Tester", 1, false);
     assert_eq!(seen(&b, who, "file own/"), ["file own/here.wav"]);
+    b.finish();
+    std::fs::remove_file(path).unwrap();
+}
+
+const OWN_FILES: &str = r#"
+from cs16 import mod
+
+@mod.info(id="own_files", version="1.0.0", permissions=["entities"])
+def _meta():
+    pass
+
+mod.precache_model("models/own/box.mdl")
+mod.precache_model("models/own/gone.mdl")
+mod.precache_generic("sound/own/song.mp3")
+"#;
+
+/// A model brings what is kept beside it: its textures, and animations until the first gap.
+#[test]
+fn a_model_of_a_plugin_comes_with_its_parts() {
+    let path = plugin("own_files.py", OWN_FILES);
+    let here = ["box.mdl", "boxT.mdl", "box01.mdl", "box03.mdl", "song.mp3"];
+    let files = ServerAssets {
+        model_loader: Some(Arc::new(move |name: &str| {
+            here.iter().any(|h| name.ends_with(h)).then(Vec::new)
+        })),
+        ..ServerAssets::default()
+    };
+    let mut b = Bench::with_files(&[path.to_str().unwrap()], files);
+    let who = b.join("Tester", 1, false);
+    let mut asked = seen(&b, who, "file models/own/");
+    asked.sort_unstable();
+    let parts = ["box.mdl", "box01.mdl", "boxT.mdl"].map(|p| format!("file models/own/{p}"));
+    assert_eq!(asked, parts);
+    assert_eq!(
+        seen(&b, who, "file sound/own/"),
+        ["file sound/own/song.mp3"]
+    );
     b.finish();
     std::fs::remove_file(path).unwrap();
 }

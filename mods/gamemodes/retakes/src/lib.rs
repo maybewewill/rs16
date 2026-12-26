@@ -667,14 +667,11 @@ fn pick_awp_winner(candidates: &[u8], cursor: usize) -> Option<u8> {
     }
 }
 
-fn setup_retake_round(host: &mut impl HostBridge, explicit_round: Option<u32>) {
+fn setup_retake_round(host: &mut impl HostBridge, round: u32) {
     let active = active_combat_slots(host);
     let (round_num, site, round_type, should_balance, lottery_cursor) = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.round_num = match explicit_round {
-            Some(r) if r > 0 => r,
-            _ => st.round_num.saturating_add(1),
-        };
+        st.round_num = round;
         let site = st.forced_site.take().unwrap_or(if st.round_num % 2 == 1 {
             Bombsite::A
         } else {
@@ -1128,9 +1125,8 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
         }
         (HookId::RoundStart, HookPhase::Post) => {
             state().lock().unwrap_or_else(|e| e.into_inner()).restart_ms = None;
-            let rn = host.hook_arg_i32(0);
-            let explicit = (rn > 0).then_some(rn as u32);
-            setup_retake_round(host, explicit);
+            let round = host.hook_arg_i32(0).max(1) as u32;
+            setup_retake_round(host, round);
             HookAction::Continue
         }
         (HookId::FreezeTimeEnd, HookPhase::Post) => {
@@ -1148,7 +1144,7 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
                 )
             };
             if round_num == 0 {
-                setup_retake_round(host, Some(1));
+                setup_retake_round(host, 1);
             } else if !showing {
                 announce_round_banner(host, site, rt, t_c, ct_c, false);
             }

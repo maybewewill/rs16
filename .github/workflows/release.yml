@@ -103,7 +103,7 @@ jobs:
           set -euo pipefail
           NAME="cs16-rs-${TAG}-${PLATFORM}"
           STAGE="release-stage/${NAME}"
-          mkdir -p "${STAGE}/mods/std" "${STAGE}/mods/community" "${STAGE}/mods/gamemodes" "${STAGE}/mods/packages" "${STAGE}/docs" "${STAGE}/configs" "${STAGE}/sdk"
+          mkdir -p "${STAGE}/mods/std" "${STAGE}/mods/community" "${STAGE}/mods/gamemodes" "${STAGE}/mods/tools" "${STAGE}/mods/packages" "${STAGE}/docs" "${STAGE}/configs" "${STAGE}/sdk"
 
           for bin in cs16-launcher cs-client cs-server cs-hltv cs-master cs-relay cs-probe; do
             cp "target/${TARGET}/release/${bin}${EXT}" "${STAGE}/"
@@ -129,13 +129,14 @@ jobs:
           if ls mods/gamemodes/*.py >/dev/null 2>&1; then
             cp mods/gamemodes/*.py "${STAGE}/mods/gamemodes/"
           fi
+          cp mods/tools/*.py "${STAGE}/mods/tools/"
           if ls dist/mods/*.csmod >/dev/null 2>&1; then
             cp dist/mods/*.csmod "${STAGE}/mods/packages/"
           fi
           cp -R configs/. "${STAGE}/configs/"
           cp -R sdk/. "${STAGE}/sdk/"
           cp README.md CHANGELOG.md LICENSE THIRD-PARTY-NOTICES.md "${STAGE}/"
-          cp docs/MODDING.md docs/DEPLOYMENT.md docs/COMPARISON.md docs/LICENSING.md docs/REWRITE_ADVANTAGES.md "${STAGE}/docs/"
+          cp docs/MODDING.md docs/MODDING-TOOLS.md docs/DEPLOYMENT.md docs/COMPARISON.md docs/LICENSING.md docs/REWRITE_ADVANTAGES.md "${STAGE}/docs/"
           mkdir -p "${STAGE}/.github"
           cp -R .github/assets "${STAGE}/.github/assets"
 

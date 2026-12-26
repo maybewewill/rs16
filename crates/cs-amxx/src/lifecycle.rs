@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use cs_engine::EngineApi;
+use cs_engine::{EngineApi, LogReader};
 
 use crate::fakemeta::fm_forward;
 use crate::files::AmxxFs;
@@ -297,13 +297,14 @@ impl AmxxRuntime {
 
     /// Everything the plugins left behind on the last map.
     fn forget_map(&mut self, eng: &mut EngineApi<'_>) {
-        eng.watch_log(false);
+        eng.watch_log(LogReader::Amxx, false);
         {
             let mut svc = self.state.services.lock();
             for meta in &self.state.plugin_metas {
                 svc.rpc.unregister_owner(&meta.file_name);
             }
         }
+        self.state.cvars.drop_bounds(eng);
         self.state.forget_map();
     }
 
@@ -653,8 +654,8 @@ impl AmxxRuntime {
     pub fn read_log(&mut self, eng: &mut EngineApi<'_>, hooks: &mut dyn AmxxCsHooks) {
         let listens = |p: &AmxxPlugin| p.is_running() && p.vm.find_public("plugin_log").is_some();
         let on = !self.state.log_events.is_empty() || self.plugins.iter().any(listens);
-        eng.watch_log(on);
-        for line in eng.take_watched_log() {
+        eng.watch_log(LogReader::Amxx, on);
+        for line in eng.take_watched_log(LogReader::Amxx) {
             self.with_host(eng, hooks, |host, vm| host.log_line(vm, &line));
         }
     }
@@ -841,7 +842,7 @@ impl AmxxRuntime {
             n += 1;
             let value = eng.cvar_str(&c.name).unwrap_or_default();
             let bound = |b: Option<f32>| b.map_or("-".to_string(), |b| format!("{b:.2}"));
-            let [low, high] = c.bounds();
+            let [low, high] = eng.cvar_bounds(&c.name);
             let hooked = if self.state.cvars.is_hooked(&c.name) {
                 "yes"
             } else {

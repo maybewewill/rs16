@@ -63,7 +63,7 @@ use crate::entity::GameEntity;
 use crate::hud_misc;
 use crate::menus::{self, Menu};
 use crate::messages;
-use crate::money::{self, Economy};
+use crate::money::{self, Economy, read_economy, write_economy};
 use crate::observer;
 use crate::player::{self, DEAD_DEAD, DEAD_NO, DEAD_RESPAWNABLE, PITCH_NORM, Team};
 use crate::teams::{self, JoinState};
@@ -314,6 +314,110 @@ impl Default for Rules {
             force_cam_values: [0.0; 3],
             allow_spectators_value: 0,
         }
+    }
+}
+
+crate::amxx_members::members! { read_rules, write_rules, Rules,
+    "m_bFreezePeriod" => freeze_period,
+    "m_bBombDropped" => bomb_dropped,
+    "m_fTeamCount" => restart_round_time,
+    "m_fRoundCount" => round_start_time,
+    "m_iRoundTime" => round_time,
+    "m_iRoundTimeSecs" => round_time_secs,
+    "m_iIntroRoundTime" => intro_round_time,
+    "m_iNumTerrorist" => num_terrorist,
+    "m_iNumCT" => num_ct,
+    "m_iNumSpawnableTerrorist" => num_spawnable_terrorist,
+    "m_iNumSpawnableCT" => num_spawnable_ct,
+    "m_iHostagesRescued" => hostages_rescued,
+    "m_iHostagesTouched" => hostages_touched,
+    "m_bTargetBombed" => target_bombed,
+    "m_bBombDefused" => bomb_defused,
+    "m_bMapHasBombTarget" => map_has_bomb_target,
+    "m_bMapHasBombZone" => map_has_bomb_zone,
+    "m_bMapHasBuyZone" => map_has_buy_zone,
+    "m_bMapHasRescueZone" => map_has_rescue_zone,
+    "m_bMapHasEscapeZone" => map_has_escape_zone,
+    "m_iC4Timer" => c4_timer,
+    "m_iC4Guy" => c4_guy,
+    "m_fMaxIdlePeriod" => max_idle_period,
+    "m_bCompleteReset" => complete_reset,
+    "m_flRequiredEscapeRatio" => required_escape_ratio,
+    "m_iNumEscapers" => num_escapers,
+    "m_iHaveEscaped" => have_escaped,
+    "m_bCTCantBuy" => ct_cant_buy,
+    "m_bTCantBuy" => t_cant_buy,
+    "m_flBombRadius" => bomb_radius,
+    "m_iConsecutiveVIP" => consecutive_vip,
+    "m_iTotalGunCount" => total_gun_count,
+    "m_iTotalGrenadeCount" => total_grenade_count,
+    "m_iTotalArmourCount" => total_armour_count,
+    "m_iUnBalancedRounds" => unbalanced_rounds,
+    "m_iNumEscapeRounds" => num_escape_rounds,
+    "m_iLastPick" => last_vip_pick,
+    "m_iMaxRounds" => max_rounds,
+    "m_iTotalRoundsPlayed" => total_rounds_played,
+    "m_iMaxRoundsWon" => max_rounds_won,
+    "m_iStoredSpectValue" => allow_spectators_value,
+    "m_flIntermissionStartTime" => intermission_start_time,
+    "m_flIntermissionEndTime" => intermission_end_time,
+    "m_iEndIntermissionButtonHit" => end_intermission_button_hit,
+    "m_tmNextPeriodicThink" => next_periodic_think,
+    "m_bFirstConnected" => game_started,
+    "m_iRoundWinDifference" => win_difference,
+}
+
+/// A player as plugins number them, -1 for none.
+fn number_of(slot: Option<u8>) -> i32 {
+    slot.map_or(-1, |s| i32::from(s) + 1)
+}
+
+/// Members of the rules by the names of the original, for plugins (`get_gamerules_int`).
+impl Rules {
+    pub(crate) fn member(&self, name: &str, element: usize) -> Option<i32> {
+        match name {
+            "m_iRoundWinStatus" => Some(self.round_win_status as i32),
+            // 0: not looked for yet, 1: yes, 2: no.
+            "m_iMapHasVIPSafetyZone" => Some(if self.map_has_vip_safety_zone { 1 } else { 2 }),
+            "m_flForceCameraValue" => Some(self.force_cam_values[0].to_bits() as i32),
+            "m_flForceChaseCamValue" => Some(self.force_cam_values[1].to_bits() as i32),
+            "m_flFadeToBlackValue" => Some(self.force_cam_values[2].to_bits() as i32),
+            "m_pVIP" => Some(number_of(self.vip_slot)),
+            "VIPQueue" => self.vip_queue.get(element).map(|s| number_of(*s)),
+            _ => read_rules(self, name).or_else(|| read_economy(&self.economy, name)),
+        }
+    }
+
+    pub(crate) fn set_member(&mut self, name: &str, element: usize, cell: i32) -> bool {
+        let value = f32::from_bits(cell as u32);
+        let slot = u8::try_from(cell.wrapping_sub(1))
+            .ok()
+            .filter(|s| usize::from(*s) < crate::player::MAX_PLAYERS);
+        match name {
+            "m_iRoundWinStatus" => {
+                self.round_win_status = match cell {
+                    0 => WinStatus::None,
+                    1 => WinStatus::Cts,
+                    2 => WinStatus::Terrorists,
+                    3 => WinStatus::Draw,
+                    _ => return false,
+                }
+            }
+            "m_iMapHasVIPSafetyZone" => self.map_has_vip_safety_zone = cell == 1,
+            "m_flForceCameraValue" => self.force_cam_values[0] = value,
+            "m_flForceChaseCamValue" => self.force_cam_values[1] = value,
+            "m_flFadeToBlackValue" => self.force_cam_values[2] = value,
+            "m_pVIP" => self.vip_slot = slot,
+            "VIPQueue" => match self.vip_queue.get_mut(element) {
+                Some(place) => *place = slot,
+                None => return false,
+            },
+            _ => {
+                return write_rules(self, name, cell)
+                    || write_economy(&mut self.economy, name, cell);
+            }
+        }
+        true
     }
 }
 
@@ -1716,8 +1820,15 @@ fn balance_teams(g: &mut GameState, eng: &mut EngineApi<'_>) {
 /// a new match resets the scores, and every player on a team spawns again, frozen for
 /// `mp_freezetime`.
 pub(crate) fn restart_round(g: &mut GameState, eng: &mut EngineApi<'_>) {
+    // The number of the round that starts: 1 for the first of a match. `total_rounds_played`
+    // counts the rounds before it.
+    let played = if g.rules.complete_reset {
+        0
+    } else {
+        g.rules.total_rounds_played.max(0) as u32 + 1
+    };
     let mut round_ctx = cs_mod_api::RoundStartCtx {
-        round_num: g.rules.total_rounds_played.max(0) as u32 + 1,
+        round_num: played + 1,
     };
     if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_round_start(g, eng, cs_mod_api::HookPhase::Pre, &mut round_ctx)
@@ -1855,9 +1966,8 @@ pub(crate) fn restart_round(g: &mut GameState, eng: &mut EngineApi<'_>) {
         g.num_terrorist_wins = 0;
         g.num_ct_wins = 0;
     }
-    let round_num = g.rules.total_rounds_played.max(0) as u32 + 1;
     eng.emit_stat_event(GameStatEvent::RoundStart {
-        round_number: round_num,
+        round_number: round_ctx.round_num,
     });
 
     for slot in 0..g.players.len() {
@@ -1916,7 +2026,6 @@ pub(crate) fn restart_round(g: &mut GameState, eng: &mut EngineApi<'_>) {
         crate::player::MAX_PLAYERS];
     g.damage_printed = [false; crate::player::MAX_PLAYERS];
     advance_lo3_on_restart(g, eng);
-    round_ctx.round_num = g.rules.total_rounds_played.max(0) as u32;
     let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_round_start(g, eng, cs_mod_api::HookPhase::Post, &mut round_ctx)
     });

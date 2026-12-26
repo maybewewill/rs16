@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use cs_engine::consts::FL_ONGROUND;
 use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
+use cs_proto48::info::InfoString;
 use glam::Vec3;
 
 use crate::entities;
@@ -152,7 +153,7 @@ pub mod tr_const {
 }
 
 /// Stored trace result for `get_tr` / `get_tr2` / `set_tr2` / `traceresult`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TraceResultData {
     pub all_solid: bool,
     pub start_solid: bool,
@@ -403,7 +404,10 @@ impl AmxxNativeDispatch<'_, '_> {
 
     /// Makes an entity and remembers it until it is spawned; 0 when there is no room.
     pub(crate) fn make_entity(&mut self, class: &str) -> i32 {
-        let made = entities::create(self.eng, &self.state.entities, class);
+        let running = self.state.calls.running.last();
+        let maker = running.and_then(|at| self.state.plugin_metas.get(*at));
+        let maker = maker.map_or("", |meta| &meta.file_name);
+        let made = entities::create(self.eng, &self.state.entities, class, maker);
         made.map_or(0, |id| i32::from(id.index))
     }
 
@@ -827,12 +831,9 @@ impl AmxxNativeDispatch<'_, '_> {
                 let key = vm.param_string(params_addr, 3)?;
                 let out_addr = vm.param(params_addr, 4)?;
                 let max_len = vm.arg(params_addr, 5)?.max(0) as usize;
-                let val = self
-                    .valid_slot(buf_id)
-                    .and_then(|s| self.eng.client_key(s, &key))
-                    .unwrap_or("")
-                    .to_string();
-                let written = vm.set_amx_string(out_addr, &val, max_len)?;
+                let info = self.info_string(buf_id);
+                let val = InfoString::value_in(&info, &key).unwrap_or("");
+                let written = vm.set_amx_string(out_addr, val, max_len)?;
                 Ok(written as i32)
             }
             eng_func::SET_CLIENT_KEY_VALUE => {

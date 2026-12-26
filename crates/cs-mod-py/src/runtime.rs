@@ -1,6 +1,7 @@
 //! `PyModInstance` (`cs_mod_host::ModInstance`), `PyModRuntime` (`cs_mod_host::ModRuntime`),
 //! syntax checker (`PySourceSyntaxCheck`), and standalone `.py` manifest synthesizer.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use cs_mod_api::{
     ModManifest, ModSide, Permission, Permissions,
 };
 use cs_mod_host::live::{LiveValue, at_load};
-use cs_mod_host::natives::{EngineOp, HookRegistration, RpcDispatcher, TimerRequest};
+use cs_mod_host::natives::{ActiveEvent, EngineOp, HookRegistration, RpcDispatcher, TimerRequest};
 use cs_mod_host::runtime::{
     CALL_DROP, CALL_LAST, ModCallOutcome, ModExecContext, ModInstance, ModRuntime,
     PythonModRuntime, RuntimeError,
@@ -26,6 +27,9 @@ use crate::live;
 use crate::parser::parse_source;
 use crate::value::{HeapObj, NativeObjKind, PyPluginMeta, PyVal};
 use crate::vm::{HostBridge, PyVm};
+
+pub mod testing;
+mod typed;
 
 /// Least-privilege fallback permissions for standalone `mods/*.py` scripts that omit an explicit
 /// `permissions = [...]` list in `@mod.info(...)`. Scripts needing `entities`, `weapons`, `cvars`,
@@ -339,6 +343,21 @@ impl PyModInstance {
     }
 }
 
+/// Whether the event has one of the names in `only`: the message, the class of an entity (of either
+/// one that touches), or a part of the log line.
+fn is_for(only: &[String], hook: HookId, event: &ActiveEvent) -> bool {
+    match hook {
+        HookId::LogEvent => match LiveValue::decode_all(&event.payload).as_deref() {
+            Some([LiveValue::List(parts)]) => parts
+                .iter()
+                .any(|part| matches!(part, LiveValue::Text(part) if only.contains(part))),
+            _ => false,
+        },
+        HookId::Touch => event.str_args[..2].iter().any(|class| only.contains(class)),
+        _ => only.contains(&event.str_args[0]),
+    }
+}
+
 fn make_bridge<'a>(
     mod_id: &str,
     permissions: Permissions,
@@ -352,6 +371,7 @@ fn make_bridge<'a>(
         mod_id: mod_id.to_string(),
         snapshot: View::new(ctx.snapshot),
         live: ctx.live,
+        lent: None,
         event: ctx.event,
         storage_read: ctx.storage,
         storage_overlay: BTreeMap::new(),
@@ -405,6 +425,10 @@ fn finish_outcome(
 }
 
 impl ModInstance for PyModInstance {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn configure_v2(
         &mut self,
         services: SharedPlatformServices,
@@ -735,12 +759,27 @@ impl ModInstance for PyModInstance {
             .hooks
             .iter()
             .filter(|h| h.hook == hook && h.phase == phase)
+            .filter(|h| h.only.is_empty() || is_for(&h.only, hook, ctx.event))
             .map(|h| (h.priority, h.func.clone()))
             .collect();
         matching_hooks.sort_by_key(|(prio, _)| *prio);
 
         if !matching_hooks.is_empty() && !errors.iter().any(PyError::is_out_of_fuel) {
-            let ev_id = match build_hook_event(&mut self.vm, hook, phase, ctx.event, ctx.snapshot) {
+            let mut event = Cow::Borrowed(ctx.event);
+            // With what the plugins before this one changed.
+            let now = match hook {
+                HookId::UserMessage => Some("message_args"),
+                HookId::MapKeyValues => Some("map_keys"),
+                _ => None,
+            };
+            if let Some(call) = now
+                && let Ok(values) = bridge.live(call, &[])
+            {
+                let payload = &mut event.to_mut().payload;
+                payload.clear();
+                values.encode(payload);
+            }
+            let ev_id = match build_hook_event(&mut self.vm, hook, phase, &event, ctx.snapshot) {
                 Ok(id) => id,
                 Err(e) => {
                     errors.push(e);
@@ -1109,6 +1148,15 @@ impl ModInstance for PyModInstance {
         }
     }
 
+    fn call_text(
+        &mut self,
+        file: &str,
+        text: &str,
+        ctx: &ModExecContext<'_>,
+    ) -> Option<ModCallOutcome> {
+        Some(self.run_typed(file, text, ctx))
+    }
+
     fn call_client_hud(
         &mut self,
         _dt_ms: i32,
@@ -1176,7 +1224,7 @@ fn merge_hook_action(cur: HookAction, next: HookAction) -> HookAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cs_mod_host::natives::{ActiveEvent, ClientSnap, EngineSnapshot, EntitySnap};
+    use cs_mod_host::natives::{ClientSnap, EngineSnapshot, EntitySnap};
     use std::path::PathBuf;
 
     fn ent_snap(index: u16, classname: &str, origin: [f32; 3]) -> EntitySnap {

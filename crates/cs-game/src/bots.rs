@@ -1092,6 +1092,10 @@ pub(crate) fn add_bot(
 
     let slot = eng.create_fake_client(&chosen_name)?;
     player::put_in_server(g, eng, slot);
+    let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_bot_joined(g, eng, slot);
+        cs_mod_api::HookAction::Continue
+    });
 
     if let Some(p) = g
         .players
@@ -4161,6 +4165,21 @@ pub fn bot_on_ladder(g: &GameState, slot: u8) -> bool {
 /// Delivers a player radio command directly (test/public wrapper around `on_player_radio`).
 pub fn send_player_radio(g: &mut GameState, eng: &EngineApi<'_>, slot: u8, alias: &str) {
     on_player_radio(g, eng, slot, alias);
+}
+
+/// Lets a bot of the game look along `angles` now (see `player::turn_view`).
+pub(crate) fn look_along(g: &mut GameState, slot: u8, angles: Vec3) {
+    let Some(b) = g.bots.slots.get_mut(usize::from(slot)) else {
+        return;
+    };
+    if let Some(b) = b.as_mut() {
+        let look = &mut b.brain.combat;
+        (look.pitch_deg, look.yaw_deg) = (angles.x, angles.y);
+        (look.pitch_vel, look.yaw_vel) = (0.0, 0.0);
+        if b.spawn_yaw.is_some() {
+            b.spawn_yaw = Some(angles.y);
+        }
+    }
 }
 
 /// Releases bot bookkeeping when a fake client leaves (`ClientDisconnect`).

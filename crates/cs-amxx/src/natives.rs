@@ -25,6 +25,7 @@ use crate::cvars::CvarStore;
 use crate::fakemeta::FakemetaState;
 use crate::files::{AmxxFs, FileStore};
 use crate::format::PlayerIdent;
+use crate::ham::{HamItemInfo, HamState, HamValue};
 use crate::hud::HudChannels;
 use crate::json::JsonStore;
 use crate::lifecycle::{AutoConfig, Configs};
@@ -149,6 +150,10 @@ pub enum HamFunction {
     Use = 43,
     Blocked = 44,
     Respawn = 45,
+    Center = 48,
+    EyePosition = 49,
+    EarPosition = 50,
+    BodyTarget = 51,
     PlayerJump = 55,
     PlayerDuck = 56,
     PlayerPreThink = 57,
@@ -202,25 +207,6 @@ pub enum HamFunction {
     ItemGetItemInfo = 419,
 }
 
-/// What the hooks of the Ham function that runs now have decided.
-#[derive(Default)]
-pub(crate) struct HamReturn {
-    /// The strongest `HAM_*` result so far.
-    pub(crate) status: i32,
-    pub(crate) set: Option<i32>,
-    /// What the game's own function returned.
-    pub(crate) original: i32,
-}
-
-impl HamReturn {
-    pub(crate) fn value(&self) -> i32 {
-        match self.set {
-            Some(set) if self.status >= HAM_OVERRIDE => set,
-            _ => self.original,
-        }
-    }
-}
-
 impl HamFunction {
     /// The game has a place where hooks of this function run.
     pub(crate) fn is_called(self) -> bool {
@@ -234,6 +220,7 @@ impl HamFunction {
                 | Touch
                 | Think
                 | Blocked
+                | Use
                 | PlayerPreThink
                 | PlayerPostThink
                 | PlayerJump
@@ -288,6 +275,10 @@ impl TryFrom<i32> for HamFunction {
             43 => Ok(Self::Use),
             44 => Ok(Self::Blocked),
             45 => Ok(Self::Respawn),
+            48 => Ok(Self::Center),
+            49 => Ok(Self::EyePosition),
+            50 => Ok(Self::EarPosition),
+            51 => Ok(Self::BodyTarget),
             55 => Ok(Self::PlayerJump),
             56 => Ok(Self::PlayerDuck),
             57 => Ok(Self::PlayerPreThink),
@@ -485,6 +476,27 @@ pub trait AmxxCsHooks {
     ) -> i32 {
         0
     }
+    /// The Ham functions that take or return more than numbers; `None`: not here, or not now.
+    fn run_ham(
+        &mut self,
+        _func: HamFunction,
+        _ent: u16,
+        _eng: &mut EngineApi<'_>,
+        _args: &[HamValue],
+        _trace: Option<&cs_engine::EntTrace>,
+    ) -> Option<HamValue> {
+        None
+    }
+    /// `GetItemInfo` of a weapon.
+    fn weapon_item_info(&self, _weapon_id: u8) -> Option<HamItemInfo> {
+        None
+    }
+
+    /// The cost, the cost and the size of a bought clip, the size of the gun's clip, the most
+    /// rounds and the ammo type of a weapon (`WeaponInfoStruct`).
+    fn weapon_info(&self, _weapon_id: u8) -> Option<[i32; 6]> {
+        None
+    }
 
     // --- GAP-203 Extended cstrike / fun / engine / amxmodx hooks ---
     fn get_user_defuse(&self, _slot: u8) -> bool {
@@ -572,6 +584,14 @@ pub trait AmxxCsHooks {
         _element: usize,
         _value: i32,
     ) -> bool {
+        false
+    }
+    /// A member that holds text, by its name in the original.
+    fn ent_text(&self, _ent: u16, _member: &str, _element: usize) -> Option<String> {
+        None
+    }
+    /// Changes such a member; `false` when it is not known or cannot be changed now.
+    fn set_ent_text(&mut self, _ent: u16, _member: &str, _element: usize, _text: &str) -> bool {
         false
     }
     fn use_entity(&mut self, _used: u16, _activator: u16, _eng: &mut EngineApi<'_>) -> bool {
@@ -700,6 +720,8 @@ pub struct CsxPlayerStats {
     pub hits: i32,
     pub damage: i32,
     pub bodyhits: [i32; 8],
+    /// Defusions begun, bombs defused, planted and exploded.
+    pub objectives: [i32; 4],
     pub name: String,
     pub authid: String,
 }
@@ -776,12 +798,15 @@ pub struct AmxxHostState {
     pub external_rpc: Option<Arc<dyn AmxxExternalRpc>>,
     pub entities: crate::entities::SharedEntityMemory,
     pub(crate) calls: PluginCalls,
+    /// The calls of plugins since somebody listens: the plugin, the function, the microseconds.
+    pub(crate) heard: Option<Vec<(usize, String, u64)>>,
     /// Files, folders and the vault plugins have open.
     pub(crate) files: FileStore,
     pub(crate) fs: AmxxFs,
     pub(crate) localinfo: HashMap<String, String>,
     pub(crate) error_logs: Vec<String>,
     pub(crate) parsers: ParserStore,
+    pub(crate) game_configs: crate::gameconfig::GameConfigs,
     pub(crate) json: JsonStore,
     pub(crate) regexes: Handles<Expression>,
     /// Translation keys by their number (`CreateLangKey`).
@@ -816,9 +841,7 @@ pub struct AmxxHostState {
     pub(crate) msg_builder: Option<MessageBuilder>,
     pub(crate) ham_hooks: Vec<RegisteredHam>,
     pub(crate) next_ham_handle: i32,
-    pub(crate) ham_param_overrides: HashMap<i32, i32>,
-    pub(crate) ham_vector_overrides: HashMap<i32, Vec3>,
-    pub(crate) ham_return: HamReturn,
+    pub(crate) ham: HamState,
     pub(crate) client_cvars: crate::client_cvars::Queries,
     pub(crate) containers: ContainerStore,
     pub(crate) fakemeta: FakemetaState,
@@ -903,12 +926,14 @@ impl AmxxHostState {
             lang_search_dirs: Vec::new(),
             external_rpc: None,
             entities: Default::default(),
+            heard: None,
             calls: PluginCalls::default(),
             files: FileStore::default(),
             fs: AmxxFs::default(),
             localinfo: HashMap::new(),
             error_logs: Vec::new(),
             parsers: ParserStore::default(),
+            game_configs: Default::default(),
             json: JsonStore::default(),
             regexes: crate::regex::store(),
             lang_keys: Vec::new(),
@@ -939,9 +964,7 @@ impl AmxxHostState {
             msg_builder: None,
             ham_hooks: Vec::new(),
             next_ham_handle: 1,
-            ham_param_overrides: HashMap::new(),
-            ham_vector_overrides: HashMap::new(),
-            ham_return: HamReturn::default(),
+            ham: HamState::default(),
             client_cvars: Default::default(),
             containers: ContainerStore::new(),
             fakemeta: FakemetaState::new(),
@@ -1146,6 +1169,31 @@ impl AmxxHostState {
             let stats = self.csx_stats.entry(key).or_default();
             stats.shots = stats.shots.saturating_add(1);
         }
+    }
+
+    /// Counts what a player did with the bomb, by its place in [`CsxPlayerStats::objectives`].
+    /// Who has no other statistics yet gets a rank by it.
+    pub(crate) fn record_objective(&mut self, eng: &EngineApi<'_>, slot: u8, what: usize) {
+        let key = self.csx_key_for_slot(eng, slot);
+        let stats = self.csx_stats.entry(key).or_default();
+        stats.objectives[what] = stats.objectives[what].saturating_add(1);
+        self.record_csx_score(eng, slot);
+    }
+
+    fn record_csx_score(&mut self, eng: &EngineApi<'_>, slot: u8) {
+        let key = self.csx_key_for_slot(eng, slot);
+        let st = self.csx_stats.entry(key.clone()).or_default();
+        let score = f64::from(st.kills - st.deaths) + f64::from(st.damage) * 0.0001;
+        let payload = format!(
+            "{{\"name\":\"{}\",\"k\":{},\"d\":{},\"hs\":{},\"dmg\":{}}}",
+            st.name.replace('"', "'"),
+            st.kills,
+            st.deaths,
+            st.headshots,
+            st.damage
+        );
+        let mut svc = self.services.lock();
+        svc.leaderboards.upsert("csx", key, score, payload);
     }
 
     /// Updates `csx` damage counters and upserts into shared `LeaderboardStore` (`"csx"`).
@@ -1453,49 +1501,48 @@ impl AmxxNativeDispatch<'_, '_> {
         Ok(entry.rank as i32)
     }
 
-    // --- nvault.inc ---
-    // --- hamsandwich ExecuteHam / ExecuteHamB ---
-    fn native_execute_ham(
-        &mut self,
-        vm: &mut PawnVm,
-        params_addr: i32,
-        broadcast_hooks: bool,
-    ) -> Result<i32, AmxError> {
-        let argc = vm.param_count(params_addr)?;
-        let func_id = vm.param(params_addr, 1)?;
-        let ent_idx = vm.param(params_addr, 2)?;
-        let Ok(func) = HamFunction::try_from(func_id) else {
+    /// `get_stats2(index, stats[4], authid[], authidlen)`: the next index, 0 at the end.
+    pub(crate) fn get_objectives(&mut self, vm: &mut PawnVm, p: i32) -> Result<i32, AmxError> {
+        let Ok(index) = usize::try_from(vm.param(p, 1)?) else {
             return Ok(0);
         };
-        let Ok(eid) = u16::try_from(ent_idx) else {
+        let (entry, total) = {
+            let svc = self.state.services.lock();
+            let boards = &svc.leaderboards;
+            (boards.get_by_rank("csx", index + 1), boards.count("csx"))
+        };
+        let Some(entry) = entry else {
             return Ok(0);
         };
-        let mut extra = Vec::new();
-        for i in 3..=argc {
-            extra.push(vm.arg(params_addr, i)?);
+        let stats = self.state.csx_stats.get(&entry.key);
+        let done = stats.map_or([0; 4], |s| s.objectives);
+        crate::containers::write_cells(vm, vm.param(p, 2)?, &done)?;
+        if vm.param_or(p, 4, 0)? > 0 {
+            let id = stats.map_or(&entry.key, |s| &s.authid);
+            crate::players::put(vm, p, 3, id.as_bytes())?;
         }
-
-        if broadcast_hooks {
-            let classname = self
-                .resolve_edict(ent_idx)
-                .and_then(|e| self.eng.ent(e))
-                .map(|v| v.classname.clone())
-                .unwrap_or_else(|| "player".to_string());
-            let mut args = vec![ent_idx];
-            args.extend_from_slice(&extra);
-            let outer = std::mem::take(&mut self.state.ham_return);
-            self.run_ham_hooks(vm, func, &classname, false, &mut args);
-            if self.state.ham_return.status < HAM_SUPERCEDE {
-                self.state.ham_return.original =
-                    self.hooks.execute_ham(func, eid, self.eng, &args[1..]);
-            }
-            self.run_ham_hooks(vm, func, &classname, true, &mut args);
-            return Ok(std::mem::replace(&mut self.state.ham_return, outer).value());
-        }
-
-        Ok(self.hooks.execute_ham(func, eid, self.eng, &extra))
+        let next = index + 1;
+        Ok(if next < total { next as i32 } else { 0 })
     }
 
+    /// `get_user_stats2(index, stats[4])`: the rank, 0 without one.
+    pub(crate) fn get_user_objectives(&mut self, vm: &mut PawnVm, p: i32) -> Result<i32, AmxError> {
+        let slot = self.player(vm, p, 1)?;
+        let key = self.state.csx_key_for_slot(self.eng, slot);
+        let rank = self.state.services.lock().leaderboards.rank("csx", &key);
+        let Some((entry, _)) = rank else {
+            return Ok(0);
+        };
+        let done = self
+            .state
+            .csx_stats
+            .get(&key)
+            .map_or([0; 4], |s| s.objectives);
+        crate::containers::write_cells(vm, vm.param(p, 2)?, &done)?;
+        Ok(entry.rank as i32)
+    }
+
+    // --- nvault.inc ---
     // --- reapi subset ---
     fn native_rg_give_item(&mut self, vm: &mut PawnVm, params_addr: i32) -> Result<i32, AmxError> {
         let argc = vm.param_count(params_addr)?;
@@ -1724,41 +1771,6 @@ impl AmxxNativeDispatch<'_, '_> {
 
     /// Runs the hooks of a function that a plugin calls by `ExecuteHamB`; each one sees the
     /// parameters as the hooks before it left them.
-    fn run_ham_hooks(
-        &mut self,
-        vm: &mut PawnVm,
-        function: HamFunction,
-        classname: &str,
-        post: bool,
-        args: &mut [i32],
-    ) {
-        let matching: Vec<(usize, String)> = self
-            .state
-            .ham_hooks
-            .iter()
-            .filter(|h| {
-                h.enabled
-                    && h.function == Some(function)
-                    && h.post == post
-                    && h.classname == classname
-            })
-            .map(|h| (h.plugin_idx, h.callback.clone()))
-            .collect();
-        for (plugin, callback) in matching {
-            self.state.ham_param_overrides.clear();
-            if let Some(ret) = self.call_with_cells(vm, plugin, &callback, args) {
-                let status = &mut self.state.ham_return.status;
-                *status = (*status).max(ret);
-            }
-            for (number, value) in std::mem::take(&mut self.state.ham_param_overrides) {
-                let at = usize::try_from(number - 1).unwrap_or(usize::MAX);
-                if let Some(arg) = args.get_mut(at) {
-                    *arg = value;
-                }
-            }
-        }
-    }
-
     pub(crate) fn register_ham_hook_inner(
         &mut self,
         vm: &PawnVm,

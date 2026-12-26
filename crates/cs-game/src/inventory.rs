@@ -895,6 +895,7 @@ fn default_touch(
     {
         return false;
     }
+    let slot = have_ctx.slot;
     let Some(p) = player_ref(g, slot) else {
         return false;
     };
@@ -993,9 +994,15 @@ pub(crate) fn give_default_items(g: &mut GameState, eng: &mut EngineApi<'_>, slo
     let Some((team, is_vip)) = player_ref(g, slot).map(|p| (p.team, p.is_vip)) else {
         return;
     };
+    let playing = matches!(
+        team,
+        crate::player::Team::Ct | crate::player::Team::Terrorist
+    );
+    if playing && !g.no_knives {
+        give_named_item(g, eng, slot, "weapon_knife");
+    }
     match team {
         crate::player::Team::Ct => {
-            give_named_item(g, eng, slot, "weapon_knife");
             give_named_item(g, eng, slot, "weapon_usp");
             give_ammo(
                 g,
@@ -1007,7 +1014,6 @@ pub(crate) fn give_default_items(g: &mut GameState, eng: &mut EngineApi<'_>, slo
             );
         }
         crate::player::Team::Terrorist => {
-            give_named_item(g, eng, slot, "weapon_knife");
             give_named_item(g, eng, slot, "weapon_glock18");
             give_ammo(g, eng, slot, 40, Some("9mm"), -1);
         }
@@ -1799,6 +1805,25 @@ impl GameEntity for WeaponBox {
         "weaponbox"
     }
 
+    fn member(&self, name: &str, element: usize) -> Option<i32> {
+        match name {
+            "m_bIsBomb" => Some(i32::from(self.is_bomb)),
+            "m_rgAmmo" => self.ammo.get(element).copied(),
+            "m_cAmmoTypes" => Some(self.ammo_names.iter().flatten().count() as i32),
+            _ => None,
+        }
+    }
+
+    fn packed_weapon(&self) -> Option<&crate::weapons::Weapon> {
+        let mut items = self.items.iter().skip(1).flatten();
+        items.next().map(|item| &item.weapon)
+    }
+
+    fn packed_weapon_mut(&mut self) -> Option<&mut crate::weapons::Weapon> {
+        let mut items = self.items.iter_mut().skip(1).flatten();
+        items.next().map(|item| &mut item.weapon)
+    }
+
     fn is_dropped_bomb(&self) -> bool {
         self.is_bomb
     }
@@ -2072,7 +2097,22 @@ pub(crate) struct Armoury {
     already_counted: bool,
 }
 
+crate::amxx_members::members! { read_armoury, write_armoury, Armoury,
+    "m_iItem" => item,
+    "m_iCount" => count,
+    "m_iInitialCount" => initial_count,
+    "m_bAlreadyCounted" => already_counted,
+}
+
 impl GameEntity for Armoury {
+    fn member(&self, name: &str, _: usize) -> Option<i32> {
+        read_armoury(self, name)
+    }
+
+    fn set_member(&mut self, name: &str, _: usize, cell: i32, _: Option<EdictId>) -> bool {
+        write_armoury(self, name, cell)
+    }
+
     fn classname(&self) -> &'static str {
         "armoury_entity"
     }
@@ -2632,6 +2672,8 @@ impl GameEntity for WorldWeapon {
             self.item = Some(item);
             return;
         }
+        let slot = have_ctx.slot;
+        let other = eng.client_edict(slot);
         let allowed = !bot_refuses_weapon(g, slot, weapon)
             && player_ref(g, slot).is_some_and(|p| can_have_player_item(eng, p, slot, weapon));
         if !allowed {

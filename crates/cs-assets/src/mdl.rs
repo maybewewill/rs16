@@ -1714,6 +1714,24 @@ impl StudioPoseData {
         studio_body_variations(&self.data)
     }
 
+    /// `studiohdr_t::min` and `max`: the box the model should move with.
+    pub fn movement_box(&self) -> Option<(Vec3, Vec3)> {
+        self.box_at(88)
+    }
+
+    /// `mstudioseqdesc_t::bbmin` and `bbmax`: the box around one sequence.
+    pub fn sequence_box(&self, sequence: usize) -> Option<(Vec3, Vec3)> {
+        self.sequences.get(sequence)?;
+        let table = usize::try_from(read_i32(&self.data, 168).ok()?).ok()?;
+        self.box_at(table.checked_add(sequence * 176 + 96)?)
+    }
+
+    fn box_at(&self, at: usize) -> Option<(Vec3, Vec3)> {
+        let number = |i: usize| read_f32(&self.data, at.checked_add(i * 4)?).ok();
+        let vector = |i| Some(Vec3::new(number(i)?, number(i + 1)?, number(i + 2)?));
+        Some((vector(0)?, vector(3)?))
+    }
+
     /// Reads the tables a pose needs from the bytes of a `.mdl` file. Refuses (never panics)
     /// a file that is not IDST v10, is cut short, has more bones or hitboxes than the engine's
     /// arrays hold, a bone whose parent does not come before it, a controller reference

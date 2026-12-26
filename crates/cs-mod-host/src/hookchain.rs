@@ -1,6 +1,6 @@
 //! Priority-ordered ReAPI-style pre/post hook chains across [`HookId`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cs_mod_api::{HookId, HookPhase};
@@ -16,6 +16,9 @@ pub struct HookSubscriber {
 pub struct HookTable {
     entries: BTreeMap<(HookId, HookPhase), Vec<HookSubscriber>>,
     seq: usize,
+    /// The names, of classes or messages, each plugin wants to hear of in a hook; `None` is all of
+    /// them, as is a hook that is not here.
+    only: BTreeMap<HookId, BTreeMap<String, Option<BTreeSet<String>>>>,
 }
 
 impl HookTable {
@@ -38,6 +41,35 @@ impl HookTable {
         for list in self.entries.values_mut() {
             list.retain(|s| s.mod_id != mod_id);
         }
+        for mods in self.only.values_mut() {
+            mods.remove(mod_id);
+        }
+    }
+
+    /// The hook of the plugin is for this name too, or for all of them.
+    pub fn want(&mut self, mod_id: &str, hook: HookId, name: Option<&str>) {
+        let mods = self.only.entry(hook).or_default();
+        let only = mods.entry(mod_id.to_string());
+        match (name, only.or_insert_with(|| Some(BTreeSet::new()))) {
+            (Some(name), Some(only)) => {
+                only.insert(name.to_string());
+            }
+            (None, only) => *only = None,
+            // All of them already.
+            (Some(_), None) => {}
+        }
+    }
+
+    /// Those of [`subscribers`](Self::subscribers) that want to hear of one of `names`.
+    pub fn listeners(&self, hook: HookId, phase: HookPhase, names: &[String]) -> Vec<String> {
+        let mut mods = self.subscribers(hook, phase);
+        if let Some(only) = self.only.get(&hook) {
+            mods.retain(|id| match only.get(id) {
+                Some(Some(only)) => names.iter().any(|name| only.contains(name)),
+                _ => true,
+            });
+        }
+        mods
     }
 
     pub fn subscribers(&self, hook: HookId, phase: HookPhase) -> Vec<String> {

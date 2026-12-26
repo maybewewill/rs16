@@ -9,6 +9,7 @@ use cs_proto48::messages::{
     SoundMsg, svc, write_svc_centerprint, write_svc_lightstyle, write_svc_print, write_svc_sound,
     write_svc_stufftext, write_svc_usermsg,
 };
+use cs_proto48::msgcheck::MAX_USER_MSG_DATA;
 use cs_proto48::netchan::MAX_MSGLEN;
 use cs_proto48::tempent::TempEntity;
 use cs_proto48::usermsg::CsUserMsg;
@@ -17,7 +18,7 @@ use glam::Vec3;
 use crate::client::ClientState;
 use crate::edict::EdictId;
 use crate::game::EngineApi;
-use crate::signon::{INIT_BUFFER_BUDGET, MAX_LIGHTSTYLES};
+use crate::signon::{INIT_BUFFER_BUDGET, MAX_LIGHTSTYLES, default_light_styles};
 use crate::unlag::userinfo_lw;
 
 /// Bytes of text `client_print`, `print_all`, `center_print` and `stufftext` send at most.
@@ -26,8 +27,40 @@ pub const MAX_MESSAGE_TEXT: usize = 1024;
 /// goes out as a fragment stream; a longer message is dropped.
 const MAX_SEND_BYTES: usize = MAX_MSGLEN;
 
-/// `MAX_USER_MSG_DATA` (ReHLDS `host.h`, 192).
-const MAX_USER_MSG_DATA: usize = 192;
+/// Bytes that a word of the chat may have from its `#` on: the client looks it up as the name of a
+/// translation (client.dll 0x10064340), and no name is nearly as long.
+const MAX_CHAT_NAME: usize = 120;
+
+/// The payload of a `SayText` or `TextMsg` whose text has a longer word than that: spaces divide
+/// it. The text stands behind a number; what comes after it are parameters, which are not looked up.
+fn divide_long_names(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = payload.to_vec();
+    let mut name = 0;
+    let mut divided = false;
+    // Whether a space takes the place of the letter that the byte belongs to.
+    let mut gap = false;
+    for byte in out.iter_mut().skip(1).take_while(|b| **b != 0) {
+        let inside_a_letter = *byte & 0xC0 == 0x80;
+        gap &= inside_a_letter;
+        if gap {
+            *byte = b' ';
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            name = 0;
+        } else if name > 0 || *byte == b'#' {
+            name += 1;
+        }
+        if name > MAX_CHAT_NAME && (!inside_a_letter || name > MAX_CHAT_NAME + 4) {
+            *byte = b' ';
+            name = 0;
+            divided = true;
+            gap = true;
+        }
+    }
+    divided.then_some(out)
+}
+
 /// Bytes of a light style pattern the engine keeps. ReHLDS `PF_lightstyle_I`
 /// (`rehlds/engine/pr_cmds.cpp`, read 2026-11-21) copies the pattern with `Q_strlcpy` into a
 /// buffer of `MAX_LIGHTSTYLE_SIZE` (64, `rehlds/common/qlimits.h`) bytes, which holds the
@@ -403,6 +436,16 @@ impl EngineApi<'_> {
             let bytes = message.len() - 2;
             tracing::warn!(name, bytes, "user message too long for a client, not sent");
             return false;
+        }
+        let chat = match self.usermsgs.get_by_id(message[0]) {
+            Some(d) if d.name == "SayText" => true,
+            // `HUD_PRINTTALK` and `HUD_PRINTRADIO`; the others go elsewhere on the screen.
+            Some(d) if d.name == "TextMsg" => matches!(message.get(2), Some(3 | 5)),
+            _ => false,
+        };
+        if chat && let Some(divided) = divide_long_names(&message[2..]) {
+            self.send(dest, &[&message[..2], &divided].concat());
+            return true;
         }
         self.send(dest, message);
         true
@@ -837,6 +880,11 @@ impl EngineApi<'_> {
         self.precache.decal_index(name)
     }
 
+    /// How many decals the server has told its clients of.
+    pub fn decal_count(&self) -> usize {
+        self.precache.decals().len()
+    }
+
     /// Sends a temp entity built by one of the [`cs_proto48::tempent`] functions to `dest`;
     /// [`temp_entity`](Self::temp_entity) with the effect and its payload taken from `te`.
     pub fn send_temp_entity(&mut self, dest: MsgDest, te: &TempEntity) {
@@ -979,6 +1027,13 @@ impl EngineApi<'_> {
         write_svc_lightstyle(&mut w, index, pattern);
         self.send(MsgDest::All, w.as_slice());
     }
+
+    /// Gives light style `index` back what it has when a map starts.
+    pub fn reset_light_style(&mut self, index: u8) {
+        if let Some(pattern) = default_light_styles().get(usize::from(index)) {
+            self.light_style(index, pattern);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -991,6 +1046,29 @@ mod tests {
         assert!(sound_entity_fits(2047));
         assert!(!sound_entity_fits(2048));
         assert!(!sound_entity_fits(u16::MAX));
+    }
+
+    #[test]
+    fn a_long_name_in_the_chat_is_divided() {
+        let said = |text: &str, more: &str| {
+            let payload = [b"\x01", text.as_bytes(), b"\0", more.as_bytes(), b"\0"].concat();
+            divide_long_names(&payload).map(|out| {
+                assert_eq!(out.len(), payload.len());
+                assert!(out.ends_with(&[more.as_bytes(), b"\0"].concat()));
+                String::from_utf8(out[1..=text.len()].to_vec()).unwrap()
+            })
+        };
+        let long = "x".repeat(150);
+        assert_eq!(said("#1 hello #2", ""), None);
+        assert_eq!(said(&long, ""), None, "no name");
+        assert_eq!(said("%s", &format!("#{long}")), None, "a parameter");
+        assert_eq!(said(&format!("#{}", "x".repeat(119)), ""), None);
+        let parts = |text: &str| {
+            let text = said(text, "").unwrap();
+            text.split(' ').map(str::len).collect::<Vec<_>>()
+        };
+        assert_eq!(parts(&format!("a#{long}")), [1 + 120, 30]);
+        assert_eq!(parts(&format!("#{}", "ж".repeat(75)))[0], 121);
     }
 
     use super::*;

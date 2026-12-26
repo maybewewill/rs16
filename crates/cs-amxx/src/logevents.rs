@@ -37,8 +37,15 @@ impl LogEvents {
     }
 }
 
+/// The parts of a line of the server log: `World triggered "Round_Start"` has two.
+pub fn log_parts(line: &str) -> Vec<String> {
+    let parts = split(line.trim_end_matches('\n').as_bytes());
+    let text = |part: Vec<u8>| String::from_utf8_lossy(&part).into_owned();
+    parts.into_iter().map(text).collect()
+}
+
 /// Splits a line at its quotes and brackets: `World triggered "Round_Start"` has two arguments.
-fn split(line: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn split(line: &[u8]) -> Vec<Vec<u8>> {
     let mut args = Vec::new();
     let mut rest = line;
     while let Some(&first) = rest.first() {

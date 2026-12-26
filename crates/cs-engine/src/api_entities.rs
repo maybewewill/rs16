@@ -364,6 +364,26 @@ impl EngineApi<'_> {
         self.cvars.set_fcvar_flags(name, flags);
     }
 
+    /// The default and the help text of a cvar.
+    pub fn cvar_help(&self, name: &str) -> Option<(String, String)> {
+        let cvar = self.cvars.get(name)?;
+        Some((cvar.default_value.clone(), cvar.description.clone()))
+    }
+
+    pub fn set_cvar_help(&mut self, name: &str, text: &str) {
+        self.cvars.set_description(name, text);
+    }
+
+    /// The lower and the upper limit of a cvar.
+    pub fn cvar_bounds(&self, name: &str) -> [Option<f32>; 2] {
+        self.cvars.bounds(name)
+    }
+
+    /// See [`cs_cvar::CVarRegistry::set_bounds`].
+    pub fn set_cvar_bounds(&mut self, name: &str, bounds: [Option<f32>; 2]) -> bool {
+        self.cvars.set_bounds(name, bounds)
+    }
+
     /// Traces `hull` from `start` to `end` through the world model only; for a trace that
     /// also hits entities see [`trace_hull_ents`](Self::trace_hull_ents). Without collision data
     /// (stub map) nothing is hit: fraction 1, `end_pos = end`. A `start` or `end` outside the

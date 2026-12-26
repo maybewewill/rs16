@@ -201,6 +201,33 @@ fn a_bullet_goes_through_a_player_and_hurts_the_next() {
 }
 
 #[test]
+fn a_bullet_passes_the_parts_that_are_closed_to_the_shooter() {
+    let shoot = |zones: &'static [(Option<u8>, Option<u8>, u8)]| {
+        let mut b = arena();
+        b.run(move |game, eng| {
+            put(eng, 0, Vec3::ZERO);
+            put(eng, 1, Vec3::new(216.0, 0.0, 0.0));
+            put(eng, 2, Vec3::new(416.0, 0.0, 0.0));
+            for &(attacker, target, parts) in zones {
+                eng.set_hit_zones(attacker, target, parts);
+            }
+            let bullet = rifle_bullet(eye(Vec3::ZERO), 1, 0);
+            game.test_fire_bullets3(eng, 0, None, Vec3::ZERO, &bullet);
+        });
+        100.0 - health(&mut b, 1)
+    };
+    let open = shoot(&[]);
+    assert!(open > 0.0);
+    // No part of the target, for this shooter or for all; no part of anybody.
+    assert_eq!(shoot(&[(Some(0), Some(1), 0)]), 0.0);
+    assert_eq!(shoot(&[(None, Some(1), 0)]), 0.0);
+    assert_eq!(shoot(&[(None, None, 0)]), 0.0);
+    // The rules of others, and rules that are taken back.
+    assert_eq!(shoot(&[(Some(2), Some(1), 0), (Some(0), Some(2), 0)]), open);
+    assert_eq!(shoot(&[(None, None, 0), (Some(0), Some(1), 255)]), open);
+}
+
+#[test]
 fn spread_uses_the_shared_seed() {
     // A player's spread is two `UTIL_SharedRandomFloat` draws per axis, seeds `seed`..`seed + 3`.
     let mut b = arena();

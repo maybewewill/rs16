@@ -114,6 +114,14 @@ pub struct Economy {
     loser_bonus: i32,
 }
 
+crate::amxx_members::members! { read_economy, write_economy, Economy,
+    "m_iAccountCT" => account_ct,
+    "m_iAccountTerrorist" => account_terrorist,
+    "m_iNumConsecutiveCTLoses" => consecutive_ct_loses,
+    "m_iNumConsecutiveTerroristLoses" => consecutive_terrorist_loses,
+    "m_iLoserBonus" => loser_bonus,
+}
+
 impl Default for Economy {
     /// The constructor of `CHalfLifeMultiplay`: nothing owed, no streaks, the default bonus.
     fn default() -> Self {

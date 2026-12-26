@@ -2,9 +2,11 @@
 //! the map, and the names of weapons and items.
 
 use crate::natives::AmxxHostState;
+use crate::natives_modules::csw_to_weapon_name;
 use crate::players::put;
 use crate::table::{NativeFn, StateFn};
 use crate::vm::{AmxError, PawnVm};
+use cs_engine::EngineApi;
 
 type Res = Result<i32, AmxError>;
 
@@ -232,7 +234,7 @@ impl MapStats {
         if let Some(i) = weapon.checked_sub(FIRST_CUSTOM) {
             return self.custom.get(i).map(|c| if log { &*c.1 } else { &*c.0 });
         }
-        let name = ITEMS.iter().find(|i| i.0 == weapon as i32 && i.0 <= 30)?.1;
+        let name = csw_to_weapon_name(weapon as i32)?.strip_prefix("weapon_")?;
         Some(if log && name == "hegrenade" {
             "grenade"
         } else {
@@ -240,23 +242,6 @@ impl MapStats {
         })
     }
 }
-
-/// `CSI_*`: number, name, other name of the buy commands, `CS_WEAPONCLASS_*`.
-#[rustfmt::skip]
-const ITEMS: &[(i32, &str, &str, i32)] = &[
-    (1, "p228", "228compact", 2), (3, "scout", "", 8), (4, "hegrenade", "hegren", 3),
-    (5, "xm1014", "autoshotgun", 5), (6, "c4", "", 0), (7, "mac10", "", 4),
-    (8, "aug", "bullpup", 7), (9, "smokegrenade", "sgren", 3), (10, "elite", "elites", 2),
-    (11, "fiveseven", "fn57", 2), (12, "ump45", "sm", 4), (13, "sg550", "krieg550", 8),
-    (14, "galil", "defender", 7), (15, "famas", "clarion", 7), (16, "usp", "km45", 2),
-    (17, "glock18", "glock", 2), (18, "awp", "magnum", 8), (19, "mp5navy", "mp5", 4),
-    (20, "m249", "", 6), (21, "m3", "12gauge", 5), (22, "m4a1", "", 7), (23, "tmp", "mp", 4),
-    (24, "g3sg1", "d3au1", 8), (25, "flashbang", "flash", 3), (26, "deagle", "nighthawk", 2),
-    (27, "sg552", "krieg552", 7), (28, "ak47", "cv47", 7), (29, "knife", "", 1),
-    (30, "p90", "c90", 4), (31, "vest", "kevlar", 0), (32, "vesthelm", "assaultsuit", 0),
-    (33, "defuser", "thighpack", 0), (34, "nvgs", "", 0), (35, "shield", "shieldgun", 0),
-    (36, "primammo", "buyammo1", 0), (37, "secammo", "buyammo2", 0),
-];
 
 fn fail<T>(text: impl Into<String>) -> Result<T, AmxError> {
     Err(AmxError::Native(text.into()))
@@ -377,56 +362,36 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
     }),
     ("xmod_get_maxweapons", |_, _, _| Ok(WEAPONS as i32)),
     ("xmod_get_stats_size", |_, _, _| Ok(8)),
-    ("cs_get_item_id", |_, vm, p| {
-        let name = vm.param_string(p, 1)?;
-        let short = name
-            .strip_prefix("weapon_")
-            .or_else(|| name.strip_prefix("item_"));
-        let short = short.unwrap_or(&name);
-        let item = ITEMS
-            .iter()
-            .find(|i| i.1 == short || !i.2.is_empty() && i.2 == short);
-        if vm.param_count(p)? >= 2 {
-            vm.write_cell(vm.param(p, 2)?, item.map_or(0, |i| i.3))?;
-        }
-        Ok(item.map_or(0, |i| i.0))
-    }),
-    ("cs_get_item_alias", |_, vm, p| {
-        let id = vm.param(p, 1)?;
-        let Some(item) = ITEMS.iter().find(|i| i.0 == id) else {
-            return Ok(0);
-        };
-        put(vm, p, 2, item.1.as_bytes())?;
-        if vm.param_or(p, 5, 0)? > 0 {
-            put(vm, p, 4, item.2.as_bytes())?;
-        }
-        Ok(1)
-    }),
 ];
 
+/// `get_map_objectives`: 1 bomb, 2 hostages, 4 VIP, 8 escape.
+pub fn map_objectives(eng: &EngineApi<'_>) -> i32 {
+    let kinds: [(i32, &[&str]); 4] = [
+        (1, &["func_bomb_target", "info_bomb_target"]),
+        (
+            2,
+            &[
+                "func_hostage_rescue",
+                "info_hostage_rescue",
+                "hostage_entity",
+                "monster_scientist",
+            ],
+        ),
+        (4, &["func_vip_safetyzone", "info_vip_start"]),
+        (8, &["func_escapezone"]),
+    ];
+    let here = |names: &&[&str]| {
+        names
+            .iter()
+            .any(|n| eng.find_by_classname(None, n).is_some())
+    };
+    kinds.iter().filter(|k| here(&k.1)).map(|k| k.0).sum()
+}
+
 pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
-    ("get_map_objectives", |d, _, _| {
-        let kinds: [(i32, &[&str]); 4] = [
-            (1, &["func_bomb_target", "info_bomb_target"]),
-            (
-                2,
-                &[
-                    "func_hostage_rescue",
-                    "info_hostage_rescue",
-                    "hostage_entity",
-                    "monster_scientist",
-                ],
-            ),
-            (4, &["func_vip_safetyzone", "info_vip_start"]),
-            (8, &["func_escapezone"]),
-        ];
-        let here = |names: &&[&str]| {
-            names
-                .iter()
-                .any(|n| d.eng.find_by_classname(None, n).is_some())
-        };
-        Ok(kinds.iter().filter(|k| here(&k.1)).map(|k| k.0).sum())
-    }),
+    ("get_stats2", |d, vm, p| d.get_objectives(vm, p)),
+    ("get_user_stats2", |d, vm, p| d.get_user_objectives(vm, p)),
+    ("get_map_objectives", |d, _, _| Ok(map_objectives(d.eng))),
     ("custom_weapon_dmg", |d, vm, p| {
         let weapon = custom(d.state, vm, p)? as i32;
         let (attacker, victim) = (client(vm, p, 2)?, client(vm, p, 3)?);

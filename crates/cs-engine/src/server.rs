@@ -523,6 +523,7 @@ impl<G: GameDll> Server<G> {
             available_maps: Vec::new(),
             voice_bridge: None,
         });
+        server.publish_infos();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(hpk_dir) = assets.hpk_dir {
             server.set_hpk_dir(hpk_dir);
@@ -1295,6 +1296,12 @@ impl<G: GameDll> Server<G> {
     #[doc(hidden)]
     pub fn link_snapshot(&self, id: crate::edict::EdictId) -> Option<crate::world::LinkSnapshot> {
         self.world.link_snapshot(id)
+    }
+
+    /// Lets `f` at the game and the engine between two frames. For tools and tests, which ask a
+    /// standing server; the server itself never needs it.
+    pub fn outside_frame<R>(&mut self, f: impl FnOnce(&mut G, &mut EngineApi<'_>) -> R) -> R {
+        self.with_game(f)
     }
 
     /// Calls into the game, then drains what it queued.

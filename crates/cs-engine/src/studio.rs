@@ -1043,6 +1043,52 @@ impl EngineApi<'_> {
         self.precache.studio_model(index).cloned()
     }
 
+    /// `SetController` (HLSDK `animation.cpp` 326-375, read 2026-11-23) behind
+    /// `CBaseAnimating::SetBoneController`: sets `pev->controller[controller]` from `value` and
+    /// the model's range for that controller. Returns the value the controller now stands for;
+    /// `value` itself when the model has no such controller, `None` when there is no model.
+    /// Quirk kept: controller 4 (the mouth) writes past `controller[4]`, into `blending[0]`.
+    pub fn set_bone_controller(
+        &mut self,
+        id: EdictId,
+        controller: usize,
+        mut value: f32,
+    ) -> Option<f32> {
+        let model = self.studio_model(self.ent(id)?.modelindex)?;
+        let mut all = model.controllers.iter();
+        let Some(bc) = all.find(|c| c.index == controller as i32) else {
+            return Some(value);
+        };
+        if bc.kind & (STUDIO_XR | STUDIO_YR | STUDIO_ZR) != 0 {
+            if bc.end < bc.start {
+                value = -value;
+            }
+            if bc.end > bc.start + 359.0 {
+                if value > 360.0 {
+                    value -= (f64::from(value) / 360.0) as i64 as f32 * 360.0;
+                } else if value < 0.0 {
+                    value += ((f64::from(value) / -360.0) + 1.0) as i64 as f32 * 360.0;
+                }
+            } else {
+                if value > (bc.start + bc.end) / 2.0 + 180.0 {
+                    value -= 360.0;
+                }
+                if value < (bc.start + bc.end) / 2.0 - 180.0 {
+                    value += 360.0;
+                }
+            }
+        }
+        let span = bc.end - bc.start;
+        let setting = ((255.0 * (value - bc.start) / span) as i64).clamp(0, 255) as u8;
+        let v = self.ent_mut(id)?;
+        match controller {
+            0..=3 => v.controller[controller] = setting,
+            4 => v.blending[0] = setting,
+            _ => {}
+        }
+        Some(f32::from(setting) * (1.0 / 255.0) * span + bc.start)
+    }
+
     /// World-space oriented bounding boxes `(hitgroup, [8 corners])` for every hitbox of `id`'s
     /// posed studio model (`sv_showhitboxes`). Returns `None` if `id` is invalid or has no posed
     /// studio model with hitboxes.

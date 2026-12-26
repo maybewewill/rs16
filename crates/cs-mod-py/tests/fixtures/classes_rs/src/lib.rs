@@ -2,7 +2,7 @@
 //! does the same.
 
 use cs_mod_sdk::live::Answer;
-use cs_mod_sdk::{HostBridge, Player, PlayerData, Scheduler, Skin, Skins};
+use cs_mod_sdk::{HostBridge, Hud, Player, PlayerData, Scheduler, Skin, Skins, Zone};
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
 
@@ -119,6 +119,47 @@ fn choose(host: &mut impl HostBridge) -> Answer<()> {
     Ok(())
 }
 
+const ZONE: Zone = Zone("home");
+const HELLO: Hud = Hud {
+    x: 0.5,
+    y: 0.1,
+    priority: 3,
+    ..Hud::named("hello")
+};
+
+fn zones(host: &mut impl HostBridge) -> Answer<()> {
+    ZONE.on_enter(host, |host, _| {
+        let at = ZONE.time(host).unwrap_or_default();
+        note(host, "zones", if at > 1.0 { "enter" } else { "when" });
+    })?;
+    ZONE.on_leave(host, |host, _| note(host, "zones", "leave"))?;
+    ZONE.on_inside(host, 30.0, |host, _| note(host, "zones", "inside"))?;
+    Scheduler::after(1.0).run(host, |host| {
+        let done = ring(host);
+        told(host, "zones", done);
+    })?;
+    Ok(())
+}
+
+fn ring(host: &mut impl HostBridge) -> Answer<()> {
+    let p = Player::new(0);
+    let first = ZONE.add_round(host, [0.0; 3], 9000.0, None)?;
+    let has = ZONE.has(host, p)? && ZONE.players(host)?.len() == 1;
+    note(host, "zones", if has { "true" } else { "false" });
+    let corner = 1.0;
+    let far = ZONE.add(host, [corner; 3], [corner + 1.0; 3])?;
+    let gone = ZONE.remove(host, far)?;
+    note(host, "zones", if gone { "true" } else { "false" });
+    ZONE.show(host, p, 1.0, [255, 0, 0])?;
+    ZONE.resize(host, first, 0.0, 1.0, Some([0.0; 3]))?;
+    HELLO.show(host, p, "hello", 5.0)?;
+    Scheduler::after(0.5).run(host, move |host| {
+        let done = HELLO.clear(host, None);
+        told(host, "zones", done);
+    })?;
+    Ok(())
+}
+
 fn init(host: &mut impl HostBridge) -> i32 {
     let done = tasks(host);
     told(host, "tasks", done);
@@ -126,6 +167,8 @@ fn init(host: &mut impl HostBridge) -> i32 {
     told(host, "data", done);
     let done = skins(host);
     told(host, "skins", done);
+    let done = zones(host);
+    told(host, "zones", done);
     0
 }
 

@@ -95,6 +95,7 @@ const (
 	HookTeamChange            HookID = 66
 	HookSpawnPoint            HookID = 67
 	HookWeaponBoxDropped      HookID = 68
+	HookRewound               HookID = 71
 
 	HookEngEmitSound    HookID = 100
 	HookEngSendUserMsg  HookID = 101
@@ -201,6 +202,19 @@ func OnHook(hook HookID, phase HookPhase, priority int32, fn func() HookAction) 
 		priority: priority,
 		fn:       fn,
 	})
+}
+
+// HookInt is a whole number of the event in a hook, HookFloat one with a fraction, HookText a text.
+// The guide lists them for every hook in this order.
+func HookInt(index int32) int32 { return rawHookArgI32(index) }
+
+func HookFloat(index int32) float32 { return rawHookArgF32(index) }
+
+func HookText(index int32) string {
+	text, _ := readString(1024, func(out unsafe.Pointer, cap int32) int32 {
+		return rawHookArgStr(index, out, cap)
+	})
+	return text
 }
 
 // OnChat registers a chat trigger (e.g. "/rtv", "rtv", "/nominate") matched case-insensitively

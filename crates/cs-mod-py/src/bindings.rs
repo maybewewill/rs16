@@ -11,7 +11,9 @@ use cs_mod_api::{
     ShowMotdSpec, StandSpot, TeamKind, VfxOp,
 };
 use cs_mod_host::live::{LiveValue, is_entity_field};
-use cs_mod_host::natives::{EngineOp, EngineSnapshot, EntitySnap, PluginFile, TimerRequest};
+use cs_mod_host::natives::{
+    EngineOp, EngineSnapshot, EntitySnap, PluginFile, SOUND_ATTENUATION, SOUND_PITCH, TimerRequest,
+};
 use cs_mod_host::webhook::{WEBHOOK_MAX_REQUEST_BYTES, is_host_allowed, parse_webhook_url};
 
 use crate::error::PyError;
@@ -425,11 +427,23 @@ pub fn apply_decorator(
             hook,
             phase,
             priority,
+            only,
         } => {
+            // So that the server does not call for what no hook here is for.
+            if let Some((call, args)) = only_call(hook) {
+                let names = only.iter().map(|name| name.as_str().into());
+                let all = only.is_empty().then_some(LiveValue::None);
+                for name in names.chain(all) {
+                    let args = args.iter().cloned().chain([name]).collect();
+                    let name = call.to_string();
+                    vm.init_ops.push(EngineOp::Live { name, args });
+                }
+            }
             vm.hooks.push(RegisteredPyHook {
                 hook,
                 phase,
                 priority,
+                only,
                 func: target.clone(),
             });
             Ok(target)
@@ -611,7 +625,13 @@ pub fn get_native_attr(
                 format!("module '{name}' has no attribute '{attr}'"),
             )
         }),
+        NativeObjKind::Round => live::round::get_attr(vm, attr, host),
         NativeObjKind::Mod => match attr {
+            "time_left" | "objectives" => live::round::mod_attr(vm, attr, host),
+            "round" => {
+                let id = vm.alloc(HeapObj::Native(NativeObjKind::Round))?;
+                Ok(PyVal::Handle(id))
+            }
             "vfx" => {
                 let id = vm.alloc(HeapObj::Native(NativeObjKind::Vfx))?;
                 Ok(PyVal::Handle(id))
@@ -658,14 +678,12 @@ pub fn get_native_attr(
         NativeObjKind::Leaderboard => {
             native_method(vm, obj_id, "leaderboard", methods::LEADERBOARD, attr)
         }
-        NativeObjKind::Player(slot) => match live::player_attr(attr) {
-            Some(a) => {
-                let value = live::call(vm, host, a.get, &[LiveValue::Entity(i64::from(slot) + 1)])?;
-                live::from_live(vm, value)
-            }
-            None => get_player_attr(vm, obj_id, slot, attr, host.as_deref()),
-        },
+        NativeObjKind::Player(slot) => player_field(vm, obj_id, slot, attr, host),
         NativeObjKind::Entity(handle) => get_entity_attr(vm, obj_id, handle, attr, host),
+        NativeObjKind::Weapon { slot, id } => live::weapons::get_attr(vm, slot, id, attr, host),
+        NativeObjKind::Cvar { name, fallback } => {
+            live::cvars::get_attr(vm, obj_id, &name, &fallback, attr, host)
+        }
         NativeObjKind::Event(ev) => {
             if let Some(v) = ev.fields.get(attr) {
                 return Ok(v.clone());
@@ -679,7 +697,7 @@ pub fn get_native_attr(
             // Ergonomic delegation for single-player hooks so `def on_spawn(p): p.give_item(...)` works!
             if let Some(slot) = ev.single_player_slot {
                 let p_id = vm.alloc(HeapObj::Native(NativeObjKind::Player(slot)))?;
-                return get_player_attr(vm, p_id, slot, attr, host.as_deref());
+                return player_field(vm, p_id, slot, attr, host);
             }
             Err(vm.runtime_err(
                 "AttributeError",
@@ -720,6 +738,21 @@ pub fn get_native_attr(
             format!("object has no attribute '{attr}'"),
         )),
     }
+}
+
+/// A field of a player: asked from the server, or read from the copy.
+fn player_field(
+    vm: &mut PyVm,
+    player_id: ObjId,
+    slot: u8,
+    attr: &str,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError> {
+    let Some(a) = live::player_attr(attr) else {
+        return get_player_attr(vm, player_id, slot, attr, host.as_deref());
+    };
+    let value = live::call(vm, host, a.get, &[LiveValue::Entity(i64::from(slot) + 1)])?;
+    (a.answer)(vm, value)
 }
 
 fn get_player_attr(
@@ -994,6 +1027,9 @@ pub fn set_native_attr(
             }
         }
         NativeObjKind::Entity(handle) => set_entity_attr(vm, handle, attr, val, host),
+        NativeObjKind::Weapon { slot, id } => {
+            live::weapons::set_attr(vm, slot, id, attr, &val, host)
+        }
         NativeObjKind::Made { class, key } => live::set_attr(vm, (class, key), attr, &val, host),
         _ => Err(vm.runtime_err(
             "AttributeError",
@@ -1286,7 +1322,20 @@ pub fn call_native_method(
         if let Some(method) = live::method(live::On::Mod, m) {
             return live::run(vm, method, None, args, kwargs, host);
         }
+        if let Some(method) = live::custom(m) {
+            return method(vm, args, kwargs, host);
+        }
         return call_mod_method(vm, m, args, kwargs, host);
+    }
+    if let Some(m) = method.strip_prefix("cvar.") {
+        let name = match receiver {
+            PyVal::Handle(id) => match vm.heap.get(id) {
+                Some(HeapObj::Native(NativeObjKind::Cvar { name, .. })) => name.clone(),
+                _ => return Err(vm.runtime_err("TypeError", "expected Cvar")),
+            },
+            _ => return Err(vm.runtime_err("TypeError", "expected Cvar")),
+        };
+        return live::cvars::call_method(vm, name, m, args, kwargs, host);
     }
     if let Some(m) = method.strip_prefix("vfx.") {
         return call_vfx_method(vm, m, args, kwargs, host);
@@ -1416,11 +1465,24 @@ fn call_mod_method(
                 .or_else(|| args.get(2))
                 .and_then(PyVal::as_int)
                 .unwrap_or(0) as i32;
+            let only = match kwargs.get("only") {
+                None | Some(PyVal::None) => Vec::new(),
+                Some(_) if hook != HookId::LogEvent && only_call(hook).is_none() => {
+                    let why = "`only` is for hooks about messages, entities and log lines";
+                    return Err(vm.runtime_err("TypeError", why));
+                }
+                Some(PyVal::Str(name)) => vec![name.clone()],
+                Some(names) => {
+                    let names = vm.to_vec(names)?;
+                    names.iter().map(|name| vm.val_to_str(name)).collect()
+                }
+            };
             let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
                 PyDecoratorKind::Hook {
                     hook,
                     phase,
                     priority,
+                    only,
                 },
             )))?;
             Ok(PyVal::Handle(did))
@@ -2041,28 +2103,11 @@ fn call_mod_method(
                 .get(1)
                 .map(|v| vm.val_to_str(v))
                 .ok_or_else(|| vm.runtime_err("TypeError", "emit_sound() expects sample path"))?;
-            let channel = args
-                .get(2)
-                .or_else(|| kwargs.get("channel"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
-            let volume = args
-                .get(3)
-                .or_else(|| kwargs.get("volume"))
-                .and_then(PyVal::as_float)
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
             let Some(h) = host else {
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Sound)?;
-            h.ask(EngineOp::EmitSound {
-                ent_index,
-                channel,
-                sample,
-                volume,
-            });
+            h.ask(emit_sound(ent_index, sample, args.get(2..), &kwargs));
             Ok(PyVal::None)
         }
         "change_level" => {
@@ -3635,28 +3680,11 @@ fn call_player_method(
                 .first()
                 .map(|v| vm.val_to_str(v))
                 .ok_or_else(|| vm.runtime_err("TypeError", "emit_sound(sample) requires str"))?;
-            let channel = args
-                .get(1)
-                .or_else(|| kwargs.get("channel"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
-            let volume = args
-                .get(2)
-                .or_else(|| kwargs.get("volume"))
-                .and_then(PyVal::as_float)
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
             let Some(h) = host else {
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Sound)?;
-            h.ask(EngineOp::EmitSound {
-                ent_index: ent_idx,
-                channel,
-                sample,
-                volume,
-            });
+            h.ask(emit_sound(ent_idx, sample, args.get(1..), &kwargs));
             Ok(PyVal::None)
         }
         "kick" => {
@@ -4015,6 +4043,7 @@ pub fn build_hook_event(
                 fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
             }
             fields.insert("name".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("address".to_string(), PyVal::Str(ev.str_args[1].clone()));
         }
         HookId::PlayerTakeDamage => {
             fields.insert("victim".to_string(), make_player(vm, ev.i32_args[0])?);
@@ -4151,6 +4180,51 @@ pub fn build_hook_event(
             fields.insert("spot".to_string(), PyVal::None);
         }
         HookId::RoundEndCheck => {}
+        HookId::EntityUse => {
+            fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
+            fields.insert("activator".to_string(), make_entity(vm, ev.i32_args[1])?);
+            fields.insert("caller".to_string(), make_entity(vm, ev.i32_args[2])?);
+            fields.insert("use_type".to_string(), PyVal::Int(ev.i32_args[3].into()));
+            fields.insert("value".to_string(), PyVal::Float(ev.f32_args[0].into()));
+            fields.insert("classname".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            // A player is between 1 and 32.
+            let player = Some(ev.i32_args[1] - 1).filter(|slot| (0..32).contains(slot));
+            fields.insert("player".to_string(), make_player(vm, player.unwrap_or(-1))?);
+        }
+        HookId::SetModel => {
+            fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
+            fields.insert("classname".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("model".to_string(), PyVal::Str(ev.str_args[1].clone()));
+        }
+        HookId::LogEvent => {
+            let parts = LiveValue::decode_all(&ev.payload).and_then(|mut all| all.pop());
+            let parts = crate::live::from_live(vm, parts.unwrap_or_default())?;
+            fields.insert("line".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("parts".to_string(), parts);
+        }
+        HookId::MapKeyValues => {
+            let keys = LiveValue::decode_all(&ev.payload).and_then(|mut all| all.pop());
+            let keys = crate::live::map::keys_to_dict(vm, keys.unwrap_or_default())?;
+            fields.insert("ent_index".to_string(), PyVal::Int(ev.i32_args[0].into()));
+            fields.insert("classname".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("keys".to_string(), keys);
+        }
+        HookId::UserMessage => {
+            let slot = ev.i32_args[0];
+            let [x, y, z, _] = ev.f32_args;
+            let place = (ev.i32_args[1] != 0).then(|| py_vec3([x, y, z]));
+            let values = LiveValue::decode_all(&ev.payload).and_then(|mut all| all.pop());
+            let values = crate::live::from_live(vm, values.unwrap_or_default())?;
+            fields.insert("name".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("slot".to_string(), PyVal::Int(slot.into()));
+            let player = match slot {
+                0.. => make_player(vm, slot)?,
+                _ => PyVal::None,
+            };
+            fields.insert("player".to_string(), player);
+            fields.insert("place".to_string(), place.unwrap_or(PyVal::None));
+            fields.insert("values".to_string(), values);
+        }
         HookId::WeaponBoxDropped => {
             fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
@@ -4328,6 +4402,18 @@ pub fn build_hook_event(
             if hook == HookId::Think {
                 fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
             }
+            if hook == HookId::EngEmitSound {
+                fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
+                fields.insert("sample".to_string(), PyVal::Str(ev.str_args[0].clone()));
+                fields.insert("channel".to_string(), PyVal::Int(ev.i32_args[1].into()));
+                fields.insert("pitch".to_string(), PyVal::Int(ev.i32_args[2].into()));
+                fields.insert("volume".to_string(), PyVal::Float(ev.f32_args[0].into()));
+                let attenuation = PyVal::Float(ev.f32_args[1].into());
+                fields.insert("attenuation".to_string(), attenuation);
+            }
+            if hook == HookId::Rewound {
+                fields.insert("seconds".to_string(), PyVal::Float(ev.f32_args[0].into()));
+            }
             fields.insert("arg0".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("arg1".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
             fields.insert("str0".to_string(), PyVal::Str(ev.str_args[0].clone()));
@@ -4355,6 +4441,45 @@ fn require_perm(vm: &PyVm, host: &HostBridge<'_>, perm: Permission) -> Result<()
             "PermissionError",
             format!("missing required permission '{}'", perm.as_str()),
         ))
+    }
+}
+
+/// The sound of `emit_sound(..., channel=0, volume=1.0, attenuation=0.8, pitch=100)`; `rest` are the
+/// arguments after the name of the sound.
+fn emit_sound(
+    ent_index: u16,
+    sample: String,
+    rest: Option<&[PyVal]>,
+    kwargs: &BTreeMap<String, PyVal>,
+) -> EngineOp {
+    let number = |at: usize, name: &str, usual: f64, least: f64, most: f64| {
+        let given = rest
+            .and_then(|rest| rest.get(at))
+            .or_else(|| kwargs.get(name));
+        let given = given.and_then(PyVal::as_float).filter(|x| x.is_finite());
+        given.unwrap_or(usual).clamp(least, most)
+    };
+    EngineOp::EmitSound {
+        ent_index,
+        sample,
+        channel: number(0, "channel", 0.0, 0.0, 255.0) as u8,
+        volume: number(1, "volume", 1.0, 0.0, 1.0) as f32,
+        attenuation: number(2, "attenuation", SOUND_ATTENUATION.into(), 0.0, 4.0) as f32,
+        pitch: number(3, "pitch", SOUND_PITCH.into(), 1.0, 255.0) as u8,
+    }
+}
+
+/// The call that says which names a hook is for, with its first arguments.
+fn only_call(hook: HookId) -> Option<(&'static str, Vec<LiveValue>)> {
+    match hook {
+        HookId::UserMessage => Some(("message_only", Vec::new())),
+        HookId::EntityUse
+        | HookId::MapKeyValues
+        | HookId::SetModel
+        | HookId::SpawnEntity
+        | HookId::Think
+        | HookId::Touch => Some(("class_only", vec![hook.as_name().into()])),
+        _ => None,
     }
 }
 
@@ -4397,6 +4522,8 @@ fn default_phase_for_hook(hook: HookId) -> HookPhase {
         | HookId::BombExploded
         | HookId::HostageRescued
         | HookId::GrenadeThrow => HookPhase::Post,
+        // Those that are only told of afterwards.
+        _ if !hook.is_called(HookPhase::Pre) => HookPhase::Post,
         _ => HookPhase::Pre,
     }
 }

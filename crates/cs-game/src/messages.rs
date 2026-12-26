@@ -219,9 +219,15 @@ pub(crate) fn health(eng: &mut EngineApi<'_>, slot: u8, hp: u8) {
     eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::Health(hp));
 }
 
-/// `gmsgSetFOV` to `slot` (`CBasePlayer::SendFOV`).
-pub(crate) fn set_fov(eng: &mut EngineApi<'_>, slot: u8, fov: u8) {
-    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(fov));
+/// `gmsgSetFOV` to `slot` (`CBasePlayer::SendFOV`). Not sent while a plugin holds another zoom.
+pub(crate) fn set_fov(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, fov: u8) {
+    let player = g.players.get_mut(usize::from(slot));
+    let held = player
+        .and_then(Option::as_mut)
+        .is_some_and(Player::back_to_held_zoom);
+    if !held {
+        eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(fov));
+    }
 }
 
 /// `gmsgSendCorpse` to everyone (`CBasePlayer::SpawnClientSideCorpse`).
@@ -267,7 +273,10 @@ pub(crate) fn ammo_x(eng: &mut EngineApi<'_>, slot: u8, index: u8, amount: u8) {
 
 /// `gmsgTrain` (`CBasePlayer::UpdateClientData`): the train/vehicle gear HUD icon (`0` off,
 /// `1..=5` neutral/forward/reverse gear).
-pub(crate) fn train(eng: &mut EngineApi<'_>, slot: u8, gear: u8) {
+pub(crate) fn train(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, gear: u8) {
+    if let Some(Some(p)) = g.players.get_mut(usize::from(slot)) {
+        p.train = gear;
+    }
     send_raw(eng, MsgDest::One(slot), "Train", &[gear]);
 }
 
@@ -806,6 +815,7 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
         // stands in, with no icon message for the change.
         if let Some(p) = g.players.get_mut(index).and_then(Option::as_mut) {
             p.signals.update();
+            p.held_zoom = 0;
         }
         eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::ResetHud);
         if first_entry {
@@ -890,7 +900,9 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
         if let Some(v) = eng.ent_mut(eng.client_edict(slot)) {
             v.fov = f32::from(p.fov);
         }
-        eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(p.fov));
+        if !p.back_to_held_zoom() {
+            eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(p.fov));
+        }
         // `MSG_SPEC` `HLTV` follows: there is no HLTV.
     }
     if health_now as i32 != p.client_health {
@@ -939,7 +951,7 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
         return;
     };
     if p.train_new {
-        send_raw(eng, MsgDest::One(slot), "Train", &[0]);
+        send_raw(eng, MsgDest::One(slot), "Train", &[p.train & 0xf]);
         p.train_new = false;
     }
     // `SendAmmoUpdate`, then every item sends its `CurWeapon` if the HUD is stale.

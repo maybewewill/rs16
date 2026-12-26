@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cs_amxx::amxxfile::build_test_amxx_plugin;
+use cs_amxx::ham::{HamCall, HamValue};
 use cs_amxx::natives::{
     AS_ADD, AS_SET, AmxxCsHooks, CS_ARMOR_VESTHELM, ET_CONTINUE, FP_CELL, FP_STRING, GT_REPLACE,
     HAM_HANDLED, HAM_SUPERCEDE, HamFunction, MENU_EXIT, PLUGIN_CONTINUE, reapi_member,
@@ -1243,32 +1244,37 @@ fn expanded_hamsandwich_overrides_execute_ham_and_reapi_natives() {
 
     h.run(|game, eng| {
         let (rt, inner) = game.parts_mut();
-        let (ret, dmg, bits) =
-            rt.dispatch_ham_take_damage_mut(eng, inner, 1, "player", 2, 2, 99.0, 2, false);
-        assert_eq!(ret, HAM_HANDLED);
-        assert_eq!(dmg, Some(25.0));
-        assert_eq!(bits, Some(64));
-        let (mut damage, mut dir, mut bits) = (10.0, Vec3::X, 2);
-        rt.dispatch_ham_trace_attack(
-            eng,
-            inner,
-            1,
-            "player",
-            2,
-            &mut damage,
-            &mut dir,
-            &mut bits,
-            false,
-        );
-        assert_eq!((damage, dir, bits), (10.0, Vec3::new(0.0, 0.6, 0.8), 2));
+        let hurt = vec![
+            HamValue::Entity(1),
+            HamValue::Entity(2),
+            HamValue::Entity(2),
+            HamValue::Float(99.0),
+            HamValue::Int(2),
+        ];
+        let call = HamCall::new(HamFunction::TakeDamage, "player", hurt);
+        let answer = rt.ham_call(eng, inner, call);
+        assert_eq!(answer.status, HAM_HANDLED);
+        assert_eq!(answer.args[3..], [HamValue::Float(25.0), HamValue::Int(64)]);
+        let shot = vec![
+            HamValue::Entity(1),
+            HamValue::Entity(2),
+            HamValue::Float(10.0),
+            HamValue::Vector(Vec3::X),
+            HamValue::Trace(0),
+            HamValue::Int(2),
+        ];
+        let call = HamCall::new(HamFunction::TraceAttack, "player", shot);
+        let answer = rt.ham_call(eng, inner, call);
+        assert_eq!(answer.args[2], HamValue::Float(10.0));
+        assert_eq!(answer.args[3], HamValue::Vector(Vec3::new(0.0, 0.6, 0.8)));
+        assert_eq!(answer.args[5], HamValue::Int(2));
         assert_eq!(
             rt.dispatch_ham_player_jump(eng, inner, 1, false),
             HAM_SUPERCEDE
         );
-        assert_eq!(
-            rt.dispatch_ham_item_deploy(eng, inner, 1, "weapon_ak47", false),
-            HAM_HANDLED
-        );
+        let weapon = vec![HamValue::Entity(1)];
+        let call = HamCall::new(HamFunction::ItemDeploy, "weapon_ak47", weapon);
+        assert_eq!(rt.ham_call(eng, inner, call).status, HAM_HANDLED);
         assert_eq!(
             rt.dispatch_ham_weapon_primary_attack(eng, inner, 1, "weapon_ak47", false),
             HAM_SUPERCEDE

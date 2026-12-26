@@ -47,6 +47,9 @@ fn collect_python_mods_recursive(
         if name.starts_with('.') || matches!(name, "target" | "assets" | "src" | "client") {
             continue;
         }
+        if name.ends_with(cs_mod_host::TEST_FILE) {
+            continue;
+        }
         if path.is_file()
             && path
                 .extension()

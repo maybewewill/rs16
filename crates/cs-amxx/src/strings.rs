@@ -623,7 +623,7 @@ fn map_ascii(vm: &mut PawnVm, p: i32, g: fn(&u8) -> u8) -> Res {
 }
 
 /// The block of arguments a `vformat` or `vdformat` works on starts at argument `first`.
-fn check_vararg(vm: &PawnVm, base: i32, first: i32) -> Result<usize, AmxError> {
+pub(crate) fn check_vararg(vm: &PawnVm, base: i32, first: i32) -> Result<usize, AmxError> {
     let count = vm.param_count(base)? as i32;
     if first < 1 || first > count + 1 {
         return Err(AmxError::Native(format!(

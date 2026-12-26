@@ -216,6 +216,9 @@ hook_ids! {
     SpawnPoint = 67, "spawn_point";
     /// A weapon lies on the ground in its box, which has its model.
     WeaponBoxDropped = 68, "weapon_box_dropped";
+    // 69 and 70 are taken, too.
+    /// The game went back in time, by so many seconds.
+    Rewound = 71, "rewound";
     // EngineApi hooks (v1)
     EngEmitSound = 100, "eng_emit_sound";
     EngSendUserMsg = 101, "eng_send_usermsg";
@@ -249,17 +252,16 @@ impl HookId {
     pub fn is_called(self, phase: HookPhase) -> bool {
         match self {
             // The number is taken; the event is not told yet.
-            Self::MapKeyValues
-            | Self::LogEvent
-            | Self::UserMessage
-            | Self::EntityUse
-            | Self::SetModel => false,
+            Self::Rewound => false,
             Self::ClientAuthorized
             | Self::ClientCvarValue
             | Self::CvarChanged
+            | Self::LogEvent
             | Self::TeamChange
             | Self::WeaponBoxDropped => phase == HookPhase::Post,
-            Self::BuyAttempt | Self::RoundEndCheck | Self::SpawnPoint => phase == HookPhase::Pre,
+            Self::BuyAttempt | Self::MapKeyValues | Self::RoundEndCheck | Self::SpawnPoint => {
+                phase == HookPhase::Pre
+            }
             _ => true,
         }
     }
@@ -358,6 +360,7 @@ pub struct MenuSelectCtx {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundStartCtx {
+    /// The round that starts: 1 for the first of a match, the same in both phases.
     pub round_num: u32,
 }
 

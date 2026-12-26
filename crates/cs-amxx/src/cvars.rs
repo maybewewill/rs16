@@ -18,8 +18,8 @@ use crate::vm::{AmxError, PawnVm};
 
 type Res = Result<i32, AmxError>;
 
-const TOO_LOW: &str = "The minimum value can not be above the maximum value";
-const TOO_HIGH: &str = "The maximum value can not be below the minimum value";
+pub const TOO_LOW: &str = "The minimum value can not be above the maximum value";
+pub const TOO_HIGH: &str = "The maximum value can not be below the minimum value";
 
 const LOWER: usize = 0;
 const UPPER: usize = 1;
@@ -34,8 +34,8 @@ pub(crate) struct AmxxCvar {
     ours: bool,
     default: String,
     description: String,
-    /// `CvarBound_Lower` and `CvarBound_Upper`.
-    bounds: [Option<f32>; 2],
+    /// A plugin of this map set limits: they go with it.
+    bounded: bool,
     /// The value the hooks and the bound variables know.
     seen: String,
 }
@@ -77,7 +77,14 @@ impl CvarStore {
         self.hooks.clear();
         for c in &mut self.list {
             c.owner = None;
-            c.bounds = [None; 2];
+        }
+    }
+
+    /// The limits that plugins set go when their code goes.
+    pub(crate) fn drop_bounds(&mut self, eng: &mut EngineApi<'_>) {
+        for c in self.list.iter_mut().filter(|c| c.bounded) {
+            c.bounded = false;
+            eng.set_cvar_bounds(&c.name, [None; 2]);
         }
     }
 
@@ -104,7 +111,7 @@ impl CvarStore {
             ours: false,
             default: value.clone(),
             description: String::new(),
-            bounds: [None; 2],
+            bounded: false,
             seen: value,
         });
         Some(self.list.len() - 1)
@@ -115,11 +122,23 @@ fn fail<T>(text: impl Into<String>) -> Result<T, AmxError> {
     Err(AmxError::Native(text.into()))
 }
 
-/// The value inside the bounds, when it is outside.
-fn clamped(value: &str, bounds: [Option<f32>; 2]) -> Option<f32> {
-    let v = parse_cvar_f32(value);
-    let low = bounds[LOWER].filter(|&b| v < b);
-    low.or_else(|| bounds[UPPER].filter(|&b| v > b))
+/// Changes the `FCVAR_*` flags of a cvar; `false` for one that is missing or whose flags no
+/// plugin may touch. `FCVAR_PROTECTED` stays: it keeps passwords from being read.
+pub fn change_cvar_flags(
+    eng: &mut EngineApi<'_>,
+    name: &str,
+    change: impl FnOnce(i32) -> i32,
+) -> bool {
+    const LOCKED: [&str; 4] = ["amx_version", "amxmodx_version", "fun_version", "sv_cheats"];
+    const PROTECTED: i32 = 1 << 5;
+    let locked = LOCKED.iter().any(|l| l.eq_ignore_ascii_case(name));
+    match eng.cvar_flags(name) {
+        Some(flags) if !locked => {
+            eng.set_cvar_flags(name, change(flags) | (flags & PROTECTED));
+            true
+        }
+        _ => false,
+    }
 }
 
 fn write_bind(vm: &mut PawnVm, bind: &Bind, value: &str) -> Result<(), AmxError> {
@@ -146,11 +165,6 @@ impl AmxxCvar {
         self.owner
     }
 
-    /// The lower and the upper bound.
-    pub(crate) fn bounds(&self) -> [Option<f32>; 2] {
-        self.bounds
-    }
-
     /// Its entry in a file of `AutoExecConfig`.
     pub(crate) fn config_lines(&self, eng: &EngineApi<'_>) -> String {
         let mut out: String = self
@@ -159,7 +173,8 @@ impl AmxxCvar {
             .map(|l| format!("// {l}\n"))
             .collect();
         out += &format!("// -\n// Default: \"{}\"\n", self.default);
-        for (what, bound) in ["Minimum", "Maximum"].iter().zip(self.bounds) {
+        let bounds = eng.cvar_bounds(&self.name);
+        for (what, bound) in ["Minimum", "Maximum"].iter().zip(bounds) {
             if let Some(b) = bound {
                 out += &format!("// {what}: \"{b:.6}\"\n");
             }
@@ -228,18 +243,12 @@ impl AmxxNativeDispatch<'_, '_> {
     pub(crate) fn sync_cvars(&mut self, vm: &mut PawnVm) {
         for i in 0..self.state.cvars.list.len() {
             let c = &self.state.cvars.list[i];
-            let Some(mut value) = self.eng.cvar_str(&c.name) else {
+            // The registry holds the value inside the limits.
+            let Some(value) = self.eng.cvar_str(&c.name) else {
                 continue;
             };
             if value == c.seen {
                 continue;
-            }
-            if let Some(v) = clamped(&value, c.bounds) {
-                self.eng.set_cvar(&c.name, &format_amxx_float(v));
-                value = self.eng.cvar_str(&c.name).unwrap_or(value);
-                if value == c.seen {
-                    continue;
-                }
             }
             let old = std::mem::replace(&mut self.state.cvars.list[i].seen, value.clone());
             for bind in self.state.cvars.binds.iter().filter(|b| b.cvar == i) {
@@ -310,15 +319,15 @@ impl AmxxNativeDispatch<'_, '_> {
     }
 
     fn change_flags(&mut self, name: &str, change: impl FnOnce(i32) -> i32) -> i32 {
-        const LOCKED: [&str; 4] = ["amx_version", "amxmodx_version", "fun_version", "sv_cheats"];
-        let locked = LOCKED.iter().any(|l| l.eq_ignore_ascii_case(name));
-        match self.eng.cvar_flags(name) {
-            Some(flags) if !locked => {
-                self.eng.set_cvar_flags(name, change(flags));
-                1
-            }
-            _ => 0,
-        }
+        i32::from(change_cvar_flags(self.eng, name, change))
+    }
+
+    /// Sets the limits of a cvar of the list, and tells of the value they changed.
+    fn limit(&mut self, vm: &mut PawnVm, i: usize, bounds: [Option<f32>; 2]) {
+        let c = &mut self.state.cvars.list[i];
+        c.bounded = bounds != [None; 2];
+        self.eng.set_cvar_bounds(&c.name, bounds);
+        self.sync_cvars(vm);
     }
 }
 
@@ -362,13 +371,11 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
             return fail(TOO_LOW);
         }
         let i = d.register(vm, p)?;
+        let description = vm.param_string(p, 4)?;
         let c = &mut d.state.cvars.list[i];
-        c.description = vm.param_string(p, 4)?;
-        c.bounds = [low, high];
-        if let Some(v) = clamped(&c.seen, c.bounds) {
-            let name = c.name.clone();
-            d.set_value(vm, &name, &format_amxx_float(v))?;
-        }
+        d.eng.set_cvar_help(&c.name, &description);
+        c.description = description;
+        d.limit(vm, i, [low, high]);
         Ok(i as i32 + 1)
     }),
     ("cvar_exists", |d, vm, p| {
@@ -452,7 +459,8 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     // Bounds.
     ("get_pcvar_bounds", |d, vm, p| {
-        let bound = d.state.cvars.list[d.pcvar(vm, p)?].bounds[bound(vm, p)?];
+        let name = &d.state.cvars.list[d.pcvar(vm, p)?].name;
+        let bound = d.eng.cvar_bounds(name)[bound(vm, p)?];
         if let Some(b) = bound {
             vm.write_cell(vm.param(p, 3)?, b.to_bits() as i32)?;
         }
@@ -461,8 +469,8 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     ("set_pcvar_bounds", |d, vm, p| {
         let (i, which) = (d.pcvar(vm, p)?, bound(vm, p)?);
         let value = (vm.param(p, 3)? != 0).then_some(vm.param_f32(p, 4)?);
-        let c = &mut d.state.cvars.list[i];
-        if let (Some(new), Some(other)) = (value, c.bounds[1 - which])
+        let mut bounds = d.eng.cvar_bounds(&d.state.cvars.list[i].name);
+        if let (Some(new), Some(other)) = (value, bounds[1 - which])
             && (if which == LOWER {
                 new > other
             } else {
@@ -471,11 +479,8 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         {
             return fail(if which == LOWER { TOO_LOW } else { TOO_HIGH });
         }
-        c.bounds[which] = value;
-        if let Some(v) = clamped(&c.seen, c.bounds) {
-            let name = c.name.clone();
-            d.set_value(vm, &name, &format_amxx_float(v))?;
-        }
+        bounds[which] = value;
+        d.limit(vm, i, bounds);
         Ok(1)
     }),
     // Variables and hooks.

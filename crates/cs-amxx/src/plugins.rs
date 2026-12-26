@@ -14,6 +14,7 @@ use crate::natives::{
 use crate::runtime::{
     AmxxPlugin, PluginStatus, invoke_plugin_in_slots, invoke_plugin_pure_in_slots,
 };
+use crate::strings::check_vararg;
 use crate::table::{NativeFn, PeerFn, StateFn};
 use crate::vm::{AmxError, PawnVm};
 
@@ -566,6 +567,33 @@ fn set_array(s: &mut AmxxHostState, peers: &mut [AmxxPlugin], vm: &mut PawnVm, p
     Ok(1)
 }
 
+/// `vdformat(buffer[], len, fmt_arg, vararg, ...)`: formats the arguments of the caller by a text
+/// the caller gave too, or by the fifth parameter.
+fn vdformat(s: &mut AmxxHostState, peers: &mut [AmxxPlugin], vm: &mut PawnVm, p: i32) -> Res {
+    let f = frame(s, false)?;
+    let (Some(caller), params) = (f.caller, f.params) else {
+        return fail("The arguments of this call cannot be formatted");
+    };
+    let (max, template, first) = (vm.param(p, 2)?, vm.param(p, 3)?, vm.param(p, 4)?);
+    let own = match template {
+        0 if vm.param_count(p)? != 5 => {
+            return fail("Expected fmtarg as fifth parameter, found none");
+        }
+        0 => Some(vm.param_bytes(p, 5)?),
+        _ => None,
+    };
+    let theirs = machine(s, peers, vm, caller);
+    let first = check_vararg(theirs, params, first)?;
+    let template = match (own, usize::try_from(template)) {
+        (Some(own), _) => own,
+        (None, Ok(at)) if at <= theirs.param_count(params)? => theirs.param_bytes(params, at)?,
+        _ => return fail(format!("Invalid fmtarg parameter passed: {template}")),
+    };
+    let text = s.format_template(theirs, &template, params, first, None)?;
+    let out = vm.param(p, 1)?;
+    Ok(vm.set_bytes(out, &text, max.max(0) as usize)? as i32)
+}
+
 /// Longest array `param_convert` can make visible to a native of style 1, in cells.
 const MAX_CONVERT: usize = 4096;
 
@@ -597,6 +625,7 @@ fn param_convert(s: &mut AmxxHostState, peers: &mut [AmxxPlugin], vm: &mut PawnV
 
 pub(crate) const PEER_NATIVES: &[(&str, PeerFn)] = &[
     ("get_param", get_param),
+    ("vdformat", vdformat),
     ("get_param_f", |s, peers, vm, p| {
         let n = vm.param(p, 1)?;
         Ok(match caller_arg(s, peers, vm, n)? {

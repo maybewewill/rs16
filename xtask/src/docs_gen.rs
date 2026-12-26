@@ -5,7 +5,7 @@
 //! `cs-server --web-dir dist/web`.
 //!
 //! All reference content is introspected directly from live workspace sources:
-//! - Every [`cs_mod_api::HookId`] variant (68 hooks across GameDll, ReAPI Gameplay, EngineApi)
+//! - Every [`cs_mod_api::HookId`] variant (73 hooks across GameDll, ReAPI Gameplay, EngineApi)
 //! - Every [`cs_mod_api::Permission`] capability and [`cs_mod_api::AdminFlags`] RBAC flag
 //! - Python SDK classes, methods, and signatures from `sdk/python/cs16.pyi`
 //! - AMX Mod X native dispatches from `crates/cs-amxx/src/natives.rs` and
@@ -271,7 +271,7 @@ pub(crate) fn render_top_navbar(active: &str, subtitle: &str, has_search: bool) 
         let _ = write!(nav_links, r#"<a class="{cls}" href="{href}">{label}</a>"#);
     }
     let search_btn = if has_search {
-        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 68 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
+        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 73 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
     } else {
         r#"<a class="vgui-btn search-trigger" href="../docs/#search" title="Open full Docs &amp; API search">Search Docs</a>"#
     };
@@ -319,7 +319,7 @@ pub(crate) fn render_docs_shell(
         (
             "hooks",
             "./hooks.html",
-            "Hooks Encyclopedia (68)",
+            "Hooks Encyclopedia (73)",
             "Pre/Post chains & overrides",
         ),
         (
@@ -479,7 +479,7 @@ pub(crate) fn render_docs_shell(
   <div class="search-backdrop hidden" id="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
     <div class="search-dialog">
       <div class="search-header">
-        <input type="search" id="search-input" placeholder="Search guides, 68 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
+        <input type="search" id="search-input" placeholder="Search guides, 73 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
         <button type="button" class="vgui-btn" id="btn-close-search">Esc</button>
       </div>
       <div class="search-cats" id="search-cats">
@@ -541,7 +541,7 @@ pub(crate) fn render_single_code(lang: Lang, label: &str, code: &str) -> String 
 }
 
 // ===========================================================================
-// 1. Exhaustive Hook Introspection (`cs_mod_api::HookId` — all 68 variants)
+// 1. Exhaustive Hook Introspection (`cs_mod_api::HookId` — all 73 variants)
 // ===========================================================================
 
 struct HookDoc {
@@ -1083,7 +1083,7 @@ fn describe_hook(hook: HookId) -> HookDoc {
             vec![(
                 "arg_i32(0) / ev.round_num",
                 "u32",
-                "1-based current match round number",
+                "the round that starts: 1 for the first of a match, the same in Pre and Post",
             )],
             "Great for resetting per-round VIP menus, buy limits, and announcing round banners.",
             "mod.dhud(f'ROUND {ev.round_num} — LIVE!', y=0.2, rgb=(255, 180, 0))",
@@ -1923,11 +1923,85 @@ fn describe_hook(hook: HookId) -> HookDoc {
             ],
             "Observation hook.",
         ),
-        HookId::MapKeyValues
-        | HookId::LogEvent
-        | HookId::UserMessage
-        | HookId::EntityUse
-        | HookId::SetModel => plain_hook("", "", "", "Not called yet.", &[], ""),
+        HookId::UserMessage => plain_hook(
+            "UserMessage",
+            "Pre / Post",
+            "register_message",
+            "The game sends a message to clients. For one message only, name it.",
+            &[
+                ("arg_str(0) / ev.name", "str", "Name of the message"),
+                (
+                    "arg_i32(0) / ev.player",
+                    "u8 / Player",
+                    "Its player; -1 / None for several",
+                ),
+                ("message_args / ev.values", "list", "Values, one by one"),
+            ],
+            "Stopped, or its values changed.",
+        ),
+        HookId::MapKeyValues => plain_hook(
+            "MapKeyValues",
+            "Pre",
+            "pfn_keyvalue",
+            "An entity of the map is about to be made of its keys. Not for the world itself.",
+            &[
+                ("arg_i32(0) / ev.ent_index", "u16", "Number of the entity"),
+                ("arg_str(0) / ev.classname", "str", "Its class"),
+                ("map_keys / ev.keys", "dict", "Keys and values"),
+            ],
+            "Keys changed, added or taken away.",
+        ),
+        HookId::LogEvent => plain_hook(
+            "LogEvent",
+            "Post",
+            "register_logevent",
+            "The game wrote a line into the server log. Told with the next frame.",
+            &[
+                ("arg_str(0) / ev.line", "str", "The line"),
+                (
+                    "log_parts / ev.parts",
+                    "list",
+                    "Its parts, split at quotes and brackets",
+                ),
+            ],
+            "Observation hook.",
+        ),
+        HookId::EntityUse => plain_hook(
+            "EntityUse",
+            "Pre / Post",
+            "Ham_Use",
+            "An entity is used: a button by a player, a door by its button.",
+            &[
+                ("arg_i32(0) / ev.entity", "Entity", "What is used"),
+                (
+                    "arg_i32(1) / ev.activator",
+                    "Entity",
+                    "Who set it off, -1 / None unknown",
+                ),
+                ("arg_i32(2) / ev.caller", "Entity", "What passes it on"),
+                (
+                    "arg_i32(3) / ev.use_type",
+                    "i32",
+                    "0 off, 1 on, 2 set, 3 toggle",
+                ),
+                ("arg_f32(0) / ev.value", "f32", "Value for set"),
+                ("arg_str(0) / ev.classname", "str", "Class of what is used"),
+            ],
+            "Supercede: nothing happens.",
+        ),
+        HookId::SetModel => plain_hook(
+            "SetModel",
+            "Pre / Post",
+            "FM_SetModel",
+            "The game gives an entity a model.",
+            &[
+                ("arg_i32(0) / ev.entity", "Entity", "The entity"),
+                ("arg_str(0) / ev.classname", "str", "Its class"),
+                ("arg_str(1) / ev.model", "str", "The model"),
+            ],
+            "Supercede: it keeps the model it had.",
+        ),
+        HookId::Rewound => plain_hook("", "", "", "Not called yet.", &[], ""),
         HookId::EngEmitSound => (
             "EngEmitSound",
             "EngineApi (v1)",
@@ -2296,7 +2370,7 @@ fn build_api_groups(py: &PyStubInfo) -> Vec<ApiGroupDoc> {
                     "#[cs_mod_hook(HookId, pre|post, prio)]",
                     "CS16_ON_HOOK(HookId, Phase, fn)",
                     "cs16mod.OnHook(hook, phase, prio, fn)",
-                    "Subscribes to any of the 68 ABI v1/v2 Pre or Post hooks.",
+                    "Subscribes to any of the 73 ABI v1/v2 Pre or Post hooks.",
                 ),
                 m(
                     "mod",
@@ -4940,7 +5014,7 @@ public plugin_natives() {
   <div class="arch-diagram"><pre class="arch-ascii">+--------------------------------------------------------------------------------+
 |             100 Hz Protocol 48 Engine (cs-server / cs-local / cs-web)          |
 +--------------------------------------------------------------------------------+
-         |  68 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
+         |  73 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
          v
 +-----------------------+  +------------------------+  +-------------------------+
 | cs-mod-py (Python 3)  |  | wasmi WASM Sandbox     |  | cs-amxx (Pawn 3.2 VM)   |
@@ -5200,7 +5274,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     let toc = [
         ("hook-semantics", "HookPhase & HookAction"),
-        ("hook-filter", "Filter All 68 Hooks"),
+        ("hook-filter", "Filter All 73 Hooks"),
         ("hooks-list", "Complete Hook Reference"),
     ];
 
@@ -5343,7 +5417,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     render_docs_shell(
         "hooks",
-        "All 68 Hooks Encyclopedia",
+        "All 73 Hooks Encyclopedia",
         "Complete ABI v2 Pre & Post hooks encyclopedia for cs16-rs with Mintlify/Rustdoc cards and 5-language syntax-highlighted examples.",
         &toc,
         &body,

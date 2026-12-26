@@ -4,16 +4,20 @@
 //! after a level change or for a `func_trackchange`).
 
 use cs_engine::consts::{
-    FL_ALWAYSTHINK, FL_ONGROUND, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_NOT, SOLID_TRIGGER,
+    FL_ALWAYSTHINK, FL_ONGROUND, FL_ONTRAIN, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_NOT, SOLID_TRIGGER,
 };
 use cs_engine::event_flags::{FEV_RELIABLE, FEV_UPDATE};
 use cs_engine::{EdictId, EngineApi};
+use cs_pm::pm::consts::{IN_BACK, IN_FORWARD, IN_JUMP};
 use glam::Vec3;
 
 use crate::GameState;
-use crate::entity::{FCAP_DIRECTIONAL_USE, GameEntity, UseType, util_remove};
+use crate::entity::{
+    FCAP_DIRECTIONAL_USE, GameEntity, UseType, object_caps_of, on_controls_of, use_entity,
+    util_remove,
+};
 use crate::menus::atoi;
-use crate::player::ATTN_NORM;
+use crate::player::{ATTN_NORM, PITCH_NORM};
 use crate::targets::{find_by_targetname, fire_targets};
 use crate::world::atof;
 
@@ -773,6 +777,113 @@ impl GameEntity for FuncTrackTrain {
         Self::next_think(eng, id, 0.1, false);
         self.think = TrainThink::Find;
     }
+}
+
+/// `TrainSpeed` (`0x100A3AF0`): the gear the HUD shows, 1 for a train that stands, 5 for one that
+/// goes back.
+fn gear(speed: f32, full: i32) -> u8 {
+    let speed = speed as i32;
+    let share = speed as f32 / full as f32;
+    match speed {
+        ..0 => 5,
+        0 => 1,
+        _ if share >= 0.66 => 4,
+        _ if share >= 0.33 => 3,
+        _ => 2,
+    }
+}
+
+/// `m_iTrain` and `PFLAG_ONTRAIN`: whether the player drives, and the gear the client is told
+/// with its next update.
+fn set_driving(g: &mut GameState, slot: u8, driving: bool, gear: u8) {
+    if let Some(Some(p)) = g.players.get_mut(usize::from(slot)) {
+        (p.on_train, p.train, p.train_new) = (driving, gear, true);
+    }
+}
+
+fn drives(g: &GameState, slot: u8) -> bool {
+    matches!(g.players.get(usize::from(slot)), Some(Some(p)) if p.on_train)
+}
+
+/// The part of `CBasePlayer::PlayerUse` (`0x1009B970`) for trains: a driver leaves the controls,
+/// somebody else takes those of the train below. Whether the press of the key is used up.
+pub(crate) fn use_controls(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    if drives(g, slot) {
+        set_driving(g, slot, false, 0);
+        return true;
+    }
+    let id = eng.client_edict(slot);
+    let below = eng.ent(id).and_then(|v| {
+        let stands = v.button & IN_JUMP == 0 && v.flags & FL_ONGROUND != 0;
+        v.groundentity.filter(|_| stands)
+    });
+    let train = below.filter(|&train| {
+        object_caps_of(eng, train) & FCAP_DIRECTIONAL_USE != 0 && on_controls_of(eng, train, id)
+    });
+    let Some(v) = train.and_then(|train| eng.ent(train)) else {
+        return false;
+    };
+    let gear = gear(v.speed, v.impulse);
+    set_driving(g, slot, true, gear);
+    let sound = "plats/train_use1.wav";
+    eng.emit_sound(id, CHAN_ITEM, sound, 0.8, ATTN_NORM, PITCH_NORM);
+    true
+}
+
+/// `PreThink` (`0x1009C5C0`) sets `FL_ONTRAIN` for whoever drives and takes it from everybody
+/// else, dead or alive. The movement then ignores the keys to walk, on the client as well.
+pub(crate) fn mark_driver(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let driving = drives(g, slot) || g.vehicle_drivers.values().any(|&driver| driver == slot);
+    if let Some(v) = eng.ent_mut(eng.client_edict(slot)) {
+        if driving {
+            v.flags |= FL_ONTRAIN;
+        } else {
+            v.flags &= !FL_ONTRAIN;
+        }
+    }
+}
+
+/// The part of `PreThink` for the driver of a train: it stands still, and a press of forward or
+/// back changes the speed by a quarter. Whether the driver has lost the controls, by a jump or
+/// because they are dead now: `PreThink` ends there. A step aside does not do it, unlike in
+/// Half-Life.
+pub(crate) fn drive(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    let Some(Some(p)) = g.players.get(usize::from(slot)) else {
+        return false;
+    };
+    if !p.on_train {
+        return false;
+    }
+    let pressed = i32::from(p.buttons_pressed);
+    let id = eng.client_edict(slot);
+    let below = eng
+        .ent(id)
+        .filter(|v| v.flags & FL_ONGROUND != 0)
+        .map(|v| v.groundentity.unwrap_or(eng.world()));
+    let train = below.filter(|&train| {
+        let v = eng.ent(train);
+        v.is_some_and(|v| v.spawnflags & SF_TRACKTRAIN_NOCONTROL == 0)
+    });
+    let Some(train) = train else {
+        set_driving(g, slot, false, 0);
+        return true;
+    };
+    if let Some(v) = eng.ent_mut(id) {
+        v.velocity = Vec3::ZERO;
+    }
+    let change = if pressed & IN_FORWARD != 0 {
+        1.0
+    } else if pressed & IN_BACK != 0 {
+        -1.0
+    } else {
+        return false;
+    };
+    use_entity(g, eng, train, Some(id), Some(id), UseType::Set, change);
+    if let Some(v) = eng.ent(train) {
+        let gear = gear(v.speed, v.impulse);
+        set_driving(g, slot, true, gear);
+    }
+    false
 }
 
 /// `func_traincontrols` (`CFuncTrainControls`): gives its box to the train it names and goes away.

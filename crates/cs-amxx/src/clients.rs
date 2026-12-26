@@ -1,7 +1,7 @@
 //! Natives about clients in the game: who they are, what they hold and look at, their commands.
 
 use cs_engine::consts::{FL_FAKECLIENT, FL_PROXY};
-use cs_engine::{EngineApi, ForceUnmodified, MoveFilter};
+use cs_engine::{EdictId, EngineApi, ForceUnmodified};
 use glam::Vec3;
 
 use crate::natives::{AmxxNativeDispatch, PLUGIN_HANDLED, PLUGIN_HANDLED_MAIN, read_amx_vec3};
@@ -75,6 +75,21 @@ fn command_matches(registered: &str, command: &str, arg: &str) -> bool {
         }
         _ => registered.trim_end().eq_ignore_ascii_case(command),
     }
+}
+
+/// What a client looks at, as `get_user_aiming` finds it: what was hit, the place on a body,
+/// and how far (0 when nothing was).
+pub fn aim(eng: &EngineApi<'_>, slot: u8, range: f32) -> Option<(Option<EdictId>, i32, f32)> {
+    let own = eng.client_edict(slot);
+    let v = eng.ent(own)?;
+    let eyes = v.origin + v.view_ofs;
+    let to = eyes + forward(v.v_angle) * range;
+    let hit = eng.trace_line_fmove(eyes, to, 0, Some(own));
+    let far = match hit.trace.fraction < 1.0 {
+        true => (hit.trace.end_pos - eyes).length(),
+        false => 0.0,
+    };
+    Some((hit.ent, hit.trace.hitgroup, far))
 }
 
 /// `AngleVectors`, forward only.
@@ -231,7 +246,7 @@ impl AmxxNativeDispatch<'_, '_> {
         if mode > 1 {
             let to = at + forward(v.v_angle) * 9999.0;
             let own = Some(self.eng.client_edict(slot));
-            let t = self.eng.trace_line(at, to, MoveFilter::Normal, own).trace;
+            let t = self.eng.trace_line_fmove(at, to, 0, own).trace;
             at = if t.fraction < 1.0 {
                 t.end_pos
             } else {
@@ -248,21 +263,14 @@ impl AmxxNativeDispatch<'_, '_> {
     fn get_user_aiming(&self, vm: &mut PawnVm, p: i32) -> Res {
         let slot = self.player_or_nobody(vm, p, 1)?;
         let (id, body) = (vm.param(p, 2)?, vm.param(p, 3)?);
-        let Some(v) = slot.and_then(|s| self.eng.ent(self.eng.client_edict(s))) else {
+        let range = vm.param_or(p, 4, 9999)? as f32;
+        let Some((hit, hitgroup, far)) = slot.and_then(|s| aim(self.eng, s, range)) else {
             vm.write_cell(id, 0)?;
             vm.write_cell(body, 0)?;
             return Ok(0);
         };
-        let own = slot.map(|s| self.eng.client_edict(s));
-        let eyes = v.origin + v.view_ofs;
-        let to = eyes + forward(v.v_angle) * vm.param_or(p, 4, 9999)? as f32;
-        let hit = self.eng.trace_line(eyes, to, MoveFilter::Normal, own);
-        vm.write_cell(id, hit.ent.map_or(0, |e| i32::from(e.index)))?;
-        vm.write_cell(body, hit.trace.hitgroup)?;
-        let far = match hit.trace.fraction < 1.0 {
-            true => (hit.trace.end_pos - eyes).length(),
-            false => 0.0,
-        };
+        vm.write_cell(id, hit.map_or(0, |e| i32::from(e.index)))?;
+        vm.write_cell(body, hitgroup)?;
         Ok(far.to_bits() as i32)
     }
 

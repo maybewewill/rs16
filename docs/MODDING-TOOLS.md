@@ -1,0 +1,174 @@
+# Tools for plugin authors
+
+Part of the [Modding Guide](MODDING.md).
+
+## Python on the server console
+
+Start the server with `-pyconsole` (a server you build yourself also needs `--features mod-py`). Then a line that begins with `py` runs at once inside the running server and shows its value:
+
+```text
+py mod.players()
+[<Player 0 'Tester', T, 100 hp>, <Player 1 'Bob', CT, 100 hp, bot>]
+py p = mod.players()[0]
+py p.set_gravity(0.2)
+py p.health * 2
+200.0
+py nobody
+NameError: name 'nobody' is not defined
+```
+
+- Names stay from line to line, also over a change of the map. `_` is the last value. `mod`, `vfx`, `Color`, `HookId` and the rest of `cs16` are there, and `json`, `math`, `random`.
+- `py_file NAME` runs `configs/py/NAME.py`: for functions, hooks and everything else that needs more than one line. Only a name, no folder.
+- `@mod.hook`, `@mod.chat_command`, `mod.set_timer` and so on work from a line as in a plugin. `py_clear` ends all of it and forgets the names.
+- An endless loop is cut by the limit that plugins have. An error is one line of text and stops nothing.
+- The lines run in a plugin called `console`: `mod_list` and `mod_stats` show it, and it has every permission except `http`. No other plugin can take this name while the lines are on.
+
+**Who may do it.** Such a line may do everything on the server that a plugin may, so it is off, and only the start of the server can turn it on:
+
+| Start options | At the server's own console | With the rcon password (network, web panel) |
+|---|---|---|
+| none | no | no |
+| `-pyconsole` | yes | no |
+| `-pyconsole -pyconsole_rcon` | yes | yes |
+
+There is no cvar and no command for it, so nothing can turn it on later. What a plugin, a config file, an alias or a player sends to the console never runs as Python, whatever the options are. With `-pyconsole_rcon`, whoever knows the rcon password controls the server; the server says so in its log when it starts.
+
+This is about `py` only. A server started with `--admin` has the [web admin](DEPLOYMENT.md#3-web-admin-admin--http-api), too, where whoever knows the rcon password can change and load plugins, with or without `-pyconsole_rcon`.
+
+## What is that? `/inspect`
+
+`mods/tools/inspect.py`, off in `configs/plugins.toml`; for admins with the flag `l`. Works in every client.
+
+- `/inspect` in the chat, and the right side of the screen says what you look at: class, number, model, size, health, owner, name, the plugin that made it, and of a surface the texture, its direction, the distance and the position. Beams that only you see show the edges of its box.
+- Look at the same thing for a moment, and a line of Python that finds it again is in your console, to copy into a plugin or behind `py`:
+
+  ```python
+  e = [e for e in mod.entities('func_door') if e.model == '*12'][0]
+  ```
+
+- `/inspect hooks`: the milliseconds that each plugin takes of a frame, and the calls of the last second, the most expensive first. AMXX plugins are in the list, too.
+- The same command again ends it.
+
+Plugins can ask for the same:
+
+| Python | What it gives |
+|---|---|
+| `mod.trace_texture(start, end, entity=None)` | the texture that the line meets, of the world or of an entity with a brush model; `None` if there is none. Permission `traces` |
+| `entity.maker()` | the id of the plugin that made the entity, of an AMXX plugin the file; `None` for what is of the map or of the game |
+| `mod.call_times()` | the calls of the last whole second: `plugin`, `what`, `calls`, `ms` per frame, `worst`. `None` in the first second, because the server measures only while somebody asks; what other plugins did during a call is not in its time |
+
+Rust: `trace_texture(host, start, end, None)`, `entity.maker(host)`, `call_times(host)`. Go: `sdk.TraceTexture(start, end, 0)`, `entity.Maker()`, `sdk.CallTimes()`. C++: `cs16::trace_texture(start, end, {}, [&](StrView name) { ... })`, `cs16::maker(entity, ...)`, `cs16::call_times(...)`.
+
+## Testing a plugin
+
+A function `test_*` in a plugin, or in a file `NAME_test.py` beside `NAME.py`, is a test. It gets a server of its own, made for it alone, and an object `t` that lets players come and time go by:
+
+```python
+def test_the_shop_sells_armor(t):
+    ann = t.player("Ann")
+    t.say(ann, "/shop")
+    t.expect(ann, "Armor")          # a line of the menu
+    t.choose(ann, 1)
+    t.expect(ann, "is yours")
+    assert ann.armor == 100
+```
+
+```bash
+cargo xtask mod test mods/shop.py        # in the source code; builds plugins in Rust, C++ and Go first
+cs-server --test-plugin shop.py          # with a released server, nothing else is needed
+```
+
+- No window, no network, none of the files of the game: the map is an empty room, and seconds of the game pass much faster than real ones. `--map de_dust2 --gamedir DIR` takes a real map.
+- The end code is 0 only when every test passed (1: one failed, 2: none could run), so a build server can use it.
+- A failed test says the line, both sides of `==`, and for `t.expect` what the player saw instead. An error anywhere in the plugin while a test runs fails that test. A test that never ends is stopped and says so.
+- At the end the plugin runs with 32 bots and is loaded anew once; that must go without an error, too. The report says how many milliseconds of a frame the plugin takes. Those are true only with `--release` or on a released server.
+- The players that `t.player` makes have the original client: a message it could not read fails the test.
+- Plugins in Rust, C++, Go and AMX Mod X are tested the same way, by a file `NAME_test.py` in their folder. A server never loads files that end in `_test.py` as plugins.
+
+| Call | What happens |
+|---|---|
+| `t.player(name, team="ct", admin=False)` | a player joins and can move; what comes back is a `Player` as in a plugin |
+| `t.bot(team)` | a bot joins |
+| `t.say(p, text)`, `t.command(p, line)`, `t.choose(p, 1)` | the player writes in the chat (as soon as the game lets them write again), types in the console, presses a key of a menu |
+| `t.press(p, "forward jump", 0.5)`, `t.look_at(p, target)` | the player holds keys, turns to a place or an entity |
+| `t.expect(p, text, seconds=2)` | waits until the player is told a line with `text` (chat, menu, HUD, console) and gives the line |
+| `t.saw(p, text)`, `t.texts(p)`, `t.clear(p)` | what the player was told since the last thing they did |
+| `t.wait(seconds)`, `t.wait_until(func, seconds=5)` | the server runs on |
+| `t.console(line)`, `t.new_round()`, `t.change_map(name)` | the console of the server, the first round of a new match, another map |
+
+## A new plugin
+
+```bash
+cargo xtask mod new my_shop --lang py --kind menu
+cargo xtask mod test mods/my_shop
+```
+
+`--kind` starts from a small finished plugin instead of the plain one: `weapon` (an own weapon to buy), `gamemode` (one bullet each, with respawns and a score), `menu` (a shop), `entity` (a medkit that is thrown), `command` (for players and for admins). They exist for `--lang py` and `--lang rust`, do the same in both, and each comes with its tests. The plain plugin of all four languages has a test, too; the one in C++ is not compiled by us so far.
+
+## Named places of a map
+
+`configs/places/<map>.toml` keeps boxes, points, spawns and models under names of your choice. A plugin reads them with one line, at any time while the map runs:
+
+```python
+@mod.hook("server_activate", phase="post")
+def flags(ev):
+    for flag in mod.places("flag"):
+        lamp = mod.create_entity("info_target")
+        lamp.origin = flag.at
+        lamp.model = "models/w_c4.mdl"
+```
+
+| Kind | What a place has |
+|---|---|
+| `box` | `min`, `max` |
+| `point` | `at`, `yaw` |
+| `spawn` | `at`, `yaw`, `team` (`"t"`, `"ct"`, or `""` for both) |
+| `model` | `at`, `yaw`, `model`: a file the server lets the players download when the map starts |
+
+Each has `id`, `kind`, `name` and `note`, too. Names are free, and many places may share one: the plugin that reads them says which it looks for, for example the boxes `kz_start` and `kz_end`. The note is for people: what the place is for. `mod.places()` gives all of the map, `mod.places(kind="spawn")` all of a kind. Reading needs the permission `entities`.
+
+### Making them in the game: `/edit`
+
+`mods/tools/edit.py`, off in `configs/plugins.toml`; for admins with the flag `l`. Works in every client and on every map, also on tall ones with many levels.
+
+1. `/edit kz_start` in the chat opens the menu. The name is for the next places you make. Right of the menu stands how many places there are, whether they are saved, and what you look at. `/inspect` may be on at the same time.
+2. *New box*: look at one corner, press 1, look at the other corner. The box grows with your crosshair; *Higher* and *Lower* change its height. Press 1 again.
+3. *New point*, *New spawn* and *New model* follow your crosshair until you *put them down*; meanwhile they can be turned, and a spawn gets its team. `/edit models/name.mdl` chooses a model.
+4. Look at a place, and the menu can move or delete it. The one that is meant is white. `/edit note the run starts here` writes down what it is for.
+5. *Save* writes the file. Until then other plugins see the changes already, but the next map forgets them.
+
+Coordinates are rounded to 8 units, so boxes meet. Beams show the seven places that are nearest to you, only to you. Places of the kind `model` stand in the world as long as the plugin is on; a file that the players do not have yet comes with the next start of the map.
+
+### The file
+
+`configs/places/<map>.toml`, one for each map, can be written by hand, too:
+
+```toml
+[[box]]
+name = "shop"                    # letters, digits, _ and -, at most 32
+note = "both teams buy here"     # may be left out, at most 96
+min = [-64.0, 0.0, 0.0]          # below max on every axis
+max = [64.0, 128.0, 96.0]
+
+[[spawn]]
+name = "start"
+at = [0.0, 0.0, 36.0]
+yaw = 180.0                      # may be left out
+team = "ct"                      # may be left out
+```
+
+A map has at most 512 places. A file with a mistake is not used at all: the log names the line, and nothing writes over the file until it is right.
+
+A plugin with the permission `files` can change the places: `mod.add_place(kind, name, at, to, yaw, what)` gives the new `id` (`to` is the other corner of a box, `what` the team or the model), `mod.change_place(id, kind, name, ...)`, `mod.note_place(id, text)`, `mod.remove_place(id)`. Every plugin sees the change at once; `mod.save_places()` writes the file and `mod.unsaved_places()` says whether that is needed.
+
+The same in the other languages:
+
+| Rust | Go | C++ |
+|---|---|---|
+| `places(host, Some("flag"))` | `sdk.Places("flag")` | `cs16::places("flag", [&](const cs16::Place &p) { ... })` |
+| `add_place(host, "flag", &spot)` | `sdk.AddPlace(place)` | `cs16::add_place(place)` |
+| `change_place(host, id, "flag", &spot)` | `sdk.ChangePlace(place)` | `cs16::change_place(place)` |
+| `note_place(host, id, "text")` | `sdk.NotePlace(id, "text")` | `cs16::note_place(id, "text")` |
+| `remove_place(host, id)` | `sdk.RemovePlace(id)` | `cs16::remove_place(id)` |
+| `save_places(host)` | `sdk.SavePlaces()` | `cs16::save_places()` |
+| `unsaved_places(host)` | `sdk.UnsavedPlaces()` | `cs16::unsaved_places()` |

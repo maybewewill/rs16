@@ -305,25 +305,6 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     ("RegisterHam", |d, vm, params_addr| {
         d.native_register_ham(vm, params_addr)
     }),
-    ("SetHamParamFloat", |d, vm, params_addr| {
-        let which = vm.param(params_addr, 1)?;
-        let val_bits = vm.param(params_addr, 2)?;
-        d.state.ham_param_overrides.insert(which, val_bits);
-        Ok(1)
-    }),
-    ("SetHamParamVector", |d, vm, p| {
-        let v = read_amx_vec3(vm, vm.param(p, 2)?)?;
-        d.state.ham_vector_overrides.insert(vm.param(p, 1)?, v);
-        Ok(1)
-    }),
-    ("SetHamParamInteger", set_ham_param_integer),
-    ("SetHamParamEntity", set_ham_param_integer),
-    ("ExecuteHam", |d, vm, params_addr| {
-        d.native_execute_ham(vm, params_addr, false)
-    }),
-    ("ExecuteHamB", |d, vm, params_addr| {
-        d.native_execute_ham(vm, params_addr, true)
-    }),
     // --- Module: reapi subset ---
     ("rg_give_item", |d, vm, params_addr| {
         d.native_rg_give_item(vm, params_addr)
@@ -381,14 +362,3 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     // --- Dynamic Inter-Plugin Natives & Multi-Forwards (bridged into shared RpcBus!) ---
 ];
-
-fn set_ham_param_integer(
-    d: &mut AmxxNativeDispatch<'_, '_>,
-    vm: &mut PawnVm,
-    params_addr: i32,
-) -> Result<i32, AmxError> {
-    let which = vm.param(params_addr, 1)?;
-    let val = vm.param(params_addr, 2)?;
-    d.state.ham_param_overrides.insert(which, val);
-    Ok(1)
-}

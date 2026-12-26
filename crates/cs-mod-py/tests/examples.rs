@@ -67,6 +67,18 @@ fn skins_are_chosen_in_a_menu() {
 }
 
 #[test]
+fn texts_tell_the_kill_and_the_best() {
+    let mut b = with_helper("mods/examples/hud.py");
+    let killer = b.join("Killer", 1, false);
+    let victim = b.join("Victim", 2, false);
+    b.send(killer, "say /kill Victim");
+    b.expect_seen(killer, "the kill", "hud 3 at 0.01 0.25", "Best: Killer (1)");
+    b.expect_seen(killer, "the kill", "hud 4 at -1.00 0.60", "+1 kill");
+    b.expect_seen(victim, "the kill", "hud 4 at 0.01 0.25", "Best: Killer (1)");
+    b.finish();
+}
+
+#[test]
 fn player_data_counts_points() {
     let mut b = with_helper("mods/examples/playerdata.py");
     let killer = b.join("Killer", 1, false);

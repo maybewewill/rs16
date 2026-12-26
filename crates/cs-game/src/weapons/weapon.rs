@@ -273,6 +273,8 @@ pub struct WeaponSlotItem {
     /// True for the placeholder that stands in the list while the item is checked out for a
     /// call (see [`super::core::with_weapon`]).
     pub(crate) vacant: bool,
+    /// The clip that a plugin gave the item while it was checked out, for when it is back.
+    pub(crate) new_clip: Option<i32>,
 }
 
 impl WeaponSlotItem {
@@ -284,6 +286,7 @@ impl WeaponSlotItem {
             behavior,
             custom_id: None,
             vacant: false,
+            new_clip: None,
         }
     }
 
@@ -294,6 +297,7 @@ impl WeaponSlotItem {
             behavior: Box::new(Vacant(id)),
             custom_id: None,
             vacant: true,
+            new_clip: None,
         }
     }
 }
@@ -305,6 +309,7 @@ impl Clone for WeaponSlotItem {
             behavior: self.behavior.clone_box(),
             custom_id: self.custom_id.clone(),
             vacant: self.vacant,
+            new_clip: self.new_clip,
         }
     }
 }

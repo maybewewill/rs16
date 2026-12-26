@@ -1,4 +1,6 @@
 mod mod_cli;
+mod mod_kinds;
+mod mod_test;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +14,7 @@ const USAGE: &str = "usage: cargo xtask parity [--dir <path>] [--min <pct>]\n   
                      cargo xtask bench [--suite all|server|delta|client|gpu] [--gpu] [--ticks <n>] [--players <1..=32>] [--map <name>] [--gamedir <path>] [--stub] [--json]\n       \
                      cargo xtask web-build|build-web [--out <dir>] [--release] [--allow-missing]\n       \
                      cargo xtask docs-build|build-docs [--out <dir>]\n       \
-                     cargo xtask mod new <id> --lang rust|cpp|go|py [--dir <parent>] [--name <title>] [--side server|client|both]\n       \
+                     cargo xtask mod new <id> --lang rust|cpp|go|py [--kind weapon|gamemode|menu|entity|command] [--dir <parent>] [--name <title>] [--side server|client|both]\n       \
                      cargo xtask mod build [dir] [--out <dir>]\n       \
                      cargo xtask mod replay <dump.json> [--mod-path <override>] [--json]\n       \
                      cargo xtask mod-build [--out <dir>]\n       \

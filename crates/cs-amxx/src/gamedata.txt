@@ -1,0 +1,1226 @@
+# Members of the classes of the original game library, from the data files of AMX Mod X 1.10
+# (data/gamedata/common.games). A class, then its members: name, offset in bytes (Windows),
+# type, and where it applies the length of the array and `u` for unsigned.
+CAirtank
+ m_state 480 integer
+CAK47
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireAK47 328 short u
+CAmbientGeneric
+ m_flAttenuation 136 float
+ m_dpv 140 structure
+ m_fActive 240 integer
+ m_fLooping 244 integer
+CArmoury
+ m_iItem 136 integer
+ m_iCount 140 integer
+ m_iInitialCount 144 integer
+ m_bAlreadyCounted 148 boolean
+CAUG
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireAug 328 short u
+CAutoTrigger
+ m_globalstate 144 integer
+ triggerType 148 integer
+CAWP
+ m_iShell 320 integer
+ m_usFireAWP 324 short u
+CBaseAnimating
+ m_flFrameRate 144 float
+ m_flGroundSpeed 148 float
+ m_flLastEventCheck 152 float
+ m_fSequenceFinished 156 integer
+ m_fSequenceLoops 160 integer
+CBaseButton
+ m_fStayPushed 292 integer
+ m_fRotating 296 integer
+ m_strChangeTarget 300 stringint
+ m_ls 304 structure
+ m_bLockedSound 340 character u
+ m_bLockedSentence 341 character u
+ m_bUnlockedSound 342 character u
+ m_bUnlockedSentence 343 character u
+ m_sounds 344 integer
+CBaseDelay
+ m_flDelay 136 float
+ m_iszKillTarget 140 integer
+CBaseDoor
+ m_bHealthValue 292 character u
+ m_bMoveSnd 293 character u
+ m_bStopSnd 294 character u
+ m_ls 296 structure
+ m_bLockedSound 332 character u
+ m_bLockedSentence 333 character u
+ m_bUnlockedSound 334 character u
+ m_bUnlockedSentence 335 character u
+ m_lastBlockedTimestamp 336 float
+CBaseEntity
+ pev 4 entvars
+ m_pGoalEnt 8 classptr
+ m_pLink 12 classptr
+ m_pfnThink 16 function
+ m_pfnTouch 20 function
+ m_pfnUse 24 function
+ m_pfnBlocked 28 function
+ current_ammo 32 pointer
+ currentammo 36 float
+ maxammo_buckshot 40 integer
+ ammo_buckshot 44 integer
+ maxammo_9mm 48 integer
+ ammo_9mm 52 integer
+ maxammo_556nato 56 integer
+ ammo_556nato 60 integer
+ maxammo_556natobox 64 integer
+ ammo_556natobox 68 integer
+ maxammo_762nato 72 integer
+ ammo_762nato 76 integer
+ maxammo_45acp 80 integer
+ ammo_45acp 84 integer
+ maxammo_50ae 88 integer
+ ammo_50ae 92 integer
+ maxammo_338mag 96 integer
+ ammo_338mag 100 integer
+ maxammo_57mm 104 integer
+ ammo_57mm 108 integer
+ maxammo_357sig 112 integer
+ ammo_357sig 116 integer
+ m_flStartThrow 120 float
+ m_flReleaseThrow 124 float
+ m_iSwing 128 integer
+ has_disconnected 132 boolean
+CBaseGrenCatch
+ m_NeedGrenadeType 136 integer
+ sTriggerOnGrenade 140 stringint
+ sDisableOnGrenade 144 stringint
+ m_fSmokeTouching 148 boolean
+ m_fFlashTouched 149 boolean
+CBaseMonster
+ m_Activity 292 integer
+ m_IdealActivity 296 integer
+ m_LastHitGroup 300 integer
+ m_bitsDamageType 304 integer
+ m_rgbTimeBasedDamage 308 character 8 u
+ m_MonsterState 316 integer
+ m_IdealMonsterState 320 integer
+ m_afConditions 324 integer
+ m_afMemory 328 integer
+ m_flNextAttack 332 float
+ m_hEnemy 336 ehandle
+ m_hTargetEnt 344 ehandle
+ m_flFieldOfView 352 float
+ m_bloodColor 356 integer
+ m_HackedGunPos 360 vector
+ m_vecEnemyLKP 372 vector
+CBasePlatTrain
+ m_bMoveSnd 292 character u
+ m_bStopSnd 293 character u
+ m_volume 296 float
+CBasePlayer
+ random_seed 384 integer
+ m_usPlayerBleed 388 short u
+ m_hObserverTarget 392 ehandle
+ m_flNextObserverInput 400 float
+ m_iObserverWeapon 404 integer
+ m_iObserverC4State 408 integer
+ m_bObserverHasDefuser 412 boolean
+ m_iObserverLastMode 416 integer
+ m_flFlinchTime 420 float
+ m_flAnimTime 424 float
+ m_bHighDamage 428 boolean
+ m_flVelocityModifier 432 float
+ m_iLastZoom 436 integer
+ m_bResumeZoom 440 boolean
+ m_flEjectBrass 444 float
+ m_iKevlar 448 integer
+ m_bNotKilled 452 boolean
+ m_iTeam 456 integer
+ m_iAccount 460 integer
+ m_bHasPrimary 464 boolean
+ m_flDeathThrowTime 468 float
+ m_iThrowDirection 472 integer
+ m_flLastTalk 476 float
+ m_bJustConnected 480 boolean
+ m_bContextHelp 481 boolean
+ m_iJoiningState 484 integer
+ m_pIntroCamera 488 classptr
+ m_fIntroCamTime 492 float
+ m_fLastMovement 496 float
+ m_bMissionBriefing 500 boolean
+ m_bTeamChanged 501 boolean
+ m_iModelName 504 integer
+ m_iTeamKills 508 integer
+ m_iIgnoreGlobalChat 512 integer
+ m_bHasNightVision 516 boolean
+ m_bNightVisionOn 517 boolean
+ m_vRecentPath 520 vector 20
+ m_flIdleCheckTime 760 float
+ m_flRadioTime 764 float
+ m_iRadioMessages 768 integer
+ m_bIgnoreRadio 772 boolean
+ m_bHasC4 773 boolean
+ m_bHasDefuser 774 boolean
+ m_bKilledByBomb 775 boolean
+ m_vBlastVector 776 vector
+ m_bKilledByGrenade 788 boolean
+ m_hintMessageQueue 792 class
+ m_flDisplayHistory 816 integer
+ m_iMenu 820 integer
+ m_iChaseTarget 824 integer
+ m_pChaseTarget 828 classptr
+ m_fCamSwitch 832 float
+ m_bEscaped 836 boolean
+ m_bIsVIP 837 boolean
+ m_tmNextRadarUpdate 840 float
+ m_vLastOrigin 844 vector
+ m_iCurrentKickVote 856 integer
+ m_flNextVoteTime 860 float
+ m_bJustKilledTeammate 864 boolean
+ m_iHostagesKilled 868 integer
+ m_iMapVote 872 integer
+ m_bCanShoot 876 boolean
+ m_flLastFired 880 float
+ m_flLastAttackedTeammate 884 float
+ m_bHeadshotKilled 888 boolean
+ m_bPunishedForTK 889 boolean
+ m_bReceivesNoMoneyNextRound 890 boolean
+ m_iTimeCheckAllowed 892 integer
+ m_bHasChangedName 896 boolean
+ m_szNewName 897 string 32
+ m_bIsDefusing 929 boolean
+ m_tmHandleSignals 932 float
+ m_signals 936 class
+ m_pentCurBombTarget 944 edict
+ m_iPlayerSound 948 integer
+ m_iTargetVolume 952 integer
+ m_iWeaponVolume 956 integer
+ m_iExtraSoundTypes 960 integer
+ m_iWeaponFlash 964 integer
+ m_flStopExtraSoundTime 968 float
+ m_flFlashLightTime 972 float
+ m_iFlashBattery 976 integer
+ m_afButtonLast 980 integer
+ m_afButtonPressed 984 integer
+ m_afButtonReleased 988 integer
+ m_pentSndLast 992 edict
+ m_flSndRoomtype 996 float
+ m_flSndRange 1000 float
+ m_flFallVelocity 1004 float
+ m_rgItems 1008 integer 4
+ m_fNewAmmo 1024 integer
+ m_afPhysicsFlags 1028 integer u
+ m_fNextSuicideTime 1032 float
+ m_flTimeStepSound 1036 float
+ m_flTimeWeaponIdle 1040 float
+ m_flSwimTime 1044 float
+ m_flDuckTime 1048 float
+ m_flWallJumpTime 1052 float
+ m_flSuitUpdate 1056 float
+ m_rgSuitPlayList 1060 integer 4
+ m_iSuitPlayNext 1076 integer
+ m_rgiSuitNoRepeat 1080 integer 32
+ m_rgflSuitNoRepeatTime 1208 float 32
+ m_lastDamageAmount 1336 integer
+ m_tbdPrev 1340 float
+ m_flgeigerRange 1344 float
+ m_flgeigerDelay 1348 float
+ m_igeigerRangePrev 1352 integer
+ m_iStepLeft 1356 integer
+ m_szTextureName 1360 string 17
+ m_chTextureType 1377 character
+ m_idrowndmg 1380 integer
+ m_idrownrestored 1384 integer
+ m_bitsHUDDamage 1388 integer
+ m_fInitHUD 1392 integer
+ m_fGameHUDInitialized 1396 integer
+ m_iTrain 1400 integer
+ m_fWeapon 1404 integer
+ m_pTank 1408 ehandle
+ m_fDeadTime 1416 float
+ m_fNoPlayerSound 1420 integer
+ m_fLongJump 1424 integer
+ m_tSneaking 1428 float
+ m_iUpdateTime 1432 integer
+ m_iClientHealth 1436 integer
+ m_iClientBattery 1440 integer
+ m_iHideHUD 1444 integer
+ m_iClientHideHUD 1448 integer
+ m_iFOV 1452 integer
+ m_iClientFOV 1456 integer
+ m_iNumSpawns 1460 integer
+ m_pObserver 1464 classptr
+ m_rgpPlayerItems 1468 classptr 6
+ m_pActiveItem 1492 classptr
+ m_pClientActiveItem 1496 classptr
+ m_pLastItem 1500 classptr
+ m_rgAmmo 1504 integer 32
+ m_rgAmmoLast 1632 integer 32
+ m_vecAutoAim 1760 vector
+ m_fOnTarget 1772 integer
+ m_iDeaths 1776 integer
+ m_izSBarState 1780 integer 4
+ m_flNextSBarUpdateTime 1796 float
+ m_flStatusBarDisappearDelay 1800 float
+ m_SbarString0 1804 string 128
+ m_lastx 1932 integer
+ m_lasty 1936 integer
+ m_nCustomSprayFrames 1940 integer
+ m_flNextDecalTime 1944 float
+ m_szTeamName 1948 string 16
+ m_modelIndexPlayer 1964 integer
+ m_szAnimExtention 1968 string 32
+ m_iGaitsequence 2000 integer
+ m_flGaitframe 2004 float
+ m_flGaityaw 2008 float
+ m_prevgaitorigin 2012 vector
+ m_flPitch 2024 float
+ m_flYaw 2028 float
+ m_flGaitMovement 2032 float
+ m_iAutoWepSwitch 2036 integer
+ m_bVGUIMenus 2040 boolean
+ m_bShowHints 2041 boolean
+ m_bShieldDrawn 2042 boolean
+ m_bOwnsShield 2043 boolean
+ m_bWasFollowing 2044 boolean
+ m_flNextFollowTime 2048 float
+ m_flYawModifier 2052 float
+ m_blindUntilTime 2056 float
+ m_blindStartTime 2060 float
+ m_blindHoldTime 2064 float
+ m_blindFadeTime 2068 float
+ m_blindAlpha 2072 integer
+ m_allowAutoFollowTime 2076 float
+ m_autoBuyString 2080 string 256
+ m_rebuyString 2336 stringptr
+ m_rebuyStruct 2340 structure
+ m_bIsInRebuy 2380 boolean
+ m_flLastUpdateTime 2384 float
+ m_lastLocation 2388 string 32
+ m_progressStart 2420 float
+ m_progressEnd 2424 float
+ m_bObserverAutoDirector 2428 boolean
+ m_canSwitchObserverModes 2429 boolean
+ m_heartBeatTime 2432 float
+ m_intenseTimestamp 2436 float
+ m_silentTimestamp 2440 float
+ m_musicState 2444 integer
+ m_flLastCommandTime 2448 float 8
+ m_iLastAccount 2480 integer
+ m_iLastClientHealth 2484 integer
+ m_tmNextAccountHealthUpdate 2488 float
+CBasePlayerItem
+ m_pPlayer 164 classptr
+ m_pNext 168 classptr
+ m_iId 172 integer
+CBasePlayerWeapon
+ m_iPlayEmptySound 176 integer
+ m_fFireOnEmpty 180 integer
+ m_flNextPrimaryAttack 184 float
+ m_flNextSecondaryAttack 188 float
+ m_flTimeWeaponIdle 192 float
+ m_iPrimaryAmmoType 196 integer
+ m_iSecondaryAmmoType 200 integer
+ m_iClip 204 integer
+ m_iClientClip 208 integer
+ m_iClientWeaponState 212 integer
+ m_fInReload 216 integer
+ m_fInSpecialReload 220 integer
+ m_iDefaultAmmo 224 integer
+ m_iShellId 228 integer
+ m_fMaxSpeed 232 float
+ m_bDelayFire 236 boolean
+ m_iDirection 240 integer
+ m_bSecondarySilencerOn 244 boolean
+ m_flAccuracy 248 float
+ m_flLastFire 252 float
+ m_iShotsFired 256 integer
+ m_vVecAiming 260 vector
+ model_name 272 stringint
+ m_flGlock18Shoot 276 float
+ m_iGlock18ShotsFired 280 integer
+ m_flFamasShoot 284 float
+ m_iFamasShotsFired 288 integer
+ m_fBurstSpread 292 float
+ m_iWeaponState 296 integer
+ m_flNextReload 300 float
+ m_flDecreaseShotsFired 304 float
+ m_usFireGlock18 308 short u
+ m_usFireFamas 310 short u
+ m_flPrevPrimaryAttack 312 float
+ m_flLastFireTime 316 float
+CBaseToggle
+ m_toggle_state 164 integer
+ m_flActivateFinished 168 float
+ m_flMoveDistance 172 float
+ m_flWait 176 float
+ m_flLip 180 float
+ m_flTWidth 184 float
+ m_flTLength 188 float
+ m_vecPosition1 192 vector
+ m_vecPosition2 204 vector
+ m_vecAngle1 216 vector
+ m_vecAngle2 228 vector
+ m_cTriggersLeft 240 integer
+ m_flHeight 244 float
+ m_hActivator 248 ehandle
+ m_pfnCallWhenMoveDone 256 function
+ m_vecFinalDest 260 vector
+ m_vecFinalAngle 272 vector
+ m_bitsDamageInflict 284 integer
+ m_sMaster 288 stringint
+CBombGlow
+ m_lastTime 144 float
+ m_tmBeepPeriod 148 float
+ m_bSetModel 152 boolean
+CBot
+ m_profile 2492 pointer
+ m_id 2496 integer u
+ m_flNextBotThink 2500 float
+ m_flNextFullBotThink 2504 float
+ m_flPreviousCommandTime 2508 float
+ m_isRunning 2512 boolean
+ m_isCrouching 2513 boolean
+ m_forwardSpeed 2516 float
+ m_strafeSpeed 2520 float
+ m_verticalSpeed 2524 float
+ m_buttonFlags 2528 short u
+ m_jumpTimestamp 2532 float
+ m_postureStack 2536 structure 8
+ m_postureStackIndex 2552 integer
+CBreakable
+ m_Material 144 integer
+ m_Explosion 148 integer
+ m_idShard 152 integer
+ m_angle 156 float
+ m_iszGibModel 160 integer
+ m_iszSpawnObject 164 integer
+ m_flHealth 168 float
+CBubbling
+ m_density 136 integer
+ m_frequency 140 integer
+ m_bubbleModel 144 integer
+ m_state 148 integer
+CC4
+ m_bStartedArming 320 boolean
+ m_bBombPlacedAnimation 321 boolean
+ m_fArmedTime 324 float
+ m_bHasShield 328 boolean
+CChangeLevel
+ m_szMapName 292 string 32
+ m_szLandmarkName 324 string 32
+ m_changeTarget 356 integer
+ m_changeTargetDelay 360 float
+CClientFog
+ m_iStartDist 136 integer
+ m_iEndDist 140 integer
+ m_fDensity 144 float
+CCSBot
+ m_name 2556 string 64
+ m_combatRange 2620 float
+ m_isRogue 2624 boolean
+ m_rogueTimer 2628 class
+ m_morale 2636 integer
+ m_diedLastRound 2640 boolean
+ m_safeTime 2644 float
+ m_wasSafe 2648 boolean
+ m_blindMoveDir 2652 integer
+ m_blindFire 2656 boolean
+ m_surpriseDelay 2660 float
+ m_surpriseTimestamp 2664 float
+ m_isFollowing 2668 boolean
+ m_leader 2672 ehandle
+ m_followTimestamp 2680 float
+ m_allowAutoFollowTime 2684 float
+ m_hurryTimer 2688 class
+ m_idleState 2696 class
+ m_huntState 2700 class
+ m_attackState 2708 class
+ m_investigateNoiseState 2768 class
+ m_buyState 2784 class
+ m_moveToState 2812 class
+ m_fetchBombState 2836 class
+ m_plantBombState 2840 class
+ m_defuseBombState 2844 class
+ m_hideState 2848 class
+ m_escapeFromBombState 2912 class
+ m_followState 2916 class
+ m_useEntityState 2992 class
+ m_state 3004 pointer
+ m_stateTimestamp 3008 float
+ m_isAttacking 3012 boolean
+ m_task 3016 integer
+ m_taskEntity 3020 ehandle
+ m_goalPosition 3028 vector
+ m_goalEntity 3040 ehandle
+ m_currentArea 3048 pointer
+ m_lastKnownArea 3052 pointer
+ m_avoid 3056 ehandle
+ m_avoidTimestamp 3064 float
+ m_isJumpCrouching 3068 boolean
+ m_isJumpCrouched 3069 boolean
+ m_jumpCrouchTimestamp 3072 float
+ m_path 3076 structure 256
+ m_pathLength 9220 integer
+ m_pathIndex 9224 integer
+ m_areaEnteredTimestamp 9228 float
+ m_repathTimer 9232 class
+ m_avoidFriendTimer 9240 class
+ m_isFriendInTheWay 9248 boolean
+ m_politeTimer 9252 class
+ m_isWaitingBehindFriend 9260 boolean
+ m_pathLadderState 9264 integer
+ m_pathLadderFaceIn 9268 boolean
+ m_pathLadder 9272 pointer
+ m_pathLadderDismountDir 9276 integer
+ m_pathLadderDismountTimestamp 9280 float
+ m_pathLadderEnd 9284 float
+ m_pathLadderTimestamp 9288 float
+ m_mustRunTimer 9292 class
+ m_gameState 9300 class
+ m_hostageEscortCount 9648 character u
+ m_hostageEscortCountTimestamp 9652 float
+ m_isWaitingForHostage 9656 boolean
+ m_inhibitWaitingForHostageTimer 9660 class
+ m_waitForHostageTimer 9668 class
+ m_noisePosition 9676 vector
+ m_noiseTimestamp 9688 float
+ m_noiseArea 9692 pointer
+ m_noiseCheckTimestamp 9696 float
+ m_noisePriority 9700 integer
+ m_isNoiseTravelRangeChecked 9704 boolean
+ m_lookAroundStateTimestamp 9708 float
+ m_lookAheadAngle 9712 float
+ m_forwardAngle 9716 float
+ m_inhibitLookAroundTimestamp 9720 float
+ m_lookAtSpotState 9724 integer
+ m_lookAtSpot 9728 vector
+ m_lookAtSpotPriority 9740 integer
+ m_lookAtSpotDuration 9744 float
+ m_lookAtSpotTimestamp 9748 float
+ m_lookAtSpotAngleTolerance 9752 float
+ m_lookAtSpotClearIfClose 9756 boolean
+ m_lookAtDesc 9760 stringptr
+ m_peripheralTimestamp 9764 float
+ m_approachPoint 9768 vector 16
+ m_approachPointCount 9960 character u
+ m_approachPointViewPosition 9964 vector
+ m_isWaitingToTossGrenade 9976 boolean
+ m_tossGrenadeTimer 9980 class
+ m_spotEncounter 9988 pointer
+ m_spotCheckTimestamp 9992 float
+ m_checkedHidingSpot 9996 structure 64
+ m_checkedHidingSpotCount 10508 integer
+ m_lookPitch 10512 float
+ m_lookPitchVel 10516 float
+ m_lookYaw 10520 float
+ m_lookYawVel 10524 float
+ m_eyePos 10528 vector
+ m_aimOffset 10540 vector
+ m_aimOffsetGoal 10552 vector
+ m_aimOffsetTimestamp 10564 float
+ m_aimSpreadTimestamp 10568 float
+ m_aimSpot 10572 vector
+ m_disposition 10584 integer
+ m_ignoreEnemiesTimer 10588 class
+ m_enemy 10596 ehandle
+ m_isEnemyVisible 10604 boolean
+ m_visibleEnemyParts 10605 character u
+ m_lastEnemyPosition 10608 vector
+ m_lastSawEnemyTimestamp 10620 float
+ m_firstSawEnemyTimestamp 10624 float
+ m_currentEnemyAcquireTimestamp 10628 float
+ m_enemyDeathTimestamp 10632 float
+ m_isLastEnemyDead 10636 boolean
+ m_nearbyEnemyCount 10640 integer
+ m_enemyPlace 10644 integer u
+ m_watchInfo 10648 structure 32
+ m_bomber 10904 ehandle
+ m_nearbyFriendCount 10912 integer
+ m_closestVisibleFriend 10916 ehandle
+ m_closestVisibleHumanFriend 10924 ehandle
+ m_attacker 10932 classptr
+ m_attackedTimestamp 10936 float
+ m_lastVictimID 10940 integer
+ m_isAimingAtEnemy 10944 boolean
+ m_isRapidFiring 10945 boolean
+ m_equipTimer 10948 class
+ m_fireWeaponTimestamp 10952 float
+ m_enemyQueue 10956 structure 20
+ m_enemyQueueIndex 11196 character u
+ m_enemyQueueCount 11197 character u
+ m_enemyQueueAttendIndex 11198 character u
+ m_isStuck 11199 boolean
+ m_stuckTimestamp 11200 float
+ m_stuckSpot 11204 vector
+ m_wiggleDirection 11216 integer
+ m_wiggleTimestamp 11220 float
+ m_stuckJumpTimestamp 11224 float
+ m_avgVel 11228 float 5
+ m_avgVelIndex 11248 integer
+ m_avgVelCount 11252 integer
+ m_lastOrigin 11256 vector
+ m_lastRadioCommand 11268 integer
+ m_lastRadioRecievedTimestamp 11272 float
+ m_lastRadioSentTimestamp 11276 float
+ m_radioSubject 11280 ehandle
+ m_radioPosition 11288 vector
+ m_voiceFeedbackStartTimestamp 11300 float
+ m_voiceFeedbackEndTimestamp 11304 float
+ m_chatter 11308 structure
+ m_navNodeList 11372 pointer
+ m_currentNode 11376 pointer
+ m_generationDir 11380 integer
+ m_analyzeIter 11384 class
+ m_processMode 11388 integer
+ m_mumbleTimer 11392 class
+ m_booTimer 11400 class
+ m_relocateTimer 11408 class
+CCycler
+ m_animate 384 integer
+CCyclerSprite
+ m_animate 136 integer
+ m_lastTime 140 float
+ m_maxFrame 144 float
+ m_renderfx 148 integer
+ m_rendermode 152 integer
+ m_renderamt 156 float
+ m_rendercolor 160 float 3
+CDeadHEV
+ m_iPose 384 integer
+CDEAGLE
+ m_iShell 320 integer
+ m_usFireDeagle 324 short u
+CELITE
+ m_iShell 320 integer
+ m_usFireELITE_LEFT 324 short u
+ m_usFireELITE_RIGHT 326 short u
+CEnvExplosion
+ m_iMagnitude 384 integer
+ m_spriteScale 388 integer
+CEnvFunnel
+ m_iSprite 144 integer
+CEnvGlobal
+ m_globalstate 136 stringint
+ m_triggermode 140 integer
+ m_initialstate 144 integer
+CEnvSound
+ m_flRadius 136 float
+ m_flRoomtype 140 float
+CEnvSpark
+ m_flDelay 136 float
+CFamas
+ m_iShell 320 integer
+ iShellOn 324 integer
+CFiveSeven
+ m_iShell 320 integer
+ m_usFireFiveSeven 324 short u
+CFrictionModifier
+ m_frictionFraction 136 float
+CFuncMortarField
+ m_iszXController 292 integer
+ m_iszYController 296 integer
+ m_flSpread 300 float
+ m_flDelay 304 float
+ m_iCount 308 integer
+ m_fControl 312 integer
+CFuncPlatRot
+ m_end 300 vector
+ m_start 312 vector
+CFuncRotating
+ m_flFanFriction 136 float
+ m_flAttenuation 140 float
+ m_flVolume 144 float
+ m_pitch 148 float
+ m_sounds 152 integer
+CFuncTank
+ m_pController 136 classptr
+ m_flNextAttack 140 float
+ m_vecControllerUsePos 144 vector
+ m_yawCenter 156 float
+ m_yawRate 160 float
+ m_yawRange 164 float
+ m_yawTolerance 168 float
+ m_pitchCenter 172 float
+ m_pitchRate 176 float
+ m_pitchRange 180 float
+ m_pitchTolerance 184 float
+ m_fireLast 188 float
+ m_fireRate 192 float
+ m_lastSightTime 196 float
+ m_persist 200 float
+ m_minRange 204 float
+ m_maxRange 208 float
+ m_barrelPos 212 vector
+ m_spriteScale 224 float
+ m_iszSpriteSmoke 228 integer
+ m_iszSpriteFlash 232 integer
+ m_bulletType 236 integer
+ m_iBulletDamage 240 integer
+ m_sightOrigin 244 vector
+ m_spread 256 integer
+ m_iszMaster 260 integer
+CFuncTankControls
+ m_pTank 136 classptr
+CFuncTankLaser
+ m_pLaser 264 classptr
+ m_laserTime 268 float
+CFuncTrackChange
+ m_trackTop 324 classptr
+ m_trackBottom 328 classptr
+ m_train 332 classptr
+ m_trackTopName 336 integer
+ m_trackBottomName 340 integer
+ m_trainName 344 integer
+ m_code 348 integer
+ m_targetState 352 integer
+ m_use 356 integer
+CFuncTrackTrain
+ m_ppath 136 classptr
+ m_length 140 float
+ m_height 144 float
+ m_speed 148 float
+ m_dir 152 float
+ m_startSpeed 156 float
+ m_controlMins 160 vector
+ m_controlMaxs 172 vector
+ m_soundPlaying 184 integer
+ m_sounds 188 integer
+ m_flVolume 192 float
+ m_flBank 196 float
+ m_oldSpeed 200 float
+ m_fTurnAngle 204 float
+ m_flSteeringWheelDecay 208 float
+ m_flAcceleratorDecay 212 float
+ m_usAdjustPitch 216 short u
+CFuncTrain
+ m_vStartPosition 300 vector
+ m_pevFirstTarget 312 entvars
+ m_pevCurrentTarget 316 entvars
+ m_sounds 320 integer
+ m_activated 324 integer
+CFuncVehicle
+ m_ppath 136 classptr
+ m_length 140 float
+ m_width 144 float
+ m_height 148 float
+ m_speed 152 float
+ m_dir 156 float
+ m_startSpeed 160 float
+ m_controlMins 164 vector
+ m_controlMaxs 176 vector
+ m_soundPlaying 188 integer
+ m_sounds 192 integer
+ m_acceleration 196 integer
+ m_flVolume 200 float
+ m_flBank 204 float
+ m_oldSpeed 208 float
+ m_iTurnAngle 212 integer
+ m_flSteeringWheelDecay 216 float
+ m_flAcceleratorDecay 220 float
+ m_flTurnStartTime 224 float
+ m_flLaunchTime 228 float
+ m_flLastNormalZ 232 float
+ m_flCanTurnNow 236 float
+ m_flUpdateSound 240 float
+ m_vFrontLeft 244 vector
+ m_vFront 256 vector
+ m_vFrontRight 268 vector
+ m_vBackLeft 280 vector
+ m_vBack 292 vector
+ m_vBackRight 304 vector
+ m_vSurfaceNormal 316 vector
+ m_vVehicleDirection 328 vector
+ m_pDriver 340 classptr
+ m_usAdjustPitch 344 short u
+CFuncWeaponCheck
+ sTriggerWithItems 136 stringint
+ sTriggerNoItems 140 stringint
+ sMaster 144 stringint
+ sItemName 148 integer 32 u
+ iItemCount 276 integer
+ iAnyWeapon 280 integer
+CG3SG1
+ m_iShell 320 integer
+ m_usFireG3SG1 324 short u
+CGalil
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireGalil 328 short u
+CGamePlayerEquip
+ m_weaponNames 140 integer 32 u
+ m_weaponCount 268 integer 32
+CGamePlayerZone
+ m_iszInTarget 140 stringint
+ m_iszOutTarget 144 stringint
+ m_iszInCount 148 stringint
+ m_iszOutCount 152 stringint
+CGameTeamMaster
+ m_teamIndex 140 integer
+ triggerType 144 integer
+CGameText
+ m_textParms 140 structure
+CGib
+ m_bloodColor 136 integer
+ m_cBloodDecals 140 integer
+ m_material 144 integer
+ m_lifeTime 148 float
+CGibShooter
+ m_iGibs 144 integer
+ m_iGibCapacity 148 integer
+ m_iGibMaterial 152 integer
+ m_iGibModelIndex 156 integer
+ m_flGibVelocity 160 float
+ m_flVariance 164 float
+ m_flGibLife 168 float
+CGLOCK18
+ m_iShell 320 integer
+ m_bBurstFire 324 boolean
+CGlow
+ m_lastTime 136 float
+ m_maxFrame 140 float
+CGrenade
+ m_bStartDefuse 384 boolean
+ m_bIsC4 385 boolean
+ m_pBombDefuser 388 ehandle
+ m_flDefuseCountDown 396 float
+ m_flC4Blow 400 float
+ m_flNextFreqInterval 404 float
+ m_flNextBeep 408 float
+ m_flNextFreq 412 float
+ m_sBeepName 416 stringptr
+ m_fAttenu 420 float
+ m_flNextBlink 424 float
+ m_fNextDefuse 428 float
+ m_bJustBlew 432 boolean
+ m_iTeam 436 integer
+ m_iCurWave 440 integer
+ m_pentCurBombTarget 444 edict
+ m_SGSmoke 448 integer
+ m_angle 452 integer
+ m_usEvent 456 short u
+ m_bLightSmoke 458 boolean
+ m_bDetonated 459 boolean
+ m_vSmokeDetonate 460 vector
+ m_iBounceCount 472 integer
+ m_fRegisteredSound 476 integer
+CGunTarget
+ m_on 384 integer
+CHEGrenade
+ m_usCreateExplosion 320 short u
+CHostage
+ m_Activity 384 integer
+ m_bTouched 388 integer
+ m_bRescueMe 392 integer
+ m_flFlinchTime 396 float
+ m_flNextChange 400 float
+ m_flMarkPosition 404 float
+ m_iModel 408 integer
+ m_iSkin 412 integer
+ m_flNextRadarTime 416 float
+ m_State 420 integer
+ m_vStart 424 vector
+ m_vStartAngles 436 vector
+ m_vPathToFollow 448 vector 20
+ m_iWaypoint 688 integer
+ m_target 692 classptr
+ m_LocalNav 696 pointer
+ nTargetNode 700 integer
+ vecNodes 704 vector 100
+ m_hStoppedTargetEnt 1904 ehandle
+ m_flNextFullThink 1912 float
+ m_flPathCheckInterval 1916 float
+ m_flLastPathCheck 1920 float
+ m_nPathNodes 1924 integer
+ m_fHasPath 1928 integer
+ m_flPathAcquired 1932 float
+ m_vOldPos 1936 vector
+ m_iHostageIndex 1948 integer
+ m_bStuck 1952 integer
+ m_flStuckTime 1956 float
+ m_improv 1960 pointer
+ m_whichModel 1964 integer
+CKnife
+ m_trHit 320 structure
+ m_usKnife 376 short u
+CLaser
+ m_pSprite 136 classptr
+ m_iszSpriteName 140 integer
+ m_firePosition 144 vector
+CLight
+ m_iStyle 136 integer
+ m_iszPattern 140 integer
+ m_iStartedOff 144 integer
+CLightning
+ m_active 136 integer
+ m_iszStartEntity 140 integer
+ m_iszEndEntity 144 integer
+ m_life 148 float
+ m_boltWidth 152 integer
+ m_noiseAmplitude 156 integer
+ m_brightness 160 integer
+ m_speed 164 integer
+ m_restrike 168 float
+ m_spriteTexture 172 integer
+ m_iszSpriteName 176 integer
+ m_frameStart 180 integer
+ m_radius 184 float
+CM249
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireM249 328 short u
+CM3
+ m_iShell 320 integer
+ m_flPumpTime 324 float
+ m_usFireM3 328 short u
+CM4A1
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireM4A1 328 short u
+CMAC10
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireMAC10 328 short u
+CMapInfo
+ m_iBuyingStatus 136 integer
+ m_flBombRadius 140 float
+CMomentaryDoor
+ m_bMoveSnd 292 character u
+CMomentaryRotButton
+ m_lastUsed 292 integer
+ m_direction 296 integer
+ m_returnSpeed 300 float
+ m_start 304 vector
+ m_end 316 vector
+ m_sounds 328 integer
+CMortar
+ m_spriteTexture 480 integer
+CMP5N
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireMP5N 328 short u
+CMultiManager
+ m_cTargets 292 integer
+ m_index 296 integer
+ m_startTime 300 float
+ m_iTargetName 304 integer 16
+ m_flTargetDelay 368 float 16
+CMultiSource
+ m_rgEntities 136 ehandle 32
+ m_rgTriggered 392 integer 32
+ m_iTotal 520 integer
+ m_globalstate 524 stringint
+CP228
+ m_iShell 320 integer
+ m_usFireP228 324 short u
+CP90
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireP90 328 short u
+CPathCorner
+ m_flWait 136 float
+CPathTrack
+ m_length 136 float
+ m_altName 140 stringint
+ m_pnext 144 classptr
+ m_pprevious 148 classptr
+ m_paltpath 152 classptr
+CPendulum
+ m_accel 136 float
+ m_distance 140 float
+ m_time 144 float
+ m_damp 148 float
+ m_maxSpeed 152 float
+ m_dampSpeed 156 float
+ m_center 160 vector
+ m_start 172 vector
+CPlatTrigger
+ m_pPlatform 136 classptr
+CPushable
+ m_lastSound 172 integer
+ m_maxSpeed 176 float
+ m_soundTime 180 float
+CRecharge
+ m_flNextCharge 292 float
+ m_iReactivate 296 integer
+ m_iJuice 300 integer
+ m_iOn 304 integer
+ m_flSoundTime 308 float
+CRevertSaved
+ m_messageTime 136 float
+ m_loadTime 140 float
+CRuleEntity
+ m_iszMaster 136 stringint
+CSCOUT
+ m_iShell 320 integer
+ m_usFireScout 324 short u
+CSG550
+ m_iShell 320 integer
+ m_usFireSG550 324 short u
+CSG552
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireSG552 328 short u
+CSmokeGrenade
+ m_usCreateSmoke 320 short u
+CSoundEnt
+ m_iFreeSound 136 integer
+ m_iActiveSound 140 integer
+ m_cLastActiveSounds 144 integer
+ m_fShowReport 148 integer
+ m_SoundPool 152 class 64
+CSpeaker
+ m_preset 136 integer
+CSprite
+ m_lastTime 136 float
+ m_maxFrame 140 float
+CTestEffect
+ m_iLoop 144 integer
+ m_iBeam 148 integer
+ m_pBeam 152 classptr 24
+ m_flBeamTime 248 float 24
+ m_flStartTime 344 float
+CTMP
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireTMP 328 short u
+CTriggerCamera
+ m_hPlayer 144 ehandle
+ m_hTarget 152 ehandle
+ m_pentPath 160 classptr
+ m_sPath 164 integer
+ m_flWait 168 float
+ m_flReturnTime 172 float
+ m_flStopTime 176 float
+ m_moveDistance 180 float
+ m_targetSpeed 184 float
+ m_initialSpeed 188 float
+ m_acceleration 192 float
+ m_deceleration 196 float
+ m_state 200 integer
+CTriggerChangeTarget
+ m_iszNewTarget 144 integer
+CTriggerRelay
+ triggerType 144 integer
+CUMP45
+ m_iShell 320 integer
+ iShellOn 324 integer
+ m_usFireUMP45 328 short u
+CUSP
+ m_iShell 320 integer
+ m_usFireUSP 324 short u
+CWallHealth
+ m_flNextCharge 292 float
+ m_iReactivate 296 integer
+ m_iJuice 300 integer
+ m_iOn 304 integer
+ m_flSoundTime 308 float
+CWeaponBox
+ m_rgpPlayerItems 136 classptr 6
+ m_rgiszAmmo 160 integer 32
+ m_rgAmmo 288 integer 32
+ m_cAmmoTypes 416 integer
+ m_bIsBomb 420 boolean
+CWeaponCycler
+ m_iszModel 320 integer
+ m_iModel 324 integer
+CWorldItem
+ m_iType 136 integer
+CWreckage
+ m_flStartTime 384 integer
+CWShield
+ m_hEntToIgnoreTouchesFrom 136 ehandle
+ m_flTimeToIgnoreTouches 144 float
+CXM1014
+ m_iShell 320 integer
+ m_flPumpTime 324 float
+ m_usFireXM1014 328 short u
+CGameRules
+ m_bFreezePeriod 4 integer
+ m_bBombDropped 8 integer
+CHalfLifeMultiplay
+ m_VoiceGameMgr 16 class
+ m_fTeamCount 48 float
+ m_flCheckWinConditions 52 float
+ m_fRoundCount 56 float
+ m_iRoundTime 60 integer
+ m_iRoundTimeSecs 64 integer
+ m_iIntroRoundTime 68 integer
+ m_fIntroRoundCount 72 float
+ m_iAccountTerrorist 76 integer
+ m_iAccountCT 80 integer
+ m_iNumTerrorist 84 integer
+ m_iNumCT 88 integer
+ m_iNumSpawnableTerrorist 92 integer
+ m_iNumSpawnableCT 96 integer
+ m_iSpawnPointCount_Terrorist 100 integer
+ m_iSpawnPointCount_CT 104 integer
+ m_iHostagesRescued 108 integer
+ m_iHostagesTouched 112 integer
+ m_iRoundWinStatus 116 integer
+ m_iNumCTWins 120 short
+ m_iNumTerroristWins 122 short
+ m_bTargetBombed 124 boolean
+ m_bBombDefused 125 boolean
+ m_bMapHasBombTarget 126 boolean
+ m_bMapHasBombZone 127 boolean
+ m_bMapHasBuyZone 128 boolean
+ m_bMapHasRescueZone 129 boolean
+ m_bMapHasEscapeZone 130 boolean
+ m_iMapHasVIPSafetyZone 132 integer
+ m_bMapHasCameras 136 integer
+ m_iC4Timer 140 integer
+ m_iC4Guy 144 integer
+ m_iLoserBonus 148 integer
+ m_iNumConsecutiveCTLoses 152 integer
+ m_iNumConsecutiveTerroristLoses 156 integer
+ m_fMaxIdlePeriod 160 float
+ m_iLimitTeams 164 integer
+ m_bLevelInitialized 168 boolean
+ m_bRoundTerminating 169 boolean
+ m_bCompleteReset 170 boolean
+ m_flRequiredEscapeRatio 172 float
+ m_iNumEscapers 176 integer
+ m_iHaveEscaped 180 integer
+ m_bCTCantBuy 184 boolean
+ m_bTCantBuy 185 boolean
+ m_flBombRadius 188 float
+ m_iConsecutiveVIP 192 integer
+ m_iTotalGunCount 196 integer
+ m_iTotalGrenadeCount 200 integer
+ m_iTotalArmourCount 204 integer
+ m_iUnBalancedRounds 208 integer
+ m_iNumEscapeRounds 212 integer
+ m_iMapVotes 216 integer 100
+ m_iLastPick 616 integer
+ m_iMaxMapTime 620 integer
+ m_iMaxRounds 624 integer
+ m_iTotalRoundsPlayed 628 integer
+ m_iMaxRoundsWon 632 integer
+ m_iStoredSpectValue 636 integer
+ m_flForceCameraValue 640 float
+ m_flForceChaseCamValue 644 float
+ m_flFadeToBlackValue 648 float
+ m_pVIP 652 classptr
+ VIPQueue 656 classptr 5
+ m_flIntermissionEndTime 676 float
+ m_flIntermissionStartTime 680 float
+ m_iEndIntermissionButtonHit 684 integer
+ m_tmNextPeriodicThink 688 float
+ m_bFirstConnected 692 boolean
+ m_bInCareerGame 693 boolean
+ m_fCareerRoundMenuTime 696 float
+ m_iCareerMatchWins 700 integer
+ m_iRoundWinDifference 704 integer
+ m_fCareerMatchMenuTime 708 float
+ m_bSkipSpawn 712 boolean
+CHalfLifeTraining
+ FillAccountTime 708 float
+ ServerRestartTime 712 float
+ fInBuyArea 716 integer
+ fVisitedBuyArea 720 integer
+ fVGUIMenus 724 boolean
+CHostageImprov
+ m_coughTimer 4 none
+ m_grenadeTimer 12 none
+ m_hostage 20 none
+ m_lastKnownArea 24 none
+ m_centroid 28 none
+ m_eye 40 none
+ m_behavior 52 none
+ m_idleState 68 none
+ m_escapeState 140 none
+ m_retreatState 240 none
+ m_followState 252 none
+ m_animateState 328 none
+ m_didFidget 460 none
+ m_aggression 464 none
+ m_lastSawCT 468 none
+ m_lastSawT 472 none
+ m_checkNearbyTerroristTimer 476 none
+ m_isTerroristNearby 484 none
+ m_nearbyTerroristTimer 488 none
+ m_scaredTimer 496 none
+ m_scareIntensity 504 none
+ m_ignoreTerroristTimer 508 none
+ m_blinkTimer 516 none
+ m_blinkCounter 524 none
+ m_lastInjuryTimer 528 none
+ m_lastNoiseTimer 532 none
+ m_avoidFriendTimer 536 none
+ m_isFriendInTheWay 544 none
+ m_chatterTimer 548 none
+ m_isDelayedChatterPending 556 none
+ m_delayedChatterTimer 560 none
+ m_delayedChatterType 568 none
+ m_delayedChatterMustSpeak 572 none
+ m_talkingTimer 576 none
+ m_moveFlags 584 none
+ m_vel 588 none
+ m_actualVel 596 none
+ m_moveGoal 608 none
+ m_knownGoodPos 620 none
+ m_hasKnownGoodPos 632 none
+ m_priorKnownGoodPos 636 none
+ m_hasPriorKnownGoodPos 648 none
+ m_priorKnownGoodPosTimer 652 none
+ m_collisionTimer 660 none
+ m_viewGoal 664 none
+ m_isLookingAt 676 none
+ m_faceGoal 680 none
+ m_isFacingTo 692 none
+ m_path 696 none
+ m_follower 6844 none
+ m_lastPosition 6940 none
+ m_moveType 6952 none
+ m_moveLimit 6956 none
+ m_isCrouching 6960 none
+ m_minCrouchTimer 6964 none
+ m_moveAngle 6972 none
+ m_wiggleDirection 6976 none
+ m_wiggleTimer 6980 none
+ m_wiggleJumpTimer 6988 none
+ m_inhibitObstacleAvoidance 6996 none
+ m_jumpTimer 7004 none
+ m_hasJumped 7012 none
+ m_hasJumpedIntoAir 7013 none
+ m_jumpTarget 7016 none
+ m_clearPathTimer 7028 none
+ m_traversingLadder 7036 none
+ m_visiblePlayer 7040 none
+ m_visiblePlayerCount 7296 none
+ m_visionTimer 7300 none
+CHostageManager
+ m_hostage 0 none
+ m_hostageCount 48 none
+ m_chatter 52 none
+HostageFollowState
+ m_leader 12 none
+ m_lastLeaderPos 20 none
+ m_isWaiting 32 none
+ m_stopRange 36 none
+ m_makeWayTimer 40 none
+ m_impatientTimer 48 none
+ m_repathTimer 56 none
+ m_isWaitingForFriend 64 none
+ m_waitForFriendTimer 68 none
+SimpleStateMachine
+ m_state 0 none
+ m_stateTimer 4 none
+ m_userData 8 none
+CSound
+ m_vecOrigin 0 none
+ m_iType 12 none
+ m_iVolume 16 none
+ m_flExpireTime 20 none
+ m_iNext 24 none
+ m_iNextAudible 28 none
+CUnifiedSignals
+ m_flSignal 0 none
+ m_flState 4 none
+CVoiceGameMgr
+ m_msgPlayerVoiceMask 8 none
+ m_msgRequestState 12 none
+ m_pHelper 16 none
+ m_nMaxPlayers 20 none
+ m_UpdateInterval 24 none

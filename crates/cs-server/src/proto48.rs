@@ -16,13 +16,14 @@ use cs_engine::collision::Hull;
 use cs_engine::walk_game::MoveParams;
 use cs_engine::walk_game::WalkGame;
 use cs_engine::{
-    ConsoleOutcome, EdictId, GameDll, GameStatEvent, Server, ServerConfig, ServerMap,
+    ConsoleOutcome, EdictId, GameDll, GameStatEvent, Operator, Server, ServerConfig, ServerMap,
     WorldCollision,
 };
 use cs_game::CsGame;
 #[cfg(test)]
 use cs_local::new_server;
 use cs_local::{load_server_map, new_server_with_cvars};
+use cs_mod_host::PythonLines;
 use cs_platform::{Clock, NativeClock};
 use cs_proto48::messages::{SvcMessage, SvcParseContext, parse_svc_stream_partial};
 use cs_proto48::usermsg::CsUserMsg;
@@ -83,6 +84,8 @@ struct Options {
     insecure: bool,
     nomaster: bool,
     pingboost: Option<u8>,
+    /// Who may type Python on this server.
+    python_lines: PythonLines,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -117,7 +120,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
         insecure: false,
         nomaster: false,
         pingboost: None,
+        python_lines: PythonLines::Off,
     };
+    let (mut pyconsole, mut pyconsole_rcon) = (false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -130,6 +135,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--relay-no-rcon" => opts.relay_allow_rcon = false,
             "-insecure" => opts.insecure = true,
             "-nomaster" => opts.nomaster = true,
+            "-pyconsole" => pyconsole = true,
+            "-pyconsole_rcon" => pyconsole_rcon = true,
             "--replay-rounds" => {
                 let v = value()?;
                 opts.replay_rounds = v
@@ -245,6 +252,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
+    opts.python_lines = match (pyconsole, pyconsole_rcon) {
+        (false, false) => PythonLines::Off,
+        (true, false) => PythonLines::Here,
+        (true, true) => PythonLines::HereAndRcon,
+        (false, true) => return Err("-pyconsole_rcon needs -pyconsole beside it".to_string()),
+    };
+    if pyconsole && !cfg!(feature = "mod-py") {
+        return Err("-pyconsole: this server was built without --features mod-py".to_string());
+    }
     if !opts.relay_allow.is_empty() && opts.web_port.is_none() {
         return Err("--relay-allow requires --web-port".to_string());
     }
@@ -324,7 +340,7 @@ fn run_console<G: GameDll>(
         let Ok(line) = commands.try_recv() else {
             break;
         };
-        match server.console_command(&line) {
+        match server.operator_command(&line, Operator::Here) {
             ConsoleOutcome::Output(text) => {
                 if !text.is_empty() {
                     print!("{text}");
@@ -364,7 +380,7 @@ fn load_mods_into_vfs(
     mods_dir: &Path,
     vfs: &mut Vfs,
 ) -> Result<cs_mod_host::ServerModHost, String> {
-    build_unified_mod_host(Some(mods_dir), None, None, None, vfs)?
+    build_unified_mod_host(Some(mods_dir), None, None, None, PythonLines::Off, vfs)?
         .ok_or_else(|| "expected unified mod host".to_string())
 }
 
@@ -386,15 +402,22 @@ fn build_unified_mod_host(
     amxx_dir: Option<&Path>,
     plugins_toml: Option<&Path>,
     storage_dir: Option<&Path>,
+    python_lines: PythonLines,
     vfs: &mut Vfs,
 ) -> Result<Option<cs_mod_host::ServerModHost>, String> {
-    if mods_dir.is_none() && amxx_dir.is_none() && plugins_toml.is_none() {
+    if mods_dir.is_none()
+        && amxx_dir.is_none()
+        && plugins_toml.is_none()
+        && python_lines == PythonLines::Off
+    {
         return Ok(None);
     }
-    let mut host = storage_dir.map_or_else(
-        cs_mod_host::ServerModHost::new,
-        cs_mod_host::ServerModHost::with_data_dir,
-    );
+    let mut host = storage_dir
+        .map_or_else(
+            cs_mod_host::ServerModHost::new,
+            cs_mod_host::ServerModHost::with_data_dir,
+        )
+        .with_python_lines(python_lines);
     host.set_game_dirs(vec![
         vfs.root().join(vfs.game_dir()),
         vfs.root().join("valve"),
@@ -500,8 +523,10 @@ fn start(args: &[String]) -> Result<(), String> {
         opts.amxx_dir.as_deref(),
         plugins_toml.as_deref(),
         Some(Path::new(PLUGIN_STORAGE_DIR)),
+        opts.python_lines,
         &mut vfs,
     )?;
+    tell_python_lines(opts.python_lines);
     if opts.walk_game {
         let game = WalkGame::new(MoveParams::default());
         match host {
@@ -537,6 +562,31 @@ fn start(args: &[String]) -> Result<(), String> {
             }
             None => serve(&opts, &vfs, map, game, "CsGame"),
         }
+    }
+}
+
+fn tell_python_lines(who: PythonLines) {
+    match who {
+        PythonLines::Off => {}
+        PythonLines::Here => {
+            info!(
+                "-pyconsole: `py` runs Python in this console, and only here; `py` alone is help"
+            );
+        }
+        PythonLines::HereAndRcon => tracing::warn!(
+            "-pyconsole_rcon: `py` runs Python also through rcon and the web panel. WHOEVER KNOWS \
+             THE RCON PASSWORD CONTROLS THIS SERVER"
+        ),
+    }
+}
+
+fn tell_web_admin(rcon_password: &str) {
+    if rcon_password.is_empty() {
+        info!("--admin: the web admin refuses everything until an rcon_password is set");
+    } else {
+        tracing::warn!(
+            "--admin: WHOEVER KNOWS THE RCON PASSWORD CAN CHANGE AND LOAD PLUGINS in the web admin"
+        );
     }
 }
 
@@ -1605,7 +1655,7 @@ impl<G: GameDll + 'static> AdminBackend for ServerAdminBridge<'_, G> {
                 .replays
                 .record_console_command(self.now, command);
         }
-        match self.server.console_command(command) {
+        match self.server.operator_command(command, Operator::Rcon) {
             ConsoleOutcome::Output(text) => Ok(text),
             ConsoleOutcome::ChangeLevel(name) => apply_level_change(
                 self.load_map,
@@ -1751,8 +1801,9 @@ fn write_cors_json_response(
 fn make_http_hook(
     tx: Sender<PendingHttpRequest>,
     static_dir: Option<PathBuf>,
-    embed_web: bool,
+    opts: &Options,
 ) -> HttpHook {
+    let (embed_web, admin) = (opts.embed_web, opts.admin);
     Arc::new(
         move |req: &HttpRequest, leftover: &[u8], stream, _peer_ip| {
             if req.path == "/servers" {
@@ -1893,6 +1944,13 @@ fn make_http_hook(
                         .write_to(stream, false);
                     }
                 }
+                return true;
+            }
+
+            if AdminRouter::handles_path(&req.path.to_ascii_lowercase()) && !admin {
+                let off = "the web admin is off; it needs the start option --admin";
+                let _ = AdminHttpResponse::json_error(404, "Not Found", off)
+                    .write_to(stream, req.method == "HEAD");
                 return true;
             }
 
@@ -2216,7 +2274,7 @@ fn serve<G: GameDll + 'static>(
             None
         };
         let ws_bind = SocketAddr::new(opts.ip, web_port).to_string();
-        let http_hook = make_http_hook(http_tx, static_dir.clone(), opts.embed_web);
+        let http_hook = make_http_hook(http_tx, static_dir.clone(), opts);
         let ws = WsServerTransport::bind(WsServerConfig {
             bind_addr: ws_bind.clone(),
             static_dir: static_dir.clone(),
@@ -2229,7 +2287,7 @@ fn serve<G: GameDll + 'static>(
         let ws_addr = ws.local_addr();
         info!(
             http = %format!("http://127.0.0.1:{}", ws_addr.port()),
-            admin = %format!("http://127.0.0.1:{}/admin", ws_addr.port()),
+            admin = opts.admin.then(|| format!("http://127.0.0.1:{}/admin", ws_addr.port())),
             ws = %format!("ws://127.0.0.1:{}/ws", ws_addr.port()),
             static_dir = ?static_dir,
             embed_web = opts.embed_web,
@@ -2304,6 +2362,9 @@ fn serve<G: GameDll + 'static>(
         server.set_net_address(udp_addr);
     }
     apply_cli_options(&mut server, opts);
+    if opts.admin {
+        tell_web_admin(server.rcon_password());
+    }
     info!(
         addr = %udp_addr,
         map = %map_name,
@@ -2423,6 +2484,10 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn options(list: &[&str]) -> Options {
+        parse(&args(list)).unwrap()
     }
 
     #[test]
@@ -2925,7 +2990,7 @@ mod tests {
     #[test]
     fn admin_http_endpoints_replays_stats_rcon_and_servers_work_over_ws_transport() {
         let (http_tx, http_rx) = mpsc::channel::<PendingHttpRequest>();
-        let http_hook = make_http_hook(http_tx, None, true);
+        let http_hook = make_http_hook(http_tx, None, &options(&["--embed-web", "--admin"]));
         let ws_srv = WsServerTransport::bind(WsServerConfig {
             bind_addr: "127.0.0.1:0".into(),
             static_dir: None,
@@ -3182,6 +3247,217 @@ mod tests {
 
         running.store(false, Ordering::Relaxed);
         handle.join().unwrap();
+    }
+
+    /// Every path of the web admin that its router names. A path that ends in `/` gets a name.
+    fn admin_paths() -> Vec<String> {
+        let router = include_str!("admin_http.rs");
+        let router = &router[..router.find("#[cfg(test)]").unwrap()];
+        let named = router.split('"').filter(|text| text.starts_with("/api/"));
+        let mut paths: Vec<String> = named
+            .map(|path| match path.strip_suffix('/') {
+                Some(_) => format!("{path}mods/std/some.py"),
+                None => path.to_string(),
+            })
+            .chain(["/api/mods/some/toggle".into(), "/api/not_there".into()])
+            .collect();
+        paths.sort();
+        paths.dedup();
+        for known in ["/api/rcon", "/api/mods/source/mods/std/some.py"] {
+            assert!(paths.iter().any(|p| p == known), "{known}: {paths:?}");
+        }
+        assert!(paths.len() > 10, "{paths:?}");
+        paths
+    }
+
+    /// Runs a server with these start options and gives `ask` a function that sends a request
+    /// (method, path, password) and returns the status and the text of the answer.
+    fn with_web(
+        list: &[&str],
+        rcon_password: &str,
+        ask: impl FnOnce(&dyn Fn(&str, &str, &str) -> (u16, String)),
+    ) {
+        let web = std::env::temp_dir().join(format!("web-admin-{}", std::process::id()));
+        std::fs::create_dir_all(web.join("docs")).unwrap();
+        for page in ["index.html", "admin.html", "docs/index.html"] {
+            std::fs::write(web.join(page), format!("page {page}")).unwrap();
+        }
+        let (http_tx, http_rx) = mpsc::channel::<PendingHttpRequest>();
+        let http_hook = make_http_hook(http_tx, Some(web.clone()), &options(list));
+        let mut net = WsServerTransport::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            static_dir: Some(web),
+            ws_path: "/ws".into(),
+            max_clients: 8,
+            upgrade_hook: None,
+            http_hook: Some(http_hook),
+        })
+        .unwrap();
+        let addr = net.local_addr();
+        let mut cvars = CVarRegistry::new_with_defaults();
+        cvars.set("rcon_password", rcon_password);
+        let mut server = Server::new(
+            ServerConfig::default(),
+            ServerMap::stub("start"),
+            WalkGame::new(MoveParams::default()),
+            DeltaRegistry::cs16_default(),
+            cvars,
+        );
+        let maps = vec!["start".into()];
+        let port = Some(addr.port());
+        let mut runtime = Phase13Runtime::new("start", 4, 0.0, 27015, port, maps, None);
+        let running = &AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut load_map = |_: &str| Err::<ServerMap, String>("no map".into());
+                while running.load(Ordering::Relaxed) {
+                    server.frame(&mut net, 0.0);
+                    process_pending_http(&http_rx, &mut server, &mut runtime, 0.0, &mut load_map);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let send = |method: &str, path: &str, password: &str| {
+                let body = r#"{"command":"echo done"}"#;
+                let request = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \
+                     {password}\r\nX-Admin-Token: {password}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let answer = tcp_http_request(addr, &request);
+                let answer = String::from_utf8_lossy(&answer).into_owned();
+                let status = answer.split(' ').nth(1).unwrap_or("");
+                (status.parse().unwrap_or(0), answer)
+            };
+            let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(&send)));
+            running.store(false, Ordering::Relaxed);
+            if let Err(why) = asked {
+                std::panic::resume_unwind(why);
+            }
+        });
+    }
+
+    #[test]
+    fn a_web_port_alone_has_no_web_admin() {
+        for pages in [&["--web-port", "27016"][..], &["--embed-web"]] {
+            with_web(pages, "secret", |ask| {
+                for page in ["/admin", "/admin.html", "/Admin.html"] {
+                    assert_eq!(ask("GET", page, "secret").0, 404, "{page}");
+                }
+                for path in admin_paths() {
+                    for method in ["GET", "POST", "PUT", "DELETE"] {
+                        let (status, text) = ask(method, &path, "secret");
+                        assert_eq!(status, 404, "{method} {path}: {text}");
+                        assert!(text.contains("--admin"), "{method} {path}: {text}");
+                    }
+                }
+                for open in [
+                    "/",
+                    "/docs/",
+                    "/playground/",
+                    "/servers",
+                    "/api/server-info",
+                ] {
+                    assert_eq!(ask("GET", open, "").0, 200, "{open}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn without_an_rcon_password_the_web_admin_refuses_everything() {
+        with_web(&["--admin"], "", |ask| {
+            for path in admin_paths() {
+                for method in ["GET", "POST", "PUT", "DELETE"] {
+                    for password in ["", "0", "secret"] {
+                        let (status, text) = ask(method, &path, password);
+                        assert_eq!(status, 401, "{method} {path} `{password}`: {text}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn with_admin_and_a_password_the_web_admin_works() {
+        with_web(&["--admin"], "secret", |ask| {
+            assert_eq!(ask("GET", "/admin", "").0, 200);
+            assert_eq!(ask("GET", "/api/status", "wrong").0, 403);
+            assert_eq!(ask("GET", "/api/status", "secret").0, 200);
+            let (status, text) = ask("POST", "/api/rcon", "secret");
+            assert!(status == 200 && text.contains("done"), "{text}");
+            for path in admin_paths() {
+                assert_eq!(ask("GET", &path, "wrong").0, 403, "{path}");
+            }
+        });
+    }
+
+    /// Who may type Python is said by the start options and by nothing else.
+    #[test]
+    fn python_lines_come_from_the_start_options() {
+        let who = |list: &[&str]| parse(&args(list)).map(|o| o.python_lines);
+        assert_eq!(who(&["--proto48"]), Ok(PythonLines::Off));
+        assert_eq!(who(&["+pyconsole", "1"]), Ok(PythonLines::Off));
+        assert!(who(&["-pyconsole_rcon"]).is_err(), "the second alone");
+        if cfg!(feature = "mod-py") {
+            assert_eq!(who(&["-pyconsole"]), Ok(PythonLines::Here));
+            let both = Ok(PythonLines::HereAndRcon);
+            assert_eq!(who(&["-pyconsole", "-pyconsole_rcon"]), both);
+            assert_eq!(who(&["-pyconsole_rcon", "-pyconsole"]), both);
+        } else {
+            assert!(who(&["-pyconsole"]).unwrap_err().contains("mod-py"));
+        }
+    }
+
+    #[cfg(feature = "mod-py")]
+    #[test]
+    fn the_web_panel_runs_python_only_after_the_second_option() {
+        use cs_mod_host::{CONSOLE_ID, ModdedGame, ServerModHost};
+        for (who, runs) in [
+            (PythonLines::Off, false),
+            (PythonLines::Here, false),
+            (PythonLines::HereAndRcon, true),
+        ] {
+            let mut host = ServerModHost::new().with_python_lines(who);
+            cs_mod_py::attach_python_runtime(&mut host);
+            let mut cvars = CVarRegistry::new_with_defaults();
+            cvars.set("rcon_password", "secret");
+            let mut server = Server::new(
+                ServerConfig::default(),
+                ServerMap::stub("start"),
+                ModdedGame::new(CsGame::new(), host),
+                DeltaRegistry::cs16_default(),
+                cvars,
+            );
+            let maps = vec!["start".into()];
+            let mut runtime = Phase13Runtime::new("start", 4, 0.0, 27015, Some(27016), maps, None);
+            let mut quit = false;
+            let mut load_map = |_: &str| Err::<ServerMap, String>("no map".into());
+            let mut bridge = ServerAdminBridge {
+                server: &mut server,
+                runtime: &mut runtime,
+                now: 0.0,
+                load_map: &mut load_map,
+                quit_requested: &mut quit,
+                studio_root: std::env::temp_dir(),
+            };
+            let request = AdminHttpRequest {
+                method: "POST",
+                path: "/api/rcon",
+                query: None,
+                authorization: Some("Bearer secret"),
+                x_admin_token: None,
+                host: Some("127.0.0.1:27016"),
+                body: br#"{"command":"py mod.storage.set('mark', 6 * 7); 6 * 7"}"#,
+            };
+            let reply = AdminRouter::handle(&request, &mut bridge);
+            assert_eq!(reply.status_code, 200);
+            let text = String::from_utf8(reply.body).unwrap();
+            let stored = server.game().host.stored(CONSOLE_ID);
+            let marked = stored.is_some_and(|s| s.contains_key("mark"));
+            assert_eq!(marked, runs, "{who:?}: {text}");
+            assert_eq!(text.contains("42"), runs, "{who:?}: {text}");
+            assert_eq!(text.contains("-pyconsole"), !runs, "{who:?}: {text}");
+        }
     }
 
     #[cfg(feature = "mod-py")]
@@ -3716,7 +3992,7 @@ def on_hang(player, args):
     #[test]
     fn server_info_endpoint_exposes_webtransport_metadata_without_auth() {
         let (http_tx, http_rx) = mpsc::channel::<PendingHttpRequest>();
-        let http_hook = make_http_hook(http_tx, None, true);
+        let http_hook = make_http_hook(http_tx, None, &options(&["--embed-web", "--admin"]));
         let ws_srv = WsServerTransport::bind(WsServerConfig {
             bind_addr: "127.0.0.1:0".into(),
             static_dir: None,
@@ -3986,7 +4262,7 @@ def on_hang(player, args):
         assert!(embedded_web_asset("/playground/").is_some());
 
         let (http_tx, _http_rx) = mpsc::channel::<PendingHttpRequest>();
-        let http_hook = make_http_hook(http_tx, None, true);
+        let http_hook = make_http_hook(http_tx, None, &options(&["--embed-web", "--admin"]));
         let ws_srv = WsServerTransport::bind(WsServerConfig {
             bind_addr: "127.0.0.1:0".into(),
             static_dir: None,

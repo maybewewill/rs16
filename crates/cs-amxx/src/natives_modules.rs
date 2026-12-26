@@ -4,7 +4,7 @@
 //! Clean-room GPL-3.0-or-later implementation referencing AMX Mod X `amxmodx.inc`, `amxmisc.inc`,
 //! `messages.inc`, `cstrike.inc`, `fun.inc`, `engine.inc`, and `fakemeta.inc` (read 2026-11-28).
 
-use cs_engine::MoveFilter;
+use cs_engine::EdictId;
 use cs_engine::consts::{FL_GODMODE, MOVETYPE_NOCLIP, MOVETYPE_WALK};
 use glam::Vec3;
 
@@ -39,6 +39,21 @@ pub fn decode_weapon_ent(ent_idx: i32) -> Option<(u8, u8)> {
     let slot = (rel / 32) as u8;
     let wid = (rel % 32) as u8;
     if wid == 0 { None } else { Some((slot, wid)) }
+}
+
+/// The first number of the weapons that lie packed in a weapon box: this and the box's own.
+const PACKED_ENT_BASE: i32 = 12_000;
+
+/// The number a plugin knows the first weapon of the weapon box `ent` by.
+pub fn encode_packed_weapon(ent: u16) -> i32 {
+    PACKED_ENT_BASE + i32::from(ent)
+}
+
+/// The weapon box of [`encode_packed_weapon`].
+pub fn decode_packed_weapon(ent: i32) -> Option<u16> {
+    let boxes = 1..=cs_engine::MAX_EDICTS_WIRE as i32;
+    let of = ent.checked_sub(PACKED_ENT_BASE)?;
+    boxes.contains(&of).then_some(of as u16)
 }
 
 /// Maps a CS 1.6 `CSW_*` weapon ID (`1..=30`) to its `weapon_*` classname.
@@ -147,6 +162,22 @@ pub const ADMIN_USER: i32 = 1 << 25;
 pub const ADMIN_ADMIN: i32 = 1 << 24;
 
 impl AmxxNativeDispatch<'_, '_> {
+    /// Who holds the weapon with this number, a player or a weapon box, and which it is. Such
+    /// weapons have no entity of their own here.
+    pub(crate) fn held_weapon(&self, ent: i32) -> Option<(EdictId, u8)> {
+        if let Some((slot, weapon)) = decode_weapon_ent(ent) {
+            if slot >= self.eng.max_clients() {
+                return None;
+            }
+            return Some((self.eng.client_edict(slot), weapon));
+        }
+        let holder = self.resolve_edict(decode_packed_weapon(ent)?.into())?;
+        let weapon = self
+            .hooks
+            .ent_data(u16::try_from(ent).ok()?, self.eng, "m_iId", 0)?;
+        Some((holder, u8::try_from(weapon).ok()?))
+    }
+
     /// Resolves a weapon entity index (`player 1..=max_clients`, synthetic `WEAPON_ENT_BASE+...`,
     /// or a world `weapon_*` edict with `owner`) into `(player_slot, weapon_id_or_0)`.
     pub(crate) fn resolve_weapon_target(&self, ent_idx: i32) -> Option<(u8, u8)> {

@@ -878,7 +878,9 @@ version = "2.0.0"
 name = "cs-mod-py"
 version = "2.0.0"
 dependencies = [
+ "cs-amxx",
  "cs-assets",
+ "cs-clientcore",
  "cs-cvar",
  "cs-engine",
  "cs-game",
@@ -970,6 +972,8 @@ dependencies = [
  "cs-mod-host",
  "cs-mod-py",
  "cs-platform",
+ "cs-pm",
+ "cs-probe",
  "cs-proto48",
  "cs-relay",
  "cs-transport",

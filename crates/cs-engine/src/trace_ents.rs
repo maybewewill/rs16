@@ -213,7 +213,23 @@ impl EngineApi<'_> {
         if t.ent.is_none() && in_world(start) && in_world(end) {
             t.ent = Some(self.world());
         }
+        if self.is_spared(pass, &t) {
+            t.trace.fraction = 1.0;
+        }
         t
+    }
+
+    /// Whether the line of a player met a part of another one that it cannot hit
+    /// ([`set_hit_zones`](Self::set_hit_zones)). The shield has no part of its own there: it
+    /// stops shots while all parts can be hit.
+    fn is_spared(&self, shooter: EdictId, t: &EntTrace) -> bool {
+        let slot = |id: EdictId| id.index.checked_sub(1).map(usize::from);
+        let shooter = slot(shooter).and_then(|s| self.clients.get(s));
+        let Some(zones) = shooter.and_then(|s| s.hit_zones.as_ref()) else {
+            return false;
+        };
+        let zones = t.ent.and_then(slot).and_then(|hit| zones.get(hit));
+        zones.is_some_and(|&z| z != 255 && u32::from(z) & (1 << t.trace.hitgroup.clamp(0, 31)) == 0)
     }
 
     /// `TraceHull`: traces the box of `hull` (see [`Hull::half_extents`]) from `start` to
@@ -264,7 +280,8 @@ impl EngineApi<'_> {
     }
 
     /// [`trace_line`](Self::trace_line) taking the raw `fNoMonsters` argument (see
-    /// [`trace_box_fmove`](Self::trace_box_fmove)).
+    /// [`trace_box_fmove`](Self::trace_box_fmove)). For plugins: it sees every part of a player,
+    /// also those a shot cannot hit.
     pub fn trace_line_fmove(
         &self,
         start: Vec3,

@@ -3,7 +3,7 @@
 // Not every test uses all of it.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cs_assets::bsp::Entity;
 use cs_cvar::CVarRegistry;
@@ -30,6 +30,8 @@ pub struct Player {
     pub probe: ProbeClient<LoopbackEndpoint>,
     pub check: PlainCheck,
     pub seen: Vec<String>,
+    /// Where the player looks: pitch, yaw, roll.
+    pub angles: [f32; 3],
 }
 
 /// The way of the packets. Who joins while it is `afar` comes from the network, all from one house.
@@ -91,6 +93,10 @@ pub fn map(path: &str) -> ServerMap {
     ServerMap::stub_with_entities(path, entities)
 }
 
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 impl Bench {
     /// A server with the plugins of `paths` (under the repository) and an admin called "Admin".
     pub fn new(paths: &[&str]) -> Self {
@@ -103,9 +109,20 @@ impl Bench {
         Self::with_host(host, paths, files)
     }
 
-    pub fn with_host(mut host: ServerModHost, paths: &[&str], files: ServerAssets) -> Self {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        host.load_configs_dir(root.join("configs"));
+    pub fn with_host(host: ServerModHost, paths: &[&str], files: ServerAssets) -> Self {
+        let configs = root().join("configs");
+        Self::on_map(host, paths, files, map("de_dust2"), &configs)
+    }
+
+    pub fn on_map(
+        mut host: ServerModHost,
+        paths: &[&str],
+        files: ServerAssets,
+        map: ServerMap,
+        configs: &Path,
+    ) -> Self {
+        let root = root();
+        host.load_configs_dir(configs);
         // Without the example entry that makes every player of this machine an admin.
         let mut admins = AdminRegistry::new();
         admins.load_admins_toml_str(
@@ -131,10 +148,10 @@ impl Bench {
         cvars.set("mp_consistency", "0");
         let server = Server::new_with_assets(
             ServerConfig {
-                max_clients: 8,
+                max_clients: 32,
                 ..ServerConfig::default()
             },
-            map("de_dust2"),
+            map,
             ModdedGame::new(CsGame::new(), host),
             DeltaRegistry::cs16_default(),
             cvars,
@@ -194,6 +211,7 @@ impl Bench {
             probe,
             check: PlainCheck::default(),
             seen: Vec::new(),
+            angles: [0.0; 3],
         });
         let who = self.players.len() - 1;
         for _ in 0..500 {
@@ -213,11 +231,18 @@ impl Bench {
     }
 
     pub fn run(&mut self, seconds: f64) {
-        for _ in 0..(seconds * 100.0).round() as u32 {
+        self.frames((seconds * 100.0).round() as u32, 1);
+    }
+
+    /// Each player sends one command for every `each` frames, as with a low `fps_max`.
+    pub fn frames(&mut self, count: u32, each: u8) {
+        for frame in 0..count {
             for p in &mut self.players {
-                if p.probe.state() == &ProbeState::InGame {
+                let sends = frame % u32::from(each) == 0;
+                if sends && p.probe.state() == &ProbeState::InGame {
                     p.probe.queue_cmd(GoldSrcUserCmd {
-                        msec: 10,
+                        msec: 10 * each,
+                        viewangles: p.angles.into(),
                         ..GoldSrcUserCmd::default()
                     });
                 }
@@ -270,7 +295,7 @@ impl Bench {
         for m in host.list_mods() {
             assert_eq!(m.status, ModStatus::Active, "{}", m.id);
         }
-        assert!(host.list_faults().is_empty());
+        assert!(host.list_faults().is_empty(), "{}", host.list_faults_json());
     }
 }
 

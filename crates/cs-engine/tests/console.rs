@@ -3,7 +3,7 @@
 mod common;
 
 use common::Harness;
-use cs_engine::{ClientState, ConsoleOutcome, MAX_CONSOLE_LINE};
+use cs_engine::{ClientState, ConsoleOutcome, LogReader, MAX_CONSOLE_LINE};
 use cs_probe::{ProbeClient, ProbeState};
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::usermsg::CsUserMsg;
@@ -1021,13 +1021,17 @@ fn server_admin_commands_maps_version_ping_stats_user_serverinfo_localinfo_dropc
 fn a_line_of_the_game_runs_when_the_next_frame_starts() {
     let mut h = Harness::new(2);
     h.server.game_mut().act(|eng| {
-        eng.watch_log(true);
+        eng.watch_log(LogReader::Amxx, true);
         eng.server_command("hostname \"Set by the game\"");
         eng.server_command("no_such_command; hostname");
         assert_ne!(eng.cvar_str("hostname").as_deref(), Some("Set by the game"));
         eng.log_print("World triggered \"Test\"");
-        assert_eq!(eng.take_watched_log(), ["World triggered \"Test\""]);
-        assert!(eng.take_watched_log().is_empty());
+        assert_eq!(
+            eng.take_watched_log(LogReader::Amxx),
+            ["World triggered \"Test\""]
+        );
+        assert!(eng.take_watched_log(LogReader::Amxx).is_empty());
+        assert!(eng.take_watched_log(LogReader::Plugins).is_empty());
     });
     h.step(&mut [], 1);
     assert_ne!(h.server.cvar_str("hostname"), "Set by the game");

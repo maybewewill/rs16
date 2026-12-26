@@ -24,14 +24,19 @@ pub mod fakemeta;
 mod files;
 mod format;
 mod forwards;
+mod gameconfig;
+mod gamedata;
 mod globals;
+pub mod ham;
 mod hashes;
 mod hud;
+mod items;
 mod json;
 mod lifecycle;
 mod logevents;
 mod menus;
 pub mod messages;
+mod models;
 pub mod natives;
 pub mod natives_modules;
 mod pdata;
@@ -49,10 +54,15 @@ mod textparse;
 pub mod vm;
 
 pub use amxxfile::AmxError;
+pub use clients::aim;
+pub use cstrike::{set_plant, zoom_of};
+pub use csx::map_objectives;
+pub use cvars::{TOO_HIGH, TOO_LOW, change_cvar_flags};
 pub use fakemeta::fm_forward::{FM_EMIT_SOUND, FM_SET_MODEL};
 pub use fakemeta::{FMRES_HANDLED, FMRES_IGNORED, FMRES_OVERRIDE, FMRES_SUPERCEDE};
 pub use files::AmxxFs;
 pub use forwards::StructForwards;
+pub use logevents::log_parts;
 pub use messages::{
     ARG_ANGLE, ARG_BYTE, ARG_CHAR, ARG_COORD, ARG_ENTITY, ARG_LONG, ARG_SHORT, ARG_STRING,
     AmxxMsgArg, BLOCK_NOT, BLOCK_ONCE, BLOCK_SET, MSG_ALL, MSG_BROADCAST, MSG_INIT, MSG_ONE,

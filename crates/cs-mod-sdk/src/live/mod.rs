@@ -15,18 +15,35 @@ pub mod clients;
 pub mod cvars;
 pub mod data;
 pub mod entities;
+pub mod events;
 pub mod files;
+pub mod huds;
+pub mod looking;
+pub mod map;
 pub mod messages;
+pub mod places;
 pub mod round;
 pub mod skins;
+pub mod sounds;
 pub mod tasks;
 pub mod weapons;
+pub mod zones;
 
 pub use call::Reply;
+pub use cvars::{Cvar, CvarInfo};
 pub use data::PlayerData;
 pub use entities::{Entity, Ignore, Trace, trace_hull, trace_line};
+pub use huds::Hud;
+pub use looking::{CallTime, call_times, trace_texture};
+pub use messages::Message;
+pub use places::{
+    Place, Spot, add_place, change_place, note_place, places, remove_place, save_places,
+    unsaved_places,
+};
 pub use skins::{Skin, Skins};
+pub use sounds::Sound;
 pub use tasks::{Plan, Scheduler, Task};
+pub use zones::Zone;
 
 pub type Answer<T> = Result<T, String>;
 

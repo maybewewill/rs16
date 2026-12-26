@@ -25,6 +25,7 @@ use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
 use crate::GameState;
+use crate::amxx_members::{Member, axis, set_axis};
 use crate::bullets::{
     BLOOD_COLOR_RED, MultiDamage, add_multi_damage, random_float, spawn_blood, trace_bleed,
 };
@@ -60,57 +61,6 @@ const MAX_HOSTAGES_RESCUE_RADIUS: f32 = 256.0;
 const SF_MONSTER_HITMONSTERCLIP: u32 = 128;
 /// Initial/reset hostage health (`pev->max_health` = 100 in `CHostage::Spawn`).
 const HOSTAGE_MAX_HEALTH: f32 = 100.0;
-
-/// `STUDIO_XR`, `STUDIO_YR`, `STUDIO_ZR` (`studio.h`): a rotation controller.
-const STUDIO_ROTATION_CONTROLLERS: i32 = 0x0008 | 0x0010 | 0x0020;
-
-/// `SetController` (`animation.cpp` 326-375, read 2026-11-23) behind
-/// `CBaseAnimating::SetBoneController`: sets `pev->controller[iController]` from `value` and the
-/// model's range for that controller. A model without that controller, or none, leaves it alone.
-/// Quirk kept: controller 4 (the mouth) writes past `controller[4]`, into `blending[0]`.
-fn set_bone_controller(eng: &mut EngineApi<'_>, id: EdictId, controller: usize, mut value: f32) {
-    let Some(modelindex) = eng.ent(id).map(|v| v.modelindex) else {
-        return;
-    };
-    let Some(model) = eng.studio_model(modelindex) else {
-        return;
-    };
-    let Some(bc) = model
-        .controllers
-        .iter()
-        .find(|c| c.index == controller as i32)
-    else {
-        return;
-    };
-    if bc.kind & STUDIO_ROTATION_CONTROLLERS != 0 {
-        if bc.end < bc.start {
-            value = -value;
-        }
-        if bc.end > bc.start + 359.0 {
-            if value > 360.0 {
-                value -= (f64::from(value) / 360.0) as i64 as f32 * 360.0;
-            } else if value < 0.0 {
-                value += ((f64::from(value) / -360.0) + 1.0) as i64 as f32 * 360.0;
-            }
-        } else {
-            if value > (bc.start + bc.end) / 2.0 + 180.0 {
-                value -= 360.0;
-            }
-            if value < (bc.start + bc.end) / 2.0 - 180.0 {
-                value += 360.0;
-            }
-        }
-    }
-    let span = bc.end - bc.start;
-    let setting = ((255.0 * (value - bc.start) / span) as i64).clamp(0, 255) as u8;
-    if let Some(v) = eng.ent_mut(id) {
-        match controller {
-            0..=3 => v.controller[controller] = setting,
-            4 => v.blending[0] = setting,
-            _ => {}
-        }
-    }
-}
 
 /// Hostage think cadence (`IdleThink` 30 Hz, full follow/rescue logic 10 Hz).
 const GIVE_UP_TIME: f64 = 1.0 / 30.0;
@@ -609,9 +559,74 @@ impl Hostage {
     }
 }
 
+crate::amxx_members::members! { read_hostage, write_hostage, Hostage,
+    "m_LastHitGroup" => last_hit_group,
+    "m_bTouched" => touched,
+    "m_bRescueMe" => rescue_me,
+    "m_flFlinchTime" => flinch_time,
+    "m_flNextChange" => next_change,
+    "m_flNextRadarTime" => next_radar_time,
+    "m_flNextFullThink" => next_full_think,
+    "m_flPathCheckInterval" => path_check_interval,
+    "m_flLastPathCheck" => last_path_check,
+    "m_nPathNodes" => num_path_nodes,
+    "m_fHasPath" => has_path,
+    "m_flPathAcquired" => path_acquired,
+    "m_iHostageIndex" => index,
+    "m_bStuck" => stuck,
+    "m_flStuckTime" => stuck_time,
+}
+
 impl GameEntity for Hostage {
     fn classname(&self) -> &'static str {
         "hostage_entity"
+    }
+
+    fn member(&self, name: &str, element: usize) -> Option<i32> {
+        match name {
+            "m_State" => Some(i32::from(self.state == State::Stand)),
+            "m_vStart" => axis(&self.start_origin, element),
+            "m_vStartAngles" => axis(&self.start_angles, element),
+            "m_vOldPos" => axis(&self.old_pos, element),
+            "vecNodes" => axis(self.path_nodes.get(element / 3)?, element % 3),
+            "nTargetNode" => Some(self.target_node.map_or(-1, |n| n.cell())),
+            _ => read_hostage(self, name),
+        }
+    }
+
+    fn entity_member(&self, name: &str) -> Option<Option<EdictId>> {
+        match name {
+            "m_hTargetEnt" => Some(self.target_ent),
+            "m_hStoppedTargetEnt" => Some(self.stopped_target_ent),
+            _ => None,
+        }
+    }
+
+    fn set_member(
+        &mut self,
+        name: &str,
+        element: usize,
+        cell: i32,
+        named: Option<EdictId>,
+    ) -> bool {
+        match name {
+            "m_State" => {
+                self.state = match cell {
+                    0 => State::Follow,
+                    1 => State::Stand,
+                    _ => return false,
+                }
+            }
+            "m_hTargetEnt" => self.target_ent = named,
+            "m_hStoppedTargetEnt" => self.stopped_target_ent = named,
+            "m_vStart" => return set_axis(&mut self.start_origin, element, cell),
+            "m_vStartAngles" => return set_axis(&mut self.start_angles, element, cell),
+            "m_vOldPos" => return set_axis(&mut self.old_pos, element, cell),
+            // The path belongs to the walk itself.
+            "m_nPathNodes" | "vecNodes" | "nTargetNode" => return false,
+            _ => return write_hostage(self, name, cell),
+        }
+        true
     }
 
     fn is_hostage(&self) -> bool {
@@ -739,9 +754,9 @@ impl GameEntity for Hostage {
         // SetBoneController(1..4, 0)`.
         let v_angle = eng.ent(id).map_or(Vec3::ZERO, |v| v.v_angle);
         let (forward, _, _) = cs_pm::pm::math::angle_vectors(v_angle);
-        set_bone_controller(eng, id, 0, vec_to_angles(forward).y);
+        eng.set_bone_controller(id, 0, vec_to_angles(forward).y);
         for controller in 1..=4 {
-            set_bone_controller(eng, id, controller, 0.0);
+            eng.set_bone_controller(id, controller, 0.0);
         }
         let _ = eng.drop_to_floor(id);
 

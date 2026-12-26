@@ -4,6 +4,8 @@ Online portals: [Docs & API (`/docs/`)](https://maybewewill.github.io/cs16-rs/do
 
 `cs16-rs` runs **Python 3**, **Rust**, **C++20**, **Go/WASI**, and legacy **AMX Mod X (`.amxx`)** plugins side-by-side on `cs-server`, `cs-local`, and `cs-web`. Each plugin is sandboxed with fuel and memory caps (`.amxx`: fuel, and the limits of section 6); a fault isolates only that plugin and writes a replayable dump to `logs/mod_faults/`.
 
+Tools for writing plugins, such as Python on the server console: [MODDING-TOOLS.md](MODDING-TOOLS.md).
+
 ---
 
 ## Built-In Plugins (`configs/plugins.toml`)
@@ -129,7 +131,7 @@ cargo xtask mod new my_go_mod --lang go
 | `vfx_*` | Protocol 48 `SVC_TEMPENTITY` helpers (`laser_beam`, `shockwave_ring`, `explosion`, `aura_light`, `screen_fade`, etc.) |
 | Places (`traces`) | `stand_spot` (where a standing player dropped from a point fits, on a floor, out of walls, water, sky and `trigger_hurt`) and `walk_area` (the spots that can be walked to from a box, with walking distance); `ent_get_bounds` and `ent_set_angles` under `entities` |
 | `CustomWeaponSpec` | Declarative custom `v_`/`p_`/`w_` models, sound, damage, clip, recoil, knockback, and cost |
-| `i18n` | `configs/lang/*.toml` + AMXX `data/lang/*.txt`; players switch via `/lang en` or `/lang ru` |
+| `i18n` | `configs/lang/*.toml`, `lang.toml` beside the `mod.toml` of a plugin, AMXX `data/lang/*.txt`; players switch via `/lang en` or `/lang ru` |
 | RBAC Admins | `configs/admins.toml` + `users.ini` (`a..z` flags by SteamID, IP, or Name + `_pw`) |
 | Paginated Menus | `MenuManager` (`1..7`, `8. Back`, `9. More`, `0. Exit`, `\y`/`\w`/`\r`/`\d`/`\R` styling) |
 | Cross-Lang RPC | Synchronous `rpc_export`/`rpc_call` and events across Python, Rust, C++, Go, and AMXX |
@@ -137,7 +139,7 @@ cargo xtask mod new my_go_mod --lang go
 
 ### Hooks
 
-All hooks are listed in the generated documentation and in `cs16.pyi`. The newer ones, in Python with the fields of the event and in the other languages with the arguments in this order (`hook_arg_i32`, `hook_arg_f32`, `hook_arg_str`):
+All hooks are listed in the generated documentation and in `cs16.pyi`. The newer ones, in Python with the fields of the event and in the other languages with the arguments in this order (`hook_arg_i32`, `hook_arg_f32`, `hook_arg_str`; in Go `HookInt`, `HookFloat`, `HookText`):
 
 | Hook | Phase | Event | Can be |
 |---|---|---|---|
@@ -146,15 +148,27 @@ All hooks are listed in the generated documentation and in `cs16.pyi`. The newer
 | `weapon_secondary_attack`, `weapon_idle`, `weapon_holster` | both | `slot`, `weapon_id` | stopped |
 | `weapon_animation` | both | `slot`, `weapon_id`, `anim`, `predicted` | stopped |
 | `buy_attempt` | pre | `slot`, `item_id` | stopped |
+| `round_start` | both | `round_num`: the round that starts, 1 for the first of a match, the same before and after the restart; 1 again after `sv_restartround`, on a new map and when the match begins | stopped |
 | `round_end_check` | pre | nothing; the game looks whether a team has won. The end of the round time and `round_end` are apart from it | stopped: the round goes on |
 | `spawn_point` | pre | `slot`, `team`; set `ev.spot` to an entity, or `Override` with its index | chosen |
 | `team_change` | post | `slot`, `old_team`, `team` | |
 | `weapon_box_dropped` | post | `entity`, `slot` of the owner (-1 none), `weapon_id`; the box has its model and may get another | |
 | `client_authorized` | post | `slot`; `authid`, `BOT` for a bot; once for every player and map | |
 | `client_cvar_value` | post | `slot`, `request`; `cvar`, `value` | |
+| `entity_use` | both | `entity`, `activator` (-1 / `None` unknown), `caller`, `use_type` (0 off, 1 on, 2 set, 3 toggle); `value`; `classname` | stopped |
+| `set_model` | both | `entity`; `classname`, `model` | stopped |
+| `log_event` | post | `line`, `parts` (`log_parts`: split at quotes and brackets); with the next frame. Today the game writes only the final score of each team, `Team "CT" scored "3" with "5" players`; the rest are lines of plugins | |
+| `map_key_values` | pre | `ent_index`; `classname`; `keys` (`map_keys`) | keys changed |
+| `user_message` | both | `player` (the slot, or -1 / `None` for several), `name`, `values` (`message_args`), `place` | stopped, `values` changed |
 | `cvar_changed` | post | `cvar`, `old`, `new`; once a frame, without passwords | |
 
-`map_key_values`, `log_event`, `user_message`, `entity_use` and `set_model` have their numbers, but are not called yet. A plugin that asks for a hook or a phase that never comes is named in the log.
+A plugin that asks for a hook or a phase that never comes is named in the log.
+
+### Sounds
+
+`player.emit_sound(sample, channel=0, volume=1.0, attenuation=0.8, pitch=100)` and `mod.emit_sound(entity, sample, ...)` (permission `sound`; `precache_sound` it while the plugin is loaded). `attenuation` 0 is heard everywhere, 4 only close by. `pitch` is 1 to 255: below 100 lower and slower, above it higher and faster. A new sound ends the one before on the same channel of the entity (0 to 7), except on 0. Rust: `Sound::new("own/a.wav").pitch(140).emit(host, player)`, C++: `cs16::Sound("own/a.wav").pitch(140).emit(player)`, Go: `Sound{Sample: "own/a.wav", Pitch: 140}.Emit(player)`; they also say whether the sound went out. Other plugins hear of it in `eng_emit_sound` and can stop it.
+
+`think`, `touch`, `entity_use`, `set_model`, `spawn_entity` and `map_key_values` come for every entity. Name the classes you want, then the server does not call the plugin for the others: `@mod.hook("touch", only="my_field")`, in Rust `only_class(host, HookId::Touch, "my_field")`, in Go `ClassOnly`, in C++ `class_only`, while the module is loaded; the permission is `entities`. For `log_event` the name is a part of the line: `@mod.hook("log_event", only="Round_Start")`.
 
 ### Entities, traces and the order of things
 
@@ -180,6 +194,39 @@ def on_think(ev):
 - An entity that is gone stays gone: `valid` is false and a write is a `ValueError`, also when a new entity has its place. Of a gone entity `origin`, `velocity`, `health`, `flags` and `classname` are empty; to read another field is an error. What would end the game of a player is refused with the reason: a model that was not precached, `solid 4` without a brush model, a `movetype` that does not exist.
 - What a plugin causes calls the hooks of all plugins, wherever it was caused. The plugin itself hears of it (`post` phase) when its callback is over, never in the middle of it. Hooks go four deep at most and 256 calls for one event; what comes after that happens without hooks, and the log names the plugin.
 - Plugins get an event in the order of `priority`, then as they were loaded, AMX Mod X plugins last. Each sees what the one before it changed.
+
+### The map and its light
+
+The hook `map_key_values` comes for every entity of the map before it is made. `ev.keys` has its keys, `mod.set_map_key(key, value)` changes or adds one and with `None` takes it away. The class stays; to leave an entity out, stop it in `spawn_entity`. `mod.set_lights("b")` makes the whole map dark, letters after each other make it flicker, `None` gives it its own light back. Both need the permission `entities`.
+
+```python
+@mod.hook("map_key_values")
+def slow_doors(ev):
+    if ev.classname == "func_door":
+        mod.set_map_key("speed", "20")
+```
+
+### Messages of the game
+
+With the permission `raw_messages` a plugin sends every message the original client knows, by its name and value by value. With `messages` it hears of those the game and other plugins send; to change one takes `raw_messages` again.
+
+```python
+@mod.chat_command("/cold")
+def cold(player, args):
+    mod.send_message("StatusIcon", [1, "dmg_cold", 0, 100, 255], to=player)
+    mod.send_message("temp_entity", [27, player.origin, 20, 0, 100, 255, 50, 10], to=player.origin)
+
+@mod.hook("user_message", only="DeathMsg")
+def no_headshots(ev):
+    mod.set_message_value(2, 0)
+```
+
+- `to` is a player, a list of players, a place (everybody who can see it, with `heard=True` hear it) or nothing for everybody. `reliable=False` is for effects that may get lost. In Rust it is `Message::new("StatusIcon").value(1)...send(host)`, in Go `Message{...}.Send()`, in C++ `Message("StatusIcon").value(1)...send()`.
+- The messages of the engine are called `temp_entity`, `weapon_anim`, `room_type` and `intermission`. The others, `svc_stufftext` among them, are not for plugins.
+- A message is checked before it goes out: the number and the kind of its values, the length of texts, and that players, models, sprites and decals exist. What the original client could not read is an error that names the value, and nothing is sent. Not for plugins are messages that belong together in the game: menus and windows in parts (use `show_menu`, `show_motd`), corpses, the tutor.
+- Other plugins hear of what a plugin sends only with `hooks=True`. The one that sends is not asked about its own message, only told (`post`). The plugins of AMX Mod X come last and hear the message as it is by then.
+- Name the messages you want (`only=`, in the other languages `message_only` while the module is loaded): without a name the hook runs for each one, many times in a frame.
+- A message goes out in the middle of something the game does. What a plugin does to players in the hook before it (`pre`) is done when the game is back, and calls that need the game at once say so. The `post` phase comes when the game is back; what a plugin sends there is not told to plugins again.
 
 ### Classes for whole features
 
@@ -249,6 +296,52 @@ skins.chosen(player, weapon="ak47")             # "Gold", or None
 - Who chose a skin of another team wears the usual model until they are back. A model that another plugin sets with `player.set_model` stays.
 - Rust: `Skins("/skins")` with `open(host, title)`, `add(host, Skin { name, model, ..Skin::default() })`, `show`, `choose`, `chosen`. Go: `Skins{Command: "/skins"}`, `Skin{Name: ...}`. C++: `Skins{"/skins"}`, `skins.add({.name = "Arctic", .model = "arctic"})`.
 
+**`Zone`** (permission `entities`): places on the map that know who is in them.
+
+```python
+from cs16 import Zone
+heal = Zone("heal")
+
+@heal.on_enter                                  # and @heal.on_leave
+def enter(player): player.chat("You are healed here")
+
+@heal.on_inside(every=1.0)                      # again and again for each player inside
+def inside(player): player.health = min(player.health + 5, 100)
+
+box = heal.add((0, 0, 0), (128, 128, 96))       # two corners, in a callback; gives a number
+ring = heal.add_round((0, 0, 0), 2000)          # round, without an end up and down; height=100 gives it one
+heal.resize(ring, 300, seconds=60, center=(500, 0, 0))   # shrinks and wanders in this time
+heal.show(player, seconds=1.0, color=(0, 255, 0))        # draws the edges near this player
+heal.has(player), heal.players(), heal.remove(box)
+heal.time()                                     # in on_enter and on_leave: when it was, exactly
+for number, a, b in heal.places(): ...          # the corners, or the middle and the radius
+```
+
+- A zone may have many places. Who goes from one into another of the same zone neither leaves nor enters.
+- The server follows the way of each player, not only where they are: nobody is too fast for a thin place, on a map to surf as well. `heal.time()` is the time of `mod.time` in seconds, exact to a thousandth, so the difference of two is the time for a run. Who is put elsewhere (a teleport, a new life) was not in the places between.
+- In a box a part of the player is enough, in a round place it is their middle. Who dies or goes away leaves.
+- Places are there until the map ends, 512 for each plugin. Make them in the hook `server_activate` or when they are needed.
+- The client can draw 128 beams at once. `show` takes the 96 nearest edges within 1500 units; call it again before the time is over.
+- Rust: `Zone("heal")`, Go: `Zone{Name: "heal"}`, C++: `Zone{"heal"}`, with the same names (`OnEnter` and so on in Go).
+
+**`Hud`** (permission `messages`): texts on the screen that do not overwrite those of other plugins. The original client shows four at once.
+
+```python
+from cs16 import Hud
+score = Hud("score", x=0.02, y=0.2, color=(0, 255, 0), priority=5)
+
+score.show(player, "3 : 1", seconds=5)          # True: it is on the screen
+score.show(None, "3 : 1")                       # all players; without a time it stays
+score.clear(player)                             # None: all players
+```
+
+- `x` and `y` go from 0 (left, top) to 1; -1 is the middle. More to choose: `effect="flicker"` or `"type"` (letter by letter, `fade_in` is the time of one), `fade_in`, `fade_out`.
+- The same name again changes the text without a blink, so call `show` when something changes, not each second.
+- When all four places are taken, the text with the higher `priority` gets one. The other waits (`False`) and comes when there is room, if its time is not over.
+- Texts that plugins send with a channel of their own (`player.hud`, `plain_hud`, AMX Mod X) keep it; the server moves its texts to the others.
+- After a spawn, when the client empties its screen, the server sends them again. They end with the map and the plugin.
+- Rust: `Hud { y: 0.1, ..Hud::named("score") }`, Go: `NewHud("score")`, C++: `Hud{.name = "score", .y = 0.1f}`; there `ShowAll` and `show_all` are for all players.
+
 ### What plugins keep
 
 `mod.storage` (up to 16 MB per plugin; a key has 1 to 128 bytes, so a Steam id is one), the vaults and the leaderboards are files in `data/storage/` of the folder `cs-server` runs in: `plugin-<id>.json`, `vaults.json`, `leaderboards.json`. They are read at the start and written at most every two seconds, at a map change and at the end; a server that is killed loses what came after the last write. A file that cannot be read is renamed to `.json.broken0` with a line in the log, and that part starts empty. Two servers need two working folders: while one runs, a second one in the same folder saves nothing and says so in its log. In a local game of `cs-client` and in the browser plugins keep things only until the game ends.
@@ -259,7 +352,121 @@ A WASM plugin (Rust, C++, Go) that panics or traps cannot go on with its memory:
 
 A WASM plugin that calls a function without the permission gets -1, and the server's console names the permission, once.
 
+### Cvars
+
+A plugin with the permission `cvars` makes its own settings. `server.cfg` runs after the plugins are loaded, so a line there sets them.
+
+```python
+speed = mod.register_cvar("jump_boost", 300, "how high the boost throws", min=100, max=900)
+
+@mod.chat_command("/boost")
+def boost(player, args):
+    player.velocity = (0, 0, speed.float)
+```
+
+| Python | What it does | Example |
+|---|---|---|
+| `mod.register_cvar(name, default, description, min, max, flags)` | makes a cvar; one that is there keeps its value. Works while the plugin is loaded | `mod.register_cvar("jump_boost", 300, min=100)` |
+| `mod.get_cvar(name)` | the object of a cvar of the server, or `None` | `mod.get_cvar("mp_timelimit")` |
+| `cvar.value`, `.int`, `.float`, `.bool` | the value now. Reading it costs no call of the server | `if speed.int > 500:` |
+| `cvar.set(value)` | sets it at once; a value outside the limits becomes the limit, whoever sets it | `speed.set(400)` |
+| `cvar.default`, `.description`, `.flags`, `.min`, `.max` | what it was made with | `speed.max` |
+| `cvar.set_bounds(min, max)` | the limits; `None` for no limit on a side. They go when the plugin is unloaded | `speed.set_bounds(max=600)` |
+| `cvar.set_flags(f)`, `.add_flags(f)`, `.remove_flags(f)` | the `FCVAR_*` numbers; `False` for `sv_cheats` and the version cvars | `speed.add_flags(4)` |
+
+A protected cvar (`flags=32`, for a password) is read only by the plugin that made it, and nobody can take the protection away.
+
+A function can follow a cvar, or ask a client what one of theirs is set to:
+
+```python
+def changed(name, old, new):
+    mod.log(f"{name}: {old} -> {new}")
+
+mod.get_cvar("mp_timelimit").on_change(changed)      # permission cvars; off_change(number) ends it
+
+def told(player, name, value):
+    player.chat(f"your {name} is {value}")
+
+@mod.chat_command("/rate")
+def rate(player, args):
+    player.query_cvar("rate", told)                  # permission client_cmd; not for bots
+```
+
+In Rust the object is `Cvar` (`Cvar::register`, `Cvar::find`), in Go `Cvar` (`RegisterCvar`, `FindCvar`), in C++ `cs16::Cvar`.
+
+### About a player
+
+Every plugin reads these; they ask the server, so they show what has been set a line before. What sets something needs the permission `entities`, and admin flags need `admins`.
+
+```python
+@mod.chat_command("/who")
+def who(player, args):
+    hit, hitgroup, distance = player.aiming_at()
+    player.chat(f"{player.userid}: {player.time_connected:.0f} s, zoom {player.zoom}, hit {hit}")
+```
+
+| Python | What it tells or does | Example |
+|---|---|---|
+| `userid`, `authorized`, `connecting`, `time_connected`, `time_in_game`, `is_hltv` | who it is and since when (seconds) | `if player.time_in_game > 60:` |
+| `godmode`, `noclip`, `gravity`, `maxspeed`, `footsteps`, `rendering` | what was set on it; `rendering` is `(fx, (r, g, b), mode, amount)` | `if player.noclip:` |
+| `model`, `submodel` | its look; `submodel` can be set | `player.submodel = 1` |
+| `in_buyzone`, `zones`, `can_plant`, `fov`, `zoom`, `has_primary`, `has_shield` | where it stands (`CS_MAPZONE_*` bits) and what it holds; `zoom` is the `CS_*_ZOOM` number | `if player.zoom == 2:` |
+| `vip`, `has_bomb`, `hostage_kills`, `last_activity` | read and set, as the `cs_*_user_*` functions | `player.has_bomb = True` |
+| `team_killer`, `set_team_killer(on, subtract=1)` | has just killed a teammate. Written as a field only the mark changes; the function takes frags too, as `cs_set_user_tked` | `player.set_team_killer(True, subtract=0)` |
+| `last_attacker` | `(Player or None, weapon, hit place)` of the last damage | `who = player.last_attacker[0]` |
+| `aiming_at(distance=9999)` | `(entity or None, hit group, distance)` of what it looks at | `player.aiming_at(100)[0]` |
+| `hears(other)`, `set_hears(other, listen=True)` | the voice between two players | `player.set_hears(other, False)` |
+| `info(key)`, `set_info(key, value)` | a key of its userinfo. `_pw` and `password` need the permission `admins`, `*` keys cannot be set | `player.info("lang")` |
+| `set_flags(f)`, `add_flags(f)`, `remove_flags(f)` | admin flags as letters or bits (permission `admins`); AMX Mod X plugins see the same | `player.add_flags("b")` |
+
+The hook `client_connect` has `address` (`ip:port`) beside `name`. In Rust the same are methods of `Player` (`player.godmode(host)?`), in Go too (`player.Godmode()`), in C++ `cs16::PlayerState(player).godmode()`.
+
 ---
+
+### Weapons and the bomb
+
+```python
+weapon = player.weapon()          # the one in the hands; player.weapon(28) is the AK-47
+if weapon and weapon.clip < 5:
+    weapon.clip = 30
+bomb = mod.bomb()
+if bomb:
+    mod.log(f"{bomb.explode_time() - mod.time:.0f} s left, defused by {bomb.defuser()}")
+```
+
+| Python | What it tells or does |
+|---|---|
+| `player.weapon(id=None)` | a `Weapon` the player carries, by its `CSW_*` number, or `None` |
+| `weapon.id`, `clip`, `reserve` | the number, the rounds in the weapon and beside it; the last two can be set |
+| `weapon.silenced`, `burst` | silencer of the USP and M4A1, burst mode of the Glock and FAMAS; can be set |
+| `weapon.entity_number` | the number AMX Mod X plugins know the weapon by (not an `Entity`) |
+| `mod.bomb()` | the planted bomb as an `Entity`, or `None` |
+| `bomb.explode_time()`, `set_explode_time(t)` | when it goes off, in server time |
+| `bomb.defuser()` | the `Player` who defuses it now, or `None` |
+
+Reading needs no permission, setting needs `entities`. In Rust `player.weapon(host, None)?` and `bomb(host)?`, in Go `player.Weapon(0)` and `Bomb()`, in C++ `cs16::Weapon` and `cs16::PlantedBomb`.
+
+### The round and the map
+
+```python
+r = mod.round
+mod.log(f"round {r.number}: CT {r.ct_score}, T {r.t_score}, {r.time_left:.0f} s left")
+if r.bomb == "planted" and mod.time_left:
+    mod.log(f"{mod.time_left} s until the map ends")
+```
+
+| Python | What it tells |
+|---|---|
+| `mod.round.time_left` | seconds left on the round clock |
+| `mod.round.freeze` | whether players still cannot move |
+| `mod.round.number` | 1 in the first round |
+| `mod.round.ct_score`, `t_score` | rounds won |
+| `mod.round.winner` | 1 terrorists, 2 counter-terrorists, 0 draw, `None` while it is played |
+| `mod.round.bomb` | `carried`, `dropped`, `planted`, `defused`, `exploded` or `None` |
+| `mod.time_left` | seconds until `mp_timelimit` ends the map, 0 without a limit |
+| `mod.objectives` | what the map has to do: 1 bomb, 2 hostages, 4 VIP, 8 escape |
+
+Needs no permission. In Rust `Round.number(host)?` and `time_left(host)?`, in Go `RoundNumber()`, in C++ `cs16::Round`.
 
 ## 5. Players With the Original Client
 
@@ -276,6 +483,7 @@ A Steam client of Counter-Strike 1.6 joins `cs-server` and plays with every plug
 
 - A box that `client.wasm` draws is seen only by a client with client mods. Send its text with `plain_hud(text, x, y, rgb, channel)`: when the mod has a `client.wasm`, only the other clients get it; without one everybody does. It stays until the next one on the channel, the end of the map, or until the mod is paused or unloaded; an empty text takes it away.
 - Put a status line where the original client draws nothing: the middle of the top edge (`x` -1, `y` 0.02, the default), one line of at most 48 letters: capitals are about 7 pixels wide, and at 640x480 there are 384 between the radar (128 pixels) and its mirror image. Left of the middle between `y` 0.2 and 0.8 a menu covers it; a menu starts the higher the more lines it has.
+- The client takes a HUD text that begins with `#` as a whole for the name of a translation, and shows nothing if its language files have none of that name. The server therefore puts a space before such a text (`#1 of 5`, or a player who is called that) in `hud`, `dhud`, `plain_hud` and the HUD texts of AMXX plugins. A name of the game stays as it is, and each player reads it in the own language: `#Cstrike_...`, `#Valve_...`, `#Spec_...`, `#GameUI_...`, `#Career_...`, `#CZero_...`, `#Obs_...`, `#VGUI_...`. In the chat and in `center_print` an unknown name is shown as it is, and a known one is translated, too; words of the chat with more than 120 bytes from their `#` on are divided by spaces.
 - In the right-aligned part of a menu line (`\R`) the original client showed words without their letter I ("ACT VE", "R FLE"). Write a word behind the name instead: `Rifle rounds: \yON`; numbers are fine.
 - The original client takes colours only from a chat line that comes whole, not from the parameters of `#Cstrike_Chat_All`. When a `player_say` hook puts colour codes into the message, the server therefore sends one whole line to the same players: `*DEAD* [VIP] name :  text`. A coloured part at the start, up to `\x01`, is a tag and goes before the name.
 - `send_custom_usermsg` and the client modules never go to an original client. A user message of more than 192 bytes is not sent and logged, because the client would stop with an error; for `send_custom_usermsg` the limit is 255.
@@ -300,24 +508,34 @@ A folder that holds only `.amxx` files also works: all of them are loaded, in th
 | Modules not present | `mysql`/`sqlite` (`sqlx`), `sockets`, `geoip`. A plugin that needs one is not loaded, as with the original when the module is missing |
 | A native this server does not have | The plugin is not started; the error log names the native |
 | A native called with wrong values | Run time error 10 with the text of the original; the call ends, the plugin stays |
-| Private data (`get_pdata_*`, `get_ent_data`) | The offsets and names of players and weapons that the game here has. Any other one is an error, never a guess |
+| Private data (`get_pdata_*`, `get_ent_data`, `get_gamerules_*`) | The members that the game here has: of players, weapons, grenades, hostages, racks, weapon boxes and the rules. Any other one is an error, never a guess. Offsets are always those of the Windows build, also on Linux, and `find_ent_data_info` answers them for every class of the original. Several small members in one number (`get_pdata_int(id, 193)`) come out as in the original |
 | `register_forward`, `RegisterHam` | A warning in the log when this server never calls that function |
 | `engfunc` | A function this server does not have is an error in the log (`WalkMove`, `TraceModel`, `GetAttachment`, `RunPlayerMove`, `PlaybackEvent`, ...) |
 | `server_exec` | Sets the cvars at the head of the queue at once; everything from the first other command on runs with the next frame |
+| Weapons in a weapon box | They have a number of their own, as every weapon a player carries. It changes when somebody takes the weapon |
 | Limits | 16 calls inside each other, 512 levels in one JSON value, 4096 server commands in one frame, 64 MB for all arrays, stacks, tries, strings and packs of one plugin together (error 10 above it; a plugin uses some hundred KB) |
 | Hooks inside a native | What a plugin native causes itself (`ExecuteHam`, `give_item`, ...) does not call the hooks of plugins, unlike the original |
 
-Natives of the modules above that are missing (845 of 929 are there):
+All 929 natives of the modules above are there. One of them can only say no: `GameConfGetAddress` always tells that nothing was found, because a signature is a place in the code of the original game. The offsets and keys of the same files (`data/gamedata`) are read, those for Windows.
 
-| | |
+What a plugin sets for a player ends with the connection (`set_speak`, `set_user_hitzones` of the attacker). A part that is closed with `set_user_hitzones` lets shots and knives through; the shield stops them only while all parts are open.
+
+`ExecuteHam` and `ExecuteHamB` give the hooks every type of parameter and result. When the game itself calls a function, it goes on with what the hooks before it leave in the parameters:
+
+| Function | What a hook can change |
 |---|---|
-| `cstrike` | hostages (`cs_get_hostage_id`, `cs_get/set_hostage_foll`, `_lastuse`, `_nextuse`), `cs_get/set_no_knives`, `cs_get/set_armoury_type`, `cs_get/set_c4_defusing`, `cs_get_user_driving`, `cs_get_user_stationary`, `cs_set_user_zoom`, `cs_get_weaponbox_item`, `cs_get_translated_item_alias`, `cs_get_weapon_info` |
-| `fakemeta` | `get/set_pdata_byte`, `_short`, `_vector`, `_ehandle`, `_string`; `get/set_ent_data_vector`, `_string`; `get_ent_data_size`, `find_ent_data_info`; `get/set_gamerules_*`, `get_gamerules_size`, `find_gamerules_info`; `pev_serial`, `copy_infokey_buffer`, `lookup_sequence`, `set_controller`, `GetModelBoundingBox` |
-| `hamsandwich` | `Get/SetHamReturnVector`, `Get/SetHamReturnString`, `GetOrigHamReturnVector`, `GetOrigHamReturnString`, `SetHamParamEntity2`, `SetHamParamString`, `SetHamParamTraceResult`, `SetHamParamItemInfo`, `Create/Free/Get/SetHamItemInfo` |
-| `engine` | `get/set_speak`, `get_info_keybuffer`, `get_global_edict`, `get_global_edict2`, `radius_damage`, `trace_forward` |
-| others | `get/set_user_hitzones`, `get_stats2`, `get_user_stats2`, `vdformat`, the natives of `gameconfig.inc` |
+| `Ham_TakeDamage` | the inflictor, the attacker, the damage, its bits and the result |
+| `Ham_TraceAttack` | the attacker, the damage, the direction, the trace (which part is hit, where) and the bits |
+| `Ham_Killed` | the attacker, who gets the point, and `shouldgib`: 2 breaks the body in pieces |
+| `Ham_Touch`, `Ham_Blocked` | the other entity |
+| `Ham_Use` | who sets it off, what passes it on, the kind of use and the value |
+| `Ham_Item_AddToPlayer`, `Ham_Item_AttachToPlayer` | the player |
+| `Ham_Weapon_SendWeaponAnim`, `Ham_CS_Weapon_SendWeaponAnim` | the animation and `skiplocal` |
+| `Ham_Item_Deploy` | the result |
 
-`SetHamParamVector` works in `Ham_TraceAttack`. The forwards `inconsistent_file` and `pfn_playbackevent` are never called.
+`GetOrigHamReturn*` in a hook after the function gives what the game returned for `Ham_TakeDamage` and `Ham_Item_Deploy`; for `Ham_Item_AddToPlayer` it is always 1, and a changed result has no effect there. The other functions the game calls return nothing in the original either. The entity itself, the first parameter, cannot be exchanged. The parameter of `Ham_Item_Holster` is always 0, and nothing reads it.
+
+The forwards `inconsistent_file` and `pfn_playbackevent` are never called.
 
 Console: `amxx plugins`, `amxx modules`, `amxx cvars`, `amxx cmds`, `amxx pause|unpause`, `amxx version`.
 
@@ -346,4 +564,4 @@ Console / RCON commands:
 - `mod_stats` — live `resmon` sorted by CPU (`AVG`, `P99`, `MAX`, fuel, calls, faults)
 - `mod_pause <id>` / `mod_unpause <id>` / `mod_reload <id|all>`
 
-Web Admin (`/admin` → **Mods & ResMon Studio**) provides live CPU bars, Pause/Resume/Reload, fault dump downloads, and a sandboxed editor for `mods/*.py` and `configs/*.{toml,cfg,txt}` with `< 5 ms` hot-reload.
+Web Admin (`/admin` → **Mods & ResMon Studio**) provides live CPU bars, Pause/Resume/Reload, fault dump downloads, and a sandboxed editor for `mods/*.py` and `configs/*.{toml,cfg,txt}` with `< 5 ms` hot-reload. It is there only on a server started with `--admin`, and then whoever knows the rcon password can change and load plugins.

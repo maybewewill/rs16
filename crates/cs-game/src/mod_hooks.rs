@@ -6,11 +6,12 @@
 //! `multiplay_gamerules.cpp`, read 2026-11-26) and AMX Mod X (`cstrike.inc`, `fun.inc`,
 //! `dhudmessage.inc`, `amxconst.inc`, read 2026-11-26).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use cs_engine::consts::{FL_GODMODE, MOVETYPE_NOCLIP, MOVETYPE_WALK};
 use cs_engine::downloads::is_safe_server_download;
-use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
+use cs_engine::{EdictId, EngineApi, EntTrace, MoveFilter, MsgDest};
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, BombEventCtx, CanBuyItemCtx, CanHavePlayerItemCtx, CustomWeaponSpec,
     DhudMessageSpec, GrenadeThrowCtx, HookAction, HookPhase, HostageEventCtx, HudMessageSpec,
@@ -43,10 +44,33 @@ pub const VFX_STOCK_SPRITES: [&str; 5] = [
     "sprites/blood.spr",
 ];
 
+/// What the function behind a hook takes and returns beside the context of the hook. The game puts
+/// its values here ([`GameState::call`]) before the hooks run and goes on with what they leave.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallValues {
+    pub attacker: Option<EdictId>,
+    pub inflictor: Option<EdictId>,
+    /// `Killed`: whether the body goes to pieces (0 as usual, 1 never, 2 always).
+    pub gib: i32,
+    /// `SendWeaponAnim`.
+    pub anim: i32,
+    pub skiplocal: bool,
+    /// `TraceAttack`: what the shot met.
+    pub trace: Option<EntTrace>,
+    /// After the function: what it returned.
+    pub returned: Option<i32>,
+    /// What it returns instead.
+    pub result: Option<i32>,
+}
+
 /// Hook receiver attached to [`GameState`] by a mod host (`cs-mod-host` / `cs-amxx`).
 ///
 /// Vanilla `CsGame` leaves `hook_sink == None`, incurring zero overhead.
 pub trait CsHookSink: Send {
+    /// The game has put a bot into the server, which has no team yet. The engine only tells of
+    /// people.
+    fn on_bot_joined(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _slot: u8) {}
+
     fn on_player_spawn(
         &mut self,
         _g: &mut GameState,
@@ -65,6 +89,16 @@ pub trait CsHookSink: Send {
         _ctx: &mut PlayerTakeDamageCtx,
     ) -> HookAction {
         HookAction::Continue
+    }
+
+    /// The game refused the damage that [`on_player_take_damage`](Self::on_player_take_damage)
+    /// was asked about before: it hurt nobody.
+    fn on_player_damage_refused(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _ctx: &mut PlayerTakeDamageCtx,
+    ) {
     }
 
     fn on_player_killed(
@@ -330,6 +364,16 @@ pub trait CsHookSink: Send {
         HookAction::Continue
     }
 
+    fn on_entity_use(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _phase: HookPhase,
+        _call: &mut crate::entity::EntityUse,
+    ) -> HookAction {
+        HookAction::Continue
+    }
+
     /// `AddToFullPack` hook (`FM_AddToFullPack` / ReAPI): inspect or mutate the outgoing
     /// [`GoldSrcEntityState`](cs_proto48::delta::GoldSrcEntityState) for `ctx.viewer`, or return
     /// [`HookAction::Supercede`] to omit `ctx.ent` from that viewer's packet.
@@ -458,7 +502,7 @@ pub trait CsHookSink: Send {
         HookAction::Continue
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The animation is in [`GameState::call`].
     fn on_weapon_send_anim(
         &mut self,
         _g: &mut GameState,
@@ -466,8 +510,6 @@ pub trait CsHookSink: Send {
         _phase: HookPhase,
         _slot: u8,
         _weapon_id: u8,
-        _anim: i32,
-        _skiplocal: bool,
     ) -> HookAction {
         HookAction::Continue
     }
@@ -512,6 +554,23 @@ where
     if g.hook_sink.is_none() {
         g.hook_sink = Some(sink);
     }
+    action
+}
+
+/// [`fire_hook`] with the values of the function in [`GameState::call`]; `call` holds them as the
+/// hooks left them afterwards. A hook may cause another call, which has values of its own.
+pub(crate) fn fire_call<F>(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    call: &mut CallValues,
+    f: F,
+) -> HookAction
+where
+    F: FnOnce(&mut dyn CsHookSink, &mut GameState, &mut EngineApi<'_>) -> HookAction,
+{
+    let outer = std::mem::replace(&mut g.call, *call);
+    let action = fire_hook(g, eng, f);
+    *call = std::mem::replace(&mut g.call, outer);
     action
 }
 
@@ -937,6 +996,26 @@ fn fixed_unsigned_16(val: f32, scale: f32) -> u16 {
     (val * scale) as u16
 }
 
+/// How the names in the language files of the game begin.
+const TRANSLATIONS: [&str; 8] = [
+    "career", "cstrike", "czero", "gameui", "obs", "spec", "valve", "vgui",
+];
+
+/// The original client takes a HUD text that begins with `#` as a whole for the name of a
+/// translation, and shows nothing if there is none (client.dll 0x10037090). A text that is no such
+/// name, for example that of a player, gets a space in front, and is seen.
+fn hud_text(text: &str) -> Cow<'_, str> {
+    let is_name = |name: &str| {
+        let family = name.split('_').next().unwrap_or_default();
+        TRANSLATIONS.iter().any(|t| t.eq_ignore_ascii_case(family))
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    match text.strip_prefix('#') {
+        Some(rest) if !is_name(rest.trim_end()) => format!(" {text}").into(),
+        _ => text.into(),
+    }
+}
+
 /// Sends a classic GoldSrc `TE_TEXTMESSAGE` HUD message (`channels 0..=4`).
 pub fn send_hud_message(eng: &mut EngineApi<'_>, spec: &HudMessageSpec) {
     let channel = if spec.channel == 0 || spec.channel > 4 {
@@ -950,15 +1029,8 @@ pub fn send_hud_message(eng: &mut EngineApi<'_>, spec: &HudMessageSpec) {
     let fadeout = fixed_unsigned_16(spec.fadeout, 256.0);
     let holdtime = fixed_unsigned_16(spec.hold, 256.0);
     let fxtime = (spec.effect == 2).then(|| fixed_unsigned_16(spec.fxtime, 256.0));
-    let text = if spec.text.len() > 511 {
-        let mut end = 511;
-        while !spec.text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &spec.text[..end]
-    } else {
-        spec.text.as_str()
-    };
+    let text = hud_text(&spec.text);
+    let text = &text[..text.floor_char_boundary(511)];
     let te = tempent::text_message(
         channel,
         x,
@@ -995,15 +1067,8 @@ pub fn send_dhud_message(eng: &mut EngineApi<'_>, spec: &DhudMessageSpec) {
     payload.write_f32(spec.fxtime);
     // Director message payload max is 255 bytes; header is 30 bytes, leaving 224 bytes + NUL.
     let max_text = 224usize;
-    let text = if spec.text.len() > max_text {
-        let mut end = max_text;
-        while !spec.text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &spec.text[..end]
-    } else {
-        spec.text.as_str()
-    };
+    let text = hud_text(&spec.text);
+    let text = &text[..text.floor_char_boundary(max_text)];
     payload.write_str(text);
 
     let mut wire = MsgWriter::new();
@@ -1619,7 +1684,12 @@ pub fn set_weapon_clip(g: &mut GameState, slot: u8, weapon_id: u8, clip: i32) ->
     let Some((s, i)) = p.find_item(wid) else {
         return false;
     };
-    p.items[s][i].weapon.clip = clip.max(0);
+    let item = &mut p.items[s][i];
+    item.weapon.clip = clip.max(0);
+    if item.vacant {
+        // It fires at this moment, and this is only what stands in its place.
+        item.new_clip = Some(clip.max(0));
+    }
     true
 }
 

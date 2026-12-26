@@ -3,16 +3,19 @@
 //! Clean-room GPL-3.0-or-later implementation referencing AMX Mod X (`cstrike`, `fun`,
 //! `hamsandwich`, `reapi`, read 2026-11-26) and ReGameDLL_CS (`player.cpp`, `weapons.cpp`).
 
+use std::collections::hash_map::Entry;
+
+use cs_amxx::ham::{HamItemInfo, HamValue};
 use cs_amxx::natives::{
     AmxxCsHooks, CS_ARMOR_KEVLAR, CS_ARMOR_NONE, CS_ARMOR_VESTHELM, HamFunction, HudMessageStyle,
     reapi_member,
 };
-use cs_amxx::natives_modules::decode_weapon_ent;
-use cs_engine::{EdictId, EngineApi};
+use cs_amxx::natives_modules::{decode_packed_weapon, decode_weapon_ent};
+use cs_engine::{EdictId, EngineApi, EntTrace};
 use cs_mod_api::{ArmorKind, DhudMessageSpec, HudMessageSpec, TeamKind};
 
-use crate::amxx_members;
-use crate::entity::GameEntity;
+pub use crate::amxx_ham::weapon_info;
+use crate::entity::{GameEntity, create_entity};
 use crate::mod_hooks;
 use crate::player::ArmorType;
 use crate::weapons::{
@@ -20,6 +23,7 @@ use crate::weapons::{
     WPNSTATE_USP_SILENCED, WeaponId,
 };
 use crate::{CsGame, GameState};
+use crate::{amxx_ham, amxx_members};
 
 fn read_member(g: &GameState, ent_index: u16, eng: &EngineApi<'_>, member: i32) -> i32 {
     if ent_index == 0 || ent_index > u16::from(eng.max_clients()) {
@@ -71,17 +75,41 @@ fn ent_data(
     member: &str,
     element: usize,
 ) -> Option<i32> {
+    if let Some(of) = decode_packed_weapon(i32::from(ent)) {
+        let packed = eng.private::<Box<dyn GameEntity>>(numbered(eng, i32::from(of))?)?;
+        return amxx_members::read_packed(packed.packed_weapon()?, member);
+    }
     match member_number(member) {
         Some(id) if ent <= u16::from(eng.max_clients()) => {
             g.players.get(usize::from(ent.checked_sub(1)?))?.as_ref()?;
             Some(read_member(g, ent, eng, id))
         }
         _ if is_own_entity(eng, ent) => {
-            let id = eng.entity_ids().into_iter().find(|id| id.index == ent)?;
-            eng.private::<Box<dyn GameEntity>>(id)?.member(member)
+            let id = numbered(eng, i32::from(ent))?;
+            let fresh;
+            let e = match (eng.private(id), g.unspawned.get(&id)) {
+                (Some(e), _) | (None, Some(e)) => e,
+                // Made by a plugin and not spawned yet: as the class starts.
+                (None, None) => {
+                    fresh = create_entity(&eng.ent(id)?.classname)?;
+                    &fresh
+                }
+            };
+            match e.entity_member(member) {
+                Some(held) => Some(
+                    held.filter(|&h| eng.ent(h).is_some())
+                        .map_or(-1, |h| i32::from(h.index)),
+                ),
+                None => e.member(member, element),
+            }
         }
         _ => amxx_members::read(g, ent, member, element),
     }
+}
+
+fn numbered(eng: &EngineApi<'_>, ent: i32) -> Option<EdictId> {
+    let mut ids = eng.entity_ids().into_iter();
+    ids.find(|id| i32::from(id.index) == ent)
 }
 
 /// Neither a player nor a carried weapon.
@@ -345,15 +373,48 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
         element: usize,
         value: i32,
     ) -> bool {
+        if let Some(of) = decode_packed_weapon(i32::from(ent)) {
+            return numbered(eng, i32::from(of))
+                .and_then(|of| {
+                    eng.private_mut::<Box<dyn GameEntity>>(of)?
+                        .packed_weapon_mut()
+                })
+                .is_some_and(|w| amxx_members::write_weapon(w, member, value));
+        }
         match member_number(member) {
             Some(id) if ent <= u16::from(eng.max_clients()) => self.set_member(ent, eng, id, value),
             _ if is_own_entity(eng, ent) => {
-                let id = eng.entity_ids().into_iter().find(|id| id.index == ent);
-                id.and_then(|id| eng.private_mut::<Box<dyn GameEntity>>(id))
-                    .is_some_and(|e| e.set_member(member, value))
+                let (id, named) = (numbered(eng, i32::from(ent)), numbered(eng, value));
+                let Some(id) = id else {
+                    return false;
+                };
+                if let Some(e) = eng.private_mut::<Box<dyn GameEntity>>(id) {
+                    return e.set_member(member, element, value, named);
+                }
+                let unspawned = &mut self.0.unspawned;
+                unspawned.retain(|&old, _| eng.ent(old).is_some());
+                let e = match unspawned.entry(id) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(place) => {
+                        let class = eng.ent(id).map(|v| v.classname.as_str());
+                        let Some(e) = class.and_then(create_entity) else {
+                            return false;
+                        };
+                        place.insert(e)
+                    }
+                };
+                e.set_member(member, element, value, named)
             }
             _ => amxx_members::write(self.0, ent, member, element, value),
         }
+    }
+
+    fn ent_text(&self, ent: u16, member: &str, _element: usize) -> Option<String> {
+        amxx_members::read_text(self.0, ent, member)
+    }
+
+    fn set_ent_text(&mut self, ent: u16, member: &str, _element: usize, text: &str) -> bool {
+        amxx_members::write_text(self.0, ent, member, text)
     }
 
     fn get_member(&self, ent_index: u16, eng: &EngineApi<'_>, member: i32) -> i32 {
@@ -412,6 +473,25 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
             }
             _ => false,
         }
+    }
+
+    fn run_ham(
+        &mut self,
+        func: HamFunction,
+        ent: u16,
+        eng: &mut EngineApi<'_>,
+        args: &[HamValue],
+        trace: Option<&EntTrace>,
+    ) -> Option<HamValue> {
+        amxx_ham::run(self.0, eng, func, ent, args, trace)
+    }
+
+    fn weapon_item_info(&self, weapon_id: u8) -> Option<HamItemInfo> {
+        amxx_ham::weapon_item_info(weapon_id)
+    }
+
+    fn weapon_info(&self, weapon_id: u8) -> Option<[i32; 6]> {
+        amxx_ham::weapon_info(weapon_id)
     }
 
     fn execute_ham(
@@ -490,7 +570,6 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
             HamFunction::Killed => i32::from(mod_hooks::slay_player(self.0, eng, slot, false)),
             HamFunction::IsAlive => i32::from(mod_hooks::is_player_alive(self.0, eng, slot)),
             HamFunction::IsPlayer => 1,
-            HamFunction::TeamId => self.get_user_team(slot),
             _ => 0,
         }
     }
@@ -860,23 +939,24 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
             } else {
                 (style.channel as u8).clamp(1, 4)
             };
-            mod_hooks::send_hud_message(
-                eng,
-                &HudMessageSpec {
-                    slot,
-                    channel,
-                    x: style.x,
-                    y: style.y,
-                    rgba1: [style.r, style.g, style.b, 255],
-                    rgba2: [style.r, style.g, style.b, 255],
-                    effect: style.effects,
-                    fadein: style.fadein,
-                    hold: style.holdtime,
-                    fadeout: style.fadeout,
-                    fxtime: style.fxtime,
-                    text: text.to_string(),
-                },
-            );
+            let spec = HudMessageSpec {
+                slot,
+                channel,
+                x: style.x,
+                y: style.y,
+                rgba1: [style.r, style.g, style.b, 255],
+                rgba2: [style.r, style.g, style.b, 255],
+                effect: style.effects,
+                fadein: style.fadein,
+                hold: style.holdtime,
+                fadeout: style.fadeout,
+                fxtime: style.fxtime,
+                text: text.to_string(),
+            };
+            mod_hooks::send_hud_message(eng, &spec);
+            // Without a plugin host nobody takes them out.
+            self.0.plugin_texts.truncate(256);
+            self.0.plugin_texts.push(spec);
         }
     }
 }
@@ -1043,6 +1123,14 @@ impl AmxxCsHooks for CsGame {
         GameStateAmxxHooks(&mut self.state).set_ent_data(ent, eng, member, element, value)
     }
 
+    fn ent_text(&self, ent: u16, member: &str, _element: usize) -> Option<String> {
+        amxx_members::read_text(&self.state, ent, member)
+    }
+
+    fn set_ent_text(&mut self, ent: u16, member: &str, _element: usize, text: &str) -> bool {
+        amxx_members::write_text(&mut self.state, ent, member, text)
+    }
+
     fn get_member(&self, ent_index: u16, eng: &EngineApi<'_>, member: i32) -> i32 {
         read_member(&self.state, ent_index, eng, member)
     }
@@ -1055,6 +1143,25 @@ impl AmxxCsHooks for CsGame {
         val: i32,
     ) -> bool {
         GameStateAmxxHooks(&mut self.state).set_member(ent_index, eng, member, val)
+    }
+
+    fn run_ham(
+        &mut self,
+        func: HamFunction,
+        ent: u16,
+        eng: &mut EngineApi<'_>,
+        args: &[HamValue],
+        trace: Option<&EntTrace>,
+    ) -> Option<HamValue> {
+        amxx_ham::run(&mut self.state, eng, func, ent, args, trace)
+    }
+
+    fn weapon_item_info(&self, weapon_id: u8) -> Option<HamItemInfo> {
+        amxx_ham::weapon_item_info(weapon_id)
+    }
+
+    fn weapon_info(&self, weapon_id: u8) -> Option<[i32; 6]> {
+        amxx_ham::weapon_info(weapon_id)
     }
 
     fn execute_ham(

@@ -422,7 +422,7 @@ impl FuncVehicle {
     fn clear_driver(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         g.vehicle_drivers.remove(&id);
         if let Some(slot) = self.driver_slot.take() {
-            messages::train(eng, slot, 0);
+            messages::train(g, eng, slot, 0);
             let pid = eng.client_edict(slot);
             if let Some(pv) = eng.ent_mut(pid) {
                 pv.flags &= !FL_ONTRAIN;
@@ -563,7 +563,7 @@ impl GameEntity for FuncVehicle {
         };
         let idx = usize::from(self.gear.saturating_sub(1)).min(4);
         self.speed = self.max_speed * GEAR_SPEEDS[idx];
-        messages::train(eng, slot_u8, self.gear);
+        messages::train(g, eng, slot_u8, self.gear);
 
         let forward = eng
             .ent(id)

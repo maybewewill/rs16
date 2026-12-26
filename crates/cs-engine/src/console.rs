@@ -17,7 +17,7 @@ use cs_proto48::handshake::tokenize_goldsrc_line;
 
 use crate::api_messages::MsgDest;
 use crate::client::ClientState;
-use crate::game::GameDll;
+use crate::game::{GameDll, Operator};
 use crate::server::Server;
 
 /// Longest console line processed, in bytes; the rest of a longer line is ignored.
@@ -396,6 +396,17 @@ impl<G: GameDll> Server<G> {
             }
         }
         output(combined)
+    }
+
+    /// A line that who runs the server typed, here or with the rcon password. The game sees it
+    /// first, whole and unchanged ([`GameDll::operator_line`]); what it does not take is a
+    /// [`console_command`](Self::console_command). Only the server's keyboard and rcon may call
+    /// this: plugins, config files, aliases and clients have `console_command`.
+    pub fn operator_command(&mut self, line: &str, from: Operator) -> ConsoleOutcome {
+        match self.with_game(|game, eng| game.operator_line(eng, line, from)) {
+            Some(text) => output(clean_multiline(&text)),
+            None => self.console_command(line),
+        }
     }
 
     fn console_command_single(&mut self, line: &str) -> ConsoleOutcome {
@@ -1536,7 +1547,24 @@ impl<G: GameDll> Server<G> {
         if self.cvars.get(&key).is_some() {
             self.cvars.set(&key, val.clone());
         }
+        self.publish_infos();
         output("")
+    }
+
+    /// Shows the game the info strings as they are now.
+    pub(crate) fn publish_infos(&mut self) {
+        let line = |pairs: &std::collections::BTreeMap<String, String>| -> String {
+            let pairs = pairs.iter().map(|(k, v)| format!("\\{k}\\{v}"));
+            pairs.collect()
+        };
+        self.outbox.infos = [
+            format!(
+                "\\*gamedir\\{}{}",
+                self.cfg.game_dir,
+                line(&self.serverinfo)
+            ),
+            line(&self.localinfo),
+        ];
     }
 
     /// `SV_Localinfo_f` (hw.dll `0x1020bfa0`).
@@ -1554,6 +1582,7 @@ impl<G: GameDll> Server<G> {
                 } else {
                     self.localinfo.insert(key, val.clone());
                 }
+                self.publish_infos();
                 output("")
             }
             _ => output("usage: localinfo [ <key> <value> ]\n"),

@@ -434,6 +434,9 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("cs_get_weapon_ammo", |d, vm, params_addr| {
         let ent = vm.param(params_addr, 1)?;
+        if let Some(clip) = d.packed_data(ent, "m_iClip") {
+            return Ok(clip);
+        }
         let Some((slot, wid)) = d.resolve_weapon_target(ent) else {
             return Ok(0);
         };
@@ -443,13 +446,16 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         let ent = vm.param(params_addr, 1)?;
         let new_ammo = vm.param(params_addr, 2)?;
         let Some((slot, wid)) = d.resolve_weapon_target(ent) else {
-            return Ok(0);
+            return Ok(d.set_packed_data(ent, "m_iClip", new_ammo));
         };
         d.hooks.set_weapon_clip(slot, wid, new_ammo);
         Ok(1)
     }),
     ("cs_get_weapon_id", |d, vm, params_addr| {
         let ent = vm.param(params_addr, 1)?;
+        if let Some((_, weapon)) = d.held_weapon(ent) {
+            return Ok(i32::from(weapon));
+        }
         if let Some((slot, wid)) = d.resolve_weapon_target(ent) {
             if wid != 0 {
                 return Ok(i32::from(wid));
@@ -731,7 +737,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     ),
     ("is_valid_ent", |d, vm, params_addr| {
         let ent = vm.param(params_addr, 1)?;
-        if decode_weapon_ent(ent).is_some() {
+        if d.held_weapon(ent).is_some() {
             return Ok(1);
         }
         let valid = ent > 0 && d.resolve_edict(ent).and_then(|e| d.eng.ent(e)).is_some();
@@ -848,7 +854,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         } else {
             None
         };
-        let res = d.eng.trace_line(start, end, MoveFilter::Normal, pass);
+        let res = d.eng.trace_line_fmove(start, end, 0, pass);
         store_ent_trace(&mut d.state.fakemeta.global_tr, &res);
         write_amx_vec3(vm, out_addr, res.trace.end_pos)?;
         Ok(res.ent.map_or(0, |e| i32::from(e.index)))
@@ -863,7 +869,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         } else {
             None
         };
-        let res = d.eng.trace_line(start, end, MoveFilter::Normal, pass);
+        let res = d.eng.trace_line_fmove(start, end, 0, pass);
         store_ent_trace(&mut d.state.fakemeta.global_tr, &res);
         write_amx_vec3(vm, out_addr, res.trace.plane_normal)?;
         Ok(i32::from(res.trace.fraction < 1.0))
@@ -892,9 +898,11 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("set_lights", |d, vm, params_addr| {
         let pattern = vm.param_string(params_addr, 1)?;
-        // `#OFF` gives the map its own light back, which every world sets to `m`.
-        let off = pattern == "#OFF";
-        d.eng.light_style(0, if off { "m" } else { &pattern });
+        // `#OFF` gives the map its own light back.
+        match pattern.as_str() {
+            "#OFF" => d.eng.reset_light_style(0),
+            _ => d.eng.light_style(0, &pattern),
+        }
         Ok(1)
     }),
     ("attach_view", |d, vm, params_addr| {
@@ -1013,7 +1021,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("pev_valid", |d, vm, params_addr| {
         let ent = vm.param(params_addr, 1)?;
-        if decode_weapon_ent(ent).is_some() {
+        if d.held_weapon(ent).is_some() {
             return Ok(2);
         }
         if ent <= 0 {
@@ -1054,18 +1062,6 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
         Ok(i32::from(
             (0..crate::natives::HAM_LAST_ENTRY).contains(&func_id),
         ))
-    }),
-    ("SetHamReturnInteger", set_ham_return),
-    ("SetHamReturnEntity", set_ham_return),
-    ("SetHamReturnFloat", set_ham_return),
-    ("GetHamReturnInteger", get_ham_return),
-    ("GetHamReturnEntity", get_ham_return),
-    ("GetHamReturnFloat", get_ham_return),
-    ("GetOrigHamReturnInteger", get_original_ham_return),
-    ("GetOrigHamReturnEntity", get_original_ham_return),
-    ("GetOrigHamReturnFloat", get_original_ham_return),
-    ("GetHamReturnStatus", |d, _, _| {
-        Ok(d.state.ham_return.status)
     }),
 ];
 
@@ -1118,31 +1114,4 @@ fn cs_create_entity(
 ) -> Result<i32, AmxError> {
     let cls = vm.param_string(params_addr, 1)?;
     Ok(d.make_entity(&cls))
-}
-
-fn set_ham_return(
-    d: &mut AmxxNativeDispatch<'_, '_>,
-    vm: &mut PawnVm,
-    p: i32,
-) -> Result<i32, AmxError> {
-    d.state.ham_return.set = Some(vm.param(p, 1)?);
-    Ok(1)
-}
-
-fn get_ham_return(
-    d: &mut AmxxNativeDispatch<'_, '_>,
-    vm: &mut PawnVm,
-    p: i32,
-) -> Result<i32, AmxError> {
-    vm.write_cell(vm.param(p, 1)?, d.state.ham_return.value())?;
-    Ok(1)
-}
-
-fn get_original_ham_return(
-    d: &mut AmxxNativeDispatch<'_, '_>,
-    vm: &mut PawnVm,
-    p: i32,
-) -> Result<i32, AmxError> {
-    vm.write_cell(vm.param(p, 1)?, d.state.ham_return.original)?;
-    Ok(1)
 }

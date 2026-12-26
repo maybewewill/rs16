@@ -125,10 +125,13 @@ pub(crate) struct Outbox {
     pub(crate) log_lines: Vec<String>,
     /// A copy of the log lines for a plugin host, once it asked for it
     /// (`EngineApi::watch_log`).
-    pub(crate) log_copy: Option<Vec<String>>,
+    pub(crate) log_copies: [Option<Vec<String>>; 2],
     /// Console lines the game asked for (`EngineApi::server_command`), run at the start of the
     /// next frame.
     pub(crate) server_commands: Vec<String>,
+    /// The server's info string and its local one (`serverinfo`, `localinfo`), for the game to
+    /// read (`EngineApi::server_info`).
+    pub(crate) infos: [String; 2],
     /// Slot of the client whose `SV_RunCmd` (`run_player_cmd`) is currently executing, matching
     /// retail `host_client` (`swds.dll:0x10b7a150`) for `FEV_NOTHOST` in `EV_Playback`.
     pub(crate) active_cmd_slot: Option<u8>,
@@ -170,8 +173,9 @@ impl Outbox {
             fake_moves_dropped: 0,
             stat_events: Vec::new(),
             log_lines: Vec::new(),
-            log_copy: None,
+            log_copies: [None, None],
             server_commands: Vec::new(),
+            infos: Default::default(),
             active_cmd_slot: None,
             usermsg_interceptor: None,
         }
@@ -276,6 +280,11 @@ pub(crate) struct ClientView {
     /// one's voice, as the game set them with
     /// [`EngineApi::voice_set_client_listening`]; 0 for a fresh connection.
     pub(crate) voice_listeners: u32,
+    /// Rules of plugins for the voice of the client ([`EngineApi::set_speak_flags`]).
+    pub(crate) speak_flags: i32,
+    /// The parts of each other player (bit `n` for hit group `n`) the client can hit; `None`
+    /// while it can hit all ([`EngineApi::set_hit_zones`]).
+    pub(crate) hit_zones: Option<Box<[u8; 32]>>,
     /// `client_t::userid`; 0 for a free slot.
     pub(crate) userid: i32,
     /// Average round trip in milliseconds, refreshed before every call into the game.
@@ -357,10 +366,10 @@ impl EngineApi<'_> {
     /// and the log file). The line's trailing newline is dropped when the server writes it.
     pub fn log_print(&mut self, text: &str) {
         self.log_print_unwatched(text);
-        if let Some(copy) = &mut self.outbox.log_copy
-            && copy.len() < MAX_STAT_EVENTS
-        {
-            copy.push(text.to_string());
+        for copy in self.outbox.log_copies.iter_mut().flatten() {
+            if copy.len() < MAX_STAT_EVENTS {
+                copy.push(text.trim_end_matches('\n').to_string());
+            }
         }
     }
 
@@ -371,20 +380,19 @@ impl EngineApi<'_> {
         }
     }
 
-    /// Keeps a copy of every line of [`log_print`](Self::log_print) from now on, or stops that.
-    pub fn watch_log(&mut self, on: bool) {
-        if on != self.outbox.log_copy.is_some() {
-            self.outbox.log_copy = on.then(Vec::new);
+    /// Keeps a copy of every line of [`log_print`](Self::log_print), without the line break at its
+    /// end, for `reader` from now on, or stops that.
+    pub fn watch_log(&mut self, reader: LogReader, on: bool) {
+        let copy = &mut self.outbox.log_copies[reader as usize];
+        if on != copy.is_some() {
+            *copy = on.then(Vec::new);
         }
     }
 
-    /// The lines copied since the last call.
-    pub fn take_watched_log(&mut self) -> Vec<String> {
-        self.outbox
-            .log_copy
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
+    /// The lines copied for `reader` since the last call.
+    pub fn take_watched_log(&mut self, reader: LogReader) -> Vec<String> {
+        let copy = self.outbox.log_copies[reader as usize].as_mut();
+        copy.map(std::mem::take).unwrap_or_default()
     }
 
     /// `SERVER_COMMAND`: a line for the server's console. As in the original it only runs when the
@@ -404,6 +412,22 @@ impl EngineApi<'_> {
 
     pub fn client_key(&self, slot: u8, key: &str) -> Option<&str> {
         self.clients.get(usize::from(slot))?.userinfo.get(key)
+    }
+
+    /// `GET_INFOKEYBUFFER` of a client: its whole info string, empty for a free slot.
+    pub fn client_info(&self, slot: u8) -> String {
+        let client = self.clients.get(usize::from(slot)).filter(|c| c.in_use);
+        client.map_or_else(String::new, |c| c.userinfo.to_wire_string())
+    }
+
+    /// `GET_INFOKEYBUFFER` of the world: the server's info string.
+    pub fn server_info(&self) -> &str {
+        &self.outbox.infos[0]
+    }
+
+    /// `GET_INFOKEYBUFFER` of nobody: what `localinfo` set.
+    pub fn local_info(&self) -> &str {
+        &self.outbox.infos[1]
     }
 
     /// The uniqueid the server derived for `slot` at connect (`""` for a free slot). Unlike
@@ -620,6 +644,56 @@ impl EngineApi<'_> {
         view.in_use && (view.voice_listeners & (1u32 << receiver)) != 0
     }
 
+    /// Rules for the voice of a client that go before those of the game: 1 nobody hears it,
+    /// 2 everybody hears it, 4 it hears everybody. They end with the connection.
+    pub fn set_speak_flags(&mut self, slot: u8, flags: i32) {
+        if let Some(view) = self.clients.get_mut(usize::from(slot)) {
+            view.speak_flags = flags;
+        }
+    }
+
+    pub fn speak_flags(&self, slot: u8) -> i32 {
+        self.clients
+            .get(usize::from(slot))
+            .map_or(0, |view| view.speak_flags)
+    }
+
+    /// Whether `receiver` hears `sender` by [`speak_flags`](Self::speak_flags), where the game
+    /// says `listen`.
+    pub fn hears_by_flags(&self, receiver: u8, sender: u8, listen: bool) -> bool {
+        match (self.speak_flags(sender), self.speak_flags(receiver)) {
+            (sender, _) if sender & 1 != 0 => false,
+            (sender, receiver) if sender & 2 != 0 || receiver & 4 != 0 => true,
+            _ => listen,
+        }
+    }
+
+    /// Lets the shots of `attacker` hit only these parts of `target` (bit `n` for hit group
+    /// `n`, 255 for all); `None` stands for every player. The rules of an attacker end with its
+    /// connection.
+    pub fn set_hit_zones(&mut self, attacker: Option<u8>, target: Option<u8>, zones: u8) {
+        let attackers = attacker.map(usize::from);
+        for (i, view) in self.clients.iter_mut().enumerate() {
+            if attackers.is_some_and(|a| a != i) || (zones == 255 && view.hit_zones.is_none()) {
+                continue;
+            }
+            let of = view.hit_zones.get_or_insert_with(|| Box::new([255; 32]));
+            match target {
+                Some(target) => of[usize::from(target) % 32] = zones,
+                None => of.fill(zones),
+            }
+            if of.iter().all(|&z| z == 255) {
+                view.hit_zones = None;
+            }
+        }
+    }
+
+    pub fn hit_zones(&self, attacker: u8, target: u8) -> u8 {
+        let view = self.clients.get(usize::from(attacker));
+        let of = view.and_then(|view| view.hit_zones.as_ref());
+        of.map_or(255, |of| of[usize::from(target) % 32])
+    }
+
     /// `pfnVoice_SetClientListening` (`PF_Voice_SetClientListening`): whether the client in slot
     /// `receiver` hears the voice of the client in slot `sender` (a slot out of range or free
     /// changes nothing and gives `false`).
@@ -681,6 +755,24 @@ impl EngineApi<'_> {
         self.outbox.change_level = Some(map.to_string());
         true
     }
+}
+
+/// Who reads the lines of the server log. Each has its own copy, see [`EngineApi::watch_log`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogReader {
+    /// The plugins of AMX Mod X.
+    Amxx = 0,
+    /// The other plugins.
+    Plugins = 1,
+}
+
+/// Where who runs the server typed a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    /// At the server itself.
+    Here,
+    /// Somewhere else, with the rcon password.
+    Rcon,
 }
 
 /// What a game implements. The engine calls it with a fresh [`EngineApi`]
@@ -795,6 +887,18 @@ pub trait GameDll {
     /// characters other than newlines in the returned text; a game that echoes client-supplied
     /// text should still keep it short.
     fn server_command(&mut self, _eng: &mut EngineApi<'_>, _argv: &[String]) -> Option<String> {
+        None
+    }
+    /// A line of who runs the server, as it was typed, before the console reads it (see
+    /// [`Server::operator_command`](crate::Server::operator_command)). `Some` is the reply, and the
+    /// console does not get the line. Nothing that a plugin, a config file or a client sends comes
+    /// here, so a game may do things for this line that nobody else may ask for.
+    fn operator_line(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _line: &str,
+        _from: Operator,
+    ) -> Option<String> {
         None
     }
     /// `SetupVisibility` of the game library: the point `slot`'s client sees the world from, when

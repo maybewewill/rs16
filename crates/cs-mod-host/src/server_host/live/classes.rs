@@ -2,36 +2,46 @@
 //! plugins they call back, and when a map, a player or a plugin goes.
 
 use super::super::*;
-use super::{Call, data, looks, menus, skins, tasks};
+use super::{Call, data, huds, looks, menus, skins, tasks, zones};
 use crate::live::{LiveError, LiveValue};
 use crate::runtime::{CALL_DROP, CALL_LAST};
 use cs_mod_api::AdminFlags;
+use glam::Vec3;
 
 #[derive(Default)]
 pub(in crate::server_host) struct Classes {
     pub data: data::Data,
+    pub huds: huds::Huds,
     pub looks: looks::Looks,
     pub menus: menus::Menus,
     pub skins: skins::Skins,
     pub tasks: tasks::Tasks,
+    pub zones: zones::Zones,
     /// Functions that will not be called again; the plugins do not know it yet.
     unused: Vec<(String, i32)>,
     /// The plugin whose calls from its loading are being done.
     loading: Option<String>,
+    pub(in crate::server_host) asks: super::asks::Asks,
 }
 
 impl Classes {
     /// The plugin is gone, stopped or loaded anew: nothing of it stays.
     pub fn forget_mod(&mut self, mod_id: &str) {
+        self.asks.forget_mod(mod_id);
         self.data.forget_mod(mod_id);
+        self.huds.forget_mod(mod_id);
         self.skins.forget_mod(mod_id);
         self.looks.all_changed();
         self.tasks.forget_mod(mod_id);
+        self.zones.forget_mod(mod_id);
         self.unused.retain(|(owner, _)| owner != mod_id);
     }
 
     pub fn client_left(&mut self, slot: u8) {
         self.data.client_left(slot);
+        let asked = self.asks.client_left(slot);
+        self.unused.extend(asked);
+        self.huds.client_left(slot);
         self.looks.client_left(slot);
         self.menus.client_left(slot);
         let ended = self.tasks.client_left(slot);
@@ -39,8 +49,10 @@ impl Classes {
     }
 
     pub fn map_end(&mut self, now: f64) {
+        self.huds.map_end();
         self.looks.map_end();
         self.menus.map_end();
+        self.zones.map_end();
         let ended = self.tasks.map_end(now);
         self.unused.extend(ended);
     }
@@ -86,7 +98,10 @@ pub(in crate::server_host) fn tick(
 ) {
     menus::tick(core_arc, game.as_deref(), eng);
     tasks::tick(core_arc, game.as_deref_mut(), eng);
+    super::asks::tick(core_arc, game.as_deref_mut(), eng);
     looks::tick(core_arc, game.as_deref_mut(), eng);
+    zones::tick(core_arc, game.as_deref_mut(), eng);
+    huds::tick(core_arc, game.as_deref_mut(), eng);
     let unused = {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut core.classes.unused)
@@ -186,6 +201,26 @@ impl Call<'_, '_> {
         match self.arg(at) {
             LiveValue::None => Ok(false),
             _ => Ok(self.int(at)? != 0),
+        }
+    }
+
+    /// A number, or `usual` when it is left out.
+    pub(super) fn number_or(&self, at: usize, usual: f32) -> Result<f32, LiveError> {
+        match self.arg(at) {
+            LiveValue::None => Ok(usual),
+            _ => self.float(at),
+        }
+    }
+
+    /// Red, green and blue, or `usual` when it is left out.
+    pub(super) fn color(&self, at: usize, usual: [u8; 3]) -> Result<[u8; 3], LiveError> {
+        if *self.arg(at) == LiveValue::None {
+            return Ok(usual);
+        }
+        let color = self.vec3(at).unwrap_or(Vec3::NAN);
+        match color.cmpge(Vec3::ZERO).all() && color.cmple(Vec3::splat(255.0)).all() {
+            true => Ok(color.to_array().map(|x| x as u8)),
+            false => Err(self.wrong(at, "a color of three numbers from 0 to 255")),
         }
     }
 

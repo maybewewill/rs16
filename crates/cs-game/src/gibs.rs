@@ -21,6 +21,7 @@ const MAT_NONE: i32 = 9;
 const BLOOD_COLOR_RED: i32 = 247;
 const DONT_BLEED: i32 = -1;
 const CHAN_BODY: u8 = 4;
+const CHAN_WEAPON: u8 = 1;
 /// `kRenderTransTexture`.
 const RENDER_TRANS_TEXTURE: u8 = 2;
 /// `SF_GIBSHOOTER_REPEATABLE`.
@@ -468,5 +469,56 @@ impl GameEntity for GibShooter {
                 v.nextthink = now;
             }
         }
+    }
+}
+
+/// `GibMonster` for a player: the head and four other pieces fly away, the body is gone.
+pub(crate) fn gib_player(g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+    let Some(v) = eng.ent(id) else {
+        return;
+    };
+    let (eyes, low, size) = (v.origin + v.view_ofs, v.absmin, v.absmax - v.absmin);
+    eng.emit_sound(
+        id,
+        CHAN_WEAPON,
+        "common/bodysplat.wav",
+        1.0,
+        1.0,
+        PITCH_NORM,
+    );
+    if crate::bullets::show_gibs(eng, true) {
+        for piece in 0..5 {
+            let body = if piece == 0 { 0 } else { g.random_range(1, 5) };
+            let (at, velocity) = if piece == 0 {
+                let side = |g: &mut GameState| random_float(g, -100.0, 100.0);
+                let velocity = Vec3::new(side(g), side(g), random_float(g, 200.0, 300.0));
+                (eyes, velocity)
+            } else {
+                let part = |g: &mut GameState| random_float(g, 0.0, 1.0);
+                let at = low + size * Vec3::new(part(g), part(g), part(g)) + Vec3::Z;
+                let side = |g: &mut GameState| random_float(g, -0.25, 0.25);
+                let dir = Vec3::new(side(g), side(g), side(g) + 0.5);
+                (at, dir * random_float(g, 300.0, 400.0))
+            };
+            let turn = Vec3::new(
+                random_float(g, 100.0, 200.0),
+                random_float(g, 100.0, 300.0),
+                0.0,
+            );
+            let Some((gib_id, mut gib)) = spawn_gib(eng, "models/hgibs.mdl") else {
+                break;
+            };
+            gib.blood_color = BLOOD_COLOR_RED;
+            if let Some(v) = eng.ent_mut(gib_id) {
+                v.body = body as u8;
+                v.velocity = velocity;
+                v.avelocity = turn;
+            }
+            eng.set_origin(gib_id, at);
+            attach(eng, gib_id, Box::new(gib));
+        }
+    }
+    if let Some(v) = eng.ent_mut(id) {
+        v.effects |= EF_NODRAW;
     }
 }

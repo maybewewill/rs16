@@ -144,6 +144,7 @@ pub(in crate::server_host) fn spawned(
     slot: u8,
 ) {
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+    core.classes.huds.spawned(slot, eng.time());
     if core.classes.skins.in_use() {
         put_on(&mut core, g, eng, slot);
     }

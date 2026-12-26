@@ -209,6 +209,22 @@ impl InvocationTrigger {
     }
 
     /// Compact human-readable label for summaries and `/api/mods/faults`.
+    /// The reason of the call without its values: `timer`, `player_spawn`.
+    pub fn what(&self) -> String {
+        match self {
+            Self::Hook { hook, .. } => hook.as_name().to_string(),
+            Self::RpcEvent { event_name, .. } => event_name.clone(),
+            Self::AmxxPublic { function, .. } => function.clone(),
+            Self::Init => "init".to_string(),
+            Self::Timer { .. } => "timer".to_string(),
+            Self::ChatCmd { .. } | Self::ConsoleCmd { .. } => "command".to_string(),
+            Self::MenuSelect { .. } => "menu".to_string(),
+            Self::Rpc { fn_name, .. } => fn_name.clone(),
+            Self::Webhook { .. } => "webhook".to_string(),
+            Self::Callback { .. } => "callback".to_string(),
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Init => "init".to_string(),

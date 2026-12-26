@@ -186,8 +186,11 @@ pub(crate) fn player_killed(
     // PlayerKilled.
     if let Some(victim) = g.players[index].as_mut() {
         victim.deaths += 1;
-        // `m_iTrain = TRAIN_NEW` (`mp.dll 0x100897ca`): the client's train icon goes.
+        // `m_iTrain = TRAIN_NEW` (`mp.dll 0x100897ca`): the client's train icon goes, and the
+        // dead drive no more (`0x100897b5`).
+        victim.on_train = false;
         victim.train_new = true;
+        victim.train = 0;
         victim.not_killed = false;
         victim.escaped = false;
     }

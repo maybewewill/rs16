@@ -162,6 +162,11 @@ pub trait RpcDispatcher: Send + Sync {
     fn call_rpc(&self, fn_name: &str, args: &[RpcValue]) -> Option<RpcValue>;
 }
 
+/// How far most sounds of the game are heard (`ATTN_NORM`).
+pub const SOUND_ATTENUATION: f32 = 0.8;
+/// The pitch of a sound as it was recorded (`PITCH_NORM`).
+pub const SOUND_PITCH: u8 = 100;
+
 /// Transactional engine mutation queued by a mod during execution and replayed after return.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineOp {
@@ -228,6 +233,8 @@ pub enum EngineOp {
         channel: u8,
         sample: String,
         volume: f32,
+        attenuation: f32,
+        pitch: u8,
     },
     PrecacheSound {
         sample: String,

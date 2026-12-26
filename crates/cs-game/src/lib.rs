@@ -11,6 +11,7 @@
 //! and the night vision; [`buy`] has the buy zones and the purchase of the equipment. The dead
 //! and the spectators watch through [`observer`].
 
+mod amxx_ham;
 pub mod amxx_hooks;
 mod amxx_members;
 mod bot_buy;
@@ -127,6 +128,8 @@ pub struct GameState {
     /// has run, in the life of the game module (it is not reset with the map). `Precache` makes a
     /// player start its HUD over while it is set; `Spawn` does so whatever it is.
     pub init_hud_global: bool,
+    /// `cs_set_no_knives`: the default items come without the knife.
+    pub(crate) no_knives: bool,
     /// `gpGlobals->v_forward` as the last `UTIL_MakeVectors` of a player's `PreThink` left it:
     /// `ClientPutInServer` puts it in the angles of a player that joins a map without a camera.
     /// Straight ahead on an empty server (measured on HLDS on nine maps).
@@ -193,12 +196,19 @@ pub struct GameState {
     pub(crate) voice: voice::VoiceMgr,
     /// Optional ABI v2 ReAPI hook receiver installed by a mod host (`None` in vanilla).
     pub(crate) hook_sink: Option<Box<dyn mod_hooks::CsHookSink>>,
+    /// The values of the function whose hooks run now.
+    pub call: mod_hooks::CallValues,
     /// Declarative custom weapons registered by mods and per-player active weapon bindings.
     pub custom_weapons: mod_hooks::CustomWeaponRegistry,
     /// Active driver slot per `func_vehicle` edict, mirrored out of the entity private data so
     /// re-entrant `blocked` -> `take_damage` -> `score::player_killed` lookups still resolve the
     /// driver while `FuncVehicle` is checked out via [`entity::with_entity`].
     pub(crate) vehicle_drivers: std::collections::HashMap<EdictId, u8>,
+    /// Entities a plugin has made and not spawned yet, of which it has changed a member.
+    pub(crate) unspawned: std::collections::HashMap<EdictId, Box<dyn entity::GameEntity>>,
+    /// The texts that plugins have put on the screens since the plugin host looked last: it gives out
+    /// the channels that are free.
+    pub plugin_texts: Vec<cs_mod_api::HudMessageSpec>,
     /// Every call the dispatch delivered to a `test_dispatch` entity. For tests only (feature
     /// `test-hooks`).
     #[cfg(feature = "test-hooks")]
@@ -266,6 +276,7 @@ impl GameState {
             last_t_spawn: None,
             players: boxed_empty_players(),
             motd: Vec::new(),
+            plugin_texts: Vec::new(),
             num_terrorist_wins: 0,
             num_ct_wins: 0,
             rules: rules::Rules::default(),
@@ -274,6 +285,7 @@ impl GameState {
             map_cycle_file: String::new(),
             join_counter: 0,
             init_hud_global: true,
+            no_knives: false,
             view_forward: Vec3::X,
             briefings: std::collections::BTreeMap::new(),
             briefing: String::new(),
@@ -303,8 +315,10 @@ impl GameState {
             kz: boxed_kz_state(),
             voice: voice::VoiceMgr::default(),
             hook_sink: None,
+            call: mod_hooks::CallValues::default(),
             custom_weapons: mod_hooks::CustomWeaponRegistry::default(),
             vehicle_drivers: std::collections::HashMap::new(),
+            unspawned: std::collections::HashMap::new(),
             #[cfg(feature = "test-hooks")]
             dispatch_log: Vec::new(),
         })
@@ -331,6 +345,7 @@ impl GameState {
         self.map_fog = None;
         self.weather = 0;
         self.client_check = (0, 0.0);
+        self.no_knives = false;
         self.bodyque.clear();
         self.bodyque_head = 0;
         self.world_sounds.clear();
@@ -345,6 +360,7 @@ impl GameState {
         self.kz.reset_map();
         self.custom_weapons.clear_all_players();
         self.vehicle_drivers.clear();
+        self.unspawned.clear();
     }
 }
 
@@ -1333,7 +1349,9 @@ pub(crate) fn spawn_with_keys(
     classname: &str,
     keys: &[(String, String)],
 ) -> bool {
-    let Some(mut entity) = create_entity(classname) else {
+    let changed = g.unspawned.remove(&id);
+    let changed = changed.filter(|e| e.classname() == classname);
+    let Some(mut entity) = changed.or_else(|| create_entity(classname)) else {
         tracing::debug!(classname, "map entity of an unknown class removed");
         return false;
     };

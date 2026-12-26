@@ -36,12 +36,12 @@ cargo build --release -p cs-server --features mod-py --bin cs-server
 | `--bots` / `-b` | `0..32` | Initial ZBot count (`bot_quota`). |
 | `--sys-ticrate` / `-sys_ticrate` / `+sys_ticrate` | `<hz>` | Server tick rate (`sys_ticrate`). |
 | `-pingboost` | `0..3` | HLDS-compatible frame pacing (`0..=3`). |
-| `--web-port` | `<u16>` | TCP port for `/ws`, static files, `/admin`, `/api/*`, `/docs/`, `/mods/`, `/playground/`. |
+| `--web-port` | `<u16>` | TCP port for `/ws`, static files, `/servers`, `/api/server-info`, `/docs/`, `/mods/`, `/playground/`. The web admin needs `--admin`, too. |
 | `--web-dir` | `<dir>` | Static directory served on `--web-port` (e.g. `dist/web`). |
 | `--embed-web` | _(switch)_ | Serve compiled-in web UI without `--web-dir`. |
 | `--webtransport-port` | `<u16>` | UDP port for HTTP/3 WebTransport datagrams alongside `--web-port`. |
 | `--wt-cert` / `--wt-key` | `<pem>` | TLS cert/key PEM pair for `--webtransport-port` (omitted → ephemeral 13-day ECDSA P-256 cert). |
-| `--admin` | _(switch)_ | Enable `/admin` UI and authenticated `/api/*` endpoints. |
+| `--admin` | _(switch)_ | Enable `/admin` UI and authenticated `/api/*` endpoints, which are 404 without it. Uses port 27016 if `--web-port` is not given. **Whoever knows the rcon password can then change and load plugins.** |
 | `--replay-rounds` | `<usize>` | Round `.dem` replay ring buffer capacity (default `32`; `0` disables). |
 | `--mods-dir` | `<dir>` | Load every WASM (`.wasm`/`.csmod`) and Python (`.py`) mod of a directory. |
 | `--amxx-dir` | `<dir>` | Load `.amxx` plugins from directory (incompatible with `--walk-game`). |
@@ -50,6 +50,8 @@ cargo build --release -p cs-server --features mod-py --bin cs-server
 | `--out-dir` | `<dir>` | Output directory for `--import-amxx`. |
 | `--master` | `<ip:port>` | Master server heartbeat target (repeatable). |
 | `-nomaster` | _(switch)_ | Disable master server registration. |
+| `-pyconsole` | _(switch)_ | `py <line>` on the server's own console runs Python inside the server ([how](MODDING-TOOLS.md#python-on-the-server-console)). Needs `--features mod-py`. |
+| `-pyconsole_rcon` | _(switch)_ | The same with the rcon password, over the network and in the web panel. Needs `-pyconsole`. **Whoever knows the rcon password then controls the server.** |
 | `-insecure` | _(switch)_ | Advertise non-VAC/insecure in `A2S_INFO`. |
 | `--relay-allow` | `<ip:port>` | Allowlisted UDP target for `/relay` WS-to-UDP bridge (repeatable; needs `--web-port`). |
 | `--relay-no-rcon` | _(switch)_ | Block RCON OOB packets on `/relay`. |
@@ -81,13 +83,21 @@ docker run -d --name cs16-server \
   --proto48 --gamedir /gamedir --port 27015 --web-port 27016 --web-dir /app/web --map de_dust2
 ```
 
-Ports: `27015/udp` (Protocol 48, A2S, RCON), `27016/tcp` (Web client, `/ws`, `/admin`, `/api/*`), optional `27017/udp` (HTTP/3 WebTransport).
+Ports: `27015/udp` (Protocol 48, A2S, RCON), `27016/tcp` (Web client, `/ws`, with `--admin` also the web admin), optional `27017/udp` (HTTP/3 WebTransport).
+
+The image and `docker-compose.yml` start without the web admin. To have it, add `--admin` and an rcon password. With `docker run`, write them after the other options: `... --map de_dust2 --admin +rcon_password your-strong-secret`. With Docker Compose, add three lines at the end of `command:` in `docker-compose.yml`:
+
+```yaml
+      - "--admin"
+      - "+rcon_password"
+      - "your-strong-secret"
+```
 
 ---
 
 ## 3. Web Admin (`/admin`) & HTTP API
 
-Enable with `--admin` and set `rcon_password`. Protected `/api/*` routes require `Authorization: Bearer <rcon_password>` or `X-Admin-Token` (constant-time check). `/api/server-info` is public.
+Enable with `--admin` and set `rcon_password`; without a password every protected route answers 401. **With `--admin`, whoever knows the rcon password can change and load plugins.** Protected `/api/*` routes require `Authorization: Bearer <rcon_password>` or `X-Admin-Token` (constant-time check). `/api/server-info` is public and there without `--admin`.
 
 | Endpoint | Method | Purpose |
 |---|---|---|

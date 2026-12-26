@@ -4,22 +4,43 @@
 use std::collections::BTreeSet;
 
 use cs_proto48::messages::{SvcMessage, drc};
+use cs_proto48::msgcheck::MAX_USER_MSG_DATA;
 use cs_proto48::tempent::TempEffect;
 use cs_proto48::usermsg::{CsUserMsg, UserMsgRegistry, encode_cs_usermsg};
 
-/// `MAX_USER_MSG_DATA`: the original client stops with an error above it.
-const MAX_USER_MSG_DATA: usize = 192;
 /// The buffer of the client's menu text (`MAX_MENU_STRING` 512, HLSDK `menu.cpp`).
 const MAX_MENU_TEXT: usize = 511;
 /// `MAX_MOTD_LENGTH` (HLSDK `game_shared/vgui_motd.h`).
 const MAX_MOTD: usize = 1536;
 /// The client copies 128 bytes of a `DRC_CMD_MESSAGE` text (HLSDK `hud_spectator.cpp`).
 const MAX_DIRECTOR_TEXT: usize = 127;
+/// How long a word of the chat may be from its `#` on: the client looks it up as a name
+/// (client.dll 0x10064340).
+const MAX_CHAT_NAME: usize = 127;
 
 fn director_text(data: &[u8]) -> Option<String> {
     let text = data.get(30..).filter(|_| data[0] == drc::CMD_MESSAGE)?;
     let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
     Some(String::from_utf8_lossy(&text[..end]).into_owned())
+}
+
+/// Why a HUD text is not seen: one that begins with `#` is as a whole the name of a translation
+/// (client.dll 0x10037090), and no name has other characters than these.
+fn hidden(text: &str) -> Option<String> {
+    let name = text.strip_prefix('#')?.trim_end();
+    let known = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    (!known).then(|| format!("a HUD text that begins with `#` and is not shown: {text}"))
+}
+
+/// A word of the chat that is too long for a name.
+fn long_name(text: &str) -> Option<String> {
+    let names = text
+        .split(char::is_whitespace)
+        .filter_map(|w| Some(w[w.find('#')?..].chars().count()));
+    let longest = names.max().filter(|n| *n > MAX_CHAT_NAME)?;
+    Some(format!(
+        "a word of the chat with {longest} characters from its `#` on"
+    ))
 }
 
 /// Reads every message of one connection in order.
@@ -53,6 +74,12 @@ impl PlainCheck {
                     return Some(format!("{name} of {bytes} bytes"));
                 }
                 match decoded {
+                    CsUserMsg::SayText { text, .. } => long_name(text),
+                    CsUserMsg::TextMsg {
+                        dest: 3 | 5,
+                        message,
+                        ..
+                    } => long_name(message),
                     CsUserMsg::ShowMenu {
                         multipart, text, ..
                     } => {
@@ -78,12 +105,16 @@ impl PlainCheck {
                 .iter()
                 .find(|r| r.filename.ends_with(".wasm") || r.filename.ends_with(".csmod"))
                 .map(|r| format!("{} in the resource list", r.filename)),
-            SvcMessage::Director(data) => director_text(data)
-                .filter(|t| t.len() > MAX_DIRECTOR_TEXT)
-                .map(|t| format!("a DHUD text of {} bytes", t.len())),
-            SvcMessage::TempEntity { te_type, raw } => TempEffect::parse(*te_type, raw)
-                .err()
-                .map(|e| format!("temporary entity {te_type}: {e}")),
+            SvcMessage::Director(data) => {
+                let text = director_text(data)?;
+                let long = text.len() > MAX_DIRECTOR_TEXT;
+                hidden(&text).or(long.then(|| format!("a DHUD text of {} bytes", text.len())))
+            }
+            SvcMessage::TempEntity { te_type, raw } => match TempEffect::parse(*te_type, raw) {
+                Ok(TempEffect::TextMessage { text, .. }) => hidden(&text),
+                Ok(_) => None,
+                Err(e) => Some(format!("temporary entity {te_type}: {e}")),
+            },
             _ => None,
         }
     }
@@ -97,6 +128,7 @@ pub fn shown(msg: &SvcMessage) -> Option<String> {
         SvcMessage::StuffText(text) => format!("stufftext: {}", text.trim_end()),
         SvcMessage::Disconnect(text) => format!("disconnect: {text}"),
         SvcMessage::SetView(entity) => format!("view: {entity}"),
+        SvcMessage::LightStyle { index, pattern } => format!("light {index}: {pattern}"),
         SvcMessage::Director(data) => format!("dhud: {}", director_text(data)?),
         SvcMessage::TempEntity { te_type, raw } => match TempEffect::parse(*te_type, raw) {
             Ok(TempEffect::TextMessage {
@@ -173,5 +205,16 @@ mod tests {
         };
         let own = check.problem(&user("csdm_hud", own));
         assert_eq!(own.unwrap(), "unknown user message csdm_hud");
+    }
+
+    #[test]
+    fn a_text_that_the_client_takes_for_a_name_is_named() {
+        let problem = |text: &str| hidden(text).is_some();
+        assert!(problem("#2 func_breakable\nhealth 40"));
+        assert!(problem("#1 of 5"));
+        assert!(!problem("#Cstrike_TitlesTXT_Bomb_Planted\n"));
+        assert!(!problem(" #2 func_breakable"));
+        assert_eq!(long_name(&format!("#{} ends", "x".repeat(126))), None);
+        assert!(long_name(&format!("so#{} ends", "x".repeat(127))).is_some());
     }
 }

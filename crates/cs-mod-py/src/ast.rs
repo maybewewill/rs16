@@ -193,6 +193,23 @@ pub enum CmpOp {
     IsNot,
 }
 
+impl CmpOp {
+    pub fn sign(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::NotEq => "!=",
+            Self::Lt => "<",
+            Self::LtE => "<=",
+            Self::Gt => ">",
+            Self::GtE => ">=",
+            Self::In => "in",
+            Self::NotIn => "not in",
+            Self::Is => "is",
+            Self::IsNot => "is not",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     None,

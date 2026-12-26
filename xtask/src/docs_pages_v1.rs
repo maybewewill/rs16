@@ -455,7 +455,7 @@ const CS_SERVER_CLI_FLAGS: &[CliFlagDoc] = &[
         flag: "--web-dir <path>",
         value_type: "PathBuf",
         default_range: "None",
-        description: "Static directory served over --web-port (/, /docs/, /playground/, /mods/, /admin.html).",
+        description: "Static directory served over --web-port (/, /docs/, /playground/, /mods/, and /admin.html with --admin).",
         side_effect: "Pairs with cargo xtask build-web --release output in dist/web.",
         example: "cs-server --web-port 27016 --web-dir ./dist/web",
     },
@@ -1088,7 +1088,7 @@ pub(crate) fn render_parity_architecture_page() -> String {
         (
             "cs-mod-api",
             "Modding ABI v2",
-            "Shared HookId (68), Permission (20), AdminFlags (a..z), CustomWeaponSpec, VfxOp, .csmod zip archive.",
+            "Shared HookId (73), Permission (20), AdminFlags (a..z), CustomWeaponSpec, VfxOp, .csmod zip archive.",
         ),
         (
             "cs-mod-host",

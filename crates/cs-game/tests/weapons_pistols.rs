@@ -14,9 +14,11 @@ use std::rc::Rc;
 use common::{run_cmd, spawns};
 use cs_engine::consts::EF_MUZZLEFLASH;
 use cs_engine::{EngineApi, GameDll, Server, ServerConfig, ServerMap};
-use cs_game::CsGame;
+use cs_game::mod_hooks::{self, CsHookSink};
 use cs_game::player::Team;
 use cs_game::weapons::{WeaponId, ammo_index, new_weapon};
+use cs_game::{CsGame, GameState};
+use cs_mod_api::{HookAction, HookPhase, PlayerKilledCtx};
 use cs_probe::{ProbeClient, ProbeConfig, ProbeState};
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::{DeltaRegistry, GoldSrcClientData, GoldSrcUserCmd};
@@ -1006,5 +1008,42 @@ fn gap_080_usp_idle_animation_follows_the_silencer_bit() {
         eng.ent_mut(id).unwrap().weaponanim = 99;
         press(game, eng, 0);
         assert_eq!(eng.ent(id).unwrap().weaponanim, 0, "USP_IDLE");
+    });
+}
+
+/// Gives who kills the next bullet, in the middle of the shot.
+struct NextBullet;
+
+impl CsHookSink for NextBullet {
+    fn on_player_killed(
+        &mut self,
+        g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        phase: HookPhase,
+        ctx: &mut PlayerKilledCtx,
+    ) -> HookAction {
+        if phase == HookPhase::Post {
+            let deagle = WeaponId::Deagle as i32 as u8;
+            assert!(mod_hooks::set_weapon_clip(
+                g,
+                ctx.killer.unwrap(),
+                deagle,
+                1
+            ));
+        }
+        HookAction::Continue
+    }
+}
+
+#[test]
+fn a_plugin_loads_a_weapon_while_it_fires() {
+    let mut a = Arena::new();
+    arm(&mut a, WeaponId::Deagle, 1, 200.0);
+    a.run(|game, eng| {
+        game.set_hook_sink(Box::new(NextBullet));
+        game.state_mut().players[1].as_mut().unwrap().health = 1.0;
+        press(game, eng, IN_ATTACK);
+        assert!(health(game, 1) <= 0.0);
+        assert_eq!(weapon(game, WeaponId::Deagle).clip, 1);
     });
 }

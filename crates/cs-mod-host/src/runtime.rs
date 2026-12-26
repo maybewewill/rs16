@@ -104,6 +104,10 @@ impl Default for ModCallOutcome {
 
 /// Live instantiated WASM (or future JIT) mod instance.
 pub trait ModInstance: Send {
+    /// The instance as its own type, for a tool that knows it.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
     fn configure_v2(
         &mut self,
         _services: SharedPlatformServices,
@@ -166,6 +170,17 @@ pub trait ModInstance: Send {
         _ctx: &ModExecContext<'_>,
     ) -> Result<ModCallOutcome, RuntimeError> {
         Ok(ModCallOutcome::default())
+    }
+    /// Runs source text of `file` as if it stood at the end of the plugin. The answer is the text
+    /// to show for it: what it printed, then its value or its error. Hooks it registers are in the
+    /// outcome. `None` when the language of the plugin cannot do that.
+    fn call_text(
+        &mut self,
+        _file: &str,
+        _text: &str,
+        _ctx: &ModExecContext<'_>,
+    ) -> Option<ModCallOutcome> {
+        None
     }
     fn call_client_hud(
         &mut self,
@@ -1679,6 +1694,8 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
                 channel: ch,
                 sample,
                 volume,
+                attenuation: crate::natives::SOUND_ATTENUATION,
+                pitch: crate::natives::SOUND_PITCH,
             });
             0
         },

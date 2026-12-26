@@ -32,7 +32,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("trace_hull", Permission::Traces, Live, |c| c.trace_hull()),
 ];
 
-fn vec3(v: Vec3) -> LiveValue {
+pub(super) fn vec3(v: Vec3) -> LiveValue {
     LiveValue::Vec3(v.to_array())
 }
 

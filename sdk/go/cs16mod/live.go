@@ -104,6 +104,9 @@ func appendLive(out []byte, value any) ([]byte, error) {
 	return nil, fmt.Errorf("%T cannot go into a live call", value)
 }
 
+// liveSizes has the bytes after each tag; those of a text and of a list are its length.
+var liveSizes = [...]int{0, 8, 4, 4, 12, 4, 8}
+
 var errLiveAnswer = errors.New("the answer cannot be read")
 
 // readLive reads one value and gives the bytes after it.
@@ -112,10 +115,10 @@ func readLive(in []byte) (any, []byte, error) {
 		return nil, nil, errLiveAnswer
 	}
 	tag, in := in[0], in[1:]
-	size := map[byte]int{0: 0, 1: 8, 2: 4, 3: 4, 4: 12, 5: 4, 6: 8}[tag]
-	if tag > 6 || len(in) < size {
+	if int(tag) >= len(liveSizes) || len(in) < liveSizes[tag] {
 		return nil, nil, errLiveAnswer
 	}
+	size := liveSizes[tag]
 	head, rest := in[:size], in[size:]
 	word := func(at int) uint32 { return binary.LittleEndian.Uint32(head[at:]) }
 	switch tag {

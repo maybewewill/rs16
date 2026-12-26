@@ -15,6 +15,7 @@ pub mod data_dir;
 pub mod hookchain;
 pub mod lang;
 pub mod live;
+pub mod map_places;
 pub mod menu;
 pub mod natives;
 pub mod package;
@@ -41,7 +42,10 @@ pub use rpc::RpcBus;
 pub use runtime::{
     ModCallOutcome, ModInstance, ModRuntime, PythonModRuntime, RuntimeError, WasmiRuntime,
 };
-pub use server_host::{ModInfo, ModStatus, ModdedGame, PluginResmon, ServerModHost};
+pub use server_host::{
+    CONSOLE_ID, ModInfo, ModStatus, ModdedGame, PluginResmon, PythonLines, RunningMod,
+    ServerModHost, TEST_FILE,
+};
 pub use storage::{LeaderboardEntry, LeaderboardStore, NVaultStore};
 pub use transfer::{
     ApprovalPolicy, ClientModTransfer, PendingHttpHostApproval, PendingModApproval, TransferError,

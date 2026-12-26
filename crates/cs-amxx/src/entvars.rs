@@ -9,7 +9,7 @@ use glam::Vec3;
 
 use crate::entities::{SharedEntityMemory, lock};
 use crate::natives::{AmxxCsHooks, AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
-use crate::natives_modules::{csw_to_weapon_name, decode_weapon_ent};
+use crate::natives_modules::csw_to_weapon_name;
 use crate::table::NativeFn;
 use crate::vm::{AmxError, PawnVm};
 
@@ -910,11 +910,12 @@ fn text_of(value: &Value) -> String {
     }
 }
 
-/// A weapon in a player's hands has no entity of its own here; its owner and class are known.
+/// A weapon a player or a weapon box holds has no entity of its own here; its owner and class are
+/// known.
 fn held_weapon(d: &AmxxNativeDispatch<'_, '_>, ent: i32, var: Var) -> Option<Value> {
-    let (slot, weapon) = decode_weapon_ent(ent)?;
+    let (holder, weapon) = d.held_weapon(ent)?;
     Some(match var {
-        Owner => Value::Edict(Some(d.eng.client_edict(slot))),
+        Owner => Value::Edict(Some(holder)),
         Classname => {
             let name = csw_to_weapon_name(weapon.into()).unwrap_or("");
             Value::Text(name.to_string())
@@ -926,7 +927,7 @@ fn held_weapon(d: &AmxxNativeDispatch<'_, '_>, ent: i32, var: Var) -> Option<Val
 /// `pev(index, field, ...)`: how the answer is given depends on the number of arguments.
 fn pev(d: &mut AmxxNativeDispatch<'_, '_>, vm: &mut PawnVm, p: i32) -> Res {
     let (ent, field) = (vm.param(p, 1)?, vm.param(p, 2)?);
-    let held = decode_weapon_ent(ent).is_some();
+    let held = d.held_weapon(ent).is_some();
     let id = d.live_entity(ent);
     if id.is_none() && !held {
         return fail("Invalid entity".into());
@@ -1081,7 +1082,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     ("set_pev_string", set_pev_string),
     ("entity_get_int", |d, vm, p| {
         let var = listed(EV_INT, vm.param(p, 2)?);
-        if decode_weapon_ent(vm.param(p, 1)?).is_some() {
+        if d.held_weapon(vm.param(p, 1)?).is_some() {
             return Ok(0);
         }
         let id = d.engine_entity(vm, p)?;

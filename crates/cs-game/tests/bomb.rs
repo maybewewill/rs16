@@ -595,6 +595,11 @@ fn ct_defuses_in_ten_or_five_seconds_and_t_cannot() {
         assert!(game.state().players[1].as_ref().unwrap().is_defusing);
         assert_eq!(eng.ent(ct).unwrap().max_speed, 1.0);
     });
+    // Who defuses, as the number of the player's entity.
+    b.run(move |game, eng| {
+        let defuser = game.ent_data(bomb.index, eng, "m_pBombDefuser", 0);
+        assert_eq!(defuser, Some(2));
+    });
     b.step(10);
     let disarm = sound_id(&mut b, "weapons/c4_disarm.wav");
     assert!(sound_indices(&b).contains(&(disarm, CHAN_ITEM)));

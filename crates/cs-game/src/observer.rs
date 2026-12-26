@@ -710,7 +710,9 @@ fn check_properties(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
                 p.fov = fov;
                 p.client_fov = fov;
                 p.obs.weapon = weapon;
-                eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(fov));
+                if !p.back_to_held_zoom() {
+                    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(fov));
+                }
                 eng.send_usermsg(
                     MsgDest::One(slot),
                     &CsUserMsg::CurWeapon {
@@ -830,7 +832,7 @@ pub(crate) fn start_observer(
         },
     );
     // Reset the field of view.
-    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(0));
+    crate::messages::set_fov(g, eng, slot, 0);
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))

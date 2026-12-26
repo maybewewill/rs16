@@ -57,6 +57,7 @@ use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
 use crate::GameState;
+use crate::amxx_members::axis;
 use crate::bullets::{decal_trace, random_float};
 use crate::chat::{HUD_PRINTCENTER, client_print};
 use crate::entity::{FCAP_CONTINUOUS_USE, GameEntity, UseType, attach, use_entity, util_remove};
@@ -1366,21 +1367,55 @@ impl GameEntity for Grenade {
         self.is_c4
     }
 
-    fn member(&self, name: &str) -> Option<i32> {
+    fn member(&self, name: &str, element: usize) -> Option<i32> {
         Some(match name {
             "m_bIsC4" => i32::from(self.is_c4),
             "m_bStartDefuse" => i32::from(self.start_defuse),
             "m_flC4Blow" => self.c4_blow.to_bits() as i32,
+            "m_bJustBlew" => i32::from(self.just_blew),
+            "m_bDetonated" => i32::from(self.detonated),
+            "m_bLightSmoke" => i32::from(self.light_smoke),
+            "m_iTeam" => self.team,
+            "m_iBounceCount" => self.bounce_count,
+            "m_iCurWave" => self.cur_wave,
+            "m_SGSmoke" => self.sg_smoke,
+            "m_angle" => self.angle,
+            "m_usEvent" => i32::from(self.event),
+            "m_flDefuseCountDown" => self.defuse_countdown.to_bits() as i32,
+            "m_fNextDefuse" => self.next_defuse.to_bits() as i32,
+            "m_flNextBeep" => self.next_beep.to_bits() as i32,
+            "m_flNextBlink" => self.next_blink.to_bits() as i32,
+            "m_flNextFreq" => self.next_freq.to_bits() as i32,
+            "m_flNextFreqInterval" => self.next_freq_interval.to_bits() as i32,
+            "m_fAttenu" => self.attenu.to_bits() as i32,
+            "m_vSmokeDetonate" => return axis(&self.smoke_detonate, element),
+            // The player's entity number, as a plugin reads a pointer member.
+            "m_pBombDefuser" => self.bomb_defuser.map_or(-1, |slot| i32::from(slot) + 1),
             "m_pentCurBombTarget" => self.cur_bomb_target.map_or(-1, |id| i32::from(id.index)),
             _ => return None,
         })
     }
 
-    fn set_member(&mut self, name: &str, cell: i32) -> bool {
-        if name == "m_flC4Blow" {
-            self.c4_blow = f32::from_bits(cell as u32);
+    fn entity_member(&self, name: &str) -> Option<Option<EdictId>> {
+        (name == "m_pentCurBombTarget").then_some(self.cur_bomb_target)
+    }
+
+    fn set_member(&mut self, name: &str, _: usize, cell: i32, _: Option<EdictId>) -> bool {
+        let value = f32::from_bits(cell as u32);
+        match name {
+            "m_flC4Blow" => self.c4_blow = value,
+            "m_bStartDefuse" => self.start_defuse = cell != 0,
+            "m_flDefuseCountDown" => self.defuse_countdown = value,
+            "m_fNextDefuse" => self.next_defuse = value,
+            "m_flNextBeep" => self.next_beep = value,
+            "m_flNextBlink" => self.next_blink = value,
+            "m_flNextFreq" => self.next_freq = value,
+            "m_flNextFreqInterval" => self.next_freq_interval = value,
+            "m_iTeam" => self.team = cell,
+            "m_iBounceCount" => self.bounce_count = cell,
+            _ => return false,
         }
-        name == "m_flC4Blow"
+        true
     }
 
     fn is_planted_live_c4(&self) -> bool {

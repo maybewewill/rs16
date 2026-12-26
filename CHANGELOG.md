@@ -12,10 +12,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- **Classes for whole features in plugins**, the same in Python, Rust, Go and C++ (the C++ headers are not compiled yet), each with an example in `mods/examples/`. See section 4 of [the modding guide](docs/MODDING.md):
+- **Python on the server console** (`-pyconsole`, off by default): `py p.set_gravity(0.2)` runs at once inside the running server and shows its value, names stay between lines, `py_file NAME` runs a file of `configs/py`, `py_clear` ends what the lines have started. Only at the server itself; with the rcon password only after `-pyconsole_rcon`. Nothing on a running server can turn it on. See [tools for plugin authors](docs/MODDING-TOOLS.md).
+- **Tests for plugins**: `cs-server --test-plugin FILE` (or `cargo xtask mod test`) runs the functions `test_*` of a plugin in any language on a server without a window: players join, write, press keys and look, time runs faster, and a test sees what each player was told. The end code tells a build server the result, and a run with 32 bots says what the plugin costs.
+- **`cargo xtask mod new --kind weapon|gamemode|menu|entity|command`**: starts from a small finished plugin with tests, in Python or Rust.
+- **`/inspect` for admins** (`mods/tools/inspect.py`, off by default): the screen says what you look at, down to the texture and the plugin that made it, beams show its box, and a line of Python that finds it again is in your console. `/inspect hooks` lists the milliseconds that each plugin takes. Plugins ask for the same with `mod.trace_texture`, `entity.maker()` and `mod.call_times()` (Python, Rust, Go and C++).
+- **`/edit` for admins** (`mods/tools/edit.py`, off by default): boxes, points, spawns and models on any map, made, moved, turned and deleted with a menu and the crosshair while you play, drawn with beams, saved as named places.
+- **Named places of a map for plugins:** boxes, points, spawns and models in one file per map, `configs/places/<map>.toml`, which `mod.places("shop")` reads (Python, Rust, Go and C++). Each may have a note that says what it is for. See [tools for plugin authors](docs/MODDING-TOOLS.md#named-places-of-a-map).
+- **Classes for whole features in plugins**, the same in Python, Rust, Go and C++ (a compiler checks the C++ headers, but no C++ plugin has run as WASM yet), each with an example in `mods/examples/`. See section 4 of [the modding guide](docs/MODDING.md):
   - `Scheduler`: functions that run later, once or again and again, for a player or with a name, to cancel and to move.
   - `PlayerData`: values for each player, `data[player].points += 10`, there again when the player comes back; one plugin's own or shared by several.
   - `Skins`: player models and weapons in the hands and on the ground, chosen by each player in a menu (`/skins`), for a team or for admins only, and remembered.
+  - `Zone`: boxes and round places on a map that tell who enters, leaves and is inside. A round one can shrink and wander.
+  - `Hud`: texts on the screen with a name and a priority. The server gives out the four channels of the client, so that plugins do not overwrite each other's texts.
 - What plugins store is put into its files by the thread that writes them, so that a large file no longer holds up a frame.
 - **A check for maps**: `cargo xtask map-check FILE|FOLDER...` loads each map in a process of its own, starts a server on it, lets bots of both teams play for half a minute and says in plain sentences what is wrong: missing textures, models, sounds and sky, entities nobody knows, too few places to start, light that is missing, and limits past which an original client cannot join.
 
@@ -29,6 +37,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **The custom radar works on every map.** One without an overview picture gets a picture drawn from the floors of the map, of the storey you are on, which changes when you climb. It is made beside the game.
 - **The custom radar is there for spectators**, too, while they look through the eyes of a player: with that player in the middle, their noise, and what they see.
 - **The map stands out on the custom radar** before a bright sky and on dark maps: the ground is darker (`cl_hud_radar_background_alpha` is now 0.85, was 0.62), and a thin pale line runs around the map (`cl_radar_map_edge`, 0 takes it away).
+- The web admin (`/admin` and its `/api/*` routes) is there only with the start option `--admin`, as the documentation has always said. Until now `--web-port` alone served it, too, to whoever knew the rcon password. If you use the admin page with `--web-port` alone, add `--admin`. The web client, `/servers`, `/api/server-info` and the documentation pages stay as they are.
+- A server started with `--admin` says in its log that whoever knows the rcon password can change and load plugins.
+
+### Fixed
+
+- A player can drive a `func_tracktrain`, as in the original: the use key at the controls takes and leaves them, forward and back change the speed by a quarter, with the gear on the screen. Nothing happened before.
 
 ## [2.0.0] - 2026-12-25
 
@@ -40,6 +54,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Plugins can tell bots from people: `player.is_bot`, `is_bot()`, `IsBot()`.
 - **Entities and traces for plugins, answered at once** in Python, Rust, Go and C++ (the C++ headers are checked by a compiler, but no module in C++ ran yet): make an entity and get it, read and set every field of `entvars_t`, find entities by class and within a radius, trace a line or a box and learn what it hit. Models and other files for the players to download: `precache_model`, `precache_generic`. See section 4 of [the modding guide](docs/MODDING.md).
+- Sounds of plugins have an attenuation and a pitch: `emit_sound(..., attenuation=0.8, pitch=100)`, `Sound` in Rust, Go and C++.
+- Plugins hear when a bot of the game joins: `client_put_in_server` and `client_authorized`, in AMXX `client_putinserver` and `client_authorized`.
+- **More events for plugins:** `entity_use`, `set_model`, `log_event`. Hooks about entities can name the classes they are for, so that nothing is called for the others. `touch` is told once, no longer twice.
+- **The map for plugins:** the hook `map_key_values` changes what entities of the map are made of, `set_lights` changes its light.
+- **Cvars of plugins** with help text, limits and flags: `mod.register_cvar` gives an object that reads the value without asking the server. Limits now hold in the server's own table, for the console and for AMX Mod X plugins alike. A function can follow a cvar (`on_change`) or ask a client for one of theirs (`player.query_cvar`).
+- **More functions for AMX Mod X plugins**: private data of every kind and by every type (`get_pdata_vector`, `get_ent_data_string`, ...), the rules of the game (`get_gamerules_int`), sequences, boxes and bone controllers of models, every type of parameter and result in Ham hooks, whose changes the game itself goes on with, hostages, weapon racks, weapon boxes and the bomb (`cs_*`), who hears whom (`set_speak`), which parts of a player can be hit (`set_user_hitzones`), `radius_damage`, `trace_forward`, `vdformat` and the data files of `gameconfig.inc`. All 929 natives of the modules are there now; [the modding guide](docs/MODDING.md) tells what is different.
+- **What a plugin reads about a player:** god mode, noclip, gravity, speed, model, zoom, buy zone and map zones, the bomb, VIP, shield, last attacker, what the player aims at, userinfo keys, who hears whom, and the time on the server; admin flags can be set. See section 4 of [the modding guide](docs/MODDING.md).
+- **Weapons and the bomb for plugins:** `player.weapon(id)` with clip, reserve ammunition, silencer and burst mode; the planted bomb with the time it goes off and who defuses it.
+- **The round and the map for plugins:** `mod.round` with the clock, freeze time, round number, scores, winner and bomb state; `mod.time_left` and `mod.objectives`.
+- **Messages of the game for plugins:** send any message the original client knows by its name, temporary entities too; hear, change and stop those the game sends (hook `user_message`). What an original client could not read is refused with the reason.
 - **Sixteen more hooks for plugins:** hits before armour counts (`player_trace_attack`), ducking, idle, holstered and secondary fire of weapons, their animations, the speed of a player, respawn, buying, the choice of the spawn point, whether the round is won, a change of the team, a dropped weapon, a known Steam id, the answer of a client about a cvar, a changed cvar. A plugin that asks for a hook that never comes is told so in the log.
 - **83 cvars of the original that were unknown here**, with its defaults and flags, so that an old `autoexec.cfg` no longer sends them to the server. These have an effect: `r_dynamic`, `r_novis`, `r_norefresh`, `r_drawentities` (0, 2 bones, 3 and 4 hit boxes), `gl_wireframe` (1, 2), `r_wadtextures`, `chase_active`, `chase_back/right/up`, `dev_overview`, `scr_connectmsg/1/2` (with `r_norefresh 1` only, as there), `scr_printspeed`, `showpause`, `con_shifttoggleconsole`, `sdl_double_click_time/size`, the nine `room_*` of the reverb, `snd_show`, `ip`, `clientport`, `ip_clientport`, `ui_cmd_on_connect`, `disconcfgfile` and `sv_uploadmaxcount`. The descriptions of the others say that they do nothing. As in the original, a game with more than one place puts `r_dynamic`, `r_novis`, `gl_wireframe`, `chase_active` and `snd_show` back, and `r_drawentities` too unless the server allows cheats.
 - **All light traced, live in the game** (`r_rtx 3`, off by default, `Options -> Video -> Ray tracing`, desktop client only): sun, sky, lamps, bounced light, muzzle flashes, explosions and the flashlight are followed as rays instead of taken from the light the map was built with; metal, wet floors, water and glass mirror what is really there. Models and textures stay the original ones. It needs no special graphics card: the rays are ordinary compute shaders. `r_rtx_quality` goes from 1 (fast) over 2 (good, the default) and 3 (better) to 4 (max), which adds sun beams in the air, relief in stone and brick and sharp shadows of the sun for every pixel.
@@ -59,6 +83,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Render modes set by plugins**: additive and glow sprites add their full colour, and render mode 1 (`kRenderTransColor`) shows models with their texture and sprites as they are, like the original.
 - **Glowing players and models** (`kRenderFxGlowShell`, `set_glow` of plugins) have the original's broad, slowly wandering sheen instead of thin streaks, in its brightness.
 - **More of what plugins can show looks like the original:** `TE_LINE`, `TE_BOX` and `TE_SHOWLINE` are rows of particles, beams tied to your own player start where you stand or at the muzzle of the gun, growing beams keep the clock of the game, brushes in `kRenderGlow` stay visible, black stays black on brushes and glow shells, an additive model glows in one piece, and `kRenderFxDeadPlayer` shows the player whose number is the amount.
+- `cs_get_item_id` and `cs_get_item_alias` of AMX Mod X know the same names as the original; some gave the wrong item before.
 - `set_lights("#OFF")` of AMX Mod X gives the map its light back; the world went black before.
 - **The map's text on `i`** (`showbriefing`) is a text menu the server sends, as in the original; a fire button or the next life takes it away. The help for spectators and the map briefing of the command menu open the original's plain text window, and a server can open them, too (`VGUIMenu` 4, 5 and 9).
 - **A camera of a plugin** (`attach_view`, `set_view`) shows the gun only through a player's own eyes, and fog that is switched on or off reaches the gun and the world one picture after the other, like in the original.
@@ -136,6 +161,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- **The texts of a plugin come with it.** A file `lang.toml` beside `mod.toml` is read when the plugin is loaded. In Python and C++ nothing read it, so a new plugin from `mod new` said `HELLO_REPLY` instead of its greeting.
+- **A plugin can load the weapon that fires.** What it wrote into the clip during a shot, for example a new bullet for a kill, was lost when the shot ended.
+- **A HUD text of a plugin that begins with `#` is seen**, for example `#1 of 5` or the name of a player. The original client took it for the name of a translation and showed nothing.
+- Long words that begin with `#` in the chat of a plugin are divided.
+- **The number of a round in the hook `round_start`** is that of the round that starts, 1, 2, 3 and so on, the same before and after the restart. It was too small by one, and in the first round it was 1 before and 0 after. Retakes played its first round twice because of it, and the menu of the VIP plugin opened in round 3 instead of 2.
+- **Key 0 in `/vipmenu`** closes the menu. It gave the free equipment without the rifle.
 - **`run_usercmd` and `post_usercmd` in Python** gave the length of the command under the name `oldbuttons`; it is `ev.msec` now, and `oldbuttons` is in `player_pre_think` only.
 - **What plugins store is there after a restart.** `mod.storage`, the vaults and the leaderboards (`/rank`, `/top15`) of a `cs-server` were in memory only. They are files in `data/storage/` now, written beside the old one and at most every two seconds; a broken file is put aside and does not stop the server, and a second server in the same folder saves nothing there and says so. Keys may hold Steam ids: one with a `:` was dropped without a word.
 - **One error no longer ends a plugin.** It ends the callback it is in; the plugin keeps its other callbacks, its timers and its variables. A WASM module that trapped is started again. Only a flood of errors (100 in ten seconds) pauses a plugin, and `mod_reload` brings it back. Before, one bad line for one player unloaded the whole plugin until the next restart.
@@ -148,6 +179,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **A server loads plugins only when told to:** `--plugins-toml`, `--mods-dir`, `--amxx-dir`, or a `cstrike/configs/plugins.toml` in the game folder. The `configs/plugins.toml` beside the program no longer counts by itself, so a plain start is the original game. A server built without Python (`--features mod-py`) leaves Python plugins out and says so instead of stopping; the downloads and the Docker image have Python.
 - What a plugin prints or logs (`print`, `mod.log`, standard output of a WASM plugin) appears on the server's console with the plugin's name. A dedicated server used to drop it.
 - Bots drop to the floor in the freeze time like in the original. They used to float at the height of their spawn point until the round went live.
+- A plugin that turns a player (`set_angles`) turns the view the way it says. Before, a player told to look down looked up.
 - `/report` writes to the server log and tells the admins in the game. Before, it said "sent" and sent nothing.
 - The health check of the Docker image works.
 - **Retakes and Multi-1v1 put no player inside a wall:** Retakes finds its bomb sites and places in the map itself instead of using guessed tables, and Multi-1v1 checks every place it picks. Mods get `stand_spot`, `walk_area`, `ent_get_bounds` and `ent_set_angles`; Retakes now needs the `traces` permission.

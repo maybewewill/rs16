@@ -12,16 +12,22 @@ use crate::value::{HeapObj, NativeObjKind, PyVal};
 use crate::vm::{HostBridge, PyVm};
 
 mod clients;
-mod cvars;
+pub(crate) mod cvars;
 mod data;
 mod entities;
 mod files;
+mod huds;
+mod looking;
 mod made;
+pub(crate) mod map;
 mod messages;
-mod round;
+mod places;
+pub(crate) mod round;
 mod skins;
 mod tasks;
-mod weapons;
+mod testing;
+pub(crate) mod weapons;
+mod zones;
 
 pub(crate) use made::{
     classes, decorate, get_attr, get_item, has_method, make, run_made, set_attr,
@@ -33,11 +39,17 @@ const TOPICS: &[&Topic] = &[
     &data::TOPIC,
     &entities::TOPIC,
     &files::TOPIC,
+    &map::TOPIC,
+    &huds::TOPIC,
+    &looking::TOPIC,
     &messages::TOPIC,
+    &places::TOPIC,
     &round::TOPIC,
     &skins::TOPIC,
     &tasks::TOPIC,
+    &testing::TOPIC,
     &weapons::TOPIC,
+    &zones::TOPIC,
 ];
 
 /// What a topic adds to `mod`, to players and to entities.
@@ -48,6 +60,8 @@ pub(crate) struct Topic {
     /// The entity is the first argument of the live call.
     pub entity: &'static [Method],
     pub player_attrs: &'static [Attr],
+    /// Methods of `mod` that do more than pass their arguments on.
+    pub custom: &'static [(&'static str, Custom)],
     pub classes: &'static [Class],
 }
 
@@ -87,8 +101,47 @@ impl Topic {
         player: &[],
         entity: &[],
         player_attrs: &[],
+        custom: &[],
         classes: &[],
     };
+}
+
+pub(crate) type Custom = fn(
+    &mut PyVm,
+    Vec<PyVal>,
+    BTreeMap<String, PyVal>,
+    Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError>;
+
+pub(crate) fn custom(name: &str) -> Option<Custom> {
+    let all = TOPICS.iter().flat_map(|topic| topic.custom);
+    all.into_iter().find(|c| c.0 == name).map(|c| c.1)
+}
+
+/// The arguments of a method in the order of its parameters, `None` for those not given.
+pub(crate) fn take<const N: usize>(
+    vm: &PyVm,
+    name: &str,
+    params: [&str; N],
+    args: Vec<PyVal>,
+    mut kwargs: BTreeMap<String, PyVal>,
+) -> Result<[PyVal; N], PyError> {
+    if args.len() > N {
+        let why = format!("{name}() takes at most {N} arguments");
+        return Err(vm.runtime_err("TypeError", why));
+    }
+    let mut args = args.into_iter();
+    let out = params.map(|param| {
+        let value = args.next().or_else(|| kwargs.remove(param));
+        value.unwrap_or(PyVal::None)
+    });
+    match kwargs.keys().next() {
+        Some(wrong) => {
+            let why = format!("{name}() got an unexpected keyword argument '{wrong}'");
+            Err(vm.runtime_err("TypeError", why))
+        }
+        None => Ok(out),
+    }
 }
 
 /// A method: its name, the live call behind it, the names of its parameters in the order of the
@@ -109,6 +162,8 @@ pub(crate) struct Attr {
     pub name: &'static str,
     pub get: &'static str,
     pub set: &'static str,
+    /// What becomes of the answer of `get`.
+    pub answer: Answer,
 }
 
 #[derive(Clone, Copy)]
@@ -135,7 +190,7 @@ pub(crate) fn is_method(kind: &str, name: &str) -> bool {
         "entity" => On::Entity,
         _ => return false,
     };
-    method(on, name).is_some()
+    method(on, name).is_some() || (kind == "mod" && custom(name).is_some())
 }
 
 pub(crate) fn player_attr(name: &str) -> Option<&'static Attr> {
@@ -211,6 +266,9 @@ pub(crate) fn call(
 ) -> Result<LiveValue, PyError> {
     vm.consume_fuel(LIVE_CALL_FUEL)?;
     let result = match host {
+        Some(h) if h.lent.is_some() && name.starts_with("test_") => {
+            return crate::runtime::testing::act(vm, h, name, args);
+        }
         Some(h) => h.live(name, args),
         None if at_load(name).is_some() => {
             let (name, args) = (name.to_string(), args.to_vec());
