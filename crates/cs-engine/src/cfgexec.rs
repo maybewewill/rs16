@@ -51,6 +51,20 @@ pub fn split_cfg_commands(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The kind of a map: what stands before the first `_` of its name, as in `kz_tower`.
+pub fn map_kind(map: &str) -> Option<String> {
+    let kind = map.split('_').next()?;
+    let plain = !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphanumeric());
+    plain.then(|| kind.to_ascii_lowercase())
+}
+
+/// A cvar that the file for the kind of the map has changed.
+pub(crate) struct KindSetting {
+    name: String,
+    before: String,
+    set: String,
+}
+
 impl<G: GameDll> Server<G> {
     /// Marks this server as a listen server (`lservercfgfile` instead of `servercfgfile`).
     pub fn set_listen_server(&mut self, listen: bool) {
@@ -133,7 +147,9 @@ impl<G: GameDll> Server<G> {
     /// The configs of a map that was just spawned: `mapchangecfgfile` (when longer than two
     /// characters, as retail) and `maps/<map>_load.cfg`. A listen server also re-runs its
     /// `lservercfgfile` (the stock `listenserver.cfg` says it "is executed everytime the server
-    /// changes levels").
+    /// changes levels"). With `sv_map_kind_cfg 1` the settings for this kind of map
+    /// (`configs/maps/kz.cfg` for `kz_tower`) come between those for all maps and those for this
+    /// one map; the original has nothing like it.
     pub fn exec_map_load_configs(&mut self) -> String {
         let listen = self.listen_server;
         let mut printed = String::new();
@@ -142,21 +158,78 @@ impl<G: GameDll> Server<G> {
             printed.push_str("Executing map change config file\n");
             printed.push_str(&self.exec_config_file(&map_cfg));
         }
-        let map = self.map_name().to_string();
-        if map.len() > 2 {
-            let load = format!("maps/{map}_load.cfg");
-            // A map without a load config is the normal case: stay quiet.
-            if self
-                .file_provider()
-                .is_some_and(|p| p.read_file(&load).is_some())
-            {
-                printed.push_str(&self.exec_config_file(&load));
-            }
+        if !listen {
+            printed.push_str(&self.exec_map_kind_config());
         }
+        printed.push_str(&self.exec_map_load_config());
         if listen {
             printed.push_str(&self.exec_startup_config(true));
+            // The host's own config runs last and may have turned this on just now.
+            if self.cvars.get_bool("sv_map_kind_cfg") {
+                printed.push_str(&self.exec_map_kind_config());
+                printed.push_str(&self.exec_map_load_config());
+            }
         }
         printed
+    }
+
+    /// `maps/<map>_load.cfg`. A map without one is the normal case: stay quiet.
+    fn exec_map_load_config(&mut self) -> String {
+        let map = self.map_name();
+        let load = format!("maps/{map}_load.cfg");
+        if map.len() > 2 && self.has_file(&load) {
+            self.exec_config_file(&load)
+        } else {
+            String::new()
+        }
+    }
+
+    fn has_file(&self, name: &str) -> bool {
+        self.file_provider()
+            .is_some_and(|p| p.read_file(name).is_some())
+    }
+
+    /// `configs/maps/<kind>.cfg` while `sv_map_kind_cfg` is on. What it changes is written down
+    /// for [`undo_map_kind_config`](Self::undo_map_kind_config).
+    fn exec_map_kind_config(&mut self) -> String {
+        self.undo_map_kind_config();
+        if !self.cvars.get_bool("sv_map_kind_cfg") {
+            return String::new();
+        }
+        let Some(kind) = map_kind(self.map_name()) else {
+            return String::new();
+        };
+        let file = format!("configs/maps/{kind}.cfg");
+        if !self.has_file(&file) {
+            return String::new();
+        }
+        tracing::info!("settings for this kind of map: {file}");
+        let before: Vec<(String, String)> = self
+            .cvars
+            .vars()
+            .iter()
+            .map(|(name, cvar)| (name.clone(), cvar.value.clone()))
+            .collect();
+        let printed = self.exec_config_file(&file);
+        for (name, before) in before {
+            let set = self.cvars.get_str(&name).to_string();
+            if set != before {
+                self.kind_settings.push(KindSetting { name, before, set });
+            }
+        }
+        printed
+    }
+
+    /// Gives the cvars the values that they had before the file for the kind of the map ran. One
+    /// that somebody has changed since then stays. The players are not told: they leave the map.
+    pub(crate) fn undo_map_kind_config(&mut self) {
+        for KindSetting { name, before, set } in std::mem::take(&mut self.kind_settings) {
+            if self.cvars.get_str(&name) == set
+                && let Some(told) = crate::logging::set_cvar(&mut self.cvars, &name, &before)
+            {
+                self.log_line(&told.log);
+            }
+        }
     }
 
     /// What the original prints while it changes the level to `map`, for who asked by rcon with

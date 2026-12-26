@@ -561,6 +561,9 @@ struct UploadedMap {
     global_bg: wgpu::BindGroup,
     lightmap_tex: wgpu::Texture,
     lightmap_atlas: LightmapAtlas,
+    /// How many times smaller the texture is than the atlas: 1, but for a card that takes no
+    /// texture so large.
+    lightmap_shrink: u32,
     dlight_infos: FaceDlights,
     prev_dlight_faces: Vec<bool>,
     lighting: Vec<u8>,
@@ -1097,13 +1100,19 @@ impl BspRenderer {
         });
 
         let lm = &map.lightmap_atlas;
+        let lightmap_shrink = lm
+            .width
+            .max(lm.height)
+            .div_ceil(device.limits().max_texture_dimension_2d);
+        let smaller = (lightmap_shrink > 1).then(|| lm.shrunk(lightmap_shrink));
+        let page = smaller.as_ref().unwrap_or(lm);
         let (lightmap_tex, lm_view) = create_rgba_texture(
             device,
             queue,
             "bsp_lightmap_atlas",
-            lm.width,
-            lm.height,
-            &lm.rgba,
+            page.width,
+            page.height,
+            &page.rgba,
         );
 
         let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1222,6 +1231,7 @@ impl BspRenderer {
             global_bg,
             lightmap_tex,
             lightmap_atlas: lm.clone(),
+            lightmap_shrink,
             dlight_infos,
             prev_dlight_faces: Vec::new(),
             lighting: map.lighting.clone(),
@@ -1275,6 +1285,7 @@ impl BspRenderer {
             queue,
             &map.lightmap_tex,
             &map.lightmap_atlas,
+            map.lightmap_shrink,
             &dirty,
             &mut self.lightmap_upload_scratch,
         );
@@ -1379,6 +1390,7 @@ impl BspRenderer {
                 queue,
                 &map.lightmap_tex,
                 &map.lightmap_atlas,
+                map.lightmap_shrink,
                 &dirty,
                 &mut self.lightmap_upload_scratch,
             );
@@ -2228,9 +2240,15 @@ fn upload_dirty_lightmap_rects(
     queue: &wgpu::Queue,
     lightmap_tex: &wgpu::Texture,
     atlas: &LightmapAtlas,
+    shrink: u32,
     dirty: &[(u32, u32, u32, u32)],
     scratch: &mut Vec<u8>,
 ) -> (usize, u64) {
+    if shrink > 1 {
+        let small = atlas.shrunk(shrink);
+        let whole = [(0, 0, small.width, small.height)];
+        return upload_dirty_lightmap_rects(queue, lightmap_tex, &small, 1, &whole, scratch);
+    }
     let coalesced = coalesce_dirty_lightmap_rects(dirty);
     let mut uploaded_rects = 0usize;
     let mut uploaded_bytes = 0u64;

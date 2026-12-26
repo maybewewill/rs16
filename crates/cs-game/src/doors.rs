@@ -20,18 +20,36 @@ const CHAN_STATIC: u8 = 6;
 /// `SF_DOOR_SILENT` (`BIT(31)`): the door makes no move / stop sounds.
 const SF_DOOR_SILENT: u32 = 1 << 31;
 
-/// `locksound_t` of `CBaseDoor::m_ls` (the sounds of `PlayLockSounds`; the sentence half of the
-/// structure needs `sentences.txt` groups and is not kept).
+/// One half of `locksound_t`: what a door says when it is locked, or when it opens.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LockSounds {
-    locked: Option<&'static str>,
-    unlocked: Option<&'static str>,
-    /// `flwaitSound`: server time before which neither sound plays again.
-    wait_sound: f64,
+struct LockSound {
+    sample: Option<&'static str>,
+    /// The group of sentences, the number of the next one, and whether all have been said.
+    group: Option<&'static str>,
+    next: i32,
+    done: bool,
 }
 
+/// `locksound_t` of `CBaseDoor::m_ls`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LockSounds {
+    locked: LockSound,
+    unlocked: LockSound,
+    /// `flwaitSound` and `flwaitSentence`: server time before which neither plays again.
+    wait_sound: f64,
+    wait_sentence: f64,
+}
+
+/// The groups the numbers of `locked_sentence` and `unlocked_sentence` mean, from 1 on
+/// (`0x1005BEB0`, `0x1006E9F0`).
+const LOCKED_GROUPS: [&str; 9] = [
+    "NA", "ND", "NF", "NFIRE", "NCHEM", "NRAD", "NCON", "NH", "NG",
+];
+const UNLOCKED_GROUPS: [&str; 8] = ["EA", "ED", "EF", "EFIRE", "ECHEM", "ERAD", "ECON", "EH"];
+
 impl LockSounds {
-    /// The `locked_sound` / `unlocked_sound` keys (`ButtonSound` table), precached.
+    /// The `locked_sound` / `unlocked_sound` keys (`ButtonSound` table), precached, and the
+    /// `locked_sentence` / `unlocked_sentence` keys.
     pub(crate) fn from_keys(eng: &mut EngineApi<'_>, keys: &[(String, String)]) -> Self {
         let pick = |eng: &mut EngineApi<'_>, key: &str| {
             // Only a number that is not 0 sets a sound (`0x1005BEB0`, `0x1006E9F0`).
@@ -40,29 +58,61 @@ impl LockSounds {
             let _ = eng.precache_sound(sample);
             Some(sample)
         };
+        let mut half = |sound: &str, sentence: &str, groups: &[&'static str]| {
+            let number = key_str(keys, sentence).map_or(0, atof_byte);
+            LockSound {
+                sample: pick(eng, sound),
+                group: groups.get(usize::from(number).wrapping_sub(1)).copied(),
+                ..LockSound::default()
+            }
+        };
         Self {
-            locked: pick(eng, "locked_sound"),
-            unlocked: pick(eng, "unlocked_sound"),
+            locked: half("locked_sound", "locked_sentence", &LOCKED_GROUPS),
+            unlocked: half("unlocked_sound", "unlocked_sentence", &UNLOCKED_GROUPS),
             wait_sound: 0.0,
+            wait_sentence: 0.0,
         }
     }
 
     /// `PlayLockSounds(pev, &m_ls, flocked, fbutton)` (mp.dll `0x1006E7C0`): the locked or the
-    /// unlocked sound on `CHAN_ITEM` at full volume, then none for 3 s (0.5 s for a button).
+    /// unlocked sound on `CHAN_ITEM`, then none for 3 s (0.5 s for a button); and the next
+    /// sentence of its group, then none for 6 s, until all have been said. Beside a sentence the
+    /// sound is quieter.
     pub(crate) fn play(
         &mut self,
+        g: &mut GameState,
         eng: &mut EngineApi<'_>,
         id: EdictId,
         locked: bool,
         button: bool,
     ) {
-        let sample = if locked { self.locked } else { self.unlocked };
         let now = eng.time();
-        if let Some(s) = sample
-            && now > self.wait_sound
-        {
-            eng.emit_sound(id, crate::player::CHAN_ITEM, s, 1.0, ATTN_NORM, PITCH_NORM);
+        let (half, other) = if locked {
+            (&mut self.locked, &mut self.unlocked)
+        } else {
+            (&mut self.unlocked, &mut self.locked)
+        };
+        let sample = half.sample.filter(|_| now > self.wait_sound);
+        let speaks = !half.done && now > self.wait_sentence;
+        let group = half.group.filter(|_| speaks);
+        if let Some(s) = sample {
+            let volume = if group.is_some() { 0.25 } else { 1.0 };
+            eng.emit_sound(
+                id,
+                crate::player::CHAN_ITEM,
+                s,
+                volume,
+                ATTN_NORM,
+                PITCH_NORM,
+            );
             self.wait_sound = now + if button { 0.5 } else { 3.0 };
+        }
+        if let Some(group) = group {
+            let next = crate::sentences::play_next(g, eng, id, group, half.next);
+            half.done = next == half.next;
+            half.next = next;
+            other.next = 0;
+            self.wait_sentence = now + 6.0;
         }
     }
 }
@@ -383,7 +433,7 @@ impl FuncDoor {
             self.go_down(g, eng, id);
         } else {
             give_health(g, eng, self.activator, self.health_value);
-            self.lock.play(eng, id, false, false);
+            self.lock.play(g, eng, id, false, false);
             self.go_up(g, eng, id);
         }
         true
@@ -558,11 +608,11 @@ impl GameEntity for FuncDoor {
         }
         // "If door has master, and it's not ready to trigger, play 'locked' sound".
         if !is_master_triggered(g, eng, &self.master, Some(other)) {
-            self.lock.play(eng, id, true, false);
+            self.lock.play(g, eng, id, true, false);
         }
         // "If door is somebody's target, then touching does nothing."
         if eng.ent(id).is_none_or(|v| !v.targetname.is_empty()) {
-            self.lock.play(eng, id, true, false);
+            self.lock.play(g, eng, id, true, false);
             return;
         }
         self.activator = Some(other);
@@ -770,7 +820,7 @@ impl FuncDoorRotating {
             self.go_down(g, eng, id);
         } else {
             give_health(g, eng, self.activator, self.health_value);
-            self.lock.play(eng, id, false, false);
+            self.lock.play(g, eng, id, false, false);
             self.go_up(g, eng, id);
         }
         true
@@ -955,10 +1005,10 @@ impl GameEntity for FuncDoorRotating {
             return;
         }
         if !is_master_triggered(g, eng, &self.master, Some(other)) {
-            self.lock.play(eng, id, true, false);
+            self.lock.play(g, eng, id, true, false);
         }
         if eng.ent(id).is_none_or(|v| !v.targetname.is_empty()) {
-            self.lock.play(eng, id, true, false);
+            self.lock.play(g, eng, id, true, false);
             return;
         }
         self.activator = Some(other);

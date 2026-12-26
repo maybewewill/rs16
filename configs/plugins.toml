@@ -5,6 +5,9 @@
 
 configs_dir = "."
 
+# A plugin may be for some kinds of maps only: `maps = ["kz", "bhop"]` loads it when a map starts
+# whose name begins with kz_ or bhop_, and unloads it with the first other map.
+
 # --- Part A: Standard AMXX+ Base Pack (enabled by default) ---
 [[plugins]]
 path = "../mods/std/admin"
@@ -86,6 +89,13 @@ runtime = "wasm"
 path = "../mods/gamemodes/multi_1v1.py"
 enabled = false
 runtime = "python"
+
+# A clock for runs with best times: at the start and stop buttons of kz maps, and between boxes that you make with /edit.
+[[plugins]]
+path = "../mods/gamemodes/timer.py"
+enabled = false
+runtime = "python"
+maps = ["kz", "bkz", "bhop", "surf", "deathrun", "dr"]
 
 # --- Part D: Examples, one small plugin for each class of section 4 of docs/MODDING.md ---
 [[plugins]]

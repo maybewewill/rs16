@@ -58,7 +58,6 @@ const SF_AMBIENT_NOT_LOOPING: u32 = 1 << 5;
 
 const SF_SPEAKER_START_SILENT: u32 = 1 << 0;
 
-const CHAN_STATIC: u8 = 6;
 const CHAN_VOICE: u8 = 2;
 const CHAN_BODY: u8 = 4;
 
@@ -2722,39 +2721,58 @@ impl EnvSound {
     }
 }
 
-/// Periodic announcement / intercom speaker (`speaker`, `CSpeaker`).
+/// A loudspeaker that says something now and then (`speaker`, `CSpeaker`): one of a group of
+/// sentences, or one sentence once.
 #[derive(Default, Clone)]
 pub(crate) struct Speaker {
+    /// The group (`preset` or `message`) or the sentence `!NAME`.
     message: String,
-    volume: f32,
-    start_active: bool,
-    active: bool,
+    /// The first time is still to be drawn, which needs the game's random numbers.
+    waking: bool,
 }
+
+/// The groups the numbers of `preset` mean, from 1 on.
+const SPEAKER_PRESETS: [&str; 12] = [
+    "C1A0_", "C1A1_", "C1A2_", "C1A3_", "C1A4_", "C2A1_", "C2A2_", "C2A3_", "C2A4_", "C2A5_",
+    "C3A1_", "C3A2_",
+];
 
 impl GameEntity for Speaker {
     fn classname(&self) -> &'static str {
         "speaker"
     }
 
+    /// `KeyValue` (`0x100ACD40`), `Spawn` (`0x100ADF30`) and `Precache` (`0x100ACEA0`): the first
+    /// time is 5 to 15 s after the start.
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
         self.message = key_str(keys, "message").unwrap_or("").to_string();
-        precache_nonempty_sound(eng, &self.message);
-        self.volume = (key_str(keys, "health").map(atof).unwrap_or(5.0) / 10.0).clamp(0.0, 1.0);
+        let preset = key_str(keys, "preset").map_or(0, atoi);
+        if preset != 0 {
+            // A number that is not in the list says nothing.
+            let group = usize::try_from(preset)
+                .ok()
+                .and_then(|n| SPEAKER_PRESETS.get(n.wrapping_sub(1)));
+            self.message = group.copied().unwrap_or("").to_string();
+        } else if self.message.is_empty() {
+            return false;
+        }
         let now = eng.time();
         let Some(v) = eng.ent_mut(id) else {
             return false;
         };
         v.solid = SOLID_NOT;
         v.movetype = MOVETYPE_NONE;
-        v.effects |= EF_NODRAW;
-        self.start_active = v.spawnflags & SF_SPEAKER_START_SILENT == 0;
-        self.active = self.start_active;
-        if self.active && !self.message.is_empty() {
+        if let Some(health) = key_str(keys, "health") {
+            v.health = atof(health);
+        }
+        if v.spawnflags & SF_SPEAKER_START_SILENT == 0 {
             v.nextthink = now + 5.0;
+            self.waking = true;
         }
         true
     }
 
+    /// `ToggleUse` (`0x100AEFA0`): it is on while it has something to say later.
     fn use_(
         &mut self,
         _g: &mut GameState,
@@ -2765,30 +2783,48 @@ impl GameEntity for Speaker {
         use_type: UseType,
         _value: f32,
     ) {
-        self.active = match use_type {
-            UseType::On => true,
-            UseType::Off => false,
-            _ => !self.active,
+        let on = eng.ent(id).is_some_and(|v| v.nextthink > 0.0);
+        let turn_on = match use_type {
+            UseType::On if on => return,
+            UseType::Off if !on => return,
+            _ => !on,
         };
-        let due = if self.active { eng.time() + 0.1 } else { 0.0 };
+        self.waking = false;
+        let due = if turn_on { eng.time() + 0.1 } else { 0.0 };
         if let Some(v) = eng.ent_mut(id) {
             v.nextthink = due;
         }
     }
 
-    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        if !self.active || self.message.is_empty() {
-            return;
-        }
-        eng.emit_sound(id, CHAN_STATIC, &self.message, self.volume, 0.3, PITCH_NORM);
-        let due = eng.time() + 15.0;
+    /// `SpeakerThink` (`0x100AE020`).
+    fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        let now = eng.time();
+        let later =
+            |g: &mut GameState, low, high| f64::from(crate::bullets::random_float(g, low, high));
+        let due = if std::mem::take(&mut self.waking) {
+            now + later(g, 0.0, 10.0)
+        } else if now <= g.sentences.talk_wait {
+            // Another one talks.
+            g.sentences.talk_wait + later(g, 5.0, 10.0)
+        } else {
+            let volume = eng.ent(id).map_or(0.0, |v| v.health) * 0.1;
+            if self.message.starts_with('!') {
+                let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
+                if let Some(sample) = g.sentences.sample(&self.message) {
+                    eng.emit_ambient_sound(id, origin, &sample, volume, 0.3, 0, 100);
+                }
+                0.0
+            } else {
+                if !crate::sentences::play_random(g, eng, id, &self.message, volume, 0.3) {
+                    tracing::debug!(group = self.message, "speaker with an unknown group");
+                }
+                g.sentences.talk_wait = now + 5.0;
+                now + later(g, 15.0, 135.0)
+            }
+        };
         if let Some(v) = eng.ent_mut(id) {
             v.nextthink = due;
         }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.active = self.start_active;
     }
 }
 

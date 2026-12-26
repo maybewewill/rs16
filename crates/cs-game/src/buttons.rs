@@ -189,10 +189,10 @@ impl Button {
     fn activate_button(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         self.play_sound(eng, id);
         if !is_master_triggered(g, eng, &self.master, self.activator) {
-            self.lock.play(eng, id, true, true);
+            self.lock.play(g, eng, id, true, true);
             return;
         }
-        self.lock.play(eng, id, false, true);
+        self.lock.play(g, eng, id, false, true);
         if !self.rotating {
             crate::kz::on_func_button_press(g, eng, id, self.activator);
         }
@@ -378,7 +378,7 @@ impl GameEntity for Button {
             return;
         };
         if !is_master_triggered(g, eng, &self.master, Some(other)) {
-            self.lock.play(eng, id, true, true);
+            self.lock.play(g, eng, id, true, true);
             return;
         }
         self.touch_armed = false;

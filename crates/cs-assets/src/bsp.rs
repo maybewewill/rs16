@@ -32,7 +32,11 @@ pub const LUMP_EDGES: usize = 12;
 pub const LUMP_SURFEDGES: usize = 13;
 pub const LUMP_MODELS: usize = 14;
 
+/// Width of the texture the light of all faces is put on, and its smallest height. The original
+/// has 64 pages of 128 by 128 and stops with an error when they are full; this is four times that.
 pub const LIGHTMAP_ATLAS_SIZE: u32 = 2048;
+/// A map with more light than that gets a higher and, with a very large light lump, a wider one.
+const LIGHTMAP_ATLAS_MAX: u32 = 8192;
 
 /// What the log says for a texture that is neither in the map nor in a wad.
 pub const TEXTURE_NOT_FOUND: &str = "texture is neither in the map nor in a wad file";
@@ -468,6 +472,34 @@ impl FaceDlightInfo {
 }
 
 impl LightmapAtlas {
+    /// The same picture `by` times smaller, for a graphics card that takes no larger one. The
+    /// coordinates stay, as they go from 0 to 1.
+    pub fn shrunk(&self, by: u32) -> Self {
+        let by = by.max(1);
+        let (width, height) = ((self.width / by).max(1), (self.height / by).max(1));
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = [0u32; 4];
+                for at in 0..by * by {
+                    let (sx, sy) = (x * by + at % by, y * by + at / by);
+                    let from = (sy as usize * self.width as usize + sx as usize) * 4;
+                    let texel = self.rgba.get(from..from + 4).unwrap_or(&[255; 4]);
+                    for (sum, &part) in sum.iter_mut().zip(texel) {
+                        *sum += u32::from(part);
+                    }
+                }
+                rgba.extend(sum.map(|sum| (sum / (by * by)) as u8));
+            }
+        }
+        Self {
+            width,
+            height,
+            rgba,
+            packed_faces: self.packed_faces,
+        }
+    }
+
     /// Recomputes atlas pixels for every face whose active lightstyle multipliers changed between
     /// `prev_values` and `style_values`, using GoldSrc `R_BuildLightMap` (`ref/gl/gl_rsurf.c:725-822`,
     /// read 2026-11-24). Returns dirty `(x, y, width, height)` rectangles (including the 1-pixel
@@ -1328,7 +1360,7 @@ impl BspMap {
     /// Reconstruct exact per-face lightmap atlas rectangles matching [`LightmapAtlas`] packing.
     pub fn build_face_lightmap_rects(&self) -> Vec<FaceLightmapInfo> {
         let draw_models = collect_brush_draw_models(&self.entities, &self.models);
-        let mut packer = ShelfPacker::new(LIGHTMAP_ATLAS_SIZE, LIGHTMAP_ATLAS_SIZE);
+        let mut packer = ShelfPacker::for_light(self.lighting.len());
         let _ = packer.alloc_rect(2, 2);
         let mut out = Vec::new();
         for brush in &draw_models {
@@ -1402,7 +1434,7 @@ impl BspMap {
     /// the dynamic lights need.
     pub fn build_face_dlight_infos(&self) -> FaceDlights {
         let draw_models = collect_brush_draw_models(&self.entities, &self.models);
-        let mut packer = ShelfPacker::new(LIGHTMAP_ATLAS_SIZE, LIGHTMAP_ATLAS_SIZE);
+        let mut packer = ShelfPacker::for_light(self.lighting.len());
         let _ = packer.alloc_rect(2, 2);
         let mut out = Vec::new();
         let mut models = Vec::with_capacity(draw_models.len());
@@ -1592,8 +1624,9 @@ impl BspMap {
         for r in rects {
             rect_map.insert(r.face_index, r);
         }
-        let atlas_f = LIGHTMAP_ATLAS_SIZE as f32;
-        let neutral_uv = [2.0 / atlas_f, 2.0 / atlas_f];
+        let atlas_w = self.lightmap_atlas.width.max(1) as f32;
+        let atlas_h = self.lightmap_atlas.height.max(1) as f32;
+        let neutral_uv = [2.0 / atlas_w, 2.0 / atlas_h];
         let random_tiles = RandomTileTable::from_textures(&self.textures);
         let mut verts = Vec::new();
         let mut indices = Vec::new();
@@ -1686,8 +1719,8 @@ impl BspMap {
                 let world_pos = p + world.origin;
                 let lm_uv = if let Some(r) = rect {
                     [
-                        (r.atlas_x as f32 + (s / 16.0 - ext_min_s) + 0.5) / atlas_f,
-                        (r.atlas_y as f32 + (t / 16.0 - ext_min_t) + 0.5) / atlas_f,
+                        (r.atlas_x as f32 + (s / 16.0 - ext_min_s) + 0.5) / atlas_w,
+                        (r.atlas_y as f32 + (t / 16.0 - ext_min_t) + 0.5) / atlas_h,
                     ]
                 } else {
                     neutral_uv
@@ -2516,26 +2549,51 @@ impl WaterFace<'_> {
 struct ShelfPacker {
     width: u32,
     height: u32,
+    /// How high it may grow.
+    max_height: u32,
     cursor_x: u32,
     cursor_y: u32,
     shelf_h: u32,
+    /// Empty when only the places are asked for.
     rgba: Vec<u8>,
 }
 
 impl ShelfPacker {
     fn new(width: u32, height: u32) -> Self {
-        let mut rgba = vec![255u8; (width * height * 4) as usize];
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
         Self {
             width,
             height,
+            max_height: height,
             cursor_x: 0,
             cursor_y: 0,
             shelf_h: 0,
-            rgba,
+            rgba: Vec::new(),
         }
+    }
+
+    /// For the light of a map with `lump` bytes of it. The same for the same map, as the places
+    /// are worked out more than once.
+    fn for_light(lump: usize) -> Self {
+        let page = (LIGHTMAP_ATLAS_SIZE * LIGHTMAP_ATLAS_SIZE) as usize;
+        let width = match lump / 3 {
+            luxels if luxels <= page => LIGHTMAP_ATLAS_SIZE,
+            luxels if luxels <= page * 4 => LIGHTMAP_ATLAS_SIZE * 2,
+            _ => LIGHTMAP_ATLAS_MAX,
+        };
+        Self {
+            max_height: LIGHTMAP_ATLAS_MAX,
+            ..Self::new(width, LIGHTMAP_ATLAS_SIZE)
+        }
+    }
+
+    /// With the picture itself, white where nothing is.
+    fn with_pixels(mut self) -> Self {
+        self.rgba = vec![255; self.pixel_bytes()];
+        self
+    }
+
+    fn pixel_bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
     }
 
     fn alloc_rect(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
@@ -2549,8 +2607,14 @@ impl ShelfPacker {
             self.cursor_y += self.shelf_h;
             self.shelf_h = 0;
         }
-        if self.cursor_y + ph > self.height {
-            return None;
+        while self.cursor_y + ph > self.height {
+            if self.height >= self.max_height {
+                return None;
+            }
+            self.height *= 2;
+            if !self.rgba.is_empty() {
+                self.rgba.resize(self.pixel_bytes(), 255);
+            }
         }
         let ox = self.cursor_x;
         let oy = self.cursor_y;
@@ -2759,16 +2823,14 @@ fn build_render_geometry(
     let default_lightscale = default_tables.lightscale(false);
     let default_style_scale = lightstyle_f32_to_scale(1.0);
 
-    let mut packer = ShelfPacker::new(LIGHTMAP_ATLAS_SIZE, LIGHTMAP_ATLAS_SIZE);
+    let mut packer = ShelfPacker::for_light(lighting.len()).with_pixels();
     let mut packed_faces = 0usize;
     let mut left_out = 0usize;
 
     let neutral_rgb = [255u8; 2 * 2 * 3];
     let neutral_slot = packer.pack_rgb(2, 2, &neutral_rgb).unwrap_or((1, 1));
-    let neutral_uv = [
-        (neutral_slot.0 as f32 + 1.0) / LIGHTMAP_ATLAS_SIZE as f32,
-        (neutral_slot.1 as f32 + 1.0) / LIGHTMAP_ATLAS_SIZE as f32,
-    ];
+    // In luxels until the size of the atlas is known.
+    let neutral_uv = [neutral_slot.0 as f32 + 1.0, neutral_slot.1 as f32 + 1.0];
 
     // Group triangles by (render_mode_rank, dynamic_tag, texture_index) for minimal draw calls
     // while keeping breakables & doors independently togglable/movable!
@@ -2933,7 +2995,6 @@ fn build_render_geometry(
             let base_v = entry.1.len() as u32;
             let tex_w = tex.width.max(1) as f32;
             let tex_h = tex.height.max(1) as f32;
-            let atlas_f = LIGHTMAP_ATLAS_SIZE as f32;
 
             for (&p, &(s, t)) in poly_verts.iter().zip(st_coords.iter()) {
                 // Brush submodels are drawn through the entity transform, which already carries
@@ -2942,8 +3003,8 @@ fn build_render_geometry(
                 // geometry is pre-centered.)
                 let world_pos = p + model.origin;
                 let lm_uv = if let Some((ax, ay)) = packed_slot {
-                    let lu = (ax as f32 + (s / 16.0 - ext_min_s) + 0.5) / atlas_f;
-                    let lv = (ay as f32 + (t / 16.0 - ext_min_t) + 0.5) / atlas_f;
+                    let lu = ax as f32 + (s / 16.0 - ext_min_s) + 0.5;
+                    let lv = ay as f32 + (t / 16.0 - ext_min_t) + 0.5;
                     [lu, lv]
                 } else {
                     neutral_uv
@@ -3015,9 +3076,13 @@ fn build_render_geometry(
     if left_out > 0 {
         warn!(faces = left_out, "{LIGHT_LEFT_OUT}");
     }
+    for vertex in &mut all_vertices {
+        vertex.lm_uv[0] /= packer.width as f32;
+        vertex.lm_uv[1] /= packer.height as f32;
+    }
     let atlas = LightmapAtlas {
-        width: LIGHTMAP_ATLAS_SIZE,
-        height: LIGHTMAP_ATLAS_SIZE,
+        width: packer.width,
+        height: packer.height,
         rgba: packer.rgba,
         packed_faces,
     };
@@ -3755,8 +3820,40 @@ mod tests {
     }
 
     #[test]
+    fn places_for_light_stay_when_the_page_grows() {
+        let mut small = ShelfPacker::for_light(3).with_pixels();
+        let mut places = std::collections::HashSet::new();
+        // Twice as many as one page takes.
+        for _ in 0..2 * (LIGHTMAP_ATLAS_SIZE / 19).pow(2) {
+            assert!(places.insert(small.pack_rgb(17, 17, &[7; 17 * 17 * 3]).expect("room")));
+        }
+        assert_eq!((small.width, small.height), (2048, 4096));
+        assert_eq!(small.rgba.len(), small.pixel_bytes());
+        let lit = small.rgba.as_chunks::<4>().0.iter().filter(|px| px[0] == 7);
+        assert_eq!(lit.count(), places.len() * 19 * 19);
+
+        let mut most = ShelfPacker::for_light(usize::MAX);
+        let count = std::iter::from_fn(|| most.alloc_rect(254, 254)).count();
+        assert_eq!((count, most.width, most.height), (1024, 8192, 8192));
+    }
+
+    #[test]
+    fn a_smaller_picture_is_the_mean_of_the_larger_one() {
+        let mut atlas = LightmapAtlas {
+            width: 4,
+            height: 2,
+            rgba: vec![100; 4 * 2 * 4],
+            packed_faces: 3,
+        };
+        atlas.rgba[0] = 140;
+        let small = atlas.shrunk(2);
+        assert_eq!((small.width, small.height, small.packed_faces), (2, 1, 3));
+        assert_eq!(small.rgba, [110, 100, 100, 100, 100, 100, 100, 100]);
+    }
+
+    #[test]
     fn rebuild_for_styles_updates_only_dirty_rects_and_weights_pages() {
-        let mut packer = ShelfPacker::new(64, 64);
+        let mut packer = ShelfPacker::new(64, 64).with_pixels();
         let (ox, oy) = packer.alloc_rect(2, 2).unwrap();
         let mut atlas = LightmapAtlas {
             width: 64,

@@ -751,8 +751,7 @@ impl EngineApi<'_> {
     /// Quirk kept: a `SND_FL_STOP` sound is never limited to the PAS. Where `PF_sound_I` stops
     /// the server with an error for an argument out of range (a volume over 255 as an int, a
     /// channel outside 0 to 7, a pitch outside 0 to 255) this holds it to the range instead.
-    /// Assumption: a sentence sample (`!N`, `#N`) is refused like any sample that is not
-    /// precached; the weapons do not use them.
+    /// A sample `!12` is the sentence 12, as in [`emit_ambient_sound`](Self::emit_ambient_sound).
     #[allow(clippy::too_many_arguments)]
     pub fn emit_sound_flags(
         &mut self,
@@ -829,9 +828,6 @@ impl EngineApi<'_> {
         flags: i32,
         pitch: i32,
     ) -> bool {
-        /// `CVOXFILESENTENCEMAX`: numbers from this on are not sentences (`cmp edi, 0x800`,
-        /// `swds.dll 0x101e32a9`).
-        const SENTENCE_MAX: i64 = 2048;
         if !origin.is_finite()
             || !volume.is_finite()
             || !attenuation.is_finite()
@@ -841,22 +837,8 @@ impl EngineApi<'_> {
             return false;
         }
         let mut flags = flags as u32;
-        let sound_index = if let Some(number) = sample.strip_prefix('!') {
-            flags |= SND_FL_SENTENCE;
-            // `Q_atoi`: the leading digits, 0 for none.
-            let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
-            let n = digits
-                .parse::<i64>()
-                .unwrap_or(if digits.is_empty() { 0 } else { i64::MAX });
-            if n >= SENTENCE_MAX {
-                return false;
-            }
-            n as u16
-        } else {
-            match self.precache.sound_index(sample).filter(|&i| i != 0) {
-                Some(i) => i,
-                None => return false,
-            }
+        let Some(sound_index) = self.sound_number(sample, &mut flags) else {
+            return false;
         };
         let mut w = MsgWriter::new();
         w.write_u8(svc::SPAWNSTATICSOUND);
@@ -919,6 +901,24 @@ impl EngineApi<'_> {
         )
     }
 
+    /// The number a sample goes to the clients with: its place in the sound precache, or for
+    /// `!12` the sentence 12, which `flags` then say too.
+    fn sound_number(&self, sample: &str, flags: &mut u32) -> Option<u16> {
+        /// `CVOXFILESENTENCEMAX`: numbers from this on are not sentences (`cmp edi, 0x800`,
+        /// `swds.dll 0x101e32a9`).
+        const SENTENCE_MAX: i64 = 2048;
+        let Some(number) = sample.strip_prefix('!') else {
+            return self.precache.sound_index(sample).filter(|&i| i != 0);
+        };
+        *flags |= SND_FL_SENTENCE;
+        // `Q_atoi`: the leading digits, 0 for none.
+        let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
+        let n = digits
+            .parse::<i64>()
+            .unwrap_or(if digits.is_empty() { 0 } else { i64::MAX });
+        (n < SENTENCE_MAX).then_some(n as u16)
+    }
+
     /// `SV_StartSound_internal`: builds the message and picks the audience; `extra_flags` is
     /// added to the `svc_sound` flags, `volume` is the byte on the wire, and `except` is the
     /// slot `recipients == 1` (`MSG_FL_ONE`) leaves out.
@@ -946,11 +946,11 @@ impl EngineApi<'_> {
         else {
             return false;
         };
-        let Some(sound_index) = self.precache.sound_index(sample).filter(|&i| i != 0) else {
+        let mut flags = extra_flags;
+        let Some(sound_index) = self.sound_number(sample, &mut flags) else {
             return false;
         };
         let attenuation = attenuation.clamp(0.0, MAX_ATTENUATION);
-        let mut flags = extra_flags;
         if volume != FULL_VOLUME {
             flags |= SND_FL_VOLUME;
         }

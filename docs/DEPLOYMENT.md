@@ -46,6 +46,7 @@ cargo build --release -p cs-server --features mod-py --bin cs-server
 | `--mods-dir` | `<dir>` | Load every WASM (`.wasm`/`.csmod`) and Python (`.py`) mod of a directory. |
 | `--amxx-dir` | `<dir>` | Load `.amxx` plugins from directory (incompatible with `--walk-game`). |
 | `--plugins-toml` | `<file>` | Load plugins and paths from a manifest (e.g. `configs/plugins.toml`). |
+| `--check-maps` | `<file or folder>...` | Loads and plays each map without a network, says in plain sentences what is wrong with it, and exits. |
 | `--import-amxx` | `<dir>` | Import `addons/amxmodx` into `cs16-rs` configs and exit. |
 | `--out-dir` | `<dir>` | Output directory for `--import-amxx`. |
 | `--master` | `<ip:port>` | Master server heartbeat target (repeatable). |
@@ -57,6 +58,23 @@ cargo build --release -p cs-server --features mod-py --bin cs-server
 | `--relay-no-rcon` | _(switch)_ | Block RCON OOB packets on `/relay`. |
 | `--walk-game` | _(switch)_ | Minimal walk-only engine test mode. |
 | `+<cvar> <value>` | `<val>` | Set initial CVar at startup (e.g. `+rcon_password secret +mp_freezetime 0`). |
+
+### Settings for Each Kind of Map
+
+`sv_map_kind_cfg 1` in `server.cfg` (or `listenserver.cfg`) runs `configs/maps/<kind>.cfg` whenever a map starts. The kind is what stands before the first `_` of the name: `kz.cfg` for `kz_tower`. With the next map every cvar that the file changed has its old value again, unless somebody changed it meanwhile. It is `0` by default, and then no such file is read.
+
+- There are files for `kz` (also `bkz`), `surf`, `bhop`, `deathrun` (`dr`), `hns`, `jail` (`jb`, `ba`), `aim`, `awp`, `fy`, `he`, `35hp` (`ka`), `zm` and `ze`. For another kind add a file with its name.
+- The order is: the settings of the server, the file of the kind, `maps/<map>_load.cfg` of the one map.
+- The server looks in `cstrike/configs/maps`, then in `configs/maps` of the folder it runs in, then takes the files that are in the program.
+- Plugins for some kinds only: `maps = ["kz", "bhop"]` under `[[plugins]]` in `configs/plugins.toml` loads the plugin on such maps and unloads it on others. `mods/gamemodes/timer.py` is there this way, switched off: a clock for runs with the best times of each map. A package that brings files for the players (`assets`) has to be loaded on all maps.
+
+### Checking Maps Before Players Do
+
+```bash
+cs-server --check-maps cstrike/maps/kz_tower.bsp        # or a folder with maps
+```
+
+Each map is loaded and played by bots for half a minute, in a process of its own, so that one that breaks the server breaks only the check. The report says in plain sentences what is missing or wrong. The exit code is 0 when every map can be played.
 
 ---
 

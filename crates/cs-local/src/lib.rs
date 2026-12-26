@@ -30,6 +30,7 @@ use cs_vfs::Vfs;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod map_check;
+mod map_kinds;
 mod resource_files;
 pub use resource_files::VfsResourceFiles;
 
@@ -460,7 +461,10 @@ impl ServerFileProvider for VfsFileProvider {
         if !Self::is_safe_rel_path(rel_path) {
             return None;
         }
-        self.0.read_bytes(rel_path).ok()
+        self.0
+            .read_bytes(rel_path)
+            .ok()
+            .or_else(|| map_kinds::read(rel_path))
     }
 
     fn file_size(&self, rel_path: &str) -> Option<u32> {

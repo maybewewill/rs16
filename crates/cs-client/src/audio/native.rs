@@ -615,18 +615,10 @@ impl AudioEngine {
         if self.sentences_loaded {
             return;
         }
-        // Layer `valve/sound/sentences.txt` first, then overlay `cstrike/sound/sentences.txt`
-        // (and higher-priority layers like `cstrike_downloads`) so Valve VOX + CS radio sentences
-        // are both available.
-        let mut table = SentenceTable::default();
-        let mut loaded_any = false;
-        for bytes in vfs.read_all_layers("sound/sentences.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            table.parse_append(&text);
-            loaded_any = true;
-        }
-        if loaded_any {
-            self.sentences = table;
+        // One file, as `0x10202a90` reads: a server names a sentence by its number in it, so
+        // sentences of another file in front of them would shift them all.
+        if let Ok(bytes) = vfs.read_bytes("sound/sentences.txt") {
+            self.sentences = SentenceTable::parse(&String::from_utf8_lossy(&bytes));
             self.sentences_loaded = true;
         }
     }

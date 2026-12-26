@@ -168,6 +168,8 @@ pub struct Server<G: GameDll> {
     pub(crate) file_provider: Option<Box<dyn crate::downloads::ServerFileProvider>>,
     /// Nesting depth of `exec`, so a config that executes itself stops.
     pub(crate) exec_depth: u8,
+    /// What the file for the kind of this map changed.
+    pub(crate) kind_settings: Vec<crate::cfgexec::KindSetting>,
     /// A listen server re-runs `lservercfgfile` on every map change.
     pub(crate) listen_server: bool,
     /// The address players connect to, as `status` prints it; `loopback` without one.
@@ -501,6 +503,7 @@ impl<G: GameDll> Server<G> {
             in_fake_moves: false,
             file_provider: assets.file_provider,
             exec_depth: 0,
+            kind_settings: Vec::new(),
             listen_server: assets.listen_server,
             net_address: None,
             consistency_rules: BTreeMap::new(),

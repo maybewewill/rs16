@@ -34,6 +34,10 @@ cs-assets = { workspace = true, features = ["test-fixtures"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cs-platform.workspace = true
 
+# Safe wrapper for the peak memory of a process.
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["psapi"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cs-probe.workspace = true
 opus = "0.4"

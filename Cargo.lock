@@ -841,6 +841,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "winsafe",
 ]
 
 [[package]]
@@ -5291,7 +5292,6 @@ dependencies = [
  "toml",
  "tracing",
  "wgpu",
- "winsafe",
 ]
 
 [[package]]

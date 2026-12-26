@@ -46,7 +46,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Portals (`mods/show/portals`, switched off): `/portal`, then a blue and an orange hole on walls, floors and ceilings. Players, bots, bullets, grenades, dropped weapons and crates go in at one and out at the other, with their speed.
 - `entity.goes_back()` for plugins: an entity that a plugin made goes back in time with the game (`Rewind`), too. The crates of `physics` do: `/rewind 6` after a blast, and the tower stands again.
 - What plugins store is put into its files by the thread that writes them, so that a large file no longer holds up a frame.
-- **A check for maps**: `cargo xtask map-check FILE|FOLDER...` loads each map in a process of its own, starts a server on it, lets bots of both teams play for half a minute and says in plain sentences what is wrong: missing textures, models, sounds and sky, entities nobody knows, too few places to start, light that is missing, and limits past which an original client cannot join.
 
 ### Changed
 
@@ -77,6 +76,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A timer of a plugin that comes again and again goes on after a change of the map. Before, it was silent until the new map was as old as the old one had been.
 - A function that a Python plugin offers to others gets every argument of the call, not only the first number and the first text.
 - Players collide with the hitboxes of a `SOLID_BBOX` entity whose model has the flag 512 (`STUDIO_TRACE_HITBOX`) in its header, turned as the entity is, on the server and in the client, as in the original. They collided with the box around it. A bullet meets such a thing turned, too, when it is no monster; the original takes a yaw of 0 for it.
+- `sv_kz_mode 1`: a checkpoint from before the start does not lead past the way any more, noclip ends a run, and the clock knows ten names of start buttons and nine of end buttons instead of three each.
+
+### Maps made by players
+
+- **A check for maps**: `cargo xtask map-check FILE|FOLDER...` loads each map in a process of its own, starts a server on it, lets bots of both teams play for half a minute and says in plain sentences what is wrong: missing textures, models, sounds and sky, entities nobody knows, too few places to start, light that is missing, and limits past which an original client cannot join.
+- **`cs-server --check-maps FILE|FOLDER...`** is the same check in the server program, for owners: it needs no network and ends by itself.
+- **Speakers, doors and buttons speak like in the original:** a `speaker` says a sentence of its group now and then, a locked door or button says why, and an `ambient_generic` may name a sentence of `sound/sentences.txt`. The client reads only the first `sentences.txt` it finds, like the original, so that a number of the server means the same sentence.
+- **Settings for each kind of map:** with `sv_map_kind_cfg 1` (off by default) the server runs `configs/maps/kz.cfg` for every `kz_` map, `surf.cfg` for every `surf_` map and so on, and puts the old values back with the next map. Files for the usual kinds come with it, one for a new kind is only a new file.
+- **Plugins for some kinds of maps:** `maps = ["kz", "bhop"]` in `configs/plugins.toml` loads a plugin on such maps only.
+- **A clock for runs** (`mods/gamemodes/timer.py`, off by default): it starts and ends at the buttons of kz maps, or between boxes `kz_start` and `kz_end` that an admin makes in the game with `/edit`, with `kz_stop_1`, `kz_stop_2` on the way. `/cp`, `/tp`, `/top`, `/best`, who watches you, and best times that the server keeps for each map.
+- **A map with very much light keeps all of it.** Faces that found no room in the texture for light were drawn without; now the texture grows.
 
 ### Removed
 

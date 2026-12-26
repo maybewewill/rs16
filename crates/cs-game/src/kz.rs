@@ -93,6 +93,12 @@ fn format_kz_time(secs: f64) -> String {
     format!("{mins:02}:{rem_s:02}.{cs:02}")
 }
 
+/// Whether the clock and the checkpoints are those of the game. A plugin with its own switches
+/// them off, or its players would hear of each run twice and get past its clock.
+fn has_clock(eng: &EngineApi<'_>) -> bool {
+    eng.cvar_f32("sv_kz_mode") != 0.0 && eng.cvar_f32("sv_kz_timer") != 0.0
+}
+
 fn send_kz_line(eng: &mut EngineApi<'_>, slot: u8, line: &str) {
     eng.client_print(slot, line);
     eng.send_usermsg(
@@ -184,7 +190,7 @@ pub(crate) fn handle_command(
     }
     // With `sv_kz_mode 0` the words are no business of the KZ module: a chat line goes out as
     // chat and a console word reaches the normal commands.
-    if eng.cvar_f32("sv_kz_mode") == 0.0 {
+    if !has_clock(eng) {
         return false;
     }
     let idx = usize::from(slot);
@@ -286,18 +292,40 @@ pub(crate) fn handle_command(
     true
 }
 
-fn is_kz_start_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "counter_start" | "clockstartbutton" | "firsttimerelay"
-    )
+/// What the makers of climbing maps call the button that starts the clock, or what it sets off.
+/// `mods/gamemodes/timer.py` has the same names.
+const START_NAMES: [&str; 10] = [
+    "counter_start",
+    "counter_start_button",
+    "clockstart",
+    "clockstartbutton",
+    "firsttimerelay",
+    "but_start",
+    "multi_start",
+    "timer_startbutton",
+    "start_timer_emi",
+    "gogogo",
+];
+
+/// The same for the button at the end.
+const STOP_NAMES: [&str; 9] = [
+    "counter_off",
+    "counter_stop_button",
+    "clockstop",
+    "clockstopbutton",
+    "but_stop",
+    "multi_stop",
+    "stop_counter",
+    "m_counter_end_emi",
+    "timer_stopbutton",
+];
+
+fn is_one_of(names: &[&str], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
-fn is_kz_stop_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "counter_off" | "clockstopbutton" | "but_stop"
-    )
+fn in_noclip(eng: &EngineApi<'_>, id: EdictId) -> bool {
+    eng.ent(id).is_some_and(|v| v.movetype == MOVETYPE_NOCLIP)
 }
 
 /// Hooks `func_button` presses in `sv_kz_mode 1` for standard KZ map start/stop timers.
@@ -307,7 +335,7 @@ pub(crate) fn on_func_button_press(
     button_id: EdictId,
     activator: Option<EdictId>,
 ) {
-    if eng.cvar_f32("sv_kz_mode") == 0.0 {
+    if !has_clock(eng) {
         return;
     }
     let Some(act) = activator else {
@@ -324,13 +352,18 @@ pub(crate) fn on_func_button_press(
         return;
     };
 
-    if is_kz_start_name(&targetname) || is_kz_start_name(&target) {
+    if is_one_of(&START_NAMES, &targetname) || is_one_of(&START_NAMES, &target) {
+        if in_noclip(eng, act) {
+            return;
+        }
         let now = eng.time();
         let pose = capture_pose(eng, act);
         let kzp = &mut g.kz.players[slot_idx];
         kzp.timer_started_at = Some(now);
         kzp.cp_count = 0;
         kzp.tp_count = 0;
+        // One from before, near the end of the way, would win every run.
+        kzp.checkpoints.clear();
         if pose.is_some() {
             kzp.start_pos = pose;
         }
@@ -339,7 +372,7 @@ pub(crate) fn on_func_button_press(
         return;
     }
 
-    if is_kz_stop_name(&targetname) || is_kz_stop_name(&target) {
+    if is_one_of(&STOP_NAMES, &targetname) || is_one_of(&STOP_NAMES, &target) {
         let Some(started) = g.kz.players[slot_idx].timer_started_at.take() else {
             return;
         };
@@ -402,6 +435,10 @@ pub(crate) fn on_pmove_step(
     let idx = usize::from(slot);
     if idx >= MAX_PLAYERS {
         return;
+    }
+    if pm.movetype == i32::from(MOVETYPE_NOCLIP) {
+        // Who flies through walls does not climb.
+        g.kz.players[idx].timer_started_at = None;
     }
     if eng.cvar_f32("sv_ljstats") == 0.0 {
         g.kz.players[idx].lj_tracker.invalidate();

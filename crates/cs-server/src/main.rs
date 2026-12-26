@@ -15,10 +15,40 @@ mod replays;
 mod test_plugin;
 mod voice_bridge;
 
+use std::process::ExitCode;
+
+use cs_local::map_check::many::{self, Program};
 use tracing_subscriber::EnvFilter;
 
-fn main() {
+/// `cs-server --check-maps FILE|FOLDER...`: says what is wrong with maps, without a network.
+const CHECK_MAPS: Program = Program {
+    command: "cs-server --check-maps",
+    one: "--check-one-map",
+    sentences: true,
+    out: None,
+};
+
+/// The check of maps, when the words of the command line ask for it.
+fn check_maps(args: &[String]) -> Option<ExitCode> {
+    let words = |not: &'static str| args.iter().filter(move |a| *a != not).cloned();
+    let checked = if args.iter().any(|a| a == CHECK_MAPS.one) {
+        many::run_one(&CHECK_MAPS, words(CHECK_MAPS.one))
+    } else if args.iter().any(|a| a == "--check-maps") {
+        many::run_many(&CHECK_MAPS, words("--check-maps"))
+    } else {
+        return None;
+    };
+    Some(checked.unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        ExitCode::from(2)
+    }))
+}
+
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = check_maps(&args) {
+        return code;
+    }
     let testing = args.iter().any(|a| a == "--test-plugin");
     // A run of tests says itself what went wrong; RUST_LOG=info shows what the plugin prints.
     let usual = if testing { "off" } else { "info" };
@@ -40,9 +70,8 @@ fn main() {
         })
         .expect("spawn cs-server main thread");
     match handle.join() {
-        Ok(0) => {}
-        Ok(code) => std::process::exit(code.into()),
-        Err(_) => std::process::exit(1),
+        Ok(code) => ExitCode::from(code),
+        Err(_) => ExitCode::FAILURE,
     }
 }
 

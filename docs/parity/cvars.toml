@@ -3737,6 +3737,16 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-game/tests/phase14_task10.rs::kz_checkpoints_and_map_timer_workflow"
 
 [[item]]
+id = "sv_kz_timer"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-game/tests/phase14_task10.rs::kz_clock_starts_clean_and_knows_the_usual_buttons"
+
+[[item]]
+id = "sv_map_kind_cfg"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-engine/tests/map_kinds.rs::the_next_map_has_the_old_settings_again"
+
+[[item]]
 id = "sv_kz_keep_teleport_vel"
 status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-game/tests/phase14_task10.rs::kz_teleport_keeps_velocity_and_invalidates_jumpstats"

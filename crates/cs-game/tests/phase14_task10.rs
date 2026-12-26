@@ -10,8 +10,9 @@ use common::{Bench, log_lines, log_on, run_cmd, spawns};
 use cs_assets::bsp::{BspMap, BspModel, ClipNode, Entity, Leaf, LightmapAtlas, Node, Plane};
 use cs_cvar::CVarRegistry;
 use cs_engine::collision::{CONTENTS_EMPTY, CONTENTS_SOLID};
-use cs_engine::consts::{EF_NOINTERP, FL_ONGROUND};
+use cs_engine::consts::{EF_NOINTERP, FL_ONGROUND, MOVETYPE_NOCLIP, MOVETYPE_WALK};
 use cs_engine::{EdictId, EngineApi, GameDll, ServerMap};
+use cs_game::CsGame;
 use cs_game::kz::MAX_KZ_CHECKPOINTS;
 use cs_game::player::Team;
 use cs_pm::pm::consts::IN_JUMP;
@@ -304,6 +305,83 @@ fn kz_checkpoints_and_map_timer_workflow() {
     let texts = collected_texts(&b).join("\n");
     assert!(texts.contains("[KZ] Timer started!"), "{texts}");
     assert!(texts.contains("finished in"), "{texts}");
+}
+
+#[test]
+fn kz_clock_starts_clean_and_knows_the_usual_buttons() {
+    let button = |name: &str, target: &str| {
+        ent(&[
+            ("classname", "func_button"),
+            ("model", "*1"),
+            ("targetname", name),
+            ("target", target),
+            ("spawnflags", "1"),
+        ])
+    };
+    let mut ents = spawns(2, 2);
+    ents.push(button("first", "Counter_Start_Button"));
+    ents.push(button("last", "stop_counter"));
+    ents.push(button("lift", "door"));
+    let mut b = Bench::on(flat_floor_bsp(ents));
+    b.run(|game, eng| {
+        assert!(game.spawn_player(eng, 0, Team::Ct, 0));
+        game.end_freeze_period(eng);
+        eng.set_cvar("sv_kz_mode", "1");
+        let id = eng.client_edict(0);
+        let [first, last, lift] = ["first", "last", "lift"].map(|name| find_button(eng, name));
+        let running = |game: &CsGame| game.state().kz.players[0].timer_started_at.is_some();
+
+        // A checkpoint from before the run is gone when it starts.
+        eng.set_origin(id, Vec3::new(400.0, 0.0, 36.0));
+        eng.ent_mut(id).unwrap().flags |= FL_ONGROUND;
+        game.client_command(eng, 0, &["cp".into()]);
+        assert_eq!(game.state().kz.players[0].checkpoints.len(), 1);
+        game.test_use_entity_by(eng, lift, id);
+        assert!(!running(game));
+        game.test_use_entity_by(eng, first, id);
+        assert!(running(game));
+        assert!(game.state().kz.players[0].checkpoints.is_empty());
+        game.test_use_entity_by(eng, last, id);
+        assert!(!running(game));
+        assert_eq!(game.state().kz.top_runs.len(), 1);
+    });
+    b.step(200);
+    b.run(|game, eng| {
+        // A plugin with a clock of its own has switched this one off, with its checkpoints.
+        let id = eng.client_edict(0);
+        let first = find_button(eng, "first");
+        eng.set_cvar("sv_kz_timer", "0");
+        game.test_use_entity_by(eng, first, id);
+        assert!(game.state().kz.players[0].timer_started_at.is_none());
+        game.client_command(eng, 0, &["cp".into()]);
+        game.client_command(eng, 0, &["say".into(), "/cp".into()]);
+        assert!(game.state().kz.players[0].checkpoints.is_empty());
+    });
+    b.step(200);
+    b.run(|game, eng| {
+        // Nobody starts in noclip, and noclip ends a run.
+        let id = eng.client_edict(0);
+        let first = find_button(eng, "first");
+        eng.set_cvar("sv_kz_timer", "1");
+        eng.ent_mut(id).unwrap().movetype = MOVETYPE_NOCLIP;
+        game.test_use_entity_by(eng, first, id);
+        assert!(game.state().kz.players[0].timer_started_at.is_none());
+        eng.ent_mut(id).unwrap().movetype = MOVETYPE_WALK;
+    });
+    b.step(200);
+    b.run(|game, eng| {
+        let id = eng.client_edict(0);
+        let first = find_button(eng, "first");
+        game.test_use_entity_by(eng, first, id);
+        assert!(game.state().kz.players[0].timer_started_at.is_some());
+        eng.ent_mut(id).unwrap().movetype = MOVETYPE_NOCLIP;
+        let cmd = GoldSrcUserCmd {
+            msec: 10,
+            ..Default::default()
+        };
+        run_cmd(game, eng, 0, &cmd, 0);
+        assert!(game.state().kz.players[0].timer_started_at.is_none());
+    });
 }
 
 #[test]

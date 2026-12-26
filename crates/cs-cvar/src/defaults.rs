@@ -3309,8 +3309,21 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Start a knife-only round with .stay/.switch before lo3 (0 or 1)",
     );
 
+    reg.register(
+        "sv_map_kind_cfg",
+        "0",
+        CVarFlags::NONE,
+        "Run configs/maps/<kind>.cfg for each map, such as kz.cfg for kz_tower, and undo it at the next map (0 or 1)",
+    );
+
     // Task 10: Built-in KZ/bhop mode and Kreedz JumpStats (all disabled/"0" by default).
     reg.register("sv_kz_mode", "0", srv, "Built-in KZ mode: checkpoints, func_button map timers, and non-lethal fall damage (0 or 1)");
+    reg.register(
+        "sv_kz_timer",
+        "1",
+        CVarFlags::NONE,
+        "The clock and the checkpoints of sv_kz_mode; mods/gamemodes/timer.py has its own and sets 0 (0 or 1)",
+    );
     reg.register(
         "sv_kz_keep_teleport_vel",
         "0",

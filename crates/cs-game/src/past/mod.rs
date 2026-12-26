@@ -101,6 +101,7 @@ pub(crate) fn save(g: &GameState) -> Saved {
         voice: _,
         hook_sink: _,
         no_knives: _,
+        sentences: _,
         unspawned: _,
         // Sent already, the plugins are still to hear of them.
         plugin_texts: _,

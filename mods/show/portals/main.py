@@ -43,7 +43,7 @@ portals = {}  # (slot, colour): Portal
 guns = {}  # slot: Gun
 views = {}  # slot: what was in the hands under the gun, also when it is put away
 seen = {}  # what was near a portal: its speed one frame ago
-rest = {}  # what came out of a portal: that portal, and until when it does not go in again
+rest = {}  # what came out of a portal: that portal, and when
 
 
 def dot(a, b):
@@ -138,13 +138,15 @@ def pass_all(a, b):
     for e in mod.entities_in_sphere(a.at, 110):
         if e.index == 0 or e.solid == 4 or e.movetype in (0, 12):
             continue  # the world, doors and things that hang on others
-        if e.movetype == 8 and e.classname != "physics_body":
+        crate = e.classname == "physics_body"
+        if e.movetype == 8 and not crate:
             continue  # spectators and the portals themselves
         speed, now = e.velocity, mod.time
         before = seen.get(e.index)
         seen[e.index] = (speed, now)
-        came_from, until = rest.get(e.index, (None, 0))
-        if came_from is a and now < until:
+        came_from, since = rest.get(e.index, (None, -1))
+        # A crate moves with the next step of `physics`, and until then one still sees it here.
+        if now - since < (0.4 if came_from is a else 0.05 if crate else 0):
             continue
         # A wall takes the speed away at once, so the one before counts, too.
         if before and now - before[1] < 0.1 and dot(before[0], a.out) < dot(speed, a.out):
@@ -177,12 +179,14 @@ def walks_into(e, a):
 
 def send(e, middle, half, speed, a, b):
     way = turned(between(a.at, middle), a, b)
+    # Players stay upright, and crates turn with the way.
+    old = a if e.classname == "physics_body" else b
     # As far from the middle of the hole as before, but with the whole box in it.
     side = []
-    for axis in (b.up, b.left):
-        room = max(SIDE - reach(half, axis), 0)
+    for axis, was in ((b.up, old.up), (b.left, old.left)):
+        room = max(SIDE - reach(half, was), 0)
         side.append((axis, max(-room, min(dot(way, axis), room))))
-    to = along(b.at, (b.out, reach(half, b.out) + 1), *side)
+    to = along(b.at, (b.out, reach(half, old.out) + 1), *side)
     speed = turned(speed, a, b)
     # Out of a floor with a hop, or it would fall in again.
     more = max(0, (230 if b.out[2] > 0.7 else 80) - dot(speed, b.out))
@@ -200,7 +204,7 @@ def send(e, middle, half, speed, a, b):
         e.origin = along(e.origin, (between(middle, to), 1))
         e.velocity = speed
         e.flags &= ~ON_GROUND
-    rest[e.index] = (b, mod.time + 0.4)
+    rest[e.index] = (b, mod.time)
     seen.pop(e.index, None)
     for portal in (a, b):
         mod.emit_sound(portal.entity, PASS, 3, 0.7)

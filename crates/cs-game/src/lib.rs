@@ -56,6 +56,7 @@ mod player_anim;
 mod pmove;
 pub mod rules;
 mod score;
+mod sentences;
 pub mod spray;
 mod suit;
 pub mod targets;
@@ -186,6 +187,8 @@ pub struct GameState {
     /// counted with (`CountMapVotes`); index 0 is unused.
     /// `!g_bClientPrintEnable`: `cl_autobuy` or `cl_rebuy` is buying, so refusals stay silent.
     pub(crate) quick_buying: bool,
+    /// `sound/sentences.txt`.
+    pub(crate) sentences: sentences::Sentences,
     /// A plugin has refused somebody the shield; a bot then buys a weapon.
     pub(crate) shield_refused: bool,
     /// `gDisplayTitle`: `worldspawn` `gametitle` makes the first client data carry `GameTitle`.
@@ -315,6 +318,7 @@ impl GameState {
             world_sounds: Vec::new(),
             map_votes: [0; MAX_PLAYERS],
             kick_votes: [0; MAX_PLAYERS],
+            sentences: sentences::Sentences::default(),
             quick_buying: false,
             shield_refused: false,
             display_title: false,
@@ -355,6 +359,7 @@ impl GameState {
         self.global_states.clear();
         self.map_fog = None;
         self.weather = 0;
+        self.sentences.talk_wait = 0.0;
         self.client_check = (0, 0.0);
         self.no_knives = false;
         self.bodyque.clear();
@@ -440,6 +445,12 @@ impl CsGame {
         self.state.bots.nav_in_background = true;
     }
 
+    /// The first frame with a bot waits for the navigation, so that the same map is played the
+    /// same way every time.
+    pub fn make_bot_nav_at_once(&mut self) {
+        self.state.bots.nav_in_background = false;
+    }
+
     /// Whether the bot navigation mesh has been built/loaded: it is built on the first frame
     /// that has a bot, so a server without bots never builds it.
     pub fn bot_nav_built(&self) -> bool {
@@ -501,6 +512,8 @@ impl CsGame {
         };
         self.state.pm_shared =
             boxed_pm_shared(vfs.read_bytes("sound/materials.txt").ok().as_deref());
+        let sentences = vfs.read_bytes("sound/sentences.txt").unwrap_or_default();
+        self.state.sentences = sentences::Sentences::parse(&sentences);
         self.state.briefings = vfs
             .list_dir("maps", Some("txt"))
             .into_iter()
@@ -1376,6 +1389,22 @@ pub(crate) fn spawn_with_keys(
         tracing::debug!(classname, "map entity of an unknown class removed");
         return false;
     };
+    // `UTIL_EmitAmbientSound` (mp.dll `0x100B81B0`) looks a sentence up whenever it plays it; the
+    // list does not change, so once is enough. One that is not there makes no sound.
+    let numbered: Vec<(String, String)>;
+    let mut keys = keys;
+    if classname == "ambient_generic"
+        && keys
+            .iter()
+            .any(|(k, v)| k == "message" && v.starts_with('!'))
+    {
+        let sentence = |(k, v): &(String, String)| match g.sentences.sample(v) {
+            _ if k != "message" || !v.starts_with('!') => (k.clone(), v.clone()),
+            sample => (k.clone(), sample.unwrap_or_default()),
+        };
+        numbered = keys.iter().map(sentence).collect();
+        keys = &numbered;
+    }
     if !entity.spawn(eng, id, keys) {
         return false;
     }

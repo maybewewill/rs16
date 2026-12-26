@@ -55,6 +55,7 @@ pub(super) fn check(
     }
 
     // The way the bots take is made anew and stays in the memory.
+    local.cs_game_mut().make_bot_nav_at_once();
     let storage = Box::new(cs_platform::MemoryStorage::default());
     cs_game::bots::set_nav_cache_storage(local.cs_game_mut().state_mut(), Some(storage));
     for (name, value) in [

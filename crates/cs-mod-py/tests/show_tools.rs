@@ -257,6 +257,39 @@ def throw(player, args):
     });
 }
 
+/// A crate over a portal in the floor comes out of the wall and stays in the map, however it is
+/// turned. From another height it comes at another moment between two steps of the physics.
+#[test]
+fn a_crate_falls_into_the_floor_and_comes_out_of_the_wall() {
+    sound(|| {
+        let (mut b, mut hand) = start(
+            r#"
+@mod.chat_command("/drop")
+def drop(player, args):
+    physics.clear()
+    x, y, z, turn = [int(word) for word in args.split()]
+    physics.add("crate", (x, y, z), (0, turn, 0))
+"#,
+        );
+        let floor = Vec3::new(30.0, 90.0, 0.0);
+        shoot_both(&mut b, &mut hand, YARD, floor, WEST);
+        let portals = of_class(&b, "portal");
+        let hole = portals.iter().find(|p| p.origin.z < 10.0).unwrap().origin;
+        for (z, turn) in [(17, 0), (17, 45), (22, 20), (28, 70), (35, 45), (43, 0)] {
+            let (x, y) = (hole.x as i32, hole.y as i32);
+            hand.say(&mut b, &format!("/drop {x} {y} {z} {turn}"));
+            hand.run(&mut b, 0.8);
+            let all = of_class(&b, "physics_body");
+            assert_eq!(all.len(), 1, "it is lost, from {z}, turned by {turn}");
+            let at = all[0].origin;
+            assert!(
+                at.x < -1000.0 && at.z > 10.0,
+                "from {z}, turned by {turn}: {at}"
+            );
+        }
+    });
+}
+
 #[test]
 fn a_portal_needs_a_wall_that_is_large_and_does_not_move() {
     sound(|| {

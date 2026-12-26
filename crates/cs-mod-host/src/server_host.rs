@@ -272,6 +272,7 @@ struct ServerModHostCore {
     hook_mask: Arc<HookMask>,
     /// The folders of the game's own files, which AMXX plugins may read.
     game_dirs: Vec<PathBuf>,
+    map_plugins: Vec<MapPlugin>,
     /// Who may type Python on this server.
     python_lines: PythonLines,
     timers: Vec<ServerTimer>,
@@ -864,6 +865,7 @@ impl ServerModHost {
             hooks: HookTable::default(),
             hook_mask: Arc::default(),
             game_dirs: Vec::new(),
+            map_plugins: Vec::new(),
             python_lines: PythonLines::Off,
             timers: Vec::new(),
             next_timer_id: 1,
@@ -1294,11 +1296,6 @@ impl ServerModHost {
             }
         }
 
-        let py_enabled = {
-            let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            core.python_runtime.is_some()
-        };
-
         for (entry_path, is_native) in combined_entries {
             let p = resolve_rel(toml_dir, &entry_path);
             if !p.exists() && is_native {
@@ -1309,42 +1306,17 @@ impl ServerModHost {
                 );
                 continue;
             }
-            if p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("py"))
-            {
-                if !py_enabled {
-                    warn!(
-                        path = %p.display(),
-                        "Python plugin of plugins.toml left out: built without --features mod-py"
-                    );
-                    continue;
-                }
-                self.load_python_file(&p)?;
-                wasm_count += 1;
+            if let Some(kinds) = cfg.maps.get(&entry_path) {
+                self.core().map_plugins.push(MapPlugin {
+                    path: p,
+                    kinds: kinds.clone(),
+                    loaded: None,
+                });
                 continue;
             }
-            if p.is_dir() && !p.join("mod.toml").is_file() && p.join("main.py").is_file() {
-                if !py_enabled {
-                    warn!(
-                        path = %p.display(),
-                        "Python plugin of plugins.toml left out: built without --features mod-py"
-                    );
-                    continue;
-                }
-                self.load_python_file(&p.join("main.py"))?;
+            if self.load_entry(&p)?.is_some() {
                 wasm_count += 1;
-                continue;
             }
-            let pkg = if p.is_dir() {
-                crate::package::load_package_dir(&p).map_err(|e| e.to_string())?
-            } else {
-                let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                crate::package::load_package_csmod(&bytes, Some(p)).map_err(|e| e.to_string())?
-            };
-            self.load_package(pkg)?;
-            wasm_count += 1;
         }
 
         for entry_path in cfg.amxx_entries {
@@ -1361,6 +1333,70 @@ impl ServerModHost {
         }
 
         Ok((wasm_count, amxx_count))
+    }
+
+    /// Loads the plugin at `p`: a Python file, a folder or a packed plugin. Gives its id, or
+    /// nothing for a Python plugin on a server without Python.
+    fn load_entry(&mut self, p: &Path) -> Result<Option<String>, String> {
+        let is_py = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"));
+        let main = p.join("main.py");
+        let python = if p.is_file() && is_py {
+            Some(p)
+        } else if p.is_dir() && !p.join("mod.toml").is_file() && main.is_file() {
+            Some(main.as_path())
+        } else {
+            None
+        };
+        if let Some(file) = python {
+            if self.core().python_runtime.is_none() {
+                warn!(
+                    path = %p.display(),
+                    "Python plugin of plugins.toml left out: built without --features mod-py"
+                );
+                return Ok(None);
+            }
+            return self.load_python_file(file).map(Some);
+        }
+        let pkg = if p.is_dir() {
+            crate::package::load_package_dir(p).map_err(|e| e.to_string())?
+        } else {
+            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            crate::package::load_package_csmod(&bytes, Some(p.to_path_buf()))
+                .map_err(|e| e.to_string())?
+        };
+        let id = pkg.manifest.id.clone();
+        self.load_package(pkg)?;
+        Ok(Some(id))
+    }
+
+    /// Loads the plugins that `plugins.toml` wants on this kind of map only (`maps = ["kz"]`), and
+    /// unloads those that belong to another kind. A plugin with an error is named in the log and
+    /// the map starts without it.
+    fn load_for_map(&mut self, map: &str) {
+        let kind = cs_engine::cfgexec::map_kind(map).unwrap_or_default();
+        let mut plugins = std::mem::take(&mut self.core().map_plugins);
+        for plugin in &mut plugins {
+            let wanted = plugin.kinds.iter().any(|k| k.eq_ignore_ascii_case(&kind));
+            if !wanted {
+                if let Some(id) = plugin.loaded.take() {
+                    self.unload_mod(&id);
+                    tracing::info!("plugin {id} is not for {map}: unloaded");
+                }
+            } else if plugin.loaded.is_none() {
+                match self.load_entry(&plugin.path) {
+                    Ok(Some(id)) => {
+                        tracing::info!("plugin {id} loaded for {map}");
+                        plugin.loaded = Some(id);
+                    }
+                    Ok(None) => {}
+                    Err(error) => warn!(path = %plugin.path.display(), "{error}"),
+                }
+            }
+        }
+        self.core().map_plugins = plugins;
     }
 
     pub fn has_amxx(&self) -> bool {
@@ -7173,6 +7209,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
 
     fn server_activate(&mut self, eng: &mut EngineApi<'_>) {
         let core_arc = self.host.core_arc();
+        self.host.load_for_map(eng.map_name());
         self.host.core().load_places(eng.map_name());
         if !eng.has_usermsg_interceptor() {
             let (has_amxx, bridge) = {
@@ -8857,12 +8894,22 @@ fn weapon_id_to_classname(weapon_id: u8) -> &'static str {
     }
 }
 
+/// A plugin that runs on some kinds of maps only.
+struct MapPlugin {
+    path: PathBuf,
+    kinds: Vec<String>,
+    /// Its id while it runs.
+    loaded: Option<String>,
+}
+
 #[derive(Default)]
 struct PluginsTomlConfig {
     mods_dir: Option<String>,
     amxx_dir: Option<String>,
     configs_dir: Option<String>,
     mod_entries: Vec<String>,
+    /// The kinds of maps that an entry of `mod_entries` is for, if not for all.
+    maps: BTreeMap<String, Vec<String>>,
     native_enabled: Vec<String>,
     amxx_entries: Vec<String>,
 }
@@ -8883,11 +8930,14 @@ fn parse_plugins_toml(src: &str) -> PluginsTomlConfig {
     let mut cur_path: Option<String> = None;
     let mut cur_enabled = true;
     let mut cur_kind: Option<String> = None;
+    let mut cur_maps: Vec<String> = Vec::new();
 
     let flush = |cfg: &mut PluginsTomlConfig,
                  path: &mut Option<String>,
                  enabled: &mut bool,
-                 kind: &mut Option<String>| {
+                 kind: &mut Option<String>,
+                 maps: &mut Vec<String>| {
+        let maps = std::mem::take(maps);
         if let Some(p) = path.take()
             && *enabled
         {
@@ -8900,6 +8950,9 @@ fn parse_plugins_toml(src: &str) -> PluginsTomlConfig {
             if is_amxx {
                 cfg.amxx_entries.push(p);
             } else {
+                if !maps.is_empty() {
+                    cfg.maps.insert(p.clone(), maps);
+                }
                 cfg.mod_entries.push(p);
             }
         }
@@ -8913,13 +8966,25 @@ fn parse_plugins_toml(src: &str) -> PluginsTomlConfig {
             continue;
         }
         if line == "[[plugins]]" {
-            flush(&mut cfg, &mut cur_path, &mut cur_enabled, &mut cur_kind);
+            flush(
+                &mut cfg,
+                &mut cur_path,
+                &mut cur_enabled,
+                &mut cur_kind,
+                &mut cur_maps,
+            );
             in_plugin_table = true;
             cur_section.clear();
             continue;
         }
         if line.starts_with('[') {
-            flush(&mut cfg, &mut cur_path, &mut cur_enabled, &mut cur_kind);
+            flush(
+                &mut cfg,
+                &mut cur_path,
+                &mut cur_enabled,
+                &mut cur_kind,
+                &mut cur_maps,
+            );
             in_plugin_table = false;
             cur_section = line
                 .trim_matches(|c| c == '[' || c == ']')
@@ -8938,6 +9003,7 @@ fn parse_plugins_toml(src: &str) -> PluginsTomlConfig {
                 "path" => cur_path = Some(unquoted),
                 "enabled" => cur_enabled = !val.eq_ignore_ascii_case("false"),
                 "type" | "runtime" => cur_kind = Some(unquoted),
+                "maps" => cur_maps = parse_toml_string_array(val),
                 _ => {}
             }
         } else if cur_section == "native" {
@@ -8967,7 +9033,13 @@ fn parse_plugins_toml(src: &str) -> PluginsTomlConfig {
             }
         }
     }
-    flush(&mut cfg, &mut cur_path, &mut cur_enabled, &mut cur_kind);
+    flush(
+        &mut cfg,
+        &mut cur_path,
+        &mut cur_enabled,
+        &mut cur_kind,
+        &mut cur_maps,
+    );
     cfg
 }
 

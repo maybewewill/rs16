@@ -10,7 +10,7 @@ Tools for writing plugins, such as Python on the server console: [MODDING-TOOLS.
 
 ## Built-In Plugins (`configs/plugins.toml`)
 
-Build and validate all 15 plugins with `cargo xtask mod build`:
+Build and validate all 16 plugins with `cargo xtask mod build`:
 
 | Category | Plugin | Language | Summary |
 |---|---|---|---|
@@ -29,6 +29,9 @@ Build and validate all 15 plugins with `cargo xtask mod build`:
 | Gamemode | `mods/gamemodes/zombie_plague` | Rust WASM | Infection rounds, Nemesis/Survivor, laser mines, shop |
 | Gamemode | `mods/gamemodes/retakes` | Rust WASM | 3T vs 4CT A/B post-plant scenarios, `/guns`, AWP cap, scramble |
 | Gamemode | `mods/gamemodes/multi_1v1.py` | Python 3 | Multi-arena 1v1 ladder, `/guns`, Elo `/top1v1` & `!rank` |
+| Gamemode | `mods/gamemodes/timer.py` | Python 3 | Clock for `kz_`, `bhop_`, `surf_`, `deathrun_`: buttons or `/edit` boxes, `/cp` `/tp`, `/top` for each map |
+
+`maps = ["kz", "bhop"]` in an entry loads the plugin only on maps whose name begins with `kz_` or `bhop_`.
 
 ---
 

@@ -113,6 +113,30 @@ def test_players_move_and_look(t):
     assert_eq!(done, Ok((2, 0)), "{lines:#?}");
 }
 
+/// Plugins that come with the server and have a `NAME_test.py` beside them.
+#[test]
+fn our_own_plugins_pass_their_tests() {
+    let mods = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods");
+    let mut tested = Vec::new();
+    for folder in std::fs::read_dir(mods).unwrap() {
+        for file in std::fs::read_dir(folder.unwrap().path()).unwrap() {
+            let file = file.unwrap().path().to_string_lossy().into_owned();
+            let Some(name) = file.strip_suffix("_test.py") else {
+                continue;
+            };
+            let args = ["--test-plugin".to_string(), format!("{name}.py")];
+            let mut lines = Vec::new();
+            let done = run(&args, &mut |line| lines.push(line));
+            assert!(matches!(done, Ok((1.., 0))), "{name}: {done:?} {lines:#?}");
+            tested.push(name.replace('\\', "/"));
+        }
+    }
+    assert!(
+        tested.iter().any(|name| name.ends_with("/timer")),
+        "{tested:?}"
+    );
+}
+
 /// The tests are in the plugin itself, and each of them is red in its own way.
 #[test]
 fn a_red_test_says_what_is_wrong_and_where() {

@@ -890,12 +890,9 @@ impl WebClientState {
     }
 
     fn load_vfs_resources(&mut self, vfs: &Vfs) {
-        let mut sentences = SentenceTable::default();
-        for bytes in vfs.read_all_layers("sound/sentences.txt") {
-            sentences.parse_append(&String::from_utf8_lossy(&bytes));
-        }
-        if !sentences.is_empty() {
-            self.sentences = sentences;
+        // One file, whose numbers the server means (see the native client).
+        if let Ok(bytes) = vfs.read_bytes("sound/sentences.txt") {
+            self.sentences = SentenceTable::parse(&String::from_utf8_lossy(&bytes));
         }
         let lang = self.cvars.get_str("cl_language").to_string();
         self.loc = Some(LocalizationTable::load_language(vfs, &lang));

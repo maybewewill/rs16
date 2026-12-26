@@ -5,6 +5,7 @@ mod mod_test;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cs_local::map_check::many::{self, Program};
 use xtask::parity;
 
 const USAGE: &str = "usage: cargo xtask parity [--dir <path>] [--min <pct>]\n       \
@@ -19,8 +20,16 @@ const USAGE: &str = "usage: cargo xtask parity [--dir <path>] [--min <pct>]\n   
                      cargo xtask mod replay <dump.json> [--mod-path <override>] [--json]\n       \
                      cargo xtask mod-build [--out <dir>]\n       \
                      cargo xtask import-amxx <cstrike_or_amxmodx_dir> [--out-dir <dir>]\n       \
-                     cargo xtask map-check <map file or folder>... --gamedir <Half-Life folder> [--jobs 8] [--seconds 30] [--out target/map-check.json]\n       \
+                     cargo xtask map-check <map file or folder>... --gamedir <Half-Life folder> [--jobs 4] [--seconds 30] [--out target/map-check.json]\n       \
+                     cargo xtask map-damage [map file]... [--count 1000] [--from 0] [--jobs 4]\n       \
                      cargo xtask bots arena [--map <name> | --maps all] [--rounds <n>] [--a <cvar=v,..>] [--b <cvar=v,..>] [--seed <n>] [--jobs <n>] (--help for all)";
+
+const MAP_CHECK: Program = Program {
+    command: "cargo xtask map-check",
+    one: "map-check-one",
+    sentences: false,
+    out: Some("target/map-check.json"),
+};
 
 const DEFAULT_DIR: &str = "docs/parity";
 const DEFAULT_WEB_OUT: &str = "dist/web";
@@ -65,14 +74,28 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some("map-check") => match xtask::map_check::run_map_check(args) {
+        Some("map-check") => match many::run_many(&MAP_CHECK, args) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");
                 ExitCode::from(2)
             }
         },
-        Some(xtask::map_check::ONE_MAP) => match xtask::map_check::run_one(args) {
+        Some(word) if word == MAP_CHECK.one => match many::run_one(&MAP_CHECK, args) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some("map-damage") => match xtask::map_damage::run(args) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some(xtask::map_damage::SOME) => match xtask::map_damage::run_some(args) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");

@@ -142,6 +142,7 @@ impl<G: GameDll> Server<G> {
     ///
     /// [`frame`]: Server::frame
     pub fn change_map(&mut self, map: ServerMap) {
+        self.undo_map_kind_config();
         // `maps/<old>_unload.cfg` runs while the old map is still current (`sub_1020C5F0`).
         let _ = self.exec_map_unload_config();
         if std::mem::take(&mut self.outbox.new_server) && !self.listen_server {

@@ -6,6 +6,7 @@
 
 mod files;
 mod log;
+pub mod many;
 mod play;
 mod shape;
 

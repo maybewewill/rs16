@@ -37,7 +37,8 @@ impl SentenceTable {
     }
 
     /// Reads one file as `0x10202a90` does: a name, then the rest of the line. Only a line that
-    /// starts with `/` is a comment.
+    /// starts with `/` is a comment. A name that comes twice has two numbers; asked by its name
+    /// it is the first.
     pub fn parse_append(&mut self, text: &str) {
         for line in text.split(['\n', '\r']) {
             let line = line.trim_start_matches([' ', '\t']);
@@ -47,13 +48,9 @@ impl SentenceTable {
             let (name, body) = line.split_once([' ', '\t']).unwrap_or((line, ""));
             let name = name.to_ascii_uppercase();
             let body = body.trim_start_matches([' ', '\t']).to_string();
-            if let Some(&idx) = self.by_name.get(&name) {
-                self.entries[idx].1 = body;
-            } else {
-                let idx = self.entries.len();
-                self.entries.push((name.clone(), body));
-                self.by_name.insert(name, idx);
-            }
+            let number = self.entries.len();
+            self.entries.push((name.clone(), body));
+            self.by_name.entry(name).or_insert(number);
         }
     }
 
@@ -247,6 +244,14 @@ pub fn parse_vox_body(body: &str) -> Vec<VoxWord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_doubled_name_keeps_both_numbers_and_means_the_first() {
+        let table = SentenceTable::parse("A one\nB two\nA three\nC four\n");
+        assert_eq!(table.len(), 4);
+        assert_eq!(table.get_body("!A"), Some("one"));
+        assert_eq!(table.get_body("!3"), Some("four"));
+    }
 
     #[test]
     fn parses_sentences_txt_vox_syntax_and_indices() {
