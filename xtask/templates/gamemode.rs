@@ -28,6 +28,7 @@ pub fn init(host: &mut impl HostBridge) -> i32 {
         host.hook_register(hook, phase, 0);
     }
     let _ = Scheduler::every(1.0, 0).run(host, |host| score(host));
+    let _ = Scheduler::every(RESPAWN, 0).run(host, |host| back(host));
     0
 }
 
@@ -61,11 +62,6 @@ pub fn every_hit_kills(host: &mut impl HostBridge) -> HookAction {
 
 pub fn killed(host: &mut impl HostBridge) -> HookAction {
     let (victim, killer) = (host.hook_arg_i32(0), host.hook_arg_i32(1));
-    let _ = Scheduler::after(RESPAWN).run_for(host, Player::new(victim as u8), |host, player| {
-        if !player.is_alive(host) {
-            player.respawn(host);
-        }
-    });
     if killer < 0 || killer == victim {
         return HookAction::Continue;
     }
@@ -82,6 +78,15 @@ pub fn killed(host: &mut impl HostBridge) -> HookAction {
         host.server_exec("sv_restartround 3");
     }
     HookAction::Continue
+}
+
+/// Everybody who is dead comes back, also who joined late, for this round may never end.
+fn back(host: &mut impl HostBridge) {
+    for player in (0..host.player_max_clients()).map(Player::new) {
+        if !player.is_alive(host) {
+            player.respawn(host);
+        }
+    }
 }
 
 /// For `RoundEndCheck`, so the round goes on when a team is dead, and for `CanBuyItem`.

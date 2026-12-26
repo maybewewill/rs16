@@ -434,7 +434,14 @@ pub trait CsHookSink: Send {
         HookAction::Continue
     }
 
-    /// Before the game looks whether the round is won; `Supercede` lets it go on.
+    /// Before the game looks whether the round is over; `Supercede` lets it go on whatever happens,
+    /// for a game mode that ends its rounds itself.
+    fn on_win_check(&mut self, _g: &GameState) -> HookAction {
+        HookAction::Continue
+    }
+
+    /// Before the game looks whether a dead team has lost the round; `Supercede` lets it go on.
+    /// The bomb, the hostages, the VIP, who escapes and the time end it all the same.
     fn on_round_end_check(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>) -> HookAction {
         HookAction::Continue
     }
@@ -1426,7 +1433,8 @@ pub fn set_player_score(
 }
 
 /// Ends the round for a plugin: with a winner and a point for them, or as a draw. The next round
-/// starts after `delay` seconds. False when the round is over already.
+/// starts after `delay` seconds. False when the round is over already, or when a plugin does not let
+/// it end: then nothing is counted or told. Also false while the plugins are asked about an end.
 pub fn end_round(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -1519,6 +1527,17 @@ pub fn set_player_team(
 }
 
 pub fn respawn_player(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    player::respawn_player(g, eng, slot)
+}
+
+/// Brings a player back into the round for a plugin, who may change the team again then. False for
+/// spectators and for who still chooses a team or a look, for they are not in the game yet.
+pub fn bring_back(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    let p = g.players.get_mut(usize::from(slot));
+    let Some(p) = p.and_then(Option::as_mut).filter(|p| p.has_chosen()) else {
+        return false;
+    };
+    p.team_changed = false;
     player::respawn_player(g, eng, slot)
 }
 

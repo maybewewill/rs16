@@ -592,6 +592,8 @@ struct DemoSnapshotState {
     clock_start: f64,
     /// The player the auto director looks at (`DRC_CMD_EVENT`), 0 before the first.
     director_target: u16,
+    /// How many people watch over HLTV (`DRC_CMD_STATUS`).
+    hltv_spectators: i32,
     cursor: usize,
     playback_time: f64,
     finished: bool,
@@ -698,6 +700,7 @@ impl Default for DemoSnapshotState {
             clock: 0.0,
             clock_start: 0.0,
             director_target: 0,
+            hltv_spectators: 0,
             cursor: 0,
             playback_time: 0.0,
             finished: false,
@@ -902,6 +905,11 @@ impl DemoPlayer {
         players
     }
 
+    /// How many people watch over HLTV, `None` for a demo that is not watched like that.
+    pub fn hltv_spectators(&self) -> Option<i32> {
+        self.hltv.map(|_| self.state.hltv_spectators)
+    }
+
     pub fn hltv_camera(&self) -> Option<HltvCamera> {
         self.hltv
     }
@@ -953,15 +961,15 @@ impl DemoPlayer {
             }
             cam.mode = mode;
         }
-        self.show_hltv_crosshair();
+        self.hide_free_look_crosshair();
         true
     }
 
-    /// The free look of HLTV has a crosshair, whatever the messages for the recorded player say
-    /// (client.dll 0x10057ef0).
-    fn show_hltv_crosshair(&mut self) {
-        if let Some(cam) = self.hltv {
-            self.state.fx.hud.crosshair = u8::from(cam.mode == 3);
+    /// Who only watches never sees the crosshair of the free look, whatever the messages for the
+    /// recorded player say: the HUD takes it away with every picture (client.dll `0x10043a60`).
+    fn hide_free_look_crosshair(&mut self) {
+        if self.hltv.is_some() {
+            self.state.fx.hud.crosshair = 0;
         }
     }
 
@@ -1325,7 +1333,7 @@ impl DemoPlayer {
         self.state.clock = clamped;
         self.state.finished = self.state.cursor >= self.timeline.len();
         self.follow_director();
-        self.show_hltv_crosshair();
+        self.hide_free_look_crosshair();
     }
 
     fn maybe_store_keyframe(&mut self) {
@@ -1348,7 +1356,7 @@ impl DemoPlayer {
     }
 
     fn update_effects(&mut self, now: f64) -> Vec<FiredEvent> {
-        self.show_hltv_crosshair();
+        self.hide_free_look_crosshair();
         let gravity = self
             .state
             .movevars
@@ -1589,6 +1597,10 @@ impl DemoPlayer {
                 [drc::CMD_EVENT, lo, hi, ..] => {
                     self.state.director_target = u16::from_le_bytes([lo, hi]);
                     self.follow_director();
+                }
+                // The places come before it, the relays after it.
+                [drc::CMD_STATUS, _, _, _, _, a, b, c, d, ..] => {
+                    self.state.hltv_spectators = i32::from_le_bytes([a, b, c, d]);
                 }
                 [drc::CMD_MODE, mode, ..]
                     if self.cvars.float("spec_autodirector_internal") != 0.0 =>
@@ -2528,7 +2540,7 @@ mod tests {
         assert_eq!(player.hltv_client_data().unwrap().viewmodel, 0);
         assert_eq!(player.hltv_camera().unwrap().mode, 3);
         assert_eq!(player.hltv_client_data().unwrap().fov, 90.0);
-        assert_eq!(player.hud().crosshair, 1, "only the free look has one");
+        assert_eq!(player.hud().crosshair, 0, "nor has the free look");
         assert!(!player.hltv_command("specmode 9"));
         assert_eq!(player.hltv_camera().unwrap().mode, 3);
 
@@ -2583,9 +2595,9 @@ mod tests {
         assert!((o.x - start.x).abs() < 1.0 && (o.z - start.z).abs() < 1.0);
         // Speed is capped at the movevars' spectator max speed (default 500 u/s).
         // The messages for the recorded player do not touch the crosshair.
-        player.state.fx.hud.crosshair = 0;
+        player.state.fx.hud.crosshair = 1;
         let _ = player.update_effects(0.0);
-        assert_eq!(player.hud().crosshair, 1);
+        assert_eq!(player.hud().crosshair, 0);
         let v = player.hltv_camera().unwrap().free_velocity.length();
         assert!(v <= 500.0 + 1.0, "{v}");
 

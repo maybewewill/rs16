@@ -468,22 +468,26 @@ pub(in crate::server_host) fn infected(
     true
 }
 
-/// Ends the round with a winner, or with nobody.
+/// Ends the round with a winner, or with nobody. False when another plugin does not let it end.
 fn finish(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
     end: End,
-) {
-    let set_ending = |ending: bool| {
-        if let Some(now) = &mut lock(core_arc).classes.modes.now {
+) -> bool {
+    let set = |ending: bool, phase: Phase| {
+        let now = &mut lock(core_arc).classes.modes.now;
+        now.as_mut().map(|now| {
             now.ending = ending;
-            now.phase = Phase::Over;
-        }
+            std::mem::replace(&mut now.phase, phase)
+        })
     };
-    set_ending(true);
-    cs_hooks::end_round(g, eng, end.team, &end.text, NEXT_ROUND);
-    set_ending(false);
+    let before = set(true, Phase::Over);
+    let ended = cs_hooks::end_round(g, eng, end.team, &end.text, NEXT_ROUND);
+    set(false, before.filter(|_| !ended).unwrap_or(Phase::Over));
+    if !ended {
+        return false;
+    }
     for slot in 0..eng.max_clients() {
         if eng.is_client_active(slot) && !eng.is_fake_client(slot) && !end.sound.is_empty() {
             eng.stufftext(slot, &format!("spk \"{}\"\n", end.sound));
@@ -491,6 +495,7 @@ fn finish(
     }
     let winner = end.side.map_or(LiveValue::None, LiveValue::Text);
     lock(core_arc).classes.modes.tell(On::End, vec![winner]);
+    true
 }
 
 /// What the mode has to do in this frame.
@@ -559,13 +564,15 @@ pub(super) fn tick(
             }
             Step::Respawn(all) => {
                 for (slot, side) in all {
-                    cs_hooks::respawn_player(g, eng, slot);
+                    cs_hooks::bring_back(g, eng, slot);
                     if let Some(side) = side {
                         put(core_arc, g, eng, slot, &side);
                     }
                 }
             }
-            Step::End(end) => finish(core_arc, g, eng, end),
+            Step::End(end) => {
+                finish(core_arc, g, eng, end);
+            }
         }
     });
 }
@@ -965,16 +972,15 @@ impl Call<'_, '_> {
         }
         self.touched.all = true;
         self.the_game();
-        with_hooks(self.core, self.game.as_deref_mut(), self.eng, |g, eng| {
-            if let Some(g) = g {
-                finish(self.core, g, eng, end);
-            }
+        let ended = with_hooks(self.core, self.game.as_deref_mut(), self.eng, |g, eng| {
+            g.is_some_and(|g| finish(self.core, g, eng, end))
         });
-        Ok(true.into())
+        Ok(ended.into())
     }
 
     /// `winner, text`: ends the round of the game. The winner has the number of the hook
-    /// `round_end`; without one it is a draw.
+    /// `round_end`; without one it is a draw. A running game mode ends its rounds itself, with
+    /// `mode_win`.
     fn end_round(&mut self) -> Answer {
         let winner = match self.arg(0) {
             LiveValue::None | LiveValue::Int(0) => None,
@@ -986,7 +992,9 @@ impl Call<'_, '_> {
         self.touched.all = true;
         self.the_game();
         let ended = with_hooks(self.core, self.game.as_deref_mut(), self.eng, |g, eng| {
-            g.is_some_and(|g| cs_hooks::end_round(g, eng, winner, &text, NEXT_ROUND))
+            g.is_some_and(|g| {
+                !holds_round(self.core, g) && cs_hooks::end_round(g, eng, winner, &text, NEXT_ROUND)
+            })
         });
         Ok(ended.into())
     }

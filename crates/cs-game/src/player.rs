@@ -899,6 +899,11 @@ impl Player {
         self.joining == JoinState::Joined && self.team.plays()
     }
 
+    /// Whether the player has a team that plays and has no menu of teams or looks to answer.
+    pub(crate) fn has_chosen(&self) -> bool {
+        self.in_play() && self.menu != Menu::ChooseAppearance
+    }
+
     /// What `CBasePlayer::Spawn` and `Precache` reset about what the client knows, so the next
     /// client data update sends it all again (`m_fInitHUD`, `m_iClientBattery`,
     /// `m_bitsHUDDamage`, `m_iClientFOV`, `m_iFOV`, `m_iClientHideHUD`, `m_iTrain`).

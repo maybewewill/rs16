@@ -1543,7 +1543,8 @@ pub struct HudExtrasContext<'a> {
     pub hud_centerid: f32,
     pub hud_saytext_internal: bool,
     pub hud_deathnotice_time: f32,
-    /// The kill feed is not drawn while the scoreboard is open.
+    /// The round time is not drawn under the scoreboard. The death notices are (client.dll
+    /// `0x10047d70` leaves them out for a command menu alone).
     pub scoreboard_open: bool,
     /// A window of the game is open: MOTD, team, class or buy menu (the viewport's current menu,
     /// client.dll 0x100b32e0).
@@ -2690,18 +2691,16 @@ fn draw_cs16_hud_impl(
         }
     }
 
-    if !extras.scoreboard_open {
-        paint_death_notices(
-            ctx,
-            &painter,
-            &mut font_ctx,
-            sprites,
-            hud,
-            extras,
-            screen,
-            scale,
-        );
-    }
+    paint_death_notices(
+        ctx,
+        &painter,
+        &mut font_ctx,
+        sprites,
+        hud,
+        extras,
+        screen,
+        scale,
+    );
 
     // 10. The bar of planting and defusing (`CHudProgressBar::Draw`, client.dll `0x1004dc20`).
     let times = match extras.anim {
@@ -4339,7 +4338,12 @@ mod tests {
             money: 800,
             ..HudState::default()
         };
-        let names = BTreeMap::new();
+        let names = [(0, "Ann".to_string())].into();
+        let feed = [DeathNotice {
+            killer: 1,
+            victim: 1,
+            ..Default::default()
+        }];
         let owned = HashSet::new();
         let painted = |alive: bool, observer_mode: i32, scoreboard_open: bool| {
             let view = HudView {
@@ -4348,7 +4352,7 @@ mod tests {
                 time_sec: 11.0,
                 names: &names,
                 owned: &owned,
-                feed: &[],
+                feed: &feed,
                 chat: &[],
                 center: None,
                 weapon_switch_timer: 0.0,
@@ -4376,6 +4380,7 @@ mod tests {
             ctx.end_pass().textures_delta.clear();
             let runs = crate::ui::vgui2::fallback_text::take_painted();
             let find = |text: &str| runs.iter().find(|r| r.text == text).map(|r| r.rect);
+            assert!(find("Ann").is_some(), "the deaths also beside the scores");
             (
                 find("4:49").map(|r| r.center().y.round()),
                 find("$ 800").map(|r| r.min.y.round()),

@@ -158,7 +158,7 @@ All hooks are listed in the generated documentation and in `cs16.pyi`. The newer
 | `weapon_animation` | both | `slot`, `weapon_id`, `anim`, `predicted` | stopped |
 | `buy_attempt` | pre | `slot`, `item_id` | stopped |
 | `round_start` | both | `round_num`: the round that starts, 1 for the first of a match, the same before and after the restart; 1 again after `sv_restartround`, on a new map and when the match begins | stopped |
-| `round_end_check` | pre | nothing; the game looks whether a team has won. The end of the round time and `round_end` are apart from it | stopped: the round goes on |
+| `round_end_check` | pre | nothing; the game looks whether a dead team has lost. The bomb, hostages, the VIP, who escapes and the end of the time end the round all the same | stopped: the round goes on. Who joins late gets into no other round then, so look every second or two who is dead, and `player.respawn()`. It does nothing for spectators and for who still chooses a team or a look |
 | `spawn_point` | pre | `slot`, `team`; set `ev.spot` to an entity, or `Override` with its index | chosen |
 | `team_change` | post | `slot`, `old_team`, `team` | |
 | `entity_sound` | both | `entity`, `channel`, `pitch`, `flags`; `volume`, `attenuation`; `classname`, `sample`. Every sound that the server makes an entity give, for the game (pain, doors, pickups) or for a plugin. Steps and shots are not among them, as in `FM_EmitSound` of AMX Mod X: the movement and the clients make them | stopped: nobody hears it. For another sound in its place stop it and call `emit_sound`: it goes out when the game is back. The hook of the same plugin does not hear that one, other plugins do |
@@ -936,7 +936,7 @@ if r.bomb == "planted" and mod.time_left:
 | `mod.round.ct_score`, `t_score` | rounds won |
 | `mod.round.winner` | 1 terrorists, 2 counter-terrorists, 0 draw, `None` while it is played |
 | `mod.round.bomb` | `carried`, `dropped`, `planted`, `defused`, `exploded` or `None` |
-| `mod.end_round(winner=None, text=None)` | ends the round for `Team.T`, `Team.CT` or as a draw; all read the text in the middle. False when it is over already |
+| `mod.end_round(winner=None, text=None)` | ends the round for `Team.T`, `Team.CT` or as a draw; all read the text in the middle. False when it is over already or a plugin does not let it end; then nothing is counted or shown. While a `GameMode` runs use `mode.win(side)`: `end_round` does nothing then |
 | `mod.time_left` | seconds until `mp_timelimit` ends the map, 0 without a limit |
 | `mod.objectives` | what the map has to do: 1 bomb, 2 hostages, 4 VIP, 8 escape |
 

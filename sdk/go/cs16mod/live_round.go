@@ -40,7 +40,8 @@ func RoundBomb() (string, error) {
 }
 
 // EndRound ends the round: 1 terrorists, 2 counter-terrorists, 0 draw. Everybody reads the text in
-// the middle. It is false when the round is over already.
+// the middle. It is false when the round is over already or a plugin does not let it end. While a
+// GameMode runs use its Win: this does nothing then.
 func EndRound(winner int32, text string) (bool, error) {
 	return liveBool("end_round", winner, text)
 }

@@ -206,6 +206,35 @@ fn make_area(
     }
 }
 
+/// The bots of a new map join while it settles, before the first frame: each of them plays.
+#[test]
+fn every_bot_of_a_new_map_plays() {
+    let mut game = CsGame::new();
+    game.enable_cvar_bot_quota();
+    let cfg = ServerConfig {
+        max_clients: 8,
+        ..Default::default()
+    };
+    let mut b = Bench::with_game(floor_bsp(spawns_z36(4, 4)), cfg, &[], false, &[], game);
+    for line in ["mp_freezetime 0", "bot_join_after_player 0", "bot_quota 4"] {
+        let _ = b.server.console_command(line);
+    }
+    for _ in 0..2 {
+        b.step(300);
+        let waiting = b.run(|g, eng| {
+            let mut bots = bot_slots(eng);
+            assert_eq!(bots.len(), 4);
+            bots.retain(|&slot| {
+                let p = g.state().players[usize::from(slot)].as_ref().unwrap();
+                p.joining != cs_game::teams::JoinState::Joined
+            });
+            bots
+        });
+        assert_eq!(waiting, [], "still on their way into the game");
+        b.server.change_map(floor_bsp(spawns_z36(4, 4)));
+    }
+}
+
 #[test]
 fn match_5v5_quota_10_multi_round_and_commands() {
     let map = floor_bsp(spawns_z36(8, 8));

@@ -716,6 +716,13 @@ def on_round_start(ev):
     start_arena_round()
 
 
+@mod.timer(3.0)
+def begin_without_a_round():
+    """Nobody has a duel after a reload in a round, and on some maps no other round comes."""
+    if not active_arenas and len([p for p in mod.players() if p.alive]) > 1:
+        start_arena_round()
+
+
 @mod.hook("round_end_check", phase="pre")
 def on_round_end_check(ev):
     """The round ends with the last duel, not before it."""

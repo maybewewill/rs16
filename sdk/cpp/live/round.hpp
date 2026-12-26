@@ -17,7 +17,8 @@ struct Round {
     /// `text()`: carried, dropped, planted, defused or exploded; nothing without a bomb.
     live::Answer bomb() const { return {"round_bomb", live::Args()}; }
     /// Ends the round: 1 terrorists, 2 counter-terrorists, 0 draw. Everybody reads the text in the
-    /// middle. False when the round is over already.
+    /// middle. False when the round is over already or a plugin does not let it end. While a
+    /// `GameMode` runs use its `win`: this does nothing then.
     bool end(int32_t winner, StrView text = {}) const {
         live::Args args;
         args.integer(winner).text(text);

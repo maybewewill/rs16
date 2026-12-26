@@ -4851,7 +4851,7 @@ fn run_ops(
             }
             EngineOp::RespawnPlayer { slot } => {
                 if let Some(g) = game.as_deref_mut() {
-                    let _ = cs_hooks::respawn_player(g, eng, slot);
+                    let _ = cs_hooks::bring_back(g, eng, slot);
                 }
             }
             EngineOp::SlapPlayer {
@@ -6754,10 +6754,14 @@ impl CsHookSink for ServerModHostSink {
         said.action
     }
 
-    fn on_round_end_check(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>) -> HookAction {
-        if live::holds_round(&self.core, g) {
-            return HookAction::Supercede;
+    fn on_win_check(&mut self, g: &GameState) -> HookAction {
+        match live::holds_round(&self.core, g) {
+            true => HookAction::Supercede,
+            false => HookAction::Continue,
         }
+    }
+
+    fn on_round_end_check(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>) -> HookAction {
         match self.tell_stops(g, eng, HookId::RoundEndCheck, HookPhase::Pre, [0; 4]) {
             true => HookAction::Supercede,
             false => HookAction::Continue,

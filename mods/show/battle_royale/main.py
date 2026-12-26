@@ -514,6 +514,13 @@ def is_it_over(ev):
         news.show(None, f"{left[0].name} is the last one alive!\nBattles won: {winner.wins}", 6)
 
 
+@mod.hook("round_end", phase="pre")
+def no_task_ends_it(ev):
+    """Not the bomb (1, 7), the VIP (2, 3), an escape (4) or the hostages (11), but the time does."""
+    if battle and ev.reason in (1, 2, 3, 4, 7, 11) and len(mod.players(alive_only=True)) > 1:
+        return HookAction.SUPERCEDE
+
+
 def split():
     left = mod.players(alive_only=True)
     if len(left) > 1 and len({p.team for p in left}) == 1:

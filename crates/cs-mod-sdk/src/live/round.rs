@@ -41,7 +41,8 @@ impl Round {
     }
 
     /// Ends the round: 1 terrorists, 2 counter-terrorists, 0 draw. Everybody reads the text in the
-    /// middle. False when the round is over already.
+    /// middle. False when the round is over already or a plugin does not let it end. While a
+    /// `GameMode` runs use its `win`: this does nothing then.
     pub fn end(self, host: &mut impl HostBridge, winner: i32, text: &str) -> Answer<bool> {
         ask(host, "end_round", &[winner.into(), text.into()])
     }

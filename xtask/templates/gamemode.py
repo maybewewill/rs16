@@ -39,7 +39,6 @@ def every_hit_kills(ev):
 
 @mod.hook("player_killed", phase="post")
 def killed(ev):
-    tasks.after(RESPAWN, back, player=ev.victim)
     killer = ev.killer
     if killer is None or killer.slot == ev.victim.slot:
         return
@@ -50,9 +49,11 @@ def killed(ev):
         mod.server_exec("sv_restartround 3")
 
 
-def back(player):
-    if not player.alive:
-        player.respawn()
+@tasks.every(RESPAWN)
+def back():
+    for player in mod.players():
+        if not player.alive:
+            player.respawn()  # also who joined late, for this round may never end
 
 
 @mod.hook("round_end_check")

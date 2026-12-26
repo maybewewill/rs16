@@ -137,6 +137,10 @@ pub struct Rules {
     restart_round_time: f64,
     /// `m_iRoundWinStatus`.
     round_win_status: WinStatus,
+    /// The plugins are asked right now whether the round may end.
+    asks_to_end: bool,
+    /// A plugin lets the round go on when a team is dead (at the last look for a winner).
+    pub(crate) is_held: bool,
     /// `m_bCompleteReset`: the next restart starts a new match (scores and accounts reset).
     complete_reset: bool,
     /// `m_bGameStarted`: both teams have had a player in the game.
@@ -262,6 +266,8 @@ impl Default for Rules {
             intro_round_time: 0,
             restart_round_time: 0.0,
             round_win_status: WinStatus::None,
+            asks_to_end: false,
+            is_held: false,
             complete_reset: false,
             game_started: false,
             needed_players: false,
@@ -845,7 +851,42 @@ pub(crate) fn can_respawn(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) -> b
 
 // ---- the end of a round ----
 
-/// `TerminateRound`: the round is over with `status`; the next one starts after `delay`.
+/// What the plugins hear about the end of a round.
+fn end_ctx(status: WinStatus, sentence: &str, bonus: i32) -> cs_mod_api::RoundEndCtx {
+    cs_mod_api::RoundEndCtx {
+        winner: match status {
+            WinStatus::Terrorists => 1,
+            WinStatus::Cts => 2,
+            WinStatus::None | WinStatus::Draw => 0,
+        },
+        reason: crate::mod_hooks::round_end_reason_code(sentence),
+        bonus,
+    }
+}
+
+/// Asks the plugins whether the round may end so, before anything is counted or sent. While they
+/// are asked, nothing else can end it.
+fn may_end(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    status: WinStatus,
+    sentence: &str,
+    bonus: i32,
+) -> bool {
+    if g.rules.asks_to_end {
+        return false;
+    }
+    let mut end_ctx = end_ctx(status, sentence, bonus);
+    g.rules.asks_to_end = true;
+    let said = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_round_end(g, eng, cs_mod_api::HookPhase::Pre, &mut end_ctx)
+    });
+    g.rules.asks_to_end = false;
+    said != cs_mod_api::HookAction::Supercede
+}
+
+/// `TerminateRound`: the round is over with `status`; the next one starts after `delay`. The
+/// plugins have been asked before ([`may_end`]).
 fn terminate_round_with(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -854,22 +895,7 @@ fn terminate_round_with(
     sentence: &str,
     bonus: i32,
 ) {
-    let winner = match status {
-        WinStatus::Terrorists => 1,
-        WinStatus::Cts => 2,
-        WinStatus::None | WinStatus::Draw => 0,
-    };
-    let mut end_ctx = cs_mod_api::RoundEndCtx {
-        winner,
-        reason: crate::mod_hooks::round_end_reason_code(sentence),
-        bonus,
-    };
-    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
-        sink.on_round_end(g, eng, cs_mod_api::HookPhase::Pre, &mut end_ctx)
-    }) == cs_mod_api::HookAction::Supercede
-    {
-        return;
-    }
+    let mut end_ctx = end_ctx(status, sentence, bonus);
     g.rules.round_win_status = status;
     g.rules.restart_round_time = eng.time() + delay;
     if eng.cvar_f32("sv_damage_print") != 0.0 {
@@ -893,16 +919,15 @@ pub(crate) fn end_round(
     }
     // The log has the words of the game, which programs that read it know.
     let (status, event) = match winner {
-        Some(Team::Terrorist) => {
-            g.num_terrorist_wins += 1;
-            (WinStatus::Terrorists, "Terrorists_Win")
-        }
-        Some(Team::Ct) => {
-            g.num_ct_wins += 1;
-            (WinStatus::Cts, "CTs_Win")
-        }
+        Some(Team::Terrorist) => (WinStatus::Terrorists, "Terrorists_Win"),
+        Some(Team::Ct) => (WinStatus::Cts, "CTs_Win"),
         _ => (WinStatus::Draw, "Round_Draw"),
     };
+    if !may_end(g, eng, status, text, 0) {
+        return false;
+    }
+    g.num_terrorist_wins += i32::from(status == WinStatus::Terrorists);
+    g.num_ct_wins += i32::from(status == WinStatus::Cts);
     update_team_scores(g, eng);
     if !text.is_empty() {
         menus::print_center_all(eng, text);
@@ -912,13 +937,17 @@ pub(crate) fn end_round(
     true
 }
 
-fn terminate_round(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64, status: WinStatus) {
-    let sentence = match status {
+/// The words of [`terminate_round`].
+fn sentence_of(status: WinStatus) -> &'static str {
+    match status {
         WinStatus::Cts => "#CTs_Win",
         WinStatus::Terrorists => "#Terrorists_Win",
         WinStatus::Draw | WinStatus::None => "#Round_Draw",
-    };
-    terminate_round_with(g, eng, delay, status, sentence, 0);
+    }
+}
+
+fn terminate_round(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64, status: WinStatus) {
+    terminate_round_with(g, eng, delay, status, sentence_of(status), 0);
 }
 
 fn on_knife_round_winner(g: &mut GameState, eng: &mut EngineApi<'_>, winner: Team) -> bool {
@@ -939,7 +968,8 @@ fn on_knife_round_winner(g: &mut GameState, eng: &mut EngineApi<'_>, winner: Tea
 }
 
 /// Shared helper for winning round outcomes (`Target_Bombed`, `Target_Defused`, `Round_Cts`,
-/// `Round_Ts`, `VIP_*`, `Prison_*`, `Hostage_*`, `Target_Saved`).
+/// `Round_Ts`, `VIP_*`, `Prison_*`, `Hostage_*`, `Target_Saved`). `false` when a plugin does not
+/// let the round end.
 #[allow(clippy::too_many_arguments)]
 fn win_round(
     g: &mut GameState,
@@ -950,19 +980,21 @@ fn win_round(
     sentence: &str,
     delay: f64,
     guard_wins: bool,
-) {
-    broadcast(eng, audio);
+) -> bool {
     let status = match winner {
-        Team::Ct => {
-            g.rules.economy.add_ct_account(reward);
-            WinStatus::Cts
-        }
-        Team::Terrorist => {
-            g.rules.economy.add_terrorist_account(reward);
-            WinStatus::Terrorists
-        }
+        Team::Ct => WinStatus::Cts,
+        Team::Terrorist => WinStatus::Terrorists,
         _ => WinStatus::Draw,
     };
+    if !may_end(g, eng, status, sentence, reward) {
+        return false;
+    }
+    broadcast(eng, audio);
+    match winner {
+        Team::Ct => g.rules.economy.add_ct_account(reward),
+        Team::Terrorist => g.rules.economy.add_terrorist_account(reward),
+        _ => {}
+    }
     let inc_win = |g: &mut GameState| match winner {
         Team::Ct => g.num_ct_wins += 1,
         Team::Terrorist => g.num_terrorist_wins += 1,
@@ -993,11 +1025,15 @@ fn win_round(
         reason: sentence.to_string(),
     });
     let _ = on_knife_round_winner(g, eng, winner);
+    true
 }
 
 /// `Round_Cts`: the counter-terrorists win the round (and are paid for it when the next one
 /// starts).
 fn round_cts(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
+    if !may_end(g, eng, WinStatus::Cts, sentence_of(WinStatus::Cts), 0) {
+        return;
+    }
     tracing::info!(
         needed_players = g.rules.needed_players,
         "round won by the counter-terrorists"
@@ -1021,6 +1057,10 @@ fn round_cts(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
 
 /// `Round_Ts`: the terrorists win the round.
 fn round_ts(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
+    let status = WinStatus::Terrorists;
+    if !may_end(g, eng, status, sentence_of(status), 0) {
+        return;
+    }
     tracing::info!(
         needed_players = g.rules.needed_players,
         "round won by the terrorists"
@@ -1044,6 +1084,9 @@ fn round_ts(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
 
 /// `Round_Draw`: nobody wins the round.
 fn round_draw(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
+    if !may_end(g, eng, WinStatus::Draw, sentence_of(WinStatus::Draw), 0) {
+        return;
+    }
     tracing::info!("round is a draw");
     end_round_message(g, eng, None, "#Round_Draw");
     broadcast(eng, "rounddraw");
@@ -1057,6 +1100,10 @@ fn round_draw(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
 /// `NeededPlayersCheck(float)` (`ROUND_GAME_COMMENCE`): the first round starts as soon as both
 /// teams have a player, after `delay`, with a complete reset.
 fn game_commence(g: &mut GameState, eng: &mut EngineApi<'_>, delay: f64) {
+    if !may_end(g, eng, WinStatus::Draw, sentence_of(WinStatus::Draw), 0) {
+        g.rules.game_started = true;
+        return;
+    }
     // Make sure we are not on the freeze period.
     g.rules.freeze_period = false;
     g.rules.complete_reset = true;
@@ -1158,6 +1205,9 @@ fn prison_round_end_check(g: &mut GameState, eng: &mut EngineApi<'_>, c: &Counts
         );
         return true;
     }
+    if g.rules.is_held {
+        return false;
+    }
     if c.alive_terrorist == 0 && ratio < g.rules.required_escape_ratio {
         let reward = ((1.0 - ratio) * money::REWARD_CTS_PREVENT_ESCAPE as f32) as i32;
         win_round(
@@ -1205,10 +1255,7 @@ fn bomb_round_end_check(g: &mut GameState, eng: &mut EngineApi<'_>) -> bool {
         return true;
     }
     if g.rules.bomb_defused && g.rules.map_has_bomb_target {
-        g.rules
-            .economy
-            .add_terrorist_account(money::REWARD_BOMB_PLANTED);
-        win_round(
+        if win_round(
             g,
             eng,
             Team::Ct,
@@ -1217,7 +1264,11 @@ fn bomb_round_end_check(g: &mut GameState, eng: &mut EngineApi<'_>) -> bool {
             "#Bomb_Defused",
             ROUND_BEGIN_DELAY,
             true,
-        );
+        ) {
+            g.rules
+                .economy
+                .add_terrorist_account(money::REWARD_BOMB_PLANTED);
+        }
         return true;
     }
     false
@@ -1300,22 +1351,37 @@ fn hostage_rescue_round_end_check(g: &mut GameState, eng: &mut EngineApi<'_>) ->
 
 /// `CheckWinConditions` (`multiplay_gamerules.cpp` 884-943, vanilla): called whenever a player's
 /// or objective's state changes. Checks NeededPlayers, VIP, PrisonEscape, Bomb, TeamExtermination,
-/// and HostageRescue in exact source order.
+/// and HostageRescue in exact source order. A game mode of the plugins can hold all of it back, the
+/// hook `round_end_check` only that a dead team loses.
 pub(crate) fn check_win_conditions(g: &mut GameState, eng: &mut EngineApi<'_>) {
     // If a winner has already been determined and the game has started, get out of here.
-    if g.rules.game_started && g.rules.round_win_status != WinStatus::None {
+    let is_over =
+        |g: &GameState| g.rules.game_started && g.rules.round_win_status != WinStatus::None;
+    if is_over(g) || g.rules.asks_to_end {
         return;
     }
-    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| sink.on_round_end_check(g, eng))
-        == cs_mod_api::HookAction::Supercede
-    {
+    let stops = |action| action == cs_mod_api::HookAction::Supercede;
+    g.rules.is_held = stops(crate::mod_hooks::fire_hook(g, eng, |sink, g, _| {
+        sink.on_win_check(g)
+    }));
+    if g.rules.is_held {
+        return;
+    }
+    g.rules.is_held = stops(crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_round_end_check(g, eng)
+    }));
+    // The plugin itself may have ended the round.
+    if is_over(g) {
         return;
     }
     let counts = initialize_player_counts(g);
-    g.rules.needed_players = false;
-    // Other players' check.
-    if needed_players_check(g, eng) {
-        return;
+    // Other players' check. Two in the same team are enough for a round that a plugin holds.
+    let enough = g.rules.is_held && g.rules.num_terrorist + g.rules.num_ct > 1;
+    if !(enough && g.rules.game_started) {
+        g.rules.needed_players = false;
+        if needed_players_check(g, eng) {
+            return;
+        }
     }
     // Assassination / VIP scenario check.
     if vip_round_end_check(g, eng) {
@@ -1330,7 +1396,7 @@ pub(crate) fn check_win_conditions(g: &mut GameState, eng: &mut EngineApi<'_>) {
         return;
     }
     // Team extermination check.
-    if team_extermination_check(g, eng, &counts) {
+    if !g.rules.is_held && team_extermination_check(g, eng, &counts) {
         return;
     }
     // Hostage rescue check.
@@ -1520,7 +1586,7 @@ fn check_round_time_expired(g: &mut GameState, eng: &mut EngineApi<'_>) {
         return;
     }
     if g.rules.map_has_bomb_target {
-        win_round(
+        if win_round(
             g,
             eng,
             Team::Ct,
@@ -1529,10 +1595,11 @@ fn check_round_time_expired(g: &mut GameState, eng: &mut EngineApi<'_>) {
             "#Target_Saved",
             ROUND_BEGIN_DELAY,
             false,
-        );
-        mark_living_players_no_money(g, eng, Team::Terrorist);
+        ) {
+            mark_living_players_no_money(g, eng, Team::Terrorist);
+        }
     } else if eng.find_by_classname(None, "hostage_entity").is_some() {
-        win_round(
+        if win_round(
             g,
             eng,
             Team::Terrorist,
@@ -1541,14 +1608,17 @@ fn check_round_time_expired(g: &mut GameState, eng: &mut EngineApi<'_>) {
             "#Hostages_Not_Rescued",
             ROUND_BEGIN_DELAY,
             false,
-        );
-        mark_living_players_no_money(g, eng, Team::Ct);
+        ) {
+            mark_living_players_no_money(g, eng, Team::Ct);
+        }
     } else if g.rules.map_has_escape_zone {
-        broadcast(eng, "ctwin");
-        g.num_ct_wins += 1;
-        end_round_message(g, eng, Some(Team::Ct), "#Terrorists_Not_Escaped");
-        terminate_round(g, eng, ROUND_BEGIN_DELAY, WinStatus::Cts);
-        update_team_scores(g, eng);
+        if may_end(g, eng, WinStatus::Cts, sentence_of(WinStatus::Cts), 0) {
+            broadcast(eng, "ctwin");
+            g.num_ct_wins += 1;
+            end_round_message(g, eng, Some(Team::Ct), "#Terrorists_Not_Escaped");
+            terminate_round(g, eng, ROUND_BEGIN_DELAY, WinStatus::Cts);
+            update_team_scores(g, eng);
+        }
     } else if g.rules.map_has_vip_safety_zone {
         win_round(
             g,

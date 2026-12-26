@@ -20,10 +20,13 @@ const LANG_TOML: &str = include_str!("../lang.toml");
 /// For [`find_target`]: admins may name themselves.
 const ALLOW_SELF: u32 = 2;
 const CB_GUNS_MENU: i32 = 1;
-const TIMER_RESPAWN: i32 = 10;
+const TIMER_LOOK: i32 = 10;
 const TIMER_UNPROTECT: i32 = 11;
 const TIMER_WELCOME: i32 = 12;
 const TIMER_CLEANUP_WEAPONS: i32 = 13;
+/// The plugin looks so often who is dead. Who is at so many looks, 1.5 seconds, comes back.
+const LOOK_MS: u32 = 250;
+const RESPAWN_LOOKS: u8 = 7;
 
 const PRIMARY_GUNS: [(&str, &str); 6] = [
     ("AK-47 Kalashnikov", "weapon_ak47"),
@@ -41,13 +44,8 @@ struct CsdmState {
     remember_enabled: [bool; 32],
     loaded_ident: [Option<String>; 32],
     streaks: [u8; 32],
-    /// Who has been alive since they came to the server.
-    has_played: [bool; 32],
-    /// Who has done nothing in this round. When they have not played yet, they are not at the
-    /// computer, or read the menu of the teams and looks.
-    idle: [bool; 32],
-    /// The death of a team does not end this round.
-    round_holds: bool,
+    /// How many looks in a row each player has been dead.
+    looks_dead: [u8; 32],
 }
 
 static STATE: OnceLock<Mutex<CsdmState>> = OnceLock::new();
@@ -206,24 +204,27 @@ fn send_hud_state(host: &mut impl HostBridge, slot: u8, streak: u8, protected: b
     Player::new(slot).plain_hud(host, 4, [-1.0, 0.02], [255, 176, 0], &text);
 }
 
-/// A dead team does not end the round, for its players come back. Somebody new, who has not played
-/// yet, gets in with the next round; until then a round ends as in the game.
-fn holds_round(host: &impl HostBridge) -> bool {
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let (mut players, mut living, mut new) = ([0; 2], [0; 2], false);
+/// Whoever is dead, in a team and past the menus comes back, however they came to be dead: killed,
+/// too late for this round, from the spectators, or before the plugin was loaded again. For who
+/// still reads a menu `respawn` does nothing.
+fn bring_back_the_dead(host: &mut impl HostBridge) {
     for slot in 0..host.player_max_clients() {
-        let side = match Player::new(slot).team(host) {
-            TeamKind::Terrorist => 0,
-            TeamKind::Ct => 1,
-            _ => continue,
+        let p = Player::new(slot);
+        let plays = matches!(p.team(host), TeamKind::Terrorist | TeamKind::Ct);
+        let is_dead = plays && !host.player_is_alive(slot);
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let looks = &mut st.looks_dead[usize::from(slot)];
+        *looks = if is_dead {
+            *looks % RESPAWN_LOOKS + 1
+        } else {
+            0
         };
-        let alive = host.player_is_alive(slot);
-        players[side] += 1;
-        living[side] += u8::from(alive);
-        new |= !(alive || st.has_played[usize::from(slot)] || st.idle[usize::from(slot)]);
+        let is_due = *looks == RESPAWN_LOOKS;
+        drop(st);
+        if is_due {
+            p.respawn(host);
+        }
     }
-    st.round_holds &= !new && !players.contains(&0);
-    st.round_holds && living.contains(&0)
 }
 
 /// A command for admins and the server console, for the admin or for the player named by `word`.
@@ -245,13 +246,7 @@ fn respawn_now(host: &mut impl HostBridge, admin: Option<Player>, word: &str) {
     let Some(p) = chosen(host, admin, word) else {
         return;
     };
-    // Spectators and who still reads the menus stay where they are.
-    let plays = matches!(p.team(host), TeamKind::Terrorist | TeamKind::Ct);
-    let slot = usize::from(p.slot());
-    if plays && state().lock().unwrap_or_else(|e| e.into_inner()).has_played[slot] {
-        p.respawn(host);
-        apply_spawn_protection(host, p.slot());
-    }
+    p.respawn(host);
 }
 
 #[cs_mod_init]
@@ -265,26 +260,18 @@ pub fn init_mod(host: &mut impl HostBridge) -> i32 {
     host.hook_register(HookId::PlayerSay, HookPhase::Pre, 0);
     host.hook_register(HookId::ClientCommand, HookPhase::Pre, 0);
     host.hook_register(HookId::ServerCommand, HookPhase::Pre, 0);
-    host.hook_register(HookId::RoundStart, HookPhase::Post, 0);
     host.hook_register(HookId::RoundEndCheck, HookPhase::Pre, 0);
     host.register_command("guns");
     host.register_command("dm_respawn");
     host.timer_repeat(5000, TIMER_CLEANUP_WEAPONS, 0);
+    host.timer_repeat(LOOK_MS, TIMER_LOOK, 0);
     0
 }
 
 pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase) -> HookAction {
     match (hook, phase) {
-        (HookId::RoundStart, HookPhase::Post) => {
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.round_holds = true;
-            st.idle = [true; 32];
-            HookAction::Continue
-        }
-        (HookId::RoundEndCheck, HookPhase::Pre) => match holds_round(host) {
-            true => HookAction::Supercede,
-            false => HookAction::Continue,
-        },
+        // A dead team does not end the round, for its players come back.
+        (HookId::RoundEndCheck, HookPhase::Pre) => HookAction::Supercede,
         (HookId::ServerCommand, HookPhase::Pre) => {
             if host.hook_arg_str(0).as_deref() != Some("dm_respawn") {
                 return HookAction::Continue;
@@ -295,8 +282,6 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
         }
         (HookId::ClientPutInServer, HookPhase::Post) | (HookId::PlayerSpawn, HookPhase::Post) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
-            state().lock().unwrap_or_else(|e| e.into_inner()).has_played[usize::from(slot)] =
-                hook == HookId::PlayerSpawn && host.player_is_alive(slot);
             if hook == HookId::ClientPutInServer {
                 {
                     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -360,12 +345,10 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             send_hud_state(host, victim, 0, false);
             cleanup_weaponboxes(host);
             host.timer_after(250, TIMER_CLEANUP_WEAPONS, 0);
-            host.timer_after(1500, TIMER_RESPAWN, i32::from(victim));
             HookAction::Continue
         }
         (HookId::ClientCommand, HookPhase::Pre) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
-            state().lock().unwrap_or_else(|e| e.into_inner()).idle[usize::from(slot)] = false;
             let cmd = host
                 .hook_arg_str(0)
                 .unwrap_or_default()
@@ -412,11 +395,7 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
 pub fn dispatch_timer(host: &mut impl HostBridge, cb_id: i32, arg: i32) -> HookAction {
     let slot = arg.clamp(0, 31) as u8;
     match cb_id {
-        TIMER_RESPAWN => {
-            if host.player_is_active(slot) {
-                Player::new(slot).respawn(host);
-            }
-        }
+        TIMER_LOOK => bring_back_the_dead(host),
         TIMER_UNPROTECT => {
             let streak = {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());

@@ -18,6 +18,7 @@ const CSDM: &str = "mods/gamemodes/csdm";
 const GUNGAME: &str = "mods/gamemodes/gungame";
 const ARENAS: &str = "mods/gamemodes/multi_1v1.py";
 const ZOMBIES: &str = "mods/gamemodes/zombies.py";
+const PLAGUE: &str = "mods/gamemodes/zombie_plague";
 const T: u8 = 1;
 const CT: u8 = 2;
 const ONLY_ADMINS: &str = "This is only for admins";
@@ -162,44 +163,91 @@ fn who_comes_after_all_have_left_can_play(mode: &str) {
     hurt(&mut b, 1, 0, 3000);
     b.leave(1);
     b.leave(0);
-    b.run(20.0);
+    // The time of the round ends, too, but that is no point for the new ones.
+    b.run(70.0);
     let one = b.join("Three", T, false) as u8 - 2;
     let other = b.join("Four", CT, false) as u8 - 2;
     b.run(8.0);
     assert!(lives(&b, one) && lives(&b, other), "{mode}");
+    assert_eq!(wins(&b), (WinStatus::None, 0, 0), "{mode}");
     assert!(b.server.game().inner.state().rules.game_started());
 }
 
-/// Who joins too late for this round gets in: a dead team ends it then.
-fn who_joins_late_does_not_wait_for_the_end_of_the_time(mode: &str) {
-    let mut b = server(mode, &[T, CT]);
+/// The game lets nobody in who comes later than 20 seconds after the start of a round, and on a map
+/// without a task no other round follows.
+fn who_joins_late_plays_at_once(mode: &str) {
+    let mut b = server_on(bench::walls(), mode, &[T, CT]);
     b.run(20.0);
     let late = b.join("Two", CT, false) as u8;
-    assert!(!lives(&b, late));
-    hurt(&mut b, 0, 1, 3000);
-    assert!(!goes_on(&b), "{mode}");
-    wait(&mut b, 10, "the late one plays", |b| lives(b, late));
+    wait(&mut b, 4, "the late one plays", |b| lives(b, late));
+    let _ = b.server.console_command("bot_add_t");
+    wait(&mut b, 4, "the late bot plays", |b| lives(b, 3));
+    assert!(goes_on(&b), "{mode}");
 }
 
-/// Somebody who only looks at the menu of the looks does not end the rounds of the others.
+/// Who watches can play, as often as they like: the game would let them change their team only once
+/// in a round.
+fn spectators_can_play(mode: &str) {
+    let mut b = server_on(bench::walls(), mode, &[T, CT, 0]);
+    b.send(2, "jointeam 6");
+    b.run(20.0);
+    for team in [2, 1, 2] {
+        assert!(!lives(&b, 2));
+        b.send(2, &format!("jointeam {team}"));
+        b.send(2, "joinclass 1");
+        wait(&mut b, 4, "the spectator plays", |b| lives(b, 2));
+        b.run(3.0);
+        hurt(&mut b, 2, 0, 3000);
+        b.send(2, "jointeam 6");
+        b.run(4.0);
+    }
+    assert!(goes_on(&b), "{mode}");
+}
+
+/// The dead come back with the plugin, whose timers are new.
+fn a_reload_leaves_nobody_dead(mode: &str) {
+    let mut b = server_on(bench::walls(), mode, &[T, CT]);
+    hurt(&mut b, 1, 0, 3000);
+    let name = mode.rsplit('/').next().unwrap();
+    let _ = b.server.console_command(&format!("mod_reload {name}"));
+    assert!(!lives(&b, 1));
+    wait(&mut b, 4, "they come back", |b| lives(b, 1));
+    assert!(goes_on(&b), "{mode}");
+}
+
+/// Somebody who still looks at the menu of the looks is not in the game yet.
 fn who_reads_a_menu_changes_nothing(mode: &str) {
     let mut b = server(mode, &[T, CT, 0]);
     b.send(2, "jointeam 2");
-    // The round in which they come to the team may end; then they are left alone.
-    b.send(0, "say /end 0");
-    wait(&mut b, 10, "the next round", goes_on);
-    b.run(3.0);
+    b.run(20.0);
+    assert!(!lives(&b, 2) && goes_on(&b), "{mode}");
     hurt(&mut b, 1, 0, 3000);
     assert!(goes_on(&b), "{mode}");
     wait(&mut b, 4, "they come back", |b| lives(b, 1));
-    // Now they choose, too late for this round, and get in with the next death.
-    b.run(20.0);
+    assert!(!lives(&b, 2));
     b.send(2, "joinclass 1");
-    b.run(1.0);
-    assert!(!lives(&b, 2) && goes_on(&b));
-    hurt(&mut b, 0, 1, 3000);
-    assert!(!goes_on(&b), "{mode}");
-    wait(&mut b, 10, "the late one plays", |b| lives(b, 2));
+    wait(&mut b, 4, "who has chosen plays", |b| lives(b, 2));
+    assert!(goes_on(&b), "{mode}");
+}
+
+/// Only a dead team is held back: the bomb wins, whoever is dead.
+fn the_bomb_ends_the_round(mode: &str) {
+    for (dead, by, won) in [
+        (0, 1, WinStatus::Terrorists), // it goes off while the only terrorist is dead
+        (1, 0, WinStatus::Cts),        // defused, and the only counter-terrorist has died
+    ] {
+        let mut b = server(mode, &[T, CT]);
+        b.run(3.0);
+        hurt(&mut b, dead, by, 3000);
+        assert!(goes_on(&b) && !lives(&b, dead));
+        let rules = &mut b.server.game_mut().inner.state_mut().rules;
+        rules.target_bombed = won == WinStatus::Terrorists;
+        rules.bomb_defused = won == WinStatus::Cts;
+        // The next death: the game looks who has won.
+        hurt(&mut b, by, dead, 3000);
+        assert_eq!(wins(&b).0, won, "{mode}");
+        wait(&mut b, 10, "the next round", goes_on);
+    }
 }
 
 /// On a map without a task the game ends no round when its time is up. The map ends all the same.
@@ -250,13 +298,43 @@ fn gungame_begins_again_with_new_players() {
 }
 
 #[test]
-fn who_joins_deathmatch_late_gets_in() {
-    who_joins_late_does_not_wait_for_the_end_of_the_time(CSDM);
+fn who_joins_deathmatch_late_plays() {
+    who_joins_late_plays_at_once(CSDM);
 }
 
 #[test]
-fn who_joins_gungame_late_gets_in() {
-    who_joins_late_does_not_wait_for_the_end_of_the_time(GUNGAME);
+fn who_joins_gungame_late_plays() {
+    who_joins_late_plays_at_once(GUNGAME);
+}
+
+#[test]
+fn spectators_can_play_in_deathmatch() {
+    spectators_can_play(CSDM);
+}
+
+#[test]
+fn spectators_can_play_in_gungame() {
+    spectators_can_play(GUNGAME);
+}
+
+#[test]
+fn a_reload_of_deathmatch_leaves_nobody_dead() {
+    a_reload_leaves_nobody_dead(CSDM);
+}
+
+#[test]
+fn a_reload_of_gungame_leaves_nobody_dead() {
+    a_reload_leaves_nobody_dead(GUNGAME);
+}
+
+#[test]
+fn the_bomb_ends_the_round_of_deathmatch() {
+    the_bomb_ends_the_round(CSDM);
+}
+
+#[test]
+fn the_bomb_ends_the_round_of_gungame() {
+    the_bomb_ends_the_round(GUNGAME);
 }
 
 /// Who fights whom, as (terrorist, counter-terrorist).
@@ -333,6 +411,46 @@ fn the_time_ends_the_round_of_the_arenas_too() {
     let mut b = server(ARENAS, &[T, CT, T, CT]);
     hurt(&mut b, 1, 0, 3000);
     wait(&mut b, 70, "the time is over", |b| !goes_on(b));
+}
+
+/// On a map without a task the round may never end, so the duels cannot wait for the next one.
+#[test]
+fn a_reload_of_the_arenas_begins_new_duels() {
+    let mut b = server_on(bench::walls(), ARENAS, &[T, CT, T, CT, T]);
+    b.players.iter_mut().for_each(|p| p.seen.clear());
+    let _ = b.server.console_command("mod_reload multi_1v1");
+    b.run(4.0);
+    assert_eq!(duels(&b), [(0, 1), (2, 3)]);
+    for who in 0..4 {
+        let told = lines(&b, who, "\u{1} Admin vs One").len();
+        assert_eq!(told, usize::from(who < 2), "{:?}", b.players[who].seen);
+    }
+    hurt(&mut b, 1, 0, 40);
+    assert!(health(&mut b, 1) < 100);
+    // They are not begun again and again.
+    b.run(8.0);
+    assert!(health(&mut b, 1) < 100);
+    hurt(&mut b, 1, 0, 3000);
+    hurt(&mut b, 2, 3, 3000);
+    assert!(!goes_on(&b));
+    wait(&mut b, 10, "the next round", goes_on);
+}
+
+/// A game mode ends its rounds itself, with `mode.win`. An end it does not allow leaves no trace.
+#[test]
+fn nothing_is_counted_when_a_mode_goes_on() {
+    for mode in [ZOMBIES, PLAGUE] {
+        let mut b = server(mode, &[T, CT, T, CT, CT]);
+        for winner in [1, 2, 0] {
+            b.expect(0, &format!("say /end {winner}"), "chat", "ended False");
+            assert_eq!(wins(&b), (WinStatus::None, 0, 0), "{mode}");
+        }
+        b.run(1.0);
+        assert_eq!(wins(&b), (WinStatus::None, 0, 0), "{mode}");
+        for player in &b.players {
+            assert!(!player.seen.iter().any(|l| l.contains("Enough")), "{mode}");
+        }
+    }
 }
 
 #[test]

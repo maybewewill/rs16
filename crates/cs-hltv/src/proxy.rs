@@ -1622,10 +1622,14 @@ impl<U: PacketTransport, D: PacketTransport> HltvProxy<U, D> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl HltvProxy<UdpTransport, UdpTransport> {
-    /// Binds non-blocking UDP sockets for upstream and downstream (`bind_addr`, e.g. `"0.0.0.0:27020"`).
-    pub fn bind_udp(config: HltvConfig, bind_addr: &str) -> Result<Self, HltvError> {
-        let upstream = UdpTransport::bind("0.0.0.0:0")?;
-        let downstream = UdpTransport::bind(bind_addr)?;
+    /// Binds non-blocking UDP sockets of the same address for upstream (any port) and downstream.
+    pub fn bind_udp(
+        config: HltvConfig,
+        bind_addr: std::net::SocketAddr,
+    ) -> Result<Self, HltvError> {
+        let upstream =
+            UdpTransport::bind(&std::net::SocketAddr::new(bind_addr.ip(), 0).to_string())?;
+        let downstream = UdpTransport::bind(&bind_addr.to_string())?;
         Ok(Self::new(config, upstream, downstream))
     }
 }

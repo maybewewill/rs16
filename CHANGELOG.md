@@ -71,7 +71,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- In deathmatch and GunGame the death of a team no longer ends the round, for the dead come back. With one player on each side that was every kill.
+- In deathmatch and GunGame the death of a team no longer ends the round, for the dead come back. With one player on each side that was every kill. Everybody comes back who is dead and has a team: also who joined late, bots, spectators who choose a team again, and after `mod_reload`.
+- A plugin that stops `round_end_check` keeps back only that a dead team loses. The bomb, a rescue, the VIP and an escape end the round all the same.
+- `mod.end_round` counts and shows nothing when the round goes on, because a plugin or a running `GameMode` does not let it end, and says False then, also inside the hook `round_end`. The game counts nothing either when a plugin stops an end of its own.
+- `player.respawn()` of a plugin does nothing for a player who still chooses a team or a look, and who comes back so may change the team again.
+- The 1v1 arenas start new duels within seconds after `mod_reload multi_1v1`. Nobody could hurt anybody until the next round.
 - The round of the 1v1 arenas ends as soon as every duel is decided. When a terrorist won in one arena and a counter-terrorist in another, all waited for the end of the round time. Who leaves in the middle of a duel has lost it, and nobody is paired any more with a player who has not chosen a team yet.
 - `gg_kill` of GunGame, `dm_respawn` of deathmatch and `arena_start` of the 1v1 arenas are only for admins and the console of the server; the first two take the name of a player.
 - The text about the planted bomb of the statistics plugin says the seconds of `mp_c4timer`. It always said 35.

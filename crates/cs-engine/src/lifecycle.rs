@@ -208,7 +208,8 @@ impl<G: GameDll> Server<G> {
         write_svc_stufftext(&mut reconnect, "reconnect\n");
         let now = self.real_time;
         for (i, client) in self.clients.iter_mut().enumerate() {
-            if client.is_free() {
+            // A bot the game has added while the new map settled is in the game already.
+            if client.is_free() || client.fake {
                 continue;
             }
             client.restart_signon(now);

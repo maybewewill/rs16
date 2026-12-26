@@ -5102,22 +5102,28 @@ impl Cs16App {
             self.crosshair_body = body.unwrap_or(self.crosshair_body);
             // The menu's own windows take the HUD away; the ones of the game do not.
             let game_ui = self.console_ui.open;
-            if !game_ui
-                && wid != 0
-                && hud_vis.crosshair
-                && !scoped
-                && should_draw_dynamic_crosshair(v.hud_fov, wid)
-            {
-                let ch_inputs = CrosshairInputs {
-                    weapon_id: wid,
-                    weapon_flags: self.crosshair_body.weapon_state as u32,
-                    on_ground: self.crosshair_body.on_ground(),
-                    ducking: self.crosshair_body.ducking(),
-                    speed: self.crosshair_body.speed,
-                    shots_fired,
-                    night_vision: hud_nvg,
-                    dynamic: self.cvars.get_bool("cl_dynamiccrosshair"),
-                    hide_hud: hud_hidden,
+            // Who only watches sees the one of no weapon, and only through the eyes of a player.
+            let watcher = self.session.watches_hltv();
+            let shown = if watcher {
+                observer_mode == 4
+            } else {
+                wid != 0 && hud_vis.crosshair && should_draw_dynamic_crosshair(v.hud_fov, wid)
+            };
+            if !game_ui && !scoped && shown {
+                let ch_inputs = if watcher {
+                    CrosshairInputs::default()
+                } else {
+                    CrosshairInputs {
+                        weapon_id: wid,
+                        weapon_flags: self.crosshair_body.weapon_state as u32,
+                        on_ground: self.crosshair_body.on_ground(),
+                        ducking: self.crosshair_body.ducking(),
+                        speed: self.crosshair_body.speed,
+                        shots_fired,
+                        night_vision: hud_nvg,
+                        dynamic: self.cvars.get_bool("cl_dynamiccrosshair"),
+                        hide_hud: hud_hidden,
+                    }
                 };
                 draw_crosshair_vgui(
                     &rt.egui_ctx,
@@ -5419,6 +5425,7 @@ impl Cs16App {
                     target,
                     watched: show_spec_gui && observed_target != 0,
                     money,
+                    hltv_spectators: self.session.demo_player().and_then(|p| p.hltv_spectators()),
                     sidebar_players: &sidebar_players,
                     local_team: local_team_owned.as_deref(),
                     hud_sprites: rt.hud_sprites.as_ref(),

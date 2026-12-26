@@ -183,8 +183,10 @@ def check(e):
 def over(e):
     note("over")
 
-@mod.timer(3.0, repeat=False)
+# The game has begun, which is the end of a round, too.
+@mod.timer(6.0, repeat=False)
 def kill():
+    note("now")
     for p in mod.players():
         p.slay()
 "#;
@@ -196,12 +198,62 @@ fn a_round_goes_on_while_a_plugin_wants_it() {
         let mut b = Bench::with_host(host_with(&[("endless", &source)]));
         let _ = b.server.console_command(&format!("mp_c4timer {timer}"));
         b.add_bots(4);
-        b.run(3.5);
-        b.stored("endless", "said").unwrap_or_default()
+        b.run(6.5);
+        let said = b.stored("endless", "said").unwrap_or_default();
+        said.split_once("now").unwrap().1.to_string()
     };
     let (kept, vanilla) = (run("45"), run("30"));
     assert!(kept.contains("kept") && !kept.contains("over"), "{kept}");
     assert!(vanilla.contains("over"), "{vanilla}");
+}
+
+/// Lets nobody win, and wants another end inside of the one it is asked about.
+const NO_WINNER: &str = r#"
+@mod.hook("round_end", 0)
+def before(e):
+    note(f"asked:{e.winner}:{mod.end_round(1)}")
+    if e.winner:
+        return HookAction.SUPERCEDE
+
+@mod.hook("round_end", 1)
+def after(e):
+    note(f"over:{e.winner}")
+"#;
+
+const ENDS: &str = r#"
+@mod.console_command("x_win")
+def win(player, args):
+    note(mod.end_round(2, 'Enough'))
+    for p in mod.players():
+        p.slay()
+
+@mod.console_command("x_draw")
+def draw(player, args):
+    note(mod.end_round(0))
+"#;
+
+#[test]
+fn the_end_of_a_round_is_counted_once_and_only_when_it_comes() {
+    let (judge, ends) = (plugin("judge", NO_WINNER), plugin("ends", ENDS));
+    let mut b = Bench::with_host(host_with(&[("judge", &judge), ("ends", &ends)]));
+    b.add_bots(4);
+    let points = |b: &Bench| {
+        let game = b.server.game().inner.state();
+        (game.num_terrorist_wins, game.num_ct_wins)
+    };
+    b.run(6.0);
+    let begun = b.stored("judge", "said").unwrap().len();
+    let _ = b.server.console_command("x_win");
+    b.run(0.1);
+    assert_eq!(points(&b), (0, 0));
+    let _ = b.server.console_command("x_draw");
+    b.run(0.1);
+    assert_eq!(b.stored("ends", "said").unwrap(), "False True ");
+    let said = b.stored("judge", "said").unwrap().split_off(begun);
+    assert!(said.starts_with("asked:2:False asked:"), "{said}");
+    assert!(said.ends_with(" asked:0:False over:0 "), "{said}");
+    assert_eq!(said.matches("over").count(), 1, "{said}");
+    assert_eq!(points(&b), (0, 0));
 }
 
 const CVARS: &str = r#"

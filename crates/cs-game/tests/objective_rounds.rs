@@ -5,9 +5,11 @@ mod common;
 
 use common::{Bench, entity, spawns};
 use cs_assets::bsp::Entity;
-use cs_engine::GameDll;
 use cs_engine::consts::{FL_ONGROUND, SOLID_TRIGGER};
+use cs_engine::{EngineApi, GameDll};
+use cs_game::GameState;
 use cs_game::bullets::{self, MultiDamage};
+use cs_game::mod_hooks::CsHookSink;
 use cs_game::money::{
     REWARD_ALL_HOSTAGES_RESCUED, REWARD_BOMB_DEFUSED, REWARD_BOMB_EXPLODED, REWARD_BOMB_PLANTED,
     REWARD_HOSTAGE_NOT_RESCUED, REWARD_LOSER_BONUS_DEFAULT, REWARD_LOSER_BONUS_MIN,
@@ -16,6 +18,7 @@ use cs_game::money::{
 use cs_game::player::dmg;
 use cs_game::rules::WinStatus;
 use cs_game::weapons::WeaponId;
+use cs_mod_api::HookAction;
 use cs_pm::pm::consts::{IN_ATTACK, IN_USE};
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::usermsg::CsUserMsg;
@@ -784,4 +787,65 @@ fn round_rewards_on_a_bomb_map() {
             .money,
         ct1 + REWARD_LOSER_BONUS_DEFAULT
     );
+}
+
+/// A plugin that lets no dead team lose.
+struct Endless;
+
+impl CsHookSink for Endless {
+    fn on_round_end_check(&mut self, _: &mut GameState, _: &mut EngineApi<'_>) -> HookAction {
+        HookAction::Supercede
+    }
+}
+
+/// The hook `round_end_check` holds back only that a dead team loses: the bomb, the hostages and the
+/// time end the round, whoever is dead.
+#[test]
+fn a_plugin_holds_back_only_a_dead_team() {
+    let begin = |entities, dead: u8| {
+        let mut b = setup_match(entities, &[0], &[1]);
+        b.run(move |game, eng| {
+            game.set_hook_sink(Box::new(Endless));
+            game.damage_player(eng, dead, Some(1 - dead), 500.0, dmg::BULLET);
+            assert_eq!(game.state().rules.win_status(), WinStatus::None);
+        });
+        b
+    };
+    let won = |b: &mut Bench, status, text| {
+        b.step(5);
+        assert_eq!(b.server.game().game.state().rules.win_status(), status);
+        assert!(has_center_text(b, text), "{text}");
+    };
+
+    let mut b = begin(bomb_map_entities(), 0);
+    b.run(|game, eng| {
+        game.state_mut().rules.target_bombed = true;
+        game.damage_player(eng, 1, None, 500.0, dmg::GENERIC);
+    });
+    won(&mut b, WinStatus::Terrorists, "#Target_Bombed");
+
+    let mut b = begin(bomb_map_entities(), 1);
+    b.run(|game, eng| {
+        game.state_mut().rules.bomb_defused = true;
+        game.damage_player(eng, 0, None, 500.0, dmg::GENERIC);
+    });
+    won(&mut b, WinStatus::Cts, "#Bomb_Defused");
+
+    let mut b = begin(bomb_map_entities(), 0);
+    b.step(frames(121.0));
+    won(&mut b, WinStatus::Cts, "#Target_Saved");
+
+    let mut hostages = spawns(4, 4);
+    hostages.push(entity(&[
+        ("classname", "hostage_entity"),
+        ("origin", "0 200 0"),
+    ]));
+    let mut b = begin(hostages, 1);
+    b.run(|game, eng| {
+        game.state_mut().rules.hostages_rescued = 1;
+        let hostage = eng.find_by_classname(None, "hostage_entity").unwrap();
+        let t = eng.client_edict(0);
+        kill_hostage(game, eng, t, hostage);
+    });
+    won(&mut b, WinStatus::Cts, "#All_Hostages_Rescued");
 }

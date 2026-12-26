@@ -510,6 +510,8 @@ pub struct SpectatorRenderCtx<'a> {
     pub watched: bool,
     /// The local player's money when they play for a team; shown instead of the map name.
     pub money: Option<i32>,
+    /// How many people watch over HLTV; who only watches sees that instead of both.
+    pub hltv_spectators: Option<i32>,
     pub sidebar_players: &'a [SpecSidebarPlayer],
     /// The team of the local player, for the colour of the HUD.
     pub local_team: Option<&'a str>,
@@ -716,10 +718,14 @@ impl SpectatorVguiUi {
     /// look); the money or the map name then stays until the next player is watched.
     fn update_extra_info(&mut self, s: &SpectatorRenderCtx<'_>) {
         if s.watched && self.mode != SpectatorMode::FreeLook {
-            self.extra_info = s.money.map_or_else(
-                || spectator_map_label(s.loc, s.titles, s.map_name),
-                |money| format!("${money}"),
-            );
+            self.extra_info = match (s.hltv_spectators, s.money) {
+                (Some(watching), _) => {
+                    let word = spec_loc(s.loc, s.titles, "#Spectators", "Spectators");
+                    format!("{word} {watching}")
+                }
+                (None, Some(money)) => format!("${money}"),
+                (None, None) => spectator_map_label(s.loc, s.titles, s.map_name),
+            };
         }
     }
 
@@ -1172,6 +1178,9 @@ mod tests {
         s.money = None;
         ui.update_extra_info(&s);
         assert_eq!(ui.extra_info, "$800");
+        (s.watched, s.hltv_spectators) = (true, Some(12));
+        ui.update_extra_info(&s);
+        assert_eq!(ui.extra_info, "Spectators 12");
     }
 
     #[test]

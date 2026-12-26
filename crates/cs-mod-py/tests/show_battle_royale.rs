@@ -11,6 +11,7 @@ use std::time::Instant;
 use cs_assets::bsp::Entity;
 use cs_engine::{ServerAssets, ServerMap};
 use cs_game::CsGame;
+use cs_game::rules::WinStatus;
 use cs_mod_host::{ServerModHost, load_package_dir};
 use cs_mod_py::attach_python_runtime;
 use glam::Vec3;
@@ -416,6 +417,37 @@ fn a_battle_can_begin_at_once() {
     b.run(0.5);
     let answer = b.server.console_command("battle_now");
     assert!(format!("{answer:?}").contains("with the next round"));
+    b.finish();
+}
+
+#[test]
+fn neither_a_bomb_nor_an_empty_team_ends_a_battle() {
+    let mut map = field();
+    let class = ("classname".to_string(), "func_bomb_target".to_string());
+    map.entities.push(Entity {
+        properties: vec![class],
+    });
+    let mut b = server_on(map, CsGame::new(), &[PLUGIN]);
+    b.run(LOOKS);
+    let bob = b.join("Bob", 2, false);
+    for name in ["Ann", "Cid"] {
+        b.join(name, 1, false);
+    }
+    let _ = b.server.console_command("battle_royale 1");
+    begin(&mut b);
+    let state = |b: &mut Bench| {
+        let game = b.server.game_mut().inner.state_mut();
+        game.rules.target_bombed = true;
+        let round = game.rules.round_number();
+        (game.rules.win_status(), game.num_terrorist_wins, round)
+    };
+    let (_, _, round) = state(&mut b);
+    b.leave(bob);
+    b.run(6.0);
+    assert_eq!(state(&mut b), (WinStatus::None, 0, round));
+    told(&mut b, "die Cid");
+    b.run(0.5);
+    assert_eq!(state(&mut b), (WinStatus::Terrorists, 1, round));
     b.finish();
 }
 

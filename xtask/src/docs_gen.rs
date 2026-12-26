@@ -1844,7 +1844,7 @@ fn describe_hook(hook: HookId) -> HookDoc {
             "RoundEndCheck",
             "Pre",
             "none",
-            "The game looks whether a team has won the round. The end of the round time is apart from it.",
+            "The game looks whether a dead team has lost the round. The bomb, hostages, the VIP, who escapes and the end of the time end it all the same.",
             &[],
             "Return Supercede to let the round go on.",
         ),

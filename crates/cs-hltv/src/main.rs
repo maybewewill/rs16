@@ -3,7 +3,7 @@
 //! Example:
 //! `cs-hltv --connect 127.0.0.1:27015 --port 27020 --delay 30 --max-clients 64 --hostname "My HLTV" --record match.dem`
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
 use cs_hltv::delay::DEFAULT_TV_DELAY_SECS;
@@ -25,6 +25,7 @@ const TICK_SECS: f64 = 0.01;
 #[derive(Debug, Clone, PartialEq)]
 struct CliOptions {
     connect: Option<SocketAddr>,
+    ip: IpAddr,
     port: u16,
     delay: f64,
     max_clients: u8,
@@ -39,6 +40,7 @@ impl Default for CliOptions {
         let defaults = HltvConfig::default();
         Self {
             connect: None,
+            ip: Ipv4Addr::UNSPECIFIED.into(),
             port: DEFAULT_HLTV_PORT,
             delay: DEFAULT_TV_DELAY_SECS,
             max_clients: defaults.max_spectators,
@@ -54,6 +56,7 @@ fn usage() -> &'static str {
     "Usage: cs-hltv [OPTIONS]\n\
      Options:\n  \
        --connect <addr>       Upstream GoldSrc server ip:port\n  \
+       --ip <addr>            Own address (default 0.0.0.0, all of them)\n  \
        --port <u16>           UDP port for spectators (default 27020)\n  \
        --delay <f64>          Broadcast delay in seconds (default 30.0)\n  \
        --max-clients <u8>     Maximum spectator slots (default 64)\n  \
@@ -75,6 +78,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 let raw = next_val()?;
                 let addr = resolve_addr(raw)?;
                 opts.connect = Some(addr);
+            }
+            "--ip" => {
+                let raw = next_val()?;
+                opts.ip = raw
+                    .parse()
+                    .map_err(|_| format!("{arg}: invalid address `{raw}`"))?;
             }
             "--port" | "-p" => {
                 let raw = next_val()?;
@@ -129,7 +138,7 @@ fn resolve_addr(raw: &str) -> Result<SocketAddr, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run(opts: CliOptions) -> Result<(), String> {
-    let bind_addr = format!("0.0.0.0:{}", opts.port);
+    let bind_addr = SocketAddr::new(opts.ip, opts.port);
     let cfg = HltvConfig {
         name: opts.name,
         hostname: opts.hostname,
@@ -140,7 +149,7 @@ fn run(opts: CliOptions) -> Result<(), String> {
         record_demo_path: opts.record.clone(),
     };
 
-    let mut proxy = HltvProxy::bind_udp(cfg, &bind_addr)
+    let mut proxy = HltvProxy::bind_udp(cfg, bind_addr)
         .map_err(|e| format!("failed to bind HLTV proxy on {bind_addr}: {e}"))?;
     let listen_addr = proxy.downstream_transport().local_addr();
     info!(
@@ -222,7 +231,7 @@ mod tests {
     #[test]
     fn parses_cli_flags_and_defaults() {
         let def = parse_args(&[]).unwrap().unwrap();
-        assert_eq!(def.port, 27020);
+        assert_eq!((def.ip, def.port), (Ipv4Addr::UNSPECIFIED.into(), 27020));
         assert_eq!(def.delay, 30.0);
         assert_eq!(def.max_clients, 64);
         assert_eq!(def.connect, None);
@@ -231,6 +240,8 @@ mod tests {
         let parsed = parse_args(&s(&[
             "--connect",
             "127.0.0.1:27015",
+            "--ip",
+            "127.0.0.1",
             "--port",
             "27025",
             "--delay",
@@ -245,6 +256,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(parsed.connect, Some("127.0.0.1:27015".parse().unwrap()));
+        assert_eq!(parsed.ip, Ipv4Addr::LOCALHOST);
         assert_eq!(parsed.port, 27025);
         assert_eq!(parsed.delay, 15.5);
         assert_eq!(parsed.max_clients, 128);
@@ -257,6 +269,7 @@ mod tests {
         for bad in [
             &["--delay", "-1"][..],
             &["--port", "notaport"],
+            &["--ip", "localhost"],
             &["--max-clients", "999"],
             &["--connect"],
             &["--unknown"],

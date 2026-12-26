@@ -567,6 +567,7 @@ pub(crate) fn handle_menu_choose_team(
         menus::print_center(eng, slot, text);
         return false;
     }
+    let must_wait = waits_for_next_round(g, slot);
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -574,8 +575,7 @@ pub(crate) fn handle_menu_choose_team(
     else {
         return false;
     };
-    // A player that died and changed teams once may not do it again.
-    if p.team_changed && !p.alive {
+    if must_wait {
         menus::print_center(eng, slot, "#Only_1_Team_Change");
         return false;
     }
@@ -657,6 +657,16 @@ pub(crate) fn handle_menu_choose_team(
     crate::log::joined(g, eng, slot, old, false);
     crate::mod_hooks::team_changed(g, eng, slot, old);
     true
+}
+
+/// A player that died and changed teams once may not do it again in this round. Spectators may while
+/// a plugin lets the round go on: there may be no next one.
+fn waits_for_next_round(g: &GameState, slot: u8) -> bool {
+    let p = g.players.get(usize::from(slot)).and_then(Option::as_ref);
+    p.is_some_and(|p| {
+        let may_play = g.rules.is_held && p.team == Team::Spectator;
+        p.team_changed && !p.alive && !may_play
+    })
 }
 
 /// The `MENU_SLOT_TEAM_SPECT` branch of `HandleMenu_ChooseTeam`: a player may watch when
@@ -863,6 +873,7 @@ pub(crate) fn join_class(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, a
 pub(crate) fn choose_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let freeze = g.rules.is_freeze_period();
     let vip_map = g.rules.map_has_vip_safety_zone();
+    let must_wait = waits_for_next_round(g, slot);
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -873,7 +884,7 @@ pub(crate) fn choose_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) 
     if p.menu == Menu::ChooseAppearance {
         return;
     }
-    if p.team_changed && !p.alive {
+    if must_wait {
         menus::print_center(eng, slot, "#Only_1_Team_Change");
         return;
     }

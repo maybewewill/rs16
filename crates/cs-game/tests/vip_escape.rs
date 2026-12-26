@@ -20,7 +20,7 @@ use common::{Bench, command, discover, enter, entity, join, map_named, spawn_at,
 use cs_assets::bsp::Entity;
 use cs_engine::consts::{SOLID_NOT, SOLID_TRIGGER};
 use cs_engine::{EngineApi, GameDll, ServerConfig, ServerMap};
-use cs_game::CsGame;
+use cs_game::mod_hooks::CsHookSink;
 use cs_game::money::{
     REWARD_CTS_PREVENT_ESCAPE, REWARD_KILLED_VIP, REWARD_LOSER_BONUS_DEFAULT,
     REWARD_TERRORISTS_ESCAPED, REWARD_VIP_ASSASSINATED, REWARD_VIP_ESCAPED,
@@ -28,6 +28,8 @@ use cs_game::money::{
 use cs_game::player::{ArmorType, DEAD_NO, Team, dmg};
 use cs_game::rules::WinStatus;
 use cs_game::weapons::{WeaponId, ammo_index};
+use cs_game::{CsGame, GameState};
+use cs_mod_api::HookAction;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
@@ -523,8 +525,62 @@ fn a_vip_that_spawns_onto_somebody_is_not_assassinated() {
     });
 }
 
+/// A plugin that lets no dead team lose.
+struct Endless;
+
+impl CsHookSink for Endless {
+    fn on_round_end_check(&mut self, _: &mut GameState, _: &mut EngineApi<'_>) -> HookAction {
+        HookAction::Supercede
+    }
+}
+
 #[test]
-fn escape_ratio_ends_the_round() {
+fn a_plugin_does_not_hold_back_the_end_of_the_vip() {
+    for escapes in [false, true] {
+        let mut b = setup_vip_bench(Vec::new(), 4, false);
+        enter(&mut b, 1);
+        join(&mut b, 0, 1, 1);
+        join(&mut b, 1, 2, 1); // the VIP
+        b.run(move |game, eng| {
+            game.set_hook_sink(Box::new(Endless));
+            game.restart_round_now(eng);
+            game.end_freeze_period(eng);
+            game.damage_player(eng, 0, None, 500.0, dmg::GENERIC);
+            assert_eq!(game.state().rules.win_status(), WinStatus::None);
+            if escapes {
+                game.place_player(eng, 1, Vec3::new(3000.0, 0.0, 0.0));
+                cmd_slot(game, eng, 1);
+                assert_eq!(game.state().rules.win_status(), WinStatus::Cts);
+            } else {
+                game.damage_player(eng, 1, None, 500.0, dmg::GENERIC);
+                assert_eq!(game.state().rules.win_status(), WinStatus::Terrorists);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_plugin_holds_back_only_dead_escapers() {
+    let mut b = escape_bench();
+    b.run(|game, eng| {
+        game.set_hook_sink(Box::new(Endless));
+        // Everybody is dead but one, who escapes.
+        game.damage_player(eng, 1, None, 500.0, dmg::GENERIC);
+        game.damage_player(eng, 2, None, 500.0, dmg::GENERIC);
+        assert_eq!(game.state().rules.win_status(), WinStatus::None);
+        game.place_player(eng, 0, Vec3::new(1000.0, 0.0, 0.0));
+        cmd_slot(game, eng, 0);
+        assert_eq!(game.state().rules.win_status(), WinStatus::Terrorists);
+        game.restart_round_now(eng);
+        game.end_freeze_period(eng);
+        game.damage_player(eng, 0, None, 500.0, dmg::GENERIC);
+        game.damage_player(eng, 1, None, 500.0, dmg::GENERIC);
+        assert_eq!(game.state().rules.win_status(), WinStatus::None);
+    });
+}
+
+/// Two terrorists who have to escape, and a counter-terrorist.
+fn escape_bench() -> Bench {
     let mut entities = spawns(4, 4);
     entities.push(sized_zone("func_escapezone", "1000 0 0"));
     let mut b = Bench::with_config(
@@ -563,12 +619,17 @@ fn escape_ratio_ends_the_round() {
         game.end_freeze_period(eng);
         assert_eq!(game.state().rules.num_escapers(), 2);
         assert_eq!(game.state().rules.have_escaped(), 0);
-        // Give T0 armor to verify `not_killed = false` resets T gear on escape round restart.
-        game.state_mut().players[0].as_mut().unwrap().armor = 100.0;
     });
     b.step(6);
     b.probe.clear_messages();
+    b
+}
 
+#[test]
+fn escape_ratio_ends_the_round() {
+    let mut b = escape_bench();
+    // Give T0 armor to verify `not_killed = false` resets T gear on escape round restart.
+    b.run(|game, _| game.state_mut().players[0].as_mut().unwrap().armor = 100.0);
     common::log_on(&mut b);
     // 1 of 2 Ts escapes -> 0.5 >= 0.5 -> `#Terrorists_Escaped`.
     b.run(|game, eng| {
