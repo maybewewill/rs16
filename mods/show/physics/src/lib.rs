@@ -15,6 +15,7 @@ pub mod ground;
 pub mod shape;
 pub mod sim;
 pub mod solver;
+pub mod taken;
 pub mod world;
 
 cs_mod_sdk::cs16_wasm_host_bridge!();

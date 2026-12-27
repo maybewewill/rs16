@@ -5,8 +5,9 @@
 #   right button    held: pulls what you look at and carries it; let go: it falls
 #   left button     throws what you carry; without anything, it kicks what is before you
 #
-# Crates and barrels are bodies of the plugin `physics`. Without it the gun still takes grenades
-# and weapons. For admins with the flag of `gravity_access`; an empty flag is for everybody.
+# Crates and barrels are bodies of the plugin `physics`; with `weapon_physics` the dropped weapons
+# are, too. Without it the gun still takes grenades and weapons. For admins with the flag of
+# `gravity_access`; an empty flag is for everybody.
 
 import math
 from cs16 import mod, Button, HookAction, Plugin
@@ -81,11 +82,12 @@ def aim(player):
     end = mod.trace_line(eye, along(eye, way, REACH), 1).end
     thing = loose_thing(eye, way, math.dist(eye, end) + 20)
     body = 0
-    if thing is None:
-        try:
-            body = physics.ray(eye, end)
-        except AttributeError:
-            pass
+    try:
+        body = physics.body(thing) if thing else physics.ray(eye, end)
+        if body:
+            thing = None  # `physics` moves it
+    except AttributeError:
+        pass
     return body, thing, way
 
 

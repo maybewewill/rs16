@@ -54,7 +54,7 @@ impl<G: GameDll + 'static> ModdedGame<G> {
     }
 
     /// Does everything that a callback of `mod_id` would leave behind: ops, timers, stored values,
-    /// lines for the log. Gives the whole game as it is afterwards. For tools and tests.
+    /// lines for the log, the hooks that it caused itself. Gives the whole game as it is afterwards. For tools and tests.
     pub fn settle(
         &mut self,
         eng: &mut EngineApi<'_>,
@@ -68,6 +68,8 @@ impl<G: GameDll + 'static> ModdedGame<G> {
         let mut all = finalize_outcome_core(&core, mod_id, eng.clock(), 0, 0, &outcome);
         all.push((mod_id.to_string(), ops, Chain::default()));
         apply_side_ops(&core, game.as_deref_mut(), eng, all);
+        let mut now = take_snapshot(&core, game.as_deref(), eng, &services);
+        run_late_hooks(&core, game.as_deref_mut(), eng, &mut now, mod_id);
         let now = take_snapshot(&core, game.as_deref(), eng, &services);
         self.flush_amxx_post_call(eng);
         Refresh {

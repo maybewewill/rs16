@@ -1,6 +1,6 @@
 [mod]
 id = "std_admin"
-name = "Standard Admin Suite (AMXX+)"
+name = "Admin commands and menus"
 version = "1.0.0"
 api_version = 2
 side = "server"

@@ -1,6 +1,6 @@
 [mod]
 id = "semiclip"
-name = "Teammate Semiclip & TransAlpha Fade (C++20)"
+name = "Semiclip"
 version = "1.0.0"
 api_version = 2
 side = "server"

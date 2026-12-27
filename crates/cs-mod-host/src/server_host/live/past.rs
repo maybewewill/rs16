@@ -24,6 +24,8 @@ pub(in crate::server_host) struct Past {
     seconds: BTreeMap<String, f64>,
     /// What the engine was told last.
     told: f64,
+    /// The way back was ended: the game goes on in a moment.
+    stopped: bool,
     /// A plugin went: what it made of the game must not come back without it.
     close: bool,
 }
@@ -81,16 +83,27 @@ impl Call<'_, '_> {
         let speed = self.positive(1, Some(1.0))?;
         // No further than there is something to go back to.
         let ago = ago.min(self.eng.past_kept());
-        Ok(seconds(self.eng.go_back(ago, speed)))
+        let goes = self.eng.go_back(ago, speed);
+        if goes.is_some() {
+            self.classes(|c| c.past.stopped = false);
+        }
+        Ok(seconds(goes))
+    }
+
+    /// The seconds that are left; none once somebody has ended it.
+    fn way_back(&self) -> Option<f64> {
+        let left = self.eng.going_back();
+        left.filter(|_| !self.classes(|c| c.past.stopped))
     }
 
     fn past_left(&mut self) -> Answer {
-        Ok(seconds(self.eng.going_back()))
+        Ok(seconds(self.way_back()))
     }
 
     fn past_stop(&mut self) -> Answer {
-        let goes = self.eng.going_back().is_some();
+        let goes = self.way_back().is_some();
         self.eng.stop_going_back();
+        self.classes(|c| c.past.stopped |= goes);
         Ok(goes.into())
     }
 

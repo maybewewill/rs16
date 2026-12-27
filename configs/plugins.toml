@@ -192,7 +192,8 @@ runtime = "python"
 
 # --- Part G: Rigid bodies, a gravity gun and portals (docs/physics-and-portals.md) ---
 # `physics` (Rust -> WASM) lets crates and barrels fall and fly; `crates`, `gravity_gun` and
-# `portals` are commands for admins and work with it.
+# `portals` are commands for admins and work with it. `weapon_physics` needs it, too: dropped
+# weapons tumble, bounce and slide.
 [[plugins]]
 path = "../mods/show/physics"
 enabled = false
@@ -200,6 +201,11 @@ runtime = "wasm"
 
 [[plugins]]
 path = "../mods/show/crates.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/show/weapon_physics.py"
 enabled = false
 runtime = "python"
 

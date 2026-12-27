@@ -8,7 +8,7 @@ use super::{
 };
 use crate::live::{LiveError, LiveValue};
 use crate::runtime::{CALL_DROP, CALL_LAST};
-use cs_mod_api::AdminFlags;
+use cs_mod_api::{AdminFlags, TeamKind};
 use glam::Vec3;
 
 #[derive(Default)]
@@ -40,6 +40,8 @@ pub(in crate::server_host) struct Classes {
     unused: Vec<(String, i32)>,
     /// The plugin whose calls from its loading are being done.
     loading: Option<String>,
+    /// Nothing here is for a game: see [`super::trial`].
+    pub trial: bool,
     pub(super) commands: super::commands::PluginCommands,
     pub(super) weapons: super::custom::Listeners,
     pub(in crate::server_host) asks: super::asks::Asks,
@@ -356,15 +358,18 @@ impl Call<'_, '_> {
         }
     }
 
-    /// "t" or "ct", or nothing for both.
+    /// One of the two teams that play as [`TeamKind::parse`] knows it, or nothing for both.
     pub(super) fn team(&self, at: usize) -> Result<Option<Team>, LiveError> {
-        match self.arg(at) {
-            LiveValue::None => Ok(None),
-            LiveValue::Int(1) => Ok(Some(Team::Terrorist)),
-            LiveValue::Int(2) => Ok(Some(Team::Ct)),
-            LiveValue::Text(name) if name.eq_ignore_ascii_case("t") => Ok(Some(Team::Terrorist)),
-            LiveValue::Text(name) if name.eq_ignore_ascii_case("ct") => Ok(Some(Team::Ct)),
-            _ => Err(self.wrong(at, "\"t\" or \"ct\"")),
+        let team = match self.arg(at) {
+            LiveValue::None => return Ok(None),
+            LiveValue::Int(number @ 1..=2) => Some(TeamKind::from_i32(*number as i32)),
+            LiveValue::Text(name) => TeamKind::parse(name),
+            _ => None,
+        };
+        match team {
+            Some(TeamKind::Terrorist) => Ok(Some(Team::Terrorist)),
+            Some(TeamKind::Ct) => Ok(Some(Team::Ct)),
+            _ => Err(self.wrong(at, "\"t\" or \"ct\", or a team's number 1 or 2")),
         }
     }
 

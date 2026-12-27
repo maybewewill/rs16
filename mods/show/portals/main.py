@@ -26,6 +26,7 @@ SKY = -6
 STANDING, DUCKED = 1, 3  # hulls of a player
 ON_GROUND = 512
 FALL = 32
+AXES = (1, 0, 0), (0, 1, 0), (0, 0, 1)
 
 
 @mod.info(id="portals", version="1.0.0")
@@ -138,15 +139,15 @@ def pass_all(a, b):
     for e in mod.entities_in_sphere(a.at, 110):
         if e.index == 0 or e.solid == 4 or e.movetype in (0, 12):
             continue  # the world, doors and things that hang on others
-        crate = e.classname == "physics_body"
-        if e.movetype == 8 and not crate:
+        body = body_of(e)
+        if e.movetype == 8 and not body:
             continue  # spectators and the portals themselves
         speed, now = e.velocity, mod.time
         before = seen.get(e.index)
         seen[e.index] = (speed, now)
         came_from, since = rest.get(e.index, (None, -1))
         # A crate moves with the next step of `physics`, and until then one still sees it here.
-        if now - since < (0.4 if came_from is a else 0.05 if crate else 0):
+        if now - since < (0.4 if came_from is a else 0.05 if body else 0):
             continue
         # A wall takes the speed away at once, so the one before counts, too.
         if before and now - before[1] < 0.1 and dot(before[0], a.out) < dot(speed, a.out):
@@ -154,12 +155,24 @@ def pass_all(a, b):
         mins, maxs = e.mins, e.maxs
         middle = tuple(o + (p + q) / 2 for o, p, q in zip(e.origin, mins, maxs))
         half = tuple((q - p) / 2 for p, q in zip(mins, maxs))
+        if body and half == (0, 0, 0):
+            half = tuple(physics.reach(body, axis) for axis in AXES)  # a dropped weapon
         gap = a.gap(middle) - reach(half, a.out)
         into = -dot(speed, a.out)
         if a.out[2] > 0.7 or walks_into(e, a):
             into = max(into, 30)
         if into > 20 and -20 < gap < 1 + into * 0.03 and a.off(middle) < SIDE - 6:
-            send(e, middle, half, speed, a, b)
+            send(e, body, middle, half, speed, a, b)
+
+
+def body_of(e):
+    """The number of a crate or a weapon that `physics` moves; 0 for everything else."""
+    if e.index <= 32 or e.movetype != 8:
+        return 0
+    try:
+        return physics.body(e.index)
+    except AttributeError:
+        return 0
 
 
 def reach(half, way):
@@ -177,10 +190,10 @@ def walks_into(e, a):
     return player and player.entity.button & Button.FORWARD and dot(look(0, e.v_angle[1]), a.out) < -0.5
 
 
-def send(e, middle, half, speed, a, b):
+def send(e, body, middle, half, speed, a, b):
     way = turned(between(a.at, middle), a, b)
     # Players stay upright, and crates turn with the way.
-    old = a if e.classname == "physics_body" else b
+    old = a if body else b
     # As far from the middle of the hole as before, but with the whole box in it.
     side = []
     for axis, was in ((b.up, old.up), (b.left, old.left)):
@@ -195,8 +208,8 @@ def send(e, middle, half, speed, a, b):
     if player:
         if not send_player(player, e, to, speed, a, b):
             return
-    elif e.classname == "physics_body":
-        body, back = physics.body(e.index), along((0, 0, 0), (a.out, -1))
+    elif body:
+        back = along((0, 0, 0), (a.out, -1))
         shift = between(along(b.at, (way, 1)), to)
         physics.through(body, a.at, angles(back, a.up), along(b.at, (shift, 1)), angles(b.out, b.up))
         physics.push(body, along((0, 0, 0), (b.out, more)))

@@ -32,6 +32,7 @@ mod hashes;
 mod hits;
 mod huds;
 mod items;
+mod loads;
 mod looking;
 mod looks;
 pub(super) mod map;
@@ -53,6 +54,7 @@ mod sounds;
 mod stats;
 mod tasks;
 mod things;
+pub(super) mod trial;
 mod vaults;
 mod view;
 mod voice;
@@ -84,6 +86,7 @@ const TOPICS: &[&[Function]] = &[
     hits::FUNCTIONS,
     huds::FUNCTIONS,
     items::FUNCTIONS,
+    loads::FUNCTIONS,
     looking::FUNCTIONS,
     messages::FUNCTIONS,
     modes::FUNCTIONS,
@@ -133,6 +136,7 @@ use When::{Live, Load};
 pub(super) use classes::{Classes, round_starts, tick as tick_classes};
 pub(super) use data::joined as player_joined;
 pub(super) use huds::other_text;
+pub(super) use loads::item_class;
 pub(super) use looking::{CallWatch, tick_watch};
 pub(super) use looks::{
     box_dropped, deployed as weapon_deployed, model_to_wear, spawned as player_spawned,
@@ -244,6 +248,7 @@ impl LiveHost for HostLive<'_, '_> {
                             game,
                             eng,
                             args,
+                            counted: "argument",
                             touched: Touched::default(),
                             work: Cell::new(0),
                             missed: Cell::new(false),
@@ -283,6 +288,8 @@ struct Call<'a, 'e> {
     game: Option<&'a mut GameState>,
     eng: &'a mut EngineApi<'e>,
     args: &'a [LiveValue],
+    /// What `args` are, for the errors: the arguments, or the values of a row in one of them.
+    counted: &'static str,
     touched: Touched,
     /// What it did with files, in KB: the plugin pays for it.
     work: Cell<u64>,
@@ -362,7 +369,7 @@ impl<'a> Call<'a, '_> {
     }
 
     fn wrong(&self, at: usize, wanted: &str) -> LiveError {
-        LiveError::value(format!("argument {} must be {wanted}", at + 1))
+        LiveError::value(format!("{} {} must be {wanted}", self.counted, at + 1))
     }
 
     fn int(&self, at: usize) -> Result<i64, LiveError> {

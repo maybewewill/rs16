@@ -152,9 +152,14 @@ impl Call<'_, '_> {
         });
         let fields = names.collect::<Result<Vec<_>, _>>()?;
         let mut gone = Vec::new();
-        for row in self.list(1)? {
+        let rows = self.list(1)?;
+        if !rows.iter().all(|row| matches!(row, LiveValue::List(_))) {
+            return Err(self.wrong(1, "a list of rows"));
+        }
+        self.counted = "in a row, value";
+        for row in rows {
             let LiveValue::List(row) = row else {
-                return Err(self.wrong(1, "a list of rows"));
+                continue;
             };
             if row.len() != fields.len() + 1 {
                 return Err(LiveError::value(format!(
@@ -237,9 +242,14 @@ impl Call<'_, '_> {
     fn trace_lines(&mut self) -> Answer {
         let (filter, skip) = self.passes(1)?;
         let mut hits = Vec::new();
-        for line in self.list(0)? {
+        let lines = self.list(0)?;
+        if !lines.iter().all(|line| matches!(line, LiveValue::List(_))) {
+            return Err(self.wrong(0, "a list of starts and ends"));
+        }
+        self.counted = "in a line, value";
+        for line in lines {
             let LiveValue::List(line) = line else {
-                return Err(self.wrong(0, "a list of starts and ends"));
+                continue;
             };
             self.args = line;
             let (start, end) = (self.vec3(0)?, self.vec3(1)?);
@@ -251,6 +261,7 @@ impl Call<'_, '_> {
     /// What is in each of many places: `CONTENTS_WATER` and so on.
     fn contents_at(&mut self) -> Answer {
         self.args = self.list(0)?;
+        self.counted = "place";
         let places = (0..self.args.len()).map(|at| self.vec3(at));
         let kinds = places.map(|p| Ok(LiveValue::Int(self.eng.point_contents_ents(p?).into())));
         kinds.collect::<Result<_, _>>().map(LiveValue::List)

@@ -866,7 +866,7 @@ impl Call<'_, '_> {
         })?
         .then_some(())
         .ok_or_else(|| LiveError::value("the mode has a side with this name already"))?;
-        if !sound.is_empty() {
+        if !sound.is_empty() && !self.classes(|c| c.trial) {
             cs_hooks::precache_plugin_sound(self.eng, &sound);
             let wanted = (self.mod_id.to_string(), sound);
             lock(self.core).init_sounds.push(wanted);
@@ -887,6 +887,12 @@ impl Call<'_, '_> {
             return Err(LiveError::value(format!("the mode has no side `{side}`")));
         }
         let new = self.mode(|m| Running::new(m))?;
+        if (self.the_game()).is_some_and(|g| !g.rules.game_started()) {
+            info!(
+                "[{}] the mode `{}` waits: the first round begins when both teams have a player",
+                self.mod_id, new.name
+            );
+        }
         self.classes(|c| match &c.modes.now {
             Some(now) if (&now.mod_id, &now.name) != (&new.mod_id, &new.name) => {
                 Err(LiveError::value(format!(
@@ -983,10 +989,10 @@ impl Call<'_, '_> {
     /// `mode_win`.
     fn end_round(&mut self) -> Answer {
         let winner = match self.arg(0) {
-            LiveValue::None | LiveValue::Int(0) => None,
-            LiveValue::Int(1) => Some(Team::Terrorist),
-            LiveValue::Int(2) => Some(Team::Ct),
-            _ => return Err(LiveError::value("the winner is 1, 2, or 0 for a draw")),
+            LiveValue::Int(0) => None,
+            _ => self.team(0).map_err(|_| {
+                LiveError::value("the winner is \"t\", \"ct\", 1 or 2, or 0 or None for a draw")
+            })?,
         };
         let text = self.text_or_none(1)?.unwrap_or_default();
         self.touched.all = true;

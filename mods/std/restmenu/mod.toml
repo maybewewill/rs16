@@ -1,6 +1,6 @@
 [mod]
 id = "std_restmenu"
-name = "Standard Weapon Restrict Menu (C++20)"
+name = "Weapon restrictions"
 version = "1.0.0"
 api_version = 2
 side = "server"

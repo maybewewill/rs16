@@ -65,7 +65,11 @@ pub(super) fn tick(
 ) {
     let closed = {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let mut closed = core.services.lock().menus.take_covered();
+        let mut closed = {
+            let menus = &mut core.services.lock().menus;
+            menus.expire(eng.clock());
+            menus.take_covered()
+        };
         let (now, told) = (eng.time(), &mut core.classes.covered_menus);
         told.retain(|told| (0.0..ONCE_IN).contains(&(now - told.at)));
         closed.retain(|menu| {
@@ -86,6 +90,9 @@ pub(super) fn tick(
         let game = game.as_deref_mut();
         leave_menu(core_arc, game, eng, menu);
     }
+    let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let waits = |menu| core.screens.waits_with_menu(menu);
+    core.services.lock().menus.sweep(waits);
 }
 
 /// Tells the plugin of a menu that the player chose to leave it.

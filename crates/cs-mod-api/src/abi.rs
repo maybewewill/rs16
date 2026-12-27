@@ -263,12 +263,21 @@ impl HookId {
             | Self::ClientCvarValue
             | Self::CvarChanged
             | Self::LogEvent
+            | Self::PlayerDeath
             | Self::Rewound
             | Self::TeamChange
             | Self::WeaponBoxDropped => phase == HookPhase::Post,
             Self::BuyAttempt
+            | Self::EngCenterPrint
+            | Self::EngChangeLevel
+            | Self::EngClientPrint
+            | Self::EngEmitSound
+            | Self::EngKick
+            | Self::EngRemoveEntity
+            | Self::EngSendUserMsg
             | Self::MapKeyValues
             | Self::PlayerBlind
+            | Self::PlayersShouldCollide
             | Self::RoundEndCheck
             | Self::SpawnPoint
             | Self::Bullet => phase == HookPhase::Pre,

@@ -2,6 +2,7 @@
 
 use cs_engine::MoveFilter;
 use cs_mod_api::Permission::{Entities, Files, Traces};
+use cs_mod_api::TeamKind;
 use cs_pm::pm::math::angle_vectors;
 
 use super::*;
@@ -149,6 +150,7 @@ impl Call<'_, '_> {
         };
         let extra = match self.arg(from + 5) {
             LiveValue::None => String::new(),
+            LiveValue::Int(team) => team.to_string(),
             _ => self.text(from + 5)?,
         };
         let place = match kind.as_str() {
@@ -161,10 +163,10 @@ impl Call<'_, '_> {
             }
             "point" => Place::Point { at: a, yaw },
             "spawn" => {
-                let team = match extra.to_ascii_lowercase().as_str() {
-                    "" => PlaceTeam::Both,
-                    "t" => PlaceTeam::T,
-                    "ct" => PlaceTeam::Ct,
+                let team = match TeamKind::parse(&extra) {
+                    None if extra.is_empty() => PlaceTeam::Both,
+                    Some(TeamKind::Terrorist) => PlaceTeam::T,
+                    Some(TeamKind::Ct) => PlaceTeam::Ct,
                     _ => return Err(self.wrong(from + 5, "\"t\", \"ct\" or nothing")),
                 };
                 Place::Spawn { at: a, yaw, team }

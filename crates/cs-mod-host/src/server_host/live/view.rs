@@ -6,6 +6,7 @@ use super::*;
 
 pub(super) const FUNCTIONS: &[Function] = &[
     ("view_get", Permission::Entities, Live, |c| c.view_get()),
+    ("view_other", Permission::Entities, Live, |c| c.view_other()),
     ("view_set", Permission::Entities, Live, |c| c.view_set()),
     ("view_camera", Permission::Entities, Live, |c| {
         c.view_camera()
@@ -27,6 +28,14 @@ impl Call<'_, '_> {
         Ok(entity_value(Some(
             self.eng.view_entity(slot).unwrap_or(own),
         )))
+    }
+
+    /// `view_other(player)`: the entity it looks through, nothing if these are its own eyes.
+    fn view_other(&mut self) -> Answer {
+        let slot = self.player(0)?;
+        let own = self.eng.client_edict(slot);
+        let through = self.eng.view_entity(slot).filter(|id| *id != own);
+        Ok(entity_value(through))
     }
 
     /// `view_set(player, entity)`: through its own eyes again without an entity.

@@ -2,8 +2,10 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use cs_engine::precache::ModelLoader;
 use cs_engine::{ConsoleOutcome, Server, ServerAssets, ServerConfig, ServerMap};
 use cs_game::{CsGame, GameState};
 use cs_mod_host::live::{LiveError, LiveHost, LiveValue};
@@ -17,14 +19,15 @@ use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::{DeltaRegistry, GoldSrcUserCmd};
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_transport::{LoopbackEndpoint, LoopbackHub, PeerAddr};
+use cs_transport::{LoopbackEndpoint, LoopbackHub, PacketTransport, PeerAddr, TransportError};
 use glam::Vec3;
 
 /// Seconds of game time in one frame.
 const FRAME: f64 = 0.01;
-/// After so much game time or real time a test is ended.
+/// After so much game time or real time a test is ended. A server built without `--release` is many
+/// times slower.
 const MAX_GAME_TIME: f64 = if cfg!(test) { 300.0 } else { 3600.0 };
-const MAX_REAL_TIME: Duration = Duration::from_secs(60);
+const MAX_REAL_TIME: Duration = Duration::from_secs(if cfg!(debug_assertions) { 600 } else { 60 });
 /// The longest wait for a player to be in the game, in seconds.
 const JOIN: f64 = 10.0;
 /// The game drops a line of the chat that comes sooner after the last one of the same player.
@@ -35,9 +38,33 @@ const TRAPPED: &str = "WASM mod trapped or exceeded limits: ";
 
 type Loader = dyn Fn(&str) -> Result<ServerMap, String>;
 
+/// Each player has an address of their own, as on a server on the internet. The server makes the
+/// Steam id from it, so the players of a test do not share one id as players on this computer do.
+struct Homes(LoopbackHub);
+
+impl PacketTransport for Homes {
+    fn recv(&mut self) -> Option<(PeerAddr, Vec<u8>)> {
+        let (from, data) = self.0.recv()?;
+        let PeerAddr::Loopback(id) = from else {
+            return Some((from, data));
+        };
+        let [_, a, b, c] = id.to_be_bytes();
+        Some((PeerAddr::Udp(([10, a, b, c], 27005).into()), data))
+    }
+
+    fn send(&mut self, to: PeerAddr, data: &[u8]) -> Result<(), TransportError> {
+        let PeerAddr::Udp(SocketAddr::V4(home)) = to else {
+            return self.0.send(to, data);
+        };
+        let [_, a, b, c] = home.ip().octets();
+        let id = u32::from_be_bytes([0, a, b, c]);
+        self.0.send(PeerAddr::Loopback(id), data)
+    }
+}
+
 pub struct World {
     server: Server<ModdedGame<CsGame>>,
-    hub: LoopbackHub,
+    hub: Homes,
     players: BTreeMap<u8, Player>,
     maps: Box<Loader>,
     now: f64,
@@ -70,7 +97,12 @@ fn failed(why: impl Into<String>) -> LiveError {
 }
 
 impl World {
-    pub fn new(host: ServerModHost, map: &str, maps: Box<Loader>) -> Result<Self, String> {
+    pub fn new(
+        host: ServerModHost,
+        map: &str,
+        maps: Box<Loader>,
+        models: Option<ModelLoader>,
+    ) -> Result<Self, String> {
         let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
         for (name, value) in [
             ("mp_freezetime", "0"),
@@ -92,11 +124,14 @@ impl World {
             ModdedGame::new(CsGame::new(), host),
             DeltaRegistry::cs16_default(),
             cvars,
-            ServerAssets::default(),
+            ServerAssets {
+                model_loader: models,
+                ..ServerAssets::default()
+            },
         );
         Ok(Self {
             server,
-            hub: LoopbackHub::new(),
+            hub: Homes(LoopbackHub::new()),
             players: BTreeMap::new(),
             maps,
             now: 0.0,
@@ -248,7 +283,7 @@ impl World {
                 "[[admins]]\nauth = \"{name}\"\naccess = \"abcdefghijklmnopqrstu\"\n"
             ));
         }
-        let endpoint = self.hub.connect();
+        let endpoint = self.hub.0.connect();
         let config = ProbeConfig {
             name: name.to_string(),
             steam_id: 76_561_197_960_265_728 + u64::from(endpoint.id()),
@@ -278,9 +313,10 @@ impl World {
         let slot = slot.map(|(slot, ..)| slot);
         let slot = slot.ok_or_else(|| failed(format!("{name} was sent away")))?;
         self.players.insert(slot, player);
-        self.send(slot, &format!("jointeam {team}"))?;
+        // What plugins told the player on the way in stays: a test may ask for the greeting.
+        self.write(slot, &format!("jointeam {team}"))?;
         if team != 6 {
-            self.send(slot, "joinclass 1")?;
+            self.write(slot, "joinclass 1")?;
             self.run(0.3)?;
             self.round_goes_on()?;
         }
@@ -296,9 +332,13 @@ impl World {
 
     /// Sends a command as the console of the player would, and waits until the answer is there.
     fn send(&mut self, slot: u8, line: &str) -> Step {
-        let player = self.player(slot)?;
-        player.seen.clear();
-        player.probe.send_stringcmd(line);
+        self.player(slot)?.seen.clear();
+        self.write(slot, line)
+    }
+
+    /// The same, and what the player was told before still counts.
+    fn write(&mut self, slot: u8, line: &str) -> Step {
+        self.player(slot)?.probe.send_stringcmd(line);
         self.run(0.1)?;
         Ok(LiveValue::None)
     }

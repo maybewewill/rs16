@@ -57,6 +57,54 @@ def pick(player, info):
 "#;
 
 #[test]
+fn a_plugin_hears_at_once_what_its_test_did() {
+    let plugin = r#"
+from cs16 import mod, Team
+
+mod.info(id="ends", permissions=["entities"])
+heard = []
+
+@mod.hook("round_end", phase="post")
+def ended(ev):
+    heard.append(mod.round.winner)
+
+def test_the_end_of_a_round(t):
+    t.player("Ann", team="t")
+    t.player("Bob")
+    heard.clear()
+    assert mod.end_round(Team.CT)
+    assert heard == [], heard
+    t.wait(0.1)
+    assert heard == [2], heard
+"#;
+    let files = Files::new("ends", &[("ends.py", plugin)]);
+    let (lines, done) = files.run("ends.py", &[]);
+    assert_eq!(done, Ok((2, 0)), "{lines:?}");
+}
+
+#[test]
+fn every_player_has_an_own_id() {
+    let plugin = r#"
+from cs16 import mod, PlayerData
+
+mod.info(id="ids", permissions=["storage"])
+data = PlayerData(wins=0)
+
+def test_two_players(t):
+    ann, bob = t.player("Ann"), t.player("Bob", team="t")
+    assert ann.steamid != bob.steamid, ann.steamid
+    data[ann].wins = 3
+    mod.storage[bob.steamid] = 5
+    t.change_map("other")
+    assert (data[ann].wins, data[bob].wins) == (3, 0)
+    assert mod.storage.get(bob.steamid) == "5" and mod.storage.get(ann.steamid) is None
+"#;
+    let files = Files::new("ids", &[("ids.py", plugin)]);
+    let (lines, done) = files.run("ids.py", &[]);
+    assert_eq!(done, Ok((2, 0)), "{lines:?}");
+}
+
+#[test]
 fn a_test_waits_while_the_server_calls_its_plugin() {
     let files = Files::new(
         "good",
@@ -314,6 +362,58 @@ def test_another_map_begins_with_one(t):
     assert_eq!(done, Ok((3, 0)), "{lines:#?}");
 }
 
+/// A greeting comes while the player still joins.
+#[test]
+fn what_a_plugin_says_to_a_player_who_joins_is_seen() {
+    let source = r#"
+from cs16 import mod
+
+@mod.info(id="hello", permissions=["messages"])
+def info():
+    pass
+
+@mod.hook("client_put_in_server", phase="post")
+def joined(ev):
+    ev.player.chat(f"Welcome, {ev.player.name}")
+
+def test_greeting(t):
+    ann = t.player("Ann")
+    t.expect(ann, "Welcome, Ann")
+    t.command(ann, "say hi")
+    assert not t.saw(ann, "Welcome, Ann")
+    ben = t.player("Ben", team="spectator")
+    assert len([line for line in t.texts(ben) if "Welcome, Ben" in line]) == 1
+    assert not t.saw(ann, "Welcome, Ben")
+"#;
+    let files = Files::new("hello", &[("hello.py", source)]);
+    let (lines, done) = files.run("hello.py", &[]);
+    assert_eq!(done, Ok((2, 0)), "{lines:#?}");
+}
+
+/// What only the map can refuse is an error too: here a command that another plugin has.
+#[test]
+fn a_declaration_that_fails_on_the_map_fails_the_run() {
+    let shop = |id: &str, more: &str| {
+        format!(
+            "from cs16 import mod, Shop\n\
+             @mod.info(id=\"{id}\", permissions=[\"menus\", \"messages\"])\n\
+             def info():\n    pass\n\
+             shop = Shop(\"{id}\", command=\"/goods\")\n{more}"
+        )
+    };
+    let test = shop("two_test", "def test_nothing(t):\n    t.wait(1)\n");
+    let files = Files::new(
+        "two",
+        &[("two.py", &shop("two", "")), ("two_test.py", &test)],
+    );
+    let (lines, done) = files.run("two.py", &[]);
+    assert!(
+        done.is_err() || done.is_ok_and(|(_, bad)| bad > 0),
+        "{lines:#?}"
+    );
+    assert!(lines.join("\n").contains("/goods"), "{lines:#?}");
+}
+
 #[test]
 fn the_vip_menu_opens_in_round_two_and_key_0_gives_nothing() {
     let tests = r#"
@@ -414,6 +514,9 @@ fn every_new_rust_plugin_passes_its_tests() {
         let dir = &source.0.0;
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::rename(dir.join("lib.rs"), dir.join("src/lib.rs")).unwrap();
+        // The versions of the game's own list: one that was withdrawn since would be refused without.
+        let list = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+        std::fs::copy(list, dir.join("Cargo.lock")).unwrap();
         let mut cargo = std::process::Command::new(env!("CARGO"));
         cargo.args(["build", "--offline", "--release", "--jobs", "2"]);
         cargo.args(["--target", "wasm32-unknown-unknown", "--target-dir"]);
@@ -425,4 +528,62 @@ fn every_new_rust_plugin_passes_its_tests() {
         let wasm = std::fs::read(wasm.join(format!("{name}.wasm"))).unwrap();
         all_green(&new_plugin(kind, "rs", "server.wasm", &wasm), name);
     }
+}
+
+#[test]
+fn a_plugin_that_the_tested_one_needs_runs_beside_it() {
+    let files = Files::new(
+        "with",
+        &[
+            (
+                "sums.py",
+                r#"
+from cs16 import mod
+
+@mod.info(id="sums", permissions=["rpc"])
+def info():
+    pass
+
+@mod.export_fn("sums.add")
+def add(a, b):
+    return a + b
+"#,
+            ),
+            (
+                "asks.py",
+                r#"
+from cs16 import mod, Plugin
+
+@mod.info(id="asks", permissions=["rpc"])
+def info():
+    pass
+
+def test_it_answers(t):
+    assert Plugin("sums").add(2, 3) == 5
+"#,
+            ),
+        ],
+    );
+    let sums = files.0.0.join("sums.py").to_string_lossy().into_owned();
+    let (lines, done) = files.run("asks.py", &["--with", &sums]);
+    assert_eq!(done, Ok((2, 0)), "{lines:?}");
+    let (lines, done) = files.run("asks.py", &[]);
+    assert_eq!(done, Ok((1, 1)), "{lines:?}");
+    let (_, done) = files.run("asks.py", &["--with", "nowhere.py"]);
+    assert!(done.unwrap_err().contains("nowhere.py"));
+
+    // The file with the tests can name it, too; given twice it still runs once.
+    let test = "def test_more(t):\n    pass\n";
+    let write = |name: &str| {
+        let text = format!("# --with {name}\n{test}");
+        std::fs::write(files.0.0.join("asks_test.py"), text).unwrap();
+    };
+    write("sums.py");
+    for more in [&[][..], &["--with", &sums]] {
+        let (lines, done) = files.run("asks.py", more);
+        assert_eq!(done, Ok((3, 0)), "{lines:?}");
+    }
+    write("gone.py");
+    let (_, done) = files.run("asks.py", &[]);
+    assert!(done.unwrap_err().contains("gone.py"));
 }

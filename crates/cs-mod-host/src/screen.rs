@@ -1,6 +1,7 @@
 //! What mods put on the screen of a player, and what a spawn does to it: the `ResetHUD` of the next
 //! client data update, which waits for a command of the player, closes the menu and empties every
-//! text slot. The ops of a spawn hook wait for it, and the status lines of clients without client mods come again.
+//! text slot. The engine throws away what is said to a player who is just being put in the server;
+//! that waits, too. The ops of a spawn hook wait for it, and the status lines of clients without client mods come again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +17,8 @@ const HOLD_SECS: f32 = 3.0;
 pub(crate) struct Screens {
     /// The player whose spawn hook runs.
     pub spawning: Option<u8>,
+    /// The player whose `client_put_in_server` hooks run.
+    pub entering: Option<u8>,
     waiting: Vec<(String, EngineOp)>,
     lines: BTreeMap<(u8, u8), Line>,
     /// The mods whose own panel a player's client has taken; it draws what the lines would tell.
@@ -42,22 +45,44 @@ fn screen_of(op: &EngineOp) -> Option<u8> {
     }
 }
 
+/// The only player who gets a message of the op.
+fn reader_of(op: &EngineOp) -> Option<u8> {
+    match op {
+        EngineOp::PrintClient { slot, .. } => Some(*slot),
+        EngineOp::PlainHud(s) => Some(s.slot),
+        EngineOp::ShowMotd(s) => Some(s.slot),
+        EngineOp::SayText { slot, .. } | EngineOp::SendCustomUserMsg { slot, .. } => *slot,
+        EngineOp::ScreenShake(s) => s.slot,
+        op => screen_of(op),
+    }
+}
+
 /// Whether the time has come; a new map starts its clock again.
 fn reached(due: f64, now: f64) -> bool {
     due <= now || due > now + REFRESH_SECS
 }
 
 impl Screens {
-    /// Keeps back the ops of a spawn hook that the `ResetHUD` would clear; gives the others.
+    /// Keeps back the ops of a spawn hook that the `ResetHUD` would clear, and all that is told to
+    /// a player who is being put in the server; gives the others.
     pub fn hold_back(&mut self, mod_id: &str, ops: Vec<EngineOp>) -> Vec<EngineOp> {
-        let Some(slot) = self.spawning else {
+        if self.spawning.is_none() && self.entering.is_none() {
             return ops;
-        };
-        let (held, rest) = ops.into_iter().partition(|op| screen_of(op) == Some(slot));
+        }
+        let is_for = |slot: Option<u8>, reader: Option<u8>| slot.is_some() && slot == reader;
+        let (held, rest) = ops.into_iter().partition(|op| {
+            is_for(self.spawning, screen_of(op)) || is_for(self.entering, reader_of(op))
+        });
         let held: Vec<EngineOp> = held;
         self.waiting
             .extend(held.into_iter().map(|op| (mod_id.to_string(), op)));
         rest
+    }
+
+    /// Whether this menu is still to be shown.
+    pub fn waits_with_menu(&self, menu_id: u32) -> bool {
+        let mut waiting = self.waiting.iter();
+        waiting.any(|(_, op)| matches!(op, EngineOp::MenuDisplay(s) if s.menu_id == menu_id))
     }
 
     pub fn spawned(&mut self, slot: u8, now: f64) {
@@ -117,7 +142,7 @@ impl Screens {
     pub fn clear_slot(&mut self, slot: u8) {
         self.panels.retain(|(s, _)| *s != slot);
         self.lines.retain(|(s, _), _| *s != slot);
-        self.waiting.retain(|(_, op)| screen_of(op) != Some(slot));
+        self.waiting.retain(|(_, op)| reader_of(op) != Some(slot));
     }
 
     /// A mod that is gone shows nothing any more.
@@ -126,17 +151,19 @@ impl Screens {
         self.waiting.retain(|(owner, _)| owner != mod_id);
     }
 
-    /// What is due: the ops of spawn hooks with their mod, and the status lines. `resetting`
-    /// tells whether the `ResetHUD` of a player is still to come.
+    /// What is due: the ops that were held back with their mod, and the status lines. `resetting`
+    /// tells whether the `ResetHUD` of a player is still to come, `here` who is in the game.
     pub fn due(
         &mut self,
         now: f64,
         resetting: impl Fn(u8) -> bool,
+        here: impl Fn(u8) -> bool,
     ) -> (Vec<(String, EngineOp)>, Vec<HudMessageSpec>) {
-        let ops = self
-            .waiting
-            .extract_if(.., |(_, op)| !screen_of(op).is_some_and(&resetting))
-            .collect();
+        let can_come = |op: &EngineOp| {
+            reader_of(op).is_none_or(&here) && !screen_of(op).is_some_and(&resetting)
+        };
+        let ops = self.waiting.extract_if(.., |(_, op)| can_come(op));
+        let ops = ops.collect();
         let mut lines = Vec::new();
         for line in self.lines.values_mut() {
             if reached(line.due, now) && !resetting(line.spec.slot) {
@@ -182,7 +209,7 @@ mod tests {
     }
 
     fn texts(s: &mut Screens, now: f64) -> Vec<String> {
-        s.due(now, |_| false)
+        s.due(now, |_| false, |_| true)
             .1
             .into_iter()
             .map(|m| m.text)
@@ -201,7 +228,10 @@ mod tests {
         s.spawned(1, 12.5);
         assert_eq!(texts(&mut s, 12.7), ["A"], "after the ResetHUD of a spawn");
         s.spawned(0, 12.8);
-        assert!(s.due(13.0, |slot| slot == 0).1.is_empty(), "before it");
+        assert!(
+            s.due(13.0, |slot| slot == 0, |_| true).1.is_empty(),
+            "before it"
+        );
         assert_eq!(texts(&mut s, 13.5), ["A"]);
         assert_eq!(texts(&mut s, 1.0), ["A"], "the clock of a new map");
         let gone = s.set_line("m", line(0, ""), 2.0).unwrap();
@@ -250,11 +280,29 @@ mod tests {
         let now = s.hold_back("m", vec![menu(3), menu(4)]);
         assert!(matches!(now[..], [EngineOp::ShowMenu { slot: 4, .. }]));
         s.spawning = None;
-        assert!(s.due(9.0, |slot| slot == 3).0.is_empty());
-        let late = s.due(9.1, |_| false).0;
+        assert!(s.due(9.0, |slot| slot == 3, |_| true).0.is_empty());
+        let late = s.due(9.1, |_| false, |_| true).0;
         assert!(matches!(&late[..], [(id, EngineOp::ShowMenu { slot: 3, .. })] if id == "m"));
-        assert!(s.due(9.2, |_| false).0.is_empty());
+        assert!(s.due(9.2, |_| false, |_| true).0.is_empty());
     }
+
+    #[test]
+    fn what_is_said_to_a_player_who_enters_waits_until_they_are_in() {
+        let say = |slot| EngineOp::SayText {
+            slot,
+            text: "hello".to_string(),
+        };
+        let mut s = Screens {
+            entering: Some(2),
+            ..Screens::default()
+        };
+        let now = s.hold_back("m", vec![say(Some(2)), say(None), say(Some(1))]);
+        assert_eq!(now.len(), 2);
+        s.entering = None;
+        assert!(s.due(1.0, |_| false, |slot| slot != 2).0.is_empty());
+        assert_eq!(s.due(1.1, |_| false, |_| true).0.len(), 1);
+    }
+
     #[test]
     fn a_mod_that_is_gone_shows_nothing_any_more() {
         let mut s = Screens::default();
@@ -268,7 +316,7 @@ mod tests {
         };
         assert!(s.hold_back("m", vec![op]).is_empty());
         s.clear_mod("m");
-        let (ops, lines) = s.due(5.0, |_| false);
+        let (ops, lines) = s.due(5.0, |_| false, |_| true);
         assert!(ops.is_empty());
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "B");

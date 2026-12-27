@@ -515,7 +515,7 @@ impl Call<'_, '_> {
         let name = name.strip_prefix("weapon_").unwrap_or(&name);
         match name == PLAYER || weapon_id(name).is_some() {
             true => Ok(name.to_string()),
-            false => Err(self.wrong(at, "a weapon, like \"ak47\"")),
+            false => Err(self.wrong(at, &format!("a weapon, like \"ak47\", not `{name}`"))),
         }
     }
 
@@ -554,8 +554,17 @@ impl Call<'_, '_> {
                 "the server has no file {missing}: put it there, or take it out of the plugin"
             )));
         }
+        let trial = self.classes(|c| c.trial);
         for name in files {
+            if name.len() > 63 {
+                return Err(LiveError::value(format!(
+                    "the players do not take a file with so long a name: {name}"
+                )));
+            }
             let file = PluginFile::Model(name.clone());
+            if trial {
+                continue;
+            }
             if self.eng.model_index(name).is_none() {
                 cs_hooks::precache_plugin_file(self.eng, self.mod_id, &file);
             }

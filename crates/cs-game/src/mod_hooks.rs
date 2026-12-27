@@ -775,10 +775,61 @@ pub(crate) fn model_name(model: &str) -> &str {
     model.strip_prefix('!').unwrap_or(model)
 }
 
-/// Precaches a sound of a plugin, unless the server does not have it.
+/// Why the clients do not get a file that a plugin wants them to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotListed {
+    /// No client would take a file with this name.
+    Name,
+    /// The server does not have it.
+    Missing,
+    /// So many models, sounds or files are the most.
+    Full,
+    /// The map runs already.
+    Late,
+}
+
+impl NotListed {
+    fn from_engine(why: cs_engine::PrecacheError) -> Self {
+        match why {
+            cs_engine::PrecacheError::TableFull(_) => Self::Full,
+            cs_engine::PrecacheError::TooLate => Self::Late,
+        }
+    }
+}
+
+impl std::fmt::Display for NotListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Name => {
+                "no player would take a file with this name: at most 63 letters without spaces, \
+                 in a folder of the game, and `.mdl` or `.spr` for a model"
+            }
+            Self::Missing => "the server does not have this file",
+            Self::Full => "this map has as many models, sounds or files as are possible",
+            Self::Late => "the players get their files while a map starts, and this one runs",
+        })
+    }
+}
+
+/// Precaches a sound of a plugin.
+pub fn precache_sound(eng: &mut EngineApi<'_>, sample: &str) -> Result<(), NotListed> {
+    if eng.sound_index(sample).is_some_and(|i| i != 0) {
+        return Ok(());
+    }
+    if sample.is_empty() || sample.len() > 63 {
+        return Err(NotListed::Name);
+    }
+    if eng.file_missing(&format!("sound/{sample}")) {
+        return Err(NotListed::Missing);
+    }
+    let done = eng.precache_sound(sample);
+    done.map(drop).map_err(NotListed::from_engine)
+}
+
+/// As [`precache_sound`]; what is wrong goes to the log.
 pub fn precache_plugin_sound(eng: &mut EngineApi<'_>, sample: &str) {
-    if !sample.is_empty() && !plugin_file_missing(eng, &format!("sound/{sample}")) {
-        let _ = eng.precache_sound(sample);
+    if let Err(why) = precache_sound(eng, sample) {
+        tracing::warn!(file = sample, "a sound of a plugin is not precached: {why}");
     }
 }
 
@@ -793,38 +844,25 @@ pub enum PluginFile {
 
 /// Precaches a file of a plugin. A client that cannot get a precached file leaves the game, so
 /// this says no to names that the server would not send and to files it does not have.
-pub fn precache_plugin_file(eng: &mut EngineApi<'_>, mod_id: &str, file: &PluginFile) {
+pub fn precache_file(eng: &mut EngineApi<'_>, file: &PluginFile) -> Result<(), NotListed> {
     let (PluginFile::Model(name) | PluginFile::Generic(name)) = file;
     let is_model = matches!(file, PluginFile::Model(_));
     let shown = [".mdl", ".spr"].iter().any(|ext| name.ends_with(ext));
     // `MAX_QPATH` of the client is 64 bytes with the end.
     if name.len() > 63 || !is_safe_server_download(name) || is_model && !shown {
-        tracing::warn!(
-            mod_id,
-            file = name,
-            "a plugin wants a file that no client would take"
-        );
-        return;
+        return Err(NotListed::Name);
     }
-    if plugin_file_missing(eng, name) {
-        return;
+    if eng.file_missing(name) {
+        return Err(NotListed::Missing);
     }
     let done = match is_model {
         true => eng.precache_model(name),
         false => eng.precache_generic(name),
     };
-    if let Err(why) = done {
-        tracing::warn!(
-            mod_id,
-            file = name,
-            ?why,
-            "a file of a plugin is not precached: the table is full, or the map has started"
-        );
-        return;
-    }
+    done.map_err(NotListed::from_engine)?;
     // Where a model keeps its textures and animations beside itself, the client wants these too.
     let Some(stem) = name.strip_suffix(".mdl").filter(|_| is_model) else {
-        return;
+        return Ok(());
     };
     let animations = (1..32).map(|n| format!("{stem}{n:02}.mdl"));
     let animations = animations.take_while(|part| eng.has_file(part));
@@ -832,6 +870,19 @@ pub fn precache_plugin_file(eng: &mut EngineApi<'_>, mod_id: &str, file: &Plugin
     let parts: Vec<String> = textures.into_iter().chain(animations).collect();
     for part in parts {
         let _ = eng.precache_generic(&part);
+    }
+    Ok(())
+}
+
+/// As [`precache_file`]; what is wrong goes to the log.
+pub fn precache_plugin_file(eng: &mut EngineApi<'_>, mod_id: &str, file: &PluginFile) {
+    let (PluginFile::Model(name) | PluginFile::Generic(name)) = file;
+    if let Err(why) = precache_file(eng, file) {
+        tracing::warn!(
+            mod_id,
+            file = name,
+            "a file of a plugin is not precached: {why}"
+        );
     }
 }
 
@@ -1140,6 +1191,13 @@ fn hud_text(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// The bytes of the texts that the original client keeps: of a HUD text, of one of the director
+/// (`CHudSpectator::DirectorMessage` copies 128 with the last 0) and of a MOTD
+/// (client.dll 0x100acb30).
+pub const MAX_HUD_BYTES: usize = 511;
+pub const MAX_DHUD_BYTES: usize = 127;
+pub const MAX_MOTD_BYTES: usize = 1535;
+
 /// Sends a classic GoldSrc `TE_TEXTMESSAGE` HUD message (`channels 0..=4`).
 pub fn send_hud_message(eng: &mut EngineApi<'_>, spec: &HudMessageSpec) {
     let channel = if spec.channel == 0 || spec.channel > 4 {
@@ -1154,7 +1212,7 @@ pub fn send_hud_message(eng: &mut EngineApi<'_>, spec: &HudMessageSpec) {
     let holdtime = fixed_unsigned_16(spec.hold, 256.0);
     let fxtime = (spec.effect == 2).then(|| fixed_unsigned_16(spec.fxtime, 256.0));
     let text = hud_text(&spec.text);
-    let text = &text[..text.floor_char_boundary(511)];
+    let text = &text[..text.floor_char_boundary(MAX_HUD_BYTES)];
     let te = tempent::text_message(
         channel,
         x,
@@ -1189,10 +1247,8 @@ pub fn send_dhud_message(eng: &mut EngineApi<'_>, spec: &DhudMessageSpec) {
     payload.write_f32(spec.fadeout);
     payload.write_f32(spec.hold);
     payload.write_f32(spec.fxtime);
-    // Director message payload max is 255 bytes; header is 30 bytes, leaving 224 bytes + NUL.
-    let max_text = 224usize;
     let text = hud_text(&spec.text);
-    let text = &text[..text.floor_char_boundary(max_text)];
+    let text = &text[..text.floor_char_boundary(MAX_DHUD_BYTES)];
     payload.write_str(text);
 
     let mut wire = MsgWriter::new();
@@ -1783,6 +1839,51 @@ pub fn get_aim_origin(eng: &EngineApi<'_>, slot: u8) -> Option<[f32; 3]> {
     Some(tr.trace.end_pos.to_array())
 }
 
+/// The bomb goes to a player or is taken away, with its icon. False for a player who cannot take it:
+/// a dead one, or one of a class that may not have it.
+pub fn set_bomb(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, has: bool) -> bool {
+    let carries = g.players.get(usize::from(slot)).and_then(Option::as_ref);
+    let carries = carries.is_some_and(|p| p.find_item(WeaponId::C4).is_some());
+    if has && !carries {
+        return is_player_alive(g, eng, slot) && player::make_bomber(g, eng, slot);
+    }
+    if !has {
+        inventory::take_weapon(g, eng, slot, WeaponId::C4);
+    }
+    let Some(p) = g
+        .players
+        .get_mut(usize::from(slot))
+        .and_then(Option::as_mut)
+    else {
+        return false;
+    };
+    p.has_c4 = has;
+    if let Some(v) = eng.ent_mut(eng.client_edict(slot)) {
+        v.body = has.into();
+    }
+    crate::buy::set_bomb_icon(g, eng, slot, false);
+    true
+}
+
+/// A plugin sends a player to the spectators, as the player's own choice in the menu does: a living
+/// one dies, without a frag less.
+pub fn move_to_spectators(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    let player = g.players.get(usize::from(slot)).and_then(Option::as_ref);
+    if player.is_none_or(|p| p.team == Team::Spectator) {
+        return false;
+    }
+    crate::teams::become_spectator(g, eng, slot)
+}
+
+/// Whether [`give_item`] knows a class of items.
+pub fn is_item(class: &str) -> bool {
+    matches!(
+        class,
+        "item_kevlar" | "item_assaultsuit" | "item_thighpack" | "weapon_c4" | "weapon_shield"
+    ) || crate::items::AmmoPickupEntity::for_class(class).is_some()
+        || inventory::is_weapon_class(class)
+}
+
 pub fn give_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, item: &str) -> bool {
     match item {
         "item_kevlar" => set_player_armor(g, eng, slot, 100, ArmorKind::Kevlar),
@@ -2012,7 +2113,8 @@ pub fn damage_entity(
 }
 
 /// The blast of a grenade: the damage falls to 0 at `radius`, walls do not help, and it does not
-/// cross the surface of water.
+/// cross the surface of water. Without `mp_friendlyfire` the teammates of `attacker` are spared, as
+/// by a grenade of theirs.
 #[allow(clippy::too_many_arguments)]
 pub fn radius_damage(
     g: &mut GameState,
@@ -2024,8 +2126,18 @@ pub fn radius_damage(
     radius: f32,
     bits: u32,
 ) {
-    crate::grenade::radius_damage(
-        g, eng, origin, inflictor, None, attacker, damage, radius, bits,
+    let team_of = |g: &GameState, slot: usize| {
+        let player = g.players.get(slot).and_then(Option::as_ref);
+        player.map(|p| p.team)
+    };
+    let thrower = attacker.and_then(|a| crate::player::player_slot(g, eng, a));
+    let own = thrower.and_then(|a| team_of(g, a));
+    let own = own.filter(|_| eng.cvar_f32("mp_friendlyfire") == 0.0);
+    let hurts = |g: &GameState, slot: usize| {
+        own.is_none() || thrower == Some(slot) || team_of(g, slot) != own
+    };
+    crate::grenade::radius_damage_to(
+        g, eng, origin, inflictor, None, attacker, damage, radius, bits, hurts,
     );
 }
 

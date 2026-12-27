@@ -1,6 +1,6 @@
 [mod]
 id = "physics"
-name = "Rigid bodies: crates, barrels and planks that fall, tumble and pile up"
+name = "Rigid bodies"
 version = "1.0.0"
 api_version = 2
 side = "server"

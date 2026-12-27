@@ -10,11 +10,13 @@ mod world;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use cs_assets::bsp::BspMap;
 use cs_engine::ServerMap;
+use cs_engine::precache::ModelLoader;
 use cs_mod_host::{ServerModHost, TEST_FILE, load_package_csmod, load_package_dir};
 use cs_mod_py::runtime::testing;
 use cs_vfs::{Vfs, VfsConfig};
@@ -22,13 +24,17 @@ use cs_vfs::{Vfs, VfsConfig};
 use world::{Play, World};
 
 pub const HELP: &str = "\
-cs-server --test-plugin FILE [--tests PLACE] [--test NAME] [--map NAME] [--gamedir DIR]
+cs-server --test-plugin FILE [--with PLUGIN] [--tests PLACE] [--test NAME] [--map NAME]
+          [--gamedir DIR]
   FILE      a plugin: .py, .csmod, .amxx or a folder with mod.toml
+  --with    another plugin that runs beside it because FILE needs it; may be given again.
+            A file with tests names those it always needs: a line `# --with PLUGIN`, the
+            place as seen from that file
   --tests   where the tests are: a file or a folder with files NAME_test.py; usually beside
             or in FILE, or functions of the plugin itself
   --test    only the tests with this in their name
   --map     a map of the game instead of the empty room
-  --gamedir the folder of the game, for --map
+  --gamedir the folder of the game, for --map; its models are there then, too
 The end code is 0 when every test passed, 1 when one failed, 2 when none could run.";
 
 /// The map without `--map`.
@@ -41,6 +47,7 @@ const MEASURED: f64 = if cfg!(test) { 0.5 } else { 10.0 };
 #[derive(Debug, Default)]
 struct Options {
     file: PathBuf,
+    with: Vec<PathBuf>,
     tests: Option<PathBuf>,
     only: String,
     map: Option<String>,
@@ -54,6 +61,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         let mut value = || args.next().cloned().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--test-plugin" => o.file = value()?.into(),
+            "--with" => o.with.push(value()?.into()),
             "--tests" => o.tests = Some(value()?.into()),
             "--test" => o.only = value()?,
             "--map" => o.map = Some(value()?),
@@ -77,6 +85,31 @@ struct Runner {
     options: Options,
     folder: Folder,
     game: Option<Vfs>,
+}
+
+/// Loads a plugin in any language; its id.
+fn load(host: &mut ServerModHost, file: &Path) -> Result<String, String> {
+    let read = || std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()));
+    let end = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if file.is_dir() && !file.join("mod.toml").is_file() {
+        host.load_python_file(&file.join("main.py"))
+    } else if file.is_dir() || end == "csmod" {
+        let package = match file.is_dir() {
+            true => load_package_dir(file),
+            false => load_package_csmod(&read()?, Some(file.to_path_buf())),
+        };
+        let package = package.map_err(|e| e.to_string())?;
+        let id = package.manifest.id.clone();
+        host.load_package(package)?;
+        Ok(id)
+    } else if end == "amxx" {
+        let name = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        host.load_amxx_plugin(name, &read()?)
+            .map_err(|e| e.to_string())?;
+        Ok(name.to_string())
+    } else {
+        host.load_python_file(file)
+    }
 }
 
 /// Runs the program; the end code.
@@ -106,8 +139,10 @@ fn run(args: &[String], say: &mut dyn FnMut(String)) -> Result<(usize, usize), S
 impl Runner {
     fn new(args: &[String]) -> Result<Self, String> {
         let options = parse(args)?;
-        if !options.file.exists() {
-            return Err(format!("there is no {}", options.file.display()));
+        for file in options.with.iter().chain([&options.file]) {
+            if !file.exists() {
+                return Err(format!("there is no {}", file.display()));
+            }
         }
         let game = match (&options.map, &options.gamedir) {
             (None, None) => None,
@@ -122,18 +157,40 @@ impl Runner {
         let folder = Folder(std::env::temp_dir().join(name));
         let _ = std::fs::remove_dir_all(&folder.0);
         std::fs::create_dir_all(folder.0.join("configs")).map_err(|e| e.to_string())?;
-        Ok(Self {
+        let mut runner = Self {
             options,
             folder,
             game,
-        })
+        };
+        for file in runner.test_files()? {
+            runner.add_named(&file)?;
+        }
+        Ok(runner)
+    }
+
+    /// The plugins that a file with tests names in lines `# --with PLUGIN`.
+    fn add_named(&mut self, tests: &Path) -> Result<(), String> {
+        // One that cannot be read says so when it is loaded.
+        let text = std::fs::read_to_string(tests).unwrap_or_default();
+        let place = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        for name in text.lines().filter_map(|l| l.strip_prefix("# --with ")) {
+            let file = tests.with_file_name(name.trim());
+            if !file.exists() {
+                let tests = tests.display();
+                return Err(format!("there is no {}, named in {tests}", file.display()));
+            }
+            if !self.options.with.iter().any(|w| place(w) == place(&file)) {
+                self.options.with.push(file);
+            }
+        }
+        Ok(())
     }
 
     fn all(&self, say: &mut dyn FnMut(String)) -> Result<(usize, usize), String> {
         let files = self.test_files()?;
         let mut found = Vec::new();
         for file in std::iter::once(None).chain(files.iter().map(|f| Some(f.as_path()))) {
-            let mut host = self.host();
+            let mut host = self.host()?;
             // Without a file of its own the tests are in the plugin.
             let id = self.load(&mut host, file)?;
             let names = host.running(&id).map(|p| testing::tests(&p));
@@ -184,37 +241,20 @@ impl Runner {
         Ok(beside.is_file().then_some(beside).into_iter().collect())
     }
 
-    fn host(&self) -> ServerModHost {
+    /// A server with the plugins that the tested one needs.
+    fn host(&self) -> Result<ServerModHost, String> {
         let mut host = ServerModHost::new();
         cs_mod_py::attach_python_runtime(&mut host);
         host.set_configs_dir(self.folder.0.join("configs"));
-        host
+        for file in &self.options.with {
+            load(&mut host, file)?;
+        }
+        Ok(host)
     }
 
     /// Loads the plugin and then the file with tests; the id of what has the tests.
     fn load(&self, host: &mut ServerModHost, tests: Option<&Path>) -> Result<String, String> {
-        let file = &self.options.file;
-        let read = || std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()));
-        let end = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let id = if file.is_dir() && !file.join("mod.toml").is_file() {
-            host.load_python_file(&file.join("main.py"))?
-        } else if file.is_dir() || end == "csmod" {
-            let package = match file.is_dir() {
-                true => load_package_dir(file),
-                false => load_package_csmod(&read()?, Some(file.clone())),
-            };
-            let package = package.map_err(|e| e.to_string())?;
-            let id = package.manifest.id.clone();
-            host.load_package(package)?;
-            id
-        } else if end == "amxx" {
-            let name = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            host.load_amxx_plugin(name, &read()?)
-                .map_err(|e| e.to_string())?;
-            name.to_string()
-        } else {
-            host.load_python_file(file)?
-        };
+        let id = load(host, &self.options.file)?;
         match tests {
             Some(tests) => host.load_test_file(tests),
             None => Ok(id),
@@ -235,11 +275,14 @@ impl Runner {
                 .ok_or_else(|| format!("{name} is no map of the game"))
         };
         let map = self.options.map.as_deref().unwrap_or(ROOM);
-        World::new(host, map, Box::new(maps))
+        let files = self.game.clone();
+        let models =
+            files.map(|f| -> ModelLoader { Arc::new(move |name| f.read_bytes(name).ok()) });
+        World::new(host, map, Box::new(maps), models)
     }
 
     fn one(&self, file: Option<&Path>, test: &str) -> Result<(), String> {
-        let mut host = self.host();
+        let mut host = self.host()?;
         let id = self.load(&mut host, file)?;
         let plugin = host.running(&id).ok_or("the plugin does not run")?;
         let world = RefCell::new(self.world(host)?);
@@ -272,11 +315,11 @@ impl Runner {
                 None => Ok((average, longest)),
             }
         };
-        let mut host = self.host();
+        let mut host = self.host()?;
         let id = self.load(&mut host, None)?;
         let reloads = host.running(&id).is_some();
         let (with, longest) = measure(host, reloads.then_some(&id))?;
-        let (without, _) = measure(self.host(), None)?;
+        let (without, _) = measure(self.host()?, None)?;
         let slow = match cfg!(debug_assertions) {
             true => " (a server without --release is many times slower)",
             false => "",

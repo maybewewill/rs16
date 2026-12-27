@@ -354,6 +354,11 @@ fn weapon_id_of_class(name: &str) -> Option<WeaponId> {
     item_infos().iter().find(|i| i.name == name).map(|i| i.id)
 }
 
+/// Whether [`give_named_item`] makes a weapon of this class.
+pub(crate) fn is_weapon_class(name: &str) -> bool {
+    weapon_id_of_class(name).is_some_and(|id| new_weapon(id).is_some())
+}
+
 /// Whether the player is alive (`pev->deadflag == DEAD_NO`).
 fn is_alive(eng: &EngineApi<'_>, slot: u8) -> bool {
     eng.ent(eng.client_edict(slot))
@@ -918,6 +923,32 @@ fn default_touch(
         return true;
     }
     false
+}
+
+/// The weapon `id` is gone, with the ammo of a thing that is used up; the hands take another one.
+pub(crate) fn take_weapon(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, id: WeaponId) {
+    if player_ref(g, slot).is_none_or(|p| p.find_item(id).is_none()) {
+        return;
+    }
+    if let Some(p) = player_mut(g, slot) {
+        p.weapons &= !id.bit();
+    }
+    if player_ref(g, slot).is_some_and(|p| p.active_item == Some(id))
+        && !get_next_best_weapon(g, eng, slot, id)
+    {
+        with_weapon(g, eng, slot, id, |b, w| b.holster(w));
+    }
+    let Some(item) = remove_player_item(g, eng, slot, id) else {
+        return;
+    };
+    let flags = item_info(id).map_or(0, |i| i.flags);
+    let ammo = usize::try_from(item.weapon.primary_ammo_type).ok();
+    if flags & ITEM_FLAG_EXHAUSTIBLE != 0
+        && let Some(p) = player_mut(g, slot)
+        && let Some(left) = ammo.and_then(|i| p.ammo.get_mut(i))
+    {
+        *left = 0;
+    }
 }
 
 /// `CBasePlayer::RemoveAllItems(removeSuit)` (`player.cpp` 1846, vanilla): the active weapon is

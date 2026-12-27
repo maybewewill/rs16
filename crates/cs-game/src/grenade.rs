@@ -1973,6 +1973,35 @@ pub(crate) fn radius_damage(
     radius: f32,
     bits: u32,
 ) {
+    let all = |_: &GameState, _: usize| true;
+    radius_damage_to(
+        g,
+        eng,
+        src,
+        inflictor,
+        inflictor_team,
+        attacker,
+        damage,
+        radius,
+        bits,
+        all,
+    );
+}
+
+/// [`radius_damage`] that spares the players for whom `hurts` says no.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn radius_damage_to(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    src: Vec3,
+    inflictor: Option<EdictId>,
+    inflictor_team: Option<i32>,
+    attacker: Option<EdictId>,
+    damage: f32,
+    radius: f32,
+    bits: u32,
+    hurts: impl Fn(&GameState, usize) -> bool,
+) {
     let falloff = if radius != 0.0 { damage / radius } else { 1.0 };
     let in_water = eng.point_contents_ents(src) == CONTENTS_WATER;
     // In case grenade is lying on the ground.
@@ -1983,7 +2012,7 @@ pub(crate) fn radius_damage(
     for entity in eng.entities_in_sphere(src, radius) {
         let slot = player_slot(g, eng, entity);
         let takes_damage = match slot {
-            Some(s) => g.players[s].as_ref().is_some_and(|p| p.takes_damage),
+            Some(s) => g.players[s].as_ref().is_some_and(|p| p.takes_damage) && hurts(g, s),
             // Plugins hear of the others too.
             None => told || crate::entity::entity_takes_damage(eng, entity),
         };

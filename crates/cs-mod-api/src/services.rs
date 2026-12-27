@@ -31,6 +31,10 @@ pub mod mprop {
     pub const MEXIT_NEVER: i32 = -1;
 }
 
+/// The bytes of a menu that the original client keeps (`MAX_MENU_STRING` with its last 0): the rest
+/// of a longer one is not on the screen.
+pub const MAX_MENU_BYTES: usize = 511;
+
 /// Which runtime owns a managed menu or RPC callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PluginRuntimeKind {
@@ -59,6 +63,123 @@ pub struct ManagedMenu {
     pub no_colors: bool,
     pub show_page: bool,
     pub number_color: String,
+    /// Made to be shown once: gone when nobody looks at it any more.
+    pub once: bool,
+}
+
+/// The lines of one page of a menu.
+struct MenuPage {
+    /// Where they are among all lines.
+    items: std::ops::Range<usize>,
+    /// The number of the first line that can be chosen, among those of the menu.
+    first: usize,
+}
+
+impl ManagedMenu {
+    fn key_line(&self, key: usize, label: &str, on: bool) -> String {
+        match (self.no_colors, on) {
+            (true, _) => format!("{key}. {label}\n"),
+            (false, true) => format!("{}{key}.\\w {label}\n", self.number_color),
+            (false, false) => format!("\\d{key}. {label}\\w\n"),
+        }
+    }
+
+    fn line(&self, key: usize, item: &MenuItemSpec) -> String {
+        match item {
+            item if item.is_blank => "\n".to_string(),
+            item if item.is_text => format!("{}\n", item.label),
+            item => self.key_line(key, &item.label, item.enabled),
+        }
+    }
+
+    /// What stands above the lines without the title, and below them.
+    fn frame(&self, page: usize, pages: usize) -> (String, String) {
+        let (paged, mut head, mut foot) = (self.per_page > 0, String::new(), String::new());
+        if paged && self.show_page && pages > 1 {
+            head = match self.no_colors {
+                true => format!(" ({}/{pages})", page + 1),
+                false => format!(" \\r{}/{pages}", page + 1),
+            };
+        }
+        if !self.no_colors {
+            head.push_str("\\w");
+        }
+        head.push_str("\n\n");
+        if paged && pages > 1 {
+            foot.push('\n');
+            foot.push_str(&self.key_line(8, &self.back_label, page > 0));
+            foot.push_str(&self.key_line(9, &self.next_label, page + 1 < pages));
+        }
+        if self.allow_exit {
+            if !(paged && pages > 1) {
+                foot.push('\n');
+            }
+            foot.push_str(&self.key_line(0, &self.exit_label, true));
+        }
+        (head, foot)
+    }
+
+    /// The bytes that the lines of a page may have.
+    fn room(&self, pages: usize) -> usize {
+        let sizes = [0, 1, pages.saturating_sub(1)].map(|page| {
+            let (head, foot) = self.frame(page, pages);
+            head.len() + foot.len()
+        });
+        let color = if self.no_colors { 0 } else { 2 };
+        let frame = color + self.title.len() + sizes.into_iter().max().unwrap_or(0);
+        MAX_MENU_BYTES.saturating_sub(frame)
+    }
+
+    /// The lines in pages of `per_page` lines with a number, and fewer where the texts are so long
+    /// that the player would not see the end of the page.
+    fn pages(&self) -> Vec<MenuPage> {
+        let most = match self.per_page {
+            // One page, whatever it has.
+            0 => return self.split(usize::MAX, usize::MAX),
+            most => usize::from(most),
+        };
+        let pages = self.split(most, self.room(1));
+        if pages.len() <= 1 {
+            return pages;
+        }
+        self.split(most, self.room(self.items.len().max(2)))
+    }
+
+    fn split(&self, most: usize, room: usize) -> Vec<MenuPage> {
+        let mut pages = vec![MenuPage {
+            items: 0..self.items.len(),
+            first: 0,
+        }];
+        let (mut on_page, mut size, mut chosen) = (0, 0, 0);
+        for (at, item) in self.items.iter().enumerate() {
+            let selectable = !item.is_blank && !item.is_text;
+            if selectable {
+                // With the texts that belong to it.
+                let after = self.items[at + 1..].iter();
+                let texts = after.take_while(|i| i.is_blank || i.is_text);
+                let block = texts.fold(self.line(1, item).len(), |n, i| n + self.line(0, i).len());
+                if on_page > 0 && (on_page == most || size + block > room) {
+                    if let Some(page) = pages.last_mut() {
+                        page.items.end = at;
+                    }
+                    pages.push(MenuPage {
+                        items: at..self.items.len(),
+                        first: chosen,
+                    });
+                    (on_page, size) = (0, 0);
+                }
+                on_page += 1;
+                chosen += 1;
+            }
+            size += self.line(1, item).len();
+        }
+        pages
+    }
+}
+
+/// The start of `text` with at most `most` bytes, without half a letter or half a colour at its end.
+fn cut(text: &str, most: usize) -> &str {
+    text[..text.floor_char_boundary(most)].trim_end_matches('\\')
 }
 
 /// Rendered classic GoldSrc `ShowMenu` packet payload.
@@ -70,6 +191,8 @@ pub struct RenderedMenu {
     pub keys_bitmask: u16,
     pub time_sec: i8,
     pub text: String,
+    /// The texts were too long for one screen: the player does not see all of them.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +200,8 @@ struct ActiveSlotMenu {
     menu_id: u32,
     page: u16,
     time_sec: i8,
+    /// When it goes from the screen, by the clock of [`MenuManager::expire`].
+    until: Option<f64>,
     /// Mapping from pressed key `1..=9` (index `key - 1`) to absolute selectable item index.
     slot_item_map: [Option<usize>; 9],
     has_back: bool,
@@ -191,9 +316,58 @@ impl MenuManager {
             } else {
                 spec.number_color
             },
+            once: false,
         };
         self.menus.insert(id, menu);
         id
+    }
+
+    /// The menu is made for one showing: [`Self::sweep`] takes it away after it.
+    pub fn show_once(&mut self, menu_id: u32) {
+        if let Some(menu) = self.menus.get_mut(&menu_id) {
+            menu.once = true;
+        }
+    }
+
+    /// Takes away the menus that were made for one showing, once that is over. `waits` tells which
+    /// ones are still to be shown. Not to be called while a plugin is asked what was chosen.
+    pub fn sweep(&mut self, waits: impl Fn(u32) -> bool) {
+        let (active, covered) = (&self.active, &self.covered);
+        self.menus.retain(|id, menu| {
+            !menu.once
+                || active.iter().flatten().any(|a| a.menu_id == *id)
+                || covered.iter().any(|c| c.menu_id == *id)
+                || waits(*id)
+        });
+    }
+
+    /// Whether a menu of this plugin still has this callback.
+    pub fn has_callback(&self, owner_id: &str, callback_id: i32) -> bool {
+        let mut all = self.menus.values();
+        all.any(|m| m.callback_id == callback_id && m.owner_id == owner_id)
+    }
+
+    /// The open menu of `slot` goes from the screen of the player at `until`.
+    pub fn set_end(&mut self, slot: u8, until: Option<f64>) {
+        if let Some(Some(active)) = self.active.get_mut(usize::from(slot)) {
+            active.until = until;
+        }
+    }
+
+    /// Leaves the menus whose time is over at `now`. Those of AMX Mod X plugins stay: they have
+    /// their own way to tell it.
+    pub fn expire(&mut self, now: f64) {
+        for slot in 0..self.active.len() {
+            let Some(active) = &self.active[slot] else {
+                continue;
+            };
+            let menu = self.menus.get(&active.menu_id);
+            if active.until.is_some_and(|until| now >= until)
+                && menu.is_some_and(|m| m.owner_runtime != PluginRuntimeKind::Amxx)
+            {
+                self.leave(slot as u8, true);
+            }
+        }
     }
 
     pub fn menu(&self, menu_id: u32) -> Option<&ManagedMenu> {
@@ -350,146 +524,76 @@ impl MenuManager {
             return None;
         }
         let menu = self.menus.get(&menu_id)?;
-        let selectable_indices: Vec<usize> = menu
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(raw_idx, it)| (!it.is_blank && !it.is_text).then_some(raw_idx))
-            .collect();
-        let total_selectable = selectable_indices.len();
-        let paginated = menu.per_page > 0;
-        let per_page = if paginated {
-            usize::from(menu.per_page)
-        } else {
-            9usize
+        let pages = menu.pages();
+        let total_pages = pages.len();
+        let page_idx = usize::from(page).min(total_pages - 1);
+        let shown = &pages[page_idx];
+        let per_page = match menu.per_page {
+            0 => 9,
+            most => usize::from(most),
         };
-        let total_pages = if total_selectable == 0 {
-            1usize
-        } else {
-            total_selectable.div_ceil(per_page)
-        };
-        let page_idx = usize::from(page).min(total_pages.saturating_sub(1));
-        let start_sel = page_idx * per_page;
-        let end_sel = (start_sel + per_page).min(total_selectable);
-
-        // Determine raw item span for this page (including interleaved text/blank entries).
-        let raw_start = if start_sel == 0 {
-            0
-        } else {
-            selectable_indices[start_sel]
-        };
-        let raw_end = if end_sel < total_selectable {
-            selectable_indices[end_sel]
-        } else {
-            menu.items.len()
-        };
+        let (head, foot) = menu.frame(page_idx, total_pages);
 
         let mut text = String::new();
         if !menu.no_colors {
             text.push_str("\\y");
         }
-        text.push_str(&menu.title);
-        if paginated && menu.show_page && total_pages > 1 {
-            if menu.no_colors {
-                text.push_str(&format!(" ({}/{})", page_idx + 1, total_pages));
-            } else {
-                text.push_str(&format!(" \\r{}/{}", page_idx + 1, total_pages));
-            }
-        }
-        if !menu.no_colors {
-            text.push_str("\\w");
-        }
-        text.push_str("\n\n");
+        // A title that fills the screen leaves room for a line.
+        const ONE_LINE: usize = 40;
+        let room = MAX_MENU_BYTES.saturating_sub(text.len() + head.len() + foot.len());
+        let title = match menu.title.len() + ONE_LINE > room {
+            true => cut(&menu.title, room.saturating_sub(ONE_LINE)),
+            false => &menu.title,
+        };
+        let mut is_cut = title.len() < menu.title.len();
+        text.push_str(title);
+        text.push_str(&head);
 
         let mut keys_bitmask = 0u16;
         let mut slot_item_map = [None; 9];
         let mut local_key = 0usize; // 0-based (key 1 = 0)
-        let mut sel_cursor = start_sel;
-
-        for raw_idx in raw_start..raw_end {
-            let item = &menu.items[raw_idx];
-            if item.is_blank {
-                text.push('\n');
-                continue;
-            }
-            if item.is_text {
-                text.push_str(&item.label);
-                text.push('\n');
-                continue;
-            }
-            if local_key >= per_page || local_key >= 9 {
+        let most = MAX_MENU_BYTES.saturating_sub(foot.len());
+        for item in &menu.items[shown.items.clone()] {
+            let selectable = !item.is_blank && !item.is_text;
+            if selectable && (local_key >= per_page || local_key >= 9) {
                 break;
             }
-            let key_num = local_key + 1;
-            if item.enabled {
-                keys_bitmask |= 1u16 << local_key;
-                slot_item_map[local_key] = Some(sel_cursor);
-                if menu.no_colors {
-                    text.push_str(&format!("{key_num}. {}\n", item.label));
-                } else {
-                    text.push_str(&format!(
-                        "{}{key_num}.\\w {}\n",
-                        menu.number_color, item.label
-                    ));
-                }
-            } else if menu.no_colors {
-                text.push_str(&format!("{key_num}. {}\n", item.label));
-            } else {
-                text.push_str(&format!("\\d{key_num}. {}\\w\n", item.label));
+            let line = menu.line(local_key + 1, item);
+            let left = most.saturating_sub(text.len());
+            is_cut |= line.len() > left;
+            // The number and a bit of its text, or nothing.
+            if line.len() > left && (left < 16 || !selectable) {
+                break;
             }
-            local_key += 1;
-            sel_cursor += 1;
+            if line.len() > left {
+                text.push_str(cut(&line, left - 1));
+                text.push('\n');
+            } else {
+                text.push_str(&line);
+            }
+            if selectable {
+                if item.enabled {
+                    keys_bitmask |= 1u16 << local_key;
+                    slot_item_map[local_key] = Some(shown.first + local_key);
+                }
+                local_key += 1;
+            }
         }
 
+        let paginated = menu.per_page > 0;
         let has_back = paginated && page_idx > 0;
         let has_next = paginated && (page_idx + 1) < total_pages;
         let has_exit = menu.allow_exit;
-
-        if paginated && total_pages > 1 {
-            text.push('\n');
-            if has_back {
-                keys_bitmask |= 1u16 << 7; // key 8
-                if menu.no_colors {
-                    text.push_str(&format!("8. {}\n", menu.back_label));
-                } else {
-                    text.push_str(&format!("{}8.\\w {}\n", menu.number_color, menu.back_label));
-                }
-            } else if menu.no_colors {
-                text.push_str(&format!("8. {}\n", menu.back_label));
-            } else {
-                text.push_str(&format!("\\d8. {}\\w\n", menu.back_label));
-            }
-
-            if has_next {
-                keys_bitmask |= 1u16 << 8; // key 9
-                if menu.no_colors {
-                    text.push_str(&format!("9. {}\n", menu.next_label));
-                } else {
-                    text.push_str(&format!("{}9.\\w {}\n", menu.number_color, menu.next_label));
-                }
-            } else if menu.no_colors {
-                text.push_str(&format!("9. {}\n", menu.next_label));
-            } else {
-                text.push_str(&format!("\\d9. {}\\w\n", menu.next_label));
-            }
-        }
-
-        if has_exit {
-            keys_bitmask |= 1u16 << 9; // key 0 (menuselect 10)
-            if !(paginated && total_pages > 1) {
-                text.push('\n');
-            }
-            if menu.no_colors {
-                text.push_str(&format!("0. {}\n", menu.exit_label));
-            } else {
-                text.push_str(&format!("{}0.\\w {}\n", menu.number_color, menu.exit_label));
-            }
-        }
+        keys_bitmask |= u16::from(has_back) << 7; // key 8
+        keys_bitmask |= u16::from(has_next) << 8; // key 9
+        keys_bitmask |= u16::from(has_exit) << 9; // key 0 (menuselect 10)
+        text.push_str(&foot);
 
         self.active[usize::from(slot)] = Some(ActiveSlotMenu {
             menu_id,
             page: page_idx as u16,
             time_sec,
+            until: None,
             slot_item_map,
             has_back,
             has_next,
@@ -503,6 +607,7 @@ impl MenuManager {
             keys_bitmask,
             time_sec,
             text,
+            cut: is_cut,
         })
     }
 
@@ -3002,6 +3107,86 @@ mod tests {
             MenuSelectOutcome::Selected { ref owner_id, menu_id, item_index: 8, ref info, .. }
             if owner_id == "vip_mod" && menu_id == menu_a && info == "wpn_9"
         ));
+    }
+
+    fn menu_of(title: &str, items: Vec<MenuItemSpec>, per_page: u8) -> (MenuManager, u32) {
+        let mut mgr = MenuManager::new();
+        let spec = MenuCreateSpec {
+            title: title.to_string(),
+            items,
+            per_page,
+            ..Default::default()
+        };
+        let menu = mgr.create_menu("m", PluginRuntimeKind::Python, 0, spec);
+        (mgr, menu)
+    }
+
+    #[test]
+    fn long_lines_break_the_page_earlier_and_nothing_is_lost() {
+        let line = |i: usize| MenuItemSpec::selectable(format!("{i} {}", "ä".repeat(60)), "", true);
+        let (mut mgr, menu) = menu_of("Long", (0..12).map(line).collect(), 7);
+        let mut seen = Vec::new();
+        let mut page = mgr.display(0, menu, 0, -1).unwrap();
+        loop {
+            assert!(page.text.len() <= MAX_MENU_BYTES, "{}", page.text.len());
+            assert!(!page.cut);
+            assert!(page.text.contains("0.\\w Exit"));
+            let on_page = (page.keys_bitmask & 0x7f).count_ones() as usize;
+            for key in 1..=on_page {
+                let mut copy = MenuManager {
+                    next_id: 0,
+                    menus: mgr.menus.clone(),
+                    active: mgr.active.clone(),
+                    covered: Vec::new(),
+                };
+                match copy.handle_menuselect(0, key as i32) {
+                    MenuSelectOutcome::Selected { item_index, .. } => {
+                        assert!(page.text.contains(&format!("{key}.\\w {item_index} ä")));
+                        seen.push(item_index);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            match mgr.handle_menuselect(0, 9) {
+                MenuSelectOutcome::PageTurned(next) => page = next,
+                _ => break,
+            }
+        }
+        assert_eq!(seen, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_menu_that_cannot_be_broken_is_cut_after_a_whole_letter() {
+        let line = |_| MenuItemSpec::selectable("ß".repeat(50), "", true);
+        let (mut mgr, menu) = menu_of("One page", (0..9).map(line).collect(), 0);
+        let page = mgr.display(0, menu, 0, -1).unwrap();
+        assert!(page.cut && page.text.len() <= MAX_MENU_BYTES);
+        assert!(page.text.ends_with("0.\\w Exit\n"), "{}", page.text);
+        assert!(page.keys_bitmask & 0x1ff < 0x1ff, "a line that is not seen");
+
+        let (mut mgr, menu) = menu_of(&"ю".repeat(600), vec![line(0)], 7);
+        let page = mgr.display(0, menu, 0, -1).unwrap();
+        assert!(page.cut && page.text.len() <= MAX_MENU_BYTES);
+        assert!(page.text.contains("1.\\w ß") && page.text.ends_with("Exit\n"));
+    }
+
+    #[test]
+    fn a_menu_for_one_showing_goes_with_it_and_its_time_ends() {
+        let (mut mgr, menu) = menu_of("Once", vec![MenuItemSpec::selectable("a", "a", true)], 7);
+        mgr.show_once(menu);
+        mgr.sweep(|id| id == menu);
+        assert!(mgr.display(3, menu, 0, 5).is_some(), "it was waiting");
+        mgr.set_end(3, Some(15.0));
+        mgr.expire(14.9);
+        mgr.sweep(|_| false);
+        assert!(mgr.player_menu_info(3).is_some());
+        mgr.expire(15.0);
+        assert!(mgr.player_menu_info(3).is_none());
+        mgr.sweep(|_| false);
+        assert!(mgr.menu(menu).is_some(), "its plugin is not told yet");
+        assert_eq!(mgr.take_covered().len(), 1);
+        mgr.sweep(|_| false);
+        assert!(mgr.menu(menu).is_none());
     }
 
     #[test]

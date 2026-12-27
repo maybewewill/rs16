@@ -662,18 +662,26 @@ impl Call<'_, '_> {
 
     /// Weapons in a list, or in a text with spaces between them.
     fn weapons(&self, at: usize) -> Result<Vec<u8>, LiveError> {
-        let ids: Option<Vec<u8>> = match self.arg(at) {
-            LiveValue::Text(names) => names.split_whitespace().map(skins::weapon_id).collect(),
+        let wrong = || self.wrong(at, "a list of weapons, like [\"ak47\", \"deagle\"]");
+        let names: Vec<&str> = match self.arg(at) {
+            LiveValue::Text(names) => names.split_whitespace().collect(),
             LiveValue::List(names) => {
-                let id = |name: &LiveValue| match name {
-                    LiveValue::Text(name) => skins::weapon_id(name),
+                let names = names.iter().map(|name| match name {
+                    LiveValue::Text(name) => Some(name.as_str()),
                     _ => None,
-                };
-                names.iter().map(id).collect()
+                });
+                names.collect::<Option<_>>().ok_or_else(wrong)?
             }
-            _ => None,
+            _ => return Err(wrong()),
         };
-        ids.ok_or_else(|| self.wrong(at, "a list of weapons, like [\"ak47\", \"deagle\"]"))
+        let id = |name: &str| {
+            skins::weapon_id(name).ok_or_else(|| {
+                let wanted =
+                    format!("a list of weapons, like [\"ak47\", \"deagle\"], not `{name}`");
+                self.wrong(at, &wanted)
+            })
+        };
+        names.into_iter().map(id).collect()
     }
 
     /// `name, health, armor, speed, gravity, model, glow, knife_damage, weapons, keep, menu, team,

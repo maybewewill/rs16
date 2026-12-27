@@ -150,6 +150,10 @@ pub struct ActiveEvent {
     pub more_f32: Vec<f32>,
     pub str_args: [String; 3],
     pub payload: Vec<u8>,
+    /// What a plugin before this one wrote into the event. It is among the arguments too; this
+    /// tells it from what the game does not know yet.
+    pub new_i32: Option<i32>,
+    pub new_f32: Option<f32>,
 }
 
 impl ActiveEvent {

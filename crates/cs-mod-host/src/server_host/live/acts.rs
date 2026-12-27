@@ -260,9 +260,18 @@ impl<'e> Call<'_, 'e> {
     /// middle of the other. Where it looks does not matter.
     fn ent_can_see(&mut self) -> Answer {
         let (id, other) = (self.entity(0)?, self.entity(1)?);
+        // The place of a player who has left is still there.
+        let gone = [id, other].into_iter().any(|id| {
+            let slot = u8::try_from(i32::from(id.index) - 1).ok();
+            let slot = slot.filter(|s| *s < self.eng.max_clients());
+            slot.is_some_and(|s| !self.eng.is_client_active(s))
+        });
         let (Some(a), Some(b)) = (self.eng.ent(id), self.eng.ent(other)) else {
             return Ok(false.into());
         };
+        if gone {
+            return Ok(false.into());
+        }
         let from = a.origin + a.view_ofs;
         let middle = (b.absmin + b.absmax) * 0.5;
         let eyes = (b.view_ofs != Vec3::ZERO).then(|| b.origin + b.view_ofs);

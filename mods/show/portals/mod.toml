@@ -1,6 +1,6 @@
 [mod]
 id = "portals"
-name = "Two portals on the walls that everything goes through"
+name = "Portals"
 version = "1.0.0"
 api_version = 2
 side = "server"

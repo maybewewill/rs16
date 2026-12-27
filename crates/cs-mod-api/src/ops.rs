@@ -48,6 +48,19 @@ impl TeamKind {
             _ => Self::Unassigned,
         }
     }
+
+    /// A team as people write it: "t", "ct", "spec", a longer name or the number.
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "0" | "unassigned" => Self::Unassigned,
+            "1" | "t" | "te" | "terrorist" | "terrorists" => Self::Terrorist,
+            "2" | "ct" | "counter-terrorist" | "counter-terrorists" | "counter_terrorist" => {
+                Self::Ct
+            }
+            "3" | "spec" | "spectator" | "spectators" => Self::Spectator,
+            _ => return None,
+        })
+    }
 }
 
 /// What `stand_spot` found at a point.
@@ -448,7 +461,8 @@ pub struct ScreenFadeSpec {
     pub rgba: [u8; 4],
 }
 
-/// Classic `ScreenShake` usermsg parameters (`amplitude`/`duration`/`frequency` converted to 12.4 fixed-point).
+/// The numbers of `UTIL_ScreenShake`: `amplitude` and `duration_sec` reach the player up to 16,
+/// `frequency` up to 256. The client shakes `frequency` times in the whole duration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScreenShakeSpec {
     pub slot: Option<u8>,

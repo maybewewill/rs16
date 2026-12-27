@@ -166,6 +166,9 @@ fn playground_four_starter_templates_hot_reload_under_5ms_and_run_in_instant_dem
     assert_eq!(money, 16000);
 
     // 3. Hot-reload ALL 4 starter templates live into running Instant Demo and verify `< 5 ms`!
+    // That is the limit of the build that players get. Without optimisation it takes about 20 times
+    // as long, and the limit only finds what is wrong altogether.
+    let limit = if cfg!(debug_assertions) { 50.0 } else { 5.0 };
     // Warm up once, then measure every template cleanly.
     let mut timings = Vec::new();
     for (id, file, code) in &extracted {
@@ -187,8 +190,8 @@ fn playground_four_starter_templates_hot_reload_under_5ms_and_run_in_instant_dem
         }
         timings.push((*file, ms));
         assert!(
-            ms < 5.0,
-            "hot-reload for `{file}` took {ms:.3} ms (must be < 5.0 ms!)"
+            ms < limit,
+            "hot-reload for `{file}` took {ms:.3} ms (must be < {limit} ms!)"
         );
     }
     eprintln!("Playground hot-reload latencies: {timings:?}");

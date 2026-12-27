@@ -198,7 +198,16 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
     player_fn!("player_set_has_bomb", "set_has_bomb", Entities, |c| {
         let (slot, has) = (c.known_player(0)?, c.int(1)? != 0);
-        c.with_hooks(|eng, h| cs_amxx::set_plant(eng, h, slot, has, true));
+        c.in_reach()?;
+        let done = match c.the_game_mut() {
+            Some((g, eng)) => cs_hooks::set_bomb(g, eng, slot, has),
+            None => false,
+        };
+        if has && !done {
+            return Err(LiveError::value(
+                "only a living player whose class may have a bomb can carry it",
+            ));
+        }
         c.changed(slot)
     }),
     player_fn!("player_set_team_killer", "set_team_killer", Entities, |c| {
@@ -381,7 +390,8 @@ impl Call<'_, '_> {
         };
         let subtract = match self.arg(2) {
             _ if self.args.len() < 3 => 0,
-            LiveValue::None => 1,
+            // Nobody asked for a frag when the mark goes.
+            LiveValue::None => i32::from(on),
             _ => self.int(2)?.clamp(0, 1000) as i32,
         };
         self.set_member("m_bJustKilledTeammate", i32::from(on))?;
@@ -466,7 +476,7 @@ impl Call<'_, '_> {
         ]))
     }
 
-    /// What it looks at: the entity or nothing, the place of a hit, and how far.
+    /// What it looks at: the player, the entity or nothing, the place of a hit, and how far.
     fn player_aim(&mut self) -> Answer {
         let slot = self.known_player(0)?;
         let range = match self.arg(1) {
@@ -476,8 +486,15 @@ impl Call<'_, '_> {
         let Some((hit, hitgroup, far)) = cs_amxx::aim(self.eng, slot, range) else {
             return Ok(LiveValue::None);
         };
+        // A player as one, and the walls of the map as nothing.
+        let clients = u16::from(self.eng.max_clients());
+        let hit = match hit {
+            Some(id) if id.index == 0 => LiveValue::None,
+            Some(id) if id.index <= clients => classes::player_value((id.index - 1) as u8),
+            hit => entity_value(hit),
+        };
         Ok(LiveValue::List(vec![
-            entity_value(hit),
+            hit,
             LiveValue::Int(hitgroup.into()),
             LiveValue::Float(far),
         ]))

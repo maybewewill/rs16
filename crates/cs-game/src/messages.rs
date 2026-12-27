@@ -317,7 +317,8 @@ pub(crate) fn hud_text(eng: &mut EngineApi<'_>, dest: MsgDest, text: &str) {
     send_raw(eng, dest, "HudText", &payload);
 }
 
-/// `gmsgScreenShake` (`env_shake`): 3 signed/unsigned fixed-point shorts (`* 4096`).
+/// `gmsgScreenShake` as `UTIL_ScreenShake` fills it (`util.cpp` 497-539): amplitude and duration as
+/// `FixedUnsigned16(x, 1 << 12)`, the frequency as `FixedUnsigned16(x, 1 << 8)`.
 pub(crate) fn screen_shake(
     eng: &mut EngineApi<'_>,
     dest: MsgDest,
@@ -325,12 +326,11 @@ pub(crate) fn screen_shake(
     duration: f32,
     frequency: f32,
 ) {
-    let fixed =
-        |v: f32| -> [u8; 2] { ((v * 4096.0).round().clamp(0.0, 65535.0) as u16).to_le_bytes() };
+    let fixed = |v: f32, scale: f32| ((v * scale).clamp(0.0, 65535.0) as u16).to_le_bytes();
     let mut payload = [0u8; 6];
-    payload[0..2].copy_from_slice(&fixed(amplitude));
-    payload[2..4].copy_from_slice(&fixed(duration));
-    payload[4..6].copy_from_slice(&fixed(frequency));
+    payload[0..2].copy_from_slice(&fixed(amplitude, 4096.0));
+    payload[2..4].copy_from_slice(&fixed(duration, 4096.0));
+    payload[4..6].copy_from_slice(&fixed(frequency, 256.0));
     send_raw(eng, dest, "ScreenShake", &payload);
 }
 

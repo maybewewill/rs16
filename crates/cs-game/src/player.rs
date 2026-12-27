@@ -3493,7 +3493,11 @@ fn hurt_player(
             {
                 // `TakeDamageImpulse(pAttack, 170, 0.65f)`; 170 is the vanilla constant (the
                 // `knockback` cvar is `REGAMEDLL_ADD`).
-                let push = bullets::normalize_hl(origin - ao) * 170.0;
+                // A custom weapon with a `knockback` below 1 pushes less than its base weapon.
+                let part = custom_weapon_spec
+                    .as_ref()
+                    .map_or(1.0, |spec| spec.knockback.clamp(0.0, 1.0));
+                let push = bullets::normalize_hl(origin - ao) * (170.0 * part);
                 p.velocity_modifier = 0.65;
                 if let Some(v) = eng.ent_mut(id) {
                     v.velocity += push;
@@ -3547,9 +3551,9 @@ fn hurt_player(
         g.custom_weapons.note(hit);
     }
 
-    // Apply custom weapon knockback if configured (`knockback != 1.0`).
+    // A custom weapon's own push, on top of that of its base weapon: from 0 to 1 there is none.
     if let (Some(spec), Some(a)) = (&custom_weapon_spec, attacker_slot)
-        && (spec.knockback - 1.0).abs() > f32::EPSILON
+        && !(0.0..=1.0).contains(&spec.knockback)
         && spec.knockback.is_finite()
         && let (Some(vo), Some(ao)) = (
             eng.ent(id).map(|v| v.origin),

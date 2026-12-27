@@ -22,12 +22,15 @@ const LINES: usize = 500;
 const QUIET: f32 = 4.0;
 const QUIET_SPIN: f32 = 0.15;
 const REST: f32 = 0.5;
+/// While no part of a soft body is faster than this, it is about to rest.
+const LAZY: f32 = 80.0;
 /// While all of them are slower than this, they are worked out more exactly.
 const CALM: f32 = 40.0;
 /// How far a player who pushes is taken to be in the thing before them.
 const PRESS: f32 = 0.6;
+/// What holds a body from below is no steeper than this.
+const FLOOR: f32 = 0.3;
 const FASTEST: f32 = 2000.0;
-const FASTEST_SPIN: f32 = 25.0;
 
 /// What the bodies ask the server.
 pub trait Map {
@@ -82,6 +85,51 @@ struct Pose {
     turn: Mat3,
     reach: Vec3,
     turning: Turning,
+}
+
+/// One flat piece of the map that a body touches, and where.
+struct Flat {
+    normal: Vec3,
+    /// Of the door or lift.
+    vel: Vec3,
+    points: [shape::Point; 4],
+    /// How near each of them comes in the next step.
+    soon: [f32; 4],
+    count: usize,
+}
+
+impl Flat {
+    fn new(wall: &Wall) -> Self {
+        Self {
+            normal: wall.normal,
+            vel: wall.vel,
+            points: Default::default(),
+            soon: [0.0; 4],
+            count: 0,
+        }
+    }
+
+    /// The corners come first, and four of them hold as well as five. But a thin thing has more
+    /// places near a wall, and then the nearest count.
+    fn add(&mut self, point: shape::Point, soon: f32, nearest: bool) {
+        let mut place = self.count;
+        if place < 4 {
+            self.count += 1;
+        } else if nearest {
+            place = usize::from(self.soon[1] > self.soon[0]);
+            for n in 2..4 {
+                if self.soon[n] > self.soon[place] {
+                    place = n;
+                }
+            }
+            if self.soon[place] <= soon + 0.5 {
+                return;
+            }
+        } else {
+            return;
+        }
+        (self.points[place], self.soon[place]) = (point, soon);
+    }
 }
 
 impl Sim {
@@ -175,7 +223,7 @@ impl Sim {
         if (at - old).length_squared() > 0.25 || half != self.bodies[place].half {
             // What leans on them falls. What they walk on lies on the ground.
             let feet = old.z - self.bodies[place].half.z;
-            self.wake_around(place, |b| b.at.z > feet);
+            self.wake_around(place, |b| b.at.z > feet && !b.soft);
         }
         let b = &mut self.bodies[place];
         (b.at, b.half, b.vel) = (at, half, vel);
@@ -193,15 +241,20 @@ impl Sim {
         let p = &self.bodies[place];
         let feet = p.at - Vec3::Z * p.half.z;
         let end = feet - Vec3::Z * 4.0;
-        if let Some((under, _)) = self.ray(feet + Vec3::Z * 2.0, end) {
+        if let Some((under, _)) = self.first(feet + Vec3::Z * 2.0, end, |b| !b.soft) {
             self.push(under, Vec3::NEG_Z * by, feet);
         }
     }
 
     /// The first body that is no player on a line, and which part of the line is before it.
     pub fn ray(&self, start: Vec3, end: Vec3) -> Option<(u32, f32)> {
+        self.first(start, end, |_| true)
+    }
+
+    fn first(&self, start: Vec3, end: Vec3, which: impl Fn(&Body) -> bool) -> Option<(u32, f32)> {
         let mut first: Option<(u32, f32)> = None;
-        for b in self.bodies.iter().filter(|b| b.form != Form::Player) {
+        let bodies = self.bodies.iter();
+        for b in bodies.filter(|b| b.form != Form::Player && which(b)) {
             let own = b.turn.inverse();
             let (from, way) = (own * (start - b.at), own * (end - start));
             let (near, far) = ((-b.half - from) / way, (b.half - from) / way);
@@ -245,8 +298,9 @@ impl Sim {
         self.wake_groups(&groups);
         for (id, way, part, _) in hit {
             let Some(b) = self.body_mut(id) else { continue };
-            // Heavy ones fly less far, and all of them a little up.
-            let gain = speed * part * (80.0 * b.inv_mass).min(1.5);
+            // Heavy ones fly less far, and all of them a little up. A gun is light, but small.
+            let most = if b.soft { 0.7 } else { 1.5 };
+            let gain = speed * part * (80.0 * b.inv_mass).min(most);
             let way = (way + Vec3::Z * 0.35).normalize();
             b.vel += way * gain;
             // Which side the blast meets is as good as chance.
@@ -393,6 +447,41 @@ impl Sim {
         });
         // Some have found that something is near: now each of their corners has to know.
         self.send(map, poses, LINES.saturating_sub(sent), |_, b| b.wants_all());
+        self.look_down(map, poses);
+    }
+
+    /// Looks for what the spots of thin bodies cannot see.
+    fn look_down(&mut self, map: &mut impl Map, poses: &[Pose]) {
+        if !self.bodies.iter().any(|b| b.soft) {
+            return;
+        }
+        let (mut lines, mut whose) = (Vec::new(), Vec::new());
+        for (i, b) in self.bodies.iter_mut().enumerate() {
+            b.ask_down(&poses[i].turn, |n, from, to| {
+                lines.push((from, to));
+                whose.push((i, n));
+            });
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let (mut lost, mut asked) = (Vec::new(), Vec::new());
+        for ((i, n), seen) in whose.into_iter().zip(map.rays(&lines)) {
+            let floor = match seen {
+                Seen::Wall(wall) => Some(wall),
+                _ => None,
+            };
+            let b = &mut self.bodies[i];
+            if b.saw_floor(n, floor) && !b.awake {
+                lost.push(b.group);
+            }
+            asked.push(i);
+        }
+        asked.dedup();
+        for i in asked {
+            self.bodies[i].saw_floors();
+        }
+        self.wake_groups(&lost);
     }
 
     /// Sends the rays of these bodies, about `most` of them, and tells how many that were.
@@ -489,12 +578,7 @@ impl Sim {
     }
 
     /// The bodies that touch each other. Tells whether some of them woke up from it.
-    fn pairs(
-        &mut self,
-        poses: &[Pose],
-        motions: &[Motion],
-        contacts: &mut Vec<Contact>,
-    ) -> bool {
+    fn pairs(&mut self, poses: &[Pose], motions: &[Motion], contacts: &mut Vec<Contact>) -> bool {
         let bodies = &self.bodies;
         let left = |i: usize| bodies[i].at.x - poses[i].reach.x;
         if self.order.len() != bodies.len() {
@@ -512,13 +596,17 @@ impl Sim {
                 let c = &bodies[j];
                 let apart = (c.at - b.at).abs();
                 let size = reach + poses[j].reach;
-                let players = b.form == Form::Player && c.form == Form::Player;
-                let carried = b.held_by == c.id || c.held_by == b.id;
+                // Players walk through each other and through what is soft.
+                let through = || match (b.form == Form::Player, c.form == Form::Player) {
+                    (false, false) => false,
+                    (one, other) => one && other || b.soft || c.soft,
+                };
+                let carried = || b.held_by == c.id || c.held_by == b.id;
                 if (b.awake || c.awake)
-                    && !players
-                    && !carried
                     && apart.y < size.y
                     && apart.z < size.z
+                    && !through()
+                    && !carried()
                 {
                     near.push((i.min(j), i.max(j)));
                 }
@@ -590,6 +678,7 @@ impl Sim {
             at: Vec3::ZERO,
             inertia: Mat3::ZERO,
         };
+        let mut flats: Vec<Flat> = Vec::new();
         for (i, b) in self.bodies.iter().enumerate() {
             if !b.awake || b.form == Form::Player || !b.is_near() {
                 continue;
@@ -602,30 +691,36 @@ impl Sim {
                 }
                 continue;
             }
-            let near = NEAR + b.vel.length() * STEP;
-            // Normal, speed, places with their gap.
-            let mut flats: Vec<(Vec3, Vec3, Vec<_>)> = Vec::new();
-            for (n, spot) in b.spots(&poses[i].turn).into_iter().enumerate() {
-                let Some(wall) = b.wall(n) else { continue };
+            flats.clear();
+            let fast = b.vel.length();
+            b.touches(&poses[i].turn, |spot, wall| {
                 let place = b.at + spot;
                 let gap = (place - wall.at).dot(wall.normal);
-                if gap > near {
-                    continue;
+                let way = match b.soft {
+                    true => (b.vel + b.spin.cross(spot) - wall.vel).dot(wall.normal),
+                    false => -fast,
+                };
+                let soon = gap + way.min(0.0) * STEP;
+                if soon > NEAR {
+                    return;
                 }
                 let at = place - wall.normal * (gap * 0.5);
-                let point = shape::Point { at, gap };
-                let same = |f: &&mut (Vec3, Vec3, _)| f.0.dot(wall.normal) > 0.999;
-                match flats.iter_mut().find(same) {
-                    // The corners come first, and four of them hold as well as five.
-                    Some(flat) if flat.2.len() == 4 => {}
-                    Some(flat) => flat.2.push(point),
-                    None => flats.push((wall.normal, wall.vel, vec![point])),
-                }
-            }
-            for (normal, ground, points) in flats {
+                let same = |f: &&mut Flat| f.normal.dot(wall.normal) > 0.999;
+                let flat = match flats.iter_mut().find(same) {
+                    Some(flat) => flat,
+                    None => {
+                        flats.push(Flat::new(wall));
+                        let last = flats.len() - 1;
+                        &mut flats[last]
+                    }
+                };
+                flat.add(shape::Point { at, gap }, soon, b.soft);
+            });
+            for flat in &flats {
                 let (hold, turning) = ((b.friction, b.bounce), [&still, &poses[i].turning]);
+                let (normal, points) = (flat.normal, &flat.points[..flat.count]);
                 let mut new =
-                    Contact::new((0, i + 1), normal, &points, hold, ground, turning, motions);
+                    Contact::new((0, i + 1), normal, points, hold, flat.vel, turning, motions);
                 new.go_on_from(self.old(0, i + 1));
                 contacts.push(new);
             }
@@ -646,17 +741,28 @@ impl Sim {
             if !(b.awake || b.leans) || b.held_by != 0 {
                 return;
             }
-            // Wood is lighter than water: under it, it is lifted.
-            m.vel.z -= gravity * (1.0 - 1.5 * b.wet) * h;
+            m.vel.z -= gravity * (1.0 - b.lift * b.wet) * h;
             if b.form != Form::Player {
-                m.vel *= 1.0 - (0.05 + 2.5 * b.wet) * h;
-                m.spin *= 1.0 - (0.4 + 3.0 * b.wet) * h;
+                m.vel *= 1.0 - (0.05 + 4.0 * b.lies + 2.5 * b.wet) * h;
+                m.spin *= 1.0 - (0.4 + 6.0 * b.lies + 3.0 * b.wet) * h;
             }
         });
     }
 
     fn note(&mut self, contacts: &[Contact]) {
+        for b in self.bodies.iter_mut().filter(|b| b.soft && b.awake) {
+            b.in_air += STEP;
+        }
         for c in contacts {
+            // The normal goes from `a` to `b`.
+            let above = if c.normal.z > 0.0 { c.b } else { c.a };
+            if above > 0
+                && self.bodies[above - 1].soft
+                && c.normal.z.abs() > FLOOR
+                && c.force() > 0.0
+            {
+                self.bodies[above - 1].in_air = 0.0;
+            }
             let hardest = c.points().iter().max_by(|p, q| p.hit.total_cmp(&q.hit));
             if let Some(p) = hardest.filter(|p| p.hit > 80.0 && c.force() > 0.0) {
                 let number = |i: usize| i.checked_sub(1).map_or(0, |i| self.bodies[i].id);
@@ -683,7 +789,7 @@ impl Sim {
                 continue;
             }
             b.vel = m.vel.clamp_length_max(FASTEST);
-            b.spin = m.spin.clamp_length_max(FASTEST_SPIN);
+            b.spin = m.spin.clamp_length_max(b.fastest_spin());
             b.at += m.moved;
             let went = m.moved.length();
             b.went += went;
@@ -691,7 +797,13 @@ impl Sim {
             // Good enough for a small turn, and quicker than with its sine.
             let half = m.turned * 0.5;
             b.turn = (Quat::from_xyzw(half.x, half.y, half.z, 1.0) * b.turn).normalize();
-            let quiet = b.vel.length() < QUIET && b.spin.length() < QUIET_SPIN;
+            let mut more = 1.0;
+            if b.soft {
+                let slow = b.in_air < 0.1 && b.next_way() < LAZY * STEP;
+                b.lies = (b.lies + if slow { STEP } else { -STEP * 2.0 }).clamp(0.0, 5.0);
+                more += 3.0 * b.lies;
+            }
+            let quiet = b.vel.length() < QUIET * more && b.spin.length() < QUIET_SPIN * more;
             b.still = if quiet { b.still + STEP } else { 0.0 };
         }
     }

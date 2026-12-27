@@ -691,6 +691,14 @@ fn choose_spectator(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> boo
         eng.stufftext(slot, "slot10\n");
         return false;
     }
+    become_spectator(g, eng, slot)
+}
+
+/// What the choice of the spectators does to a player who may make it.
+pub(crate) fn become_spectator(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
+        return false;
+    };
     if p.team != Team::Unassigned && p.alive && kill(g, eng, slot) {
         // One frag back: the one the suicide cost.
         if let Some(p) = g.players[usize::from(slot)].as_mut() {

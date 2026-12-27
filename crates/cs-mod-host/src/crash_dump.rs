@@ -671,6 +671,8 @@ struct StoredFault {
     summary: FaultSummary,
     dump: ModFaultDump,
     json: String,
+    /// Only here as long as the server runs: see [`FaultDumpStore::note`].
+    note: bool,
 }
 
 /// Bounded in-memory + [`ConfigStorage`] + optional disk-directory ring buffer (default max `32`
@@ -742,7 +744,9 @@ impl FaultDumpStore {
         let file_name = summary.file_name.clone();
 
         while self.entries.len() >= self.max_dumps {
-            if let Some(evicted) = self.entries.pop_front() {
+            // A note goes before a crash.
+            let first = self.entries.iter().position(|e| e.note).unwrap_or(0);
+            if let Some(evicted) = self.entries.remove(first).filter(|e| !e.note) {
                 if let Some(ref mut st) = storage {
                     let _ = st.remove(&storage_key_for_id(&evicted.summary.id));
                 }
@@ -759,6 +763,7 @@ impl FaultDumpStore {
             summary: summary.clone(),
             dump: bounded_dump,
             json,
+            note: false,
         });
 
         if let Some(st) = storage {
@@ -766,6 +771,31 @@ impl FaultDumpStore {
         }
 
         summary
+    }
+
+    /// Lists an error that is no crash and happens again whenever the plugin is loaded, such as
+    /// two plugins with the same command. It is not written anywhere, it is listed once, and it
+    /// takes no place from a crash.
+    pub fn note(&mut self, mut dump: ModFaultDump) {
+        let mut others = self.entries.iter().filter(|e| e.note);
+        if self.entries.len() >= self.max_dumps
+            || others.any(|e| e.dump.mod_id == dump.mod_id && e.dump.error == dump.error)
+        {
+            return;
+        }
+        dump.dump_id = self.allocate_unique_id(&dump.dump_id);
+        let (dump, json) = dump.to_bounded_json();
+        self.entries.push_back(StoredFault {
+            summary: dump.summary(json.len()),
+            dump,
+            json,
+            note: true,
+        });
+    }
+
+    /// The plugin is gone or loaded anew.
+    pub fn forget_notes(&mut self, mod_id: &str) {
+        self.entries.retain(|e| !e.note || e.dump.mod_id != mod_id);
     }
 
     /// Lists retained fault summaries ordered newest-first.
@@ -857,6 +887,7 @@ impl FaultDumpStore {
                 summary,
                 dump,
                 json,
+                note: false,
             });
             loaded += 1;
         }
@@ -907,6 +938,7 @@ impl FaultDumpStore {
                 summary,
                 dump,
                 json,
+                note: false,
             });
             loaded += 1;
         }
@@ -930,6 +962,7 @@ impl FaultDumpStore {
         let index = self
             .entries
             .iter()
+            .filter(|e| !e.note)
             .map(|e| e.summary.id.as_str())
             .collect::<Vec<_>>()
             .join("\n");
@@ -3244,6 +3277,7 @@ mod tests {
                 ],
                 payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
                 more_f32: vec![1.5, -20.25],
+                ..ActiveEvent::default()
             },
             snapshot: EngineSnapshot {
                 time_secs: 123.45,
@@ -3376,5 +3410,41 @@ mod tests {
         let mut restored = FaultDumpStore::new();
         assert_eq!(restored.load_from_storage(&storage), MAX_STORED_FAULTS);
         assert_eq!(restored.list_faults()[0].mod_id, "mod_m39");
+    }
+
+    #[test]
+    fn a_note_is_listed_once_and_takes_no_place_from_a_crash() {
+        let mut store = FaultDumpStore::with_capacity(3);
+        let mut storage = MemoryStorage::default();
+        let note = |id: &str, error: &str| {
+            let mut dump = sample_dump(id);
+            dump.error = error.into();
+            dump
+        };
+        store.note(note("shop", "the command /shop is taken"));
+        store.note(note("shop", "the command /shop is taken"));
+        store.note(note("shop", "no shop"));
+        assert_eq!(store.len(), 2);
+        assert!(store.get_fault_json(&store.list_faults()[0].id).is_some());
+
+        // Crashes push the notes out, and then no note comes in.
+        for i in 0..3 {
+            store.record(sample_dump(&format!("crash{i}")), Some(&mut storage));
+        }
+        store.note(note("shop", "no shop"));
+        let ids: Vec<_> = store.list_faults().into_iter().map(|f| f.mod_id).collect();
+        assert_eq!(ids, ["mod_crash2", "mod_crash1", "mod_crash0"]);
+
+        // Nothing of a note is kept for the next start.
+        let mut store = FaultDumpStore::new();
+        let mut storage = MemoryStorage::default();
+        store.note(note("shop", "no shop"));
+        store.record(sample_dump("crash"), Some(&mut storage));
+        assert_eq!(FaultDumpStore::new().load_from_storage(&storage), 1);
+
+        store.forget_notes("mod_crash");
+        assert_eq!(store.len(), 2);
+        store.forget_notes("mod_shop");
+        assert_eq!(store.len(), 1);
     }
 }

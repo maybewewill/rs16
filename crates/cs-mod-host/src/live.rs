@@ -51,6 +51,8 @@ pub fn at_load(name: &str) -> Option<Permission> {
     crate::server_host::at_load(name)
 }
 
+pub use crate::server_host::Trial;
+
 /// Whether [`LiveHost`] knows a field of entities by this name.
 pub fn is_entity_field(name: &str) -> bool {
     cs_amxx::entities::field(name).is_some()

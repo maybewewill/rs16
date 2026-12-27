@@ -7,6 +7,7 @@ use glam::{Quat, Vec3};
 
 use crate::angles::turn_of;
 use crate::body::Form;
+use crate::taken::{Fit, Taken};
 use crate::world::{Look, NewBody, World};
 
 /// Kinds with a model of their own: name, half the size, weight.
@@ -61,7 +62,7 @@ pub struct Limits {
     pub bodies: usize,
 }
 
-const CALLS: [(&str, Call); 17] = [
+const CALLS: [(&str, Call); 21] = [
     ("physics.add", add),
     ("physics.box", add_box),
     ("physics.barrel", add_barrel),
@@ -91,6 +92,16 @@ const CALLS: [(&str, Call); 17] = [
     }),
     ("physics.held", |w, a, _| Some(w.held(a.player()?))),
     ("physics.drop", |w, a, _| Some(w.drop(a.player()?))),
+    ("physics.adopt", adopt),
+    ("physics.release", |w, a, _| {
+        Some(w.release(a.whole()?).into())
+    }),
+    ("physics.moving", |w, _, _| Some(w.moving() as u32)),
+    ("physics.reach", |w, a, _| {
+        let (b, way) = (w.sim.body(a.whole()?)?, a.vec()?.normalize_or_zero());
+        let own = b.turn.inverse() * way;
+        Some(own.abs().dot(b.half).ceil() as u32)
+    }),
 ];
 
 pub fn files() -> impl Iterator<Item = String> {
@@ -219,6 +230,7 @@ fn move_to(w: &mut World, a: &mut Args, _: &Limits) -> Option<u32> {
     let (body, at) = (a.whole()?, a.vec()?);
     w.sim.body(body)?;
     let turn = a.vec().map_or(Quat::IDENTITY, turn_of);
+    let (at, turn) = w.behind(body, at, turn);
     w.move_to(body, at, turn, a.vec().unwrap_or_default(), Vec3::ZERO);
     Some(1)
 }
@@ -244,4 +256,21 @@ fn explode(w: &mut World, a: &mut Args, _: &Limits) -> Option<u32> {
     let by = a.player();
     w.blast(at, by, speed.clamp(0.0, 4000.0), radius.clamp(0.0, 4000.0));
     Some(1)
+}
+
+/// `adopt(entity, mass=10, sound="", mins, maxs, yaw=0)`: an entity of the game moves like a body from
+/// now on and stays what it is. The box is the one of its picture, after the picture was turned by
+/// `yaw`; without one it is the box of its model.
+fn adopt(w: &mut World, a: &mut Args, limits: &Limits) -> Option<u32> {
+    let index = u16::try_from(a.whole()?).ok().filter(|index| *index > 32)?;
+    let (mass, sound) = (a.number().unwrap_or(10.0), a.text().unwrap_or_default());
+    let fit = match (a.vec(), a.vec()) {
+        (Some(mins), Some(maxs)) => Some(Fit::new(mins, maxs, a.number().unwrap_or(0.0))?),
+        _ => None,
+    };
+    let taken = Taken { index, fit, sound };
+    match w.body_of(index) {
+        0 => (w.count() < limits.bodies).then(|| w.adopt(taken, mass.clamp(1.0, 300.0))),
+        body => Some(body),
+    }
 }

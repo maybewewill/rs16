@@ -41,7 +41,7 @@ use cs_engine::{
 };
 use cs_game::bullets::Bullet;
 use cs_game::mod_hooks::{self, CsHookSink, give_custom_weapon, register_custom_weapon};
-use cs_game::player::DEAD_DEAD;
+use cs_game::player::{DEAD_DEAD, dmg};
 use cs_game::weapons::{BulletType, WeaponId};
 use cs_game::{CsGame, GameState};
 use cs_mod_api::{CustomWeaponSpec, HookAction, HookPhase};
@@ -1873,6 +1873,44 @@ fn an_optional_model_of_a_custom_weapon_is_drawn_by_its_name() {
         (view, eng.model_index("models/v_m4a1.mdl"))
     });
     assert_eq!(Some(view), own);
+}
+
+/// 0 takes the push of the base weapon away, 1 leaves it, more adds to it.
+#[test]
+fn the_knockback_of_a_custom_weapon_begins_at_nothing() {
+    let pushed = |knockback: f32| {
+        let mut game = CsGame::new();
+        let spec = CustomWeaponSpec {
+            id_name: "own".to_string(),
+            base_weapon: WeaponId::Ak47 as i32 as u8,
+            knockback,
+            ..Default::default()
+        };
+        register_custom_weapon(game.state_mut(), None, spec);
+        let map = ServerMap::stub_with_entities("test", spawns(4, 4));
+        let mut b = Bench::with_game(map, ServerConfig::default(), &[], true, &[], game);
+        b.idle_cmds = true;
+        join(&mut b, 0, 2, 1);
+        enter(&mut b, 1);
+        join(&mut b, 1, 1, 1);
+        b.step(100);
+        b.run(|game, eng| {
+            assert!(give_custom_weapon(game.state_mut(), eng, 0, "own"));
+            for (slot, x) in [(0, 0.0), (1, 200.0)] {
+                let v = eng.ent_mut(eng.client_edict(slot)).unwrap();
+                v.origin = Vec3::new(x, 0.0, 0.0);
+                v.velocity = Vec3::ZERO;
+            }
+            let ak = Some(WeaponId::Ak47);
+            game.test_damage_with_weapon(eng, 1, Some(0), ak, 10.0, dmg::BULLET);
+            eng.ent(eng.client_edict(1)).unwrap().velocity.x
+        })
+    };
+    let normal = pushed(1.0);
+    assert!((normal - 170.0).abs() < 0.1, "{normal}");
+    assert_eq!(pushed(0.0), 0.0);
+    assert!((pushed(0.5) - 85.0).abs() < 0.1);
+    assert!((pushed(2.0) - 250.0).abs() < 0.1);
 }
 
 #[test]

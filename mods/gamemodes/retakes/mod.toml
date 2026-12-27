@@ -1,6 +1,6 @@
 [mod]
 id = "retakes"
-name = "Competitive Retakes (3T vs 4CT)"
+name = "Retakes"
 version = "1.0.0"
 api_version = 2
 side = "server"

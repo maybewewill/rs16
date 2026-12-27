@@ -1,6 +1,6 @@
 [mod]
 id = "std_mapmanager"
-name = "Standard Map Manager (Go/WASI)"
+name = "Map vote"
 version = "1.0.0"
 api_version = 2
 side = "server"

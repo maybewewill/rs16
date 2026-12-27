@@ -5,6 +5,7 @@
 //! leaderboards, non-blocking allowlisted webhooks, hot reload, and client mod auto-download.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -62,7 +63,7 @@ use crate::crash_dump::{
 use crate::hookchain::{HookMask, HookTable};
 use crate::lang::{handle_lang_chat_command, load_lang_dir, sync_player_lang_from_userinfo};
 use crate::map_places::{MapPlaces, PLACES_DIR};
-use crate::menu::{send_menu_text, send_rendered_menu};
+use crate::menu::{MAX_MENU_BYTES, send_menu_text, send_rendered_menu};
 use crate::natives::{
     ActiveEvent, ClientSnap, EngineOp, EngineSnapshot, EntitySnap, HookRegistration, RpcDispatcher,
 };
@@ -90,6 +91,7 @@ use ham::Ham;
 use live::HostLive;
 pub(crate) use live::at_load;
 use live::messages::{AMXX, Chain, SideEffect, apply_side_ops};
+pub use live::trial::Trial;
 pub use testing::{RunningMod, TEST_FILE};
 pub use typed::{CONSOLE_ID, PythonLines};
 
@@ -1882,6 +1884,7 @@ impl ServerModHost {
             }
         }
         core.load_ops.retain(|(owner, _)| *owner != id);
+        core.faults.forget_notes(&id);
         if !load_ops.is_empty() {
             core.load_ops.push((id.clone(), load_ops));
         }
@@ -2444,6 +2447,7 @@ fn schedule_timers_core(
 
 fn unload_mod_core(core: &mut ServerModHostCore, mod_id: &str) -> bool {
     core.load_ops.retain(|(owner, _)| owner != mod_id);
+    core.faults.forget_notes(mod_id);
     core.trouble.remove(mod_id);
     core.restart.remove(mod_id);
     core.late.remove(mod_id);
@@ -2627,6 +2631,64 @@ fn callback_failed(
     })
 }
 
+/// When a menu that is shown now for `time_sec` seconds is gone from the screen of the player, with
+/// a bit of time for a key that is on its way.
+fn menu_end(eng: &EngineApi<'_>, time_sec: i8) -> Option<f64> {
+    const ON_ITS_WAY: f64 = 0.5;
+    (time_sec > 0).then(|| eng.clock() + f64::from(time_sec) + ON_ITS_WAY)
+}
+
+/// Cuts a text after the last whole letter that the game of a player keeps, and says so.
+fn fit_screen(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    eng: &EngineApi<'_>,
+    mod_id: &str,
+    what: &str,
+    text: &mut String,
+    most: usize,
+) {
+    if text.len() > most {
+        text.truncate(text.floor_char_boundary(most));
+        too_long(core_arc, eng, mod_id, what, most);
+    }
+}
+
+fn too_long(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    eng: &EngineApi<'_>,
+    mod_id: &str,
+    what: &str,
+    most: usize,
+) {
+    let why = format!("{what} has more than {most} bytes: players do not see its end");
+    let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let trouble = core.trouble.entry(mod_id.to_string()).or_default();
+    if trouble.tell(why.clone(), eng.clock()).is_some() {
+        warn!("[{mod_id}] {why}");
+    }
+}
+
+/// What a plugin asked for while it was loaded cannot be done on this map. The rest of the plugin
+/// goes on; the error is in the list of the errors, and `--test-plugin` fails.
+fn declaration_failed(core: &mut ServerModHostCore, mod_id: &str, now: f64, why: String) {
+    let snapshot = EngineSnapshot {
+        time_secs: now,
+        ..EngineSnapshot::default()
+    };
+    let dump = fault_dump(
+        core,
+        mod_id,
+        InvocationTrigger::Init,
+        &ActiveEvent::default(),
+        &snapshot,
+        &BTreeMap::new(),
+        0,
+        0,
+        why,
+    );
+    core.faults.note(dump);
+}
+
 /// Names the errors the log left out, once their place is quiet.
 fn tell_left_out(core: &mut ServerModHostCore, now: f64) {
     for (mod_id, trouble) in &mut core.trouble {
@@ -2675,6 +2737,35 @@ fn record_fault(
     rng_seed: u64,
     reason: String,
 ) {
+    let dump = fault_dump(
+        core,
+        mod_id,
+        trigger,
+        event,
+        snapshot,
+        storage_cache,
+        fuel_budget,
+        rng_seed,
+        reason,
+    );
+    let ServerModHostCore {
+        faults, storage, ..
+    } = &mut *core;
+    let _ = faults.record(dump, Some(&mut **storage));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fault_dump(
+    core: &ServerModHostCore,
+    mod_id: &str,
+    trigger: InvocationTrigger,
+    event: &ActiveEvent,
+    snapshot: &EngineSnapshot,
+    storage_cache: &BTreeMap<String, String>,
+    fuel_budget: u64,
+    rng_seed: u64,
+    reason: String,
+) -> ModFaultDump {
     let timestamp_unix_ms = current_timestamp_unix_ms(snapshot.time_secs);
     let (
         version,
@@ -2721,7 +2812,7 @@ fn record_fault(
         fuel_budget,
     );
     let dump_id = ModFaultDump::make_dump_id(timestamp_unix_ms, mod_id, &trigger);
-    let dump = ModFaultDump {
+    ModFaultDump {
         schema_version: FAULT_DUMP_SCHEMA_VERSION,
         dump_id,
         timestamp_unix_ms,
@@ -2747,12 +2838,7 @@ fn record_fault(
         error: reason.clone(),
         stack_trace,
         truncated: false,
-    };
-
-    let ServerModHostCore {
-        faults, storage, ..
-    } = &mut *core;
-    let _ = faults.record(dump, Some(&mut **storage));
+    }
 }
 
 fn flush_rpc_side_effects_core(
@@ -3885,6 +3971,7 @@ fn dispatch_to(
     }
 
     let mut combined = HookDispatchResult::default();
+    let mut event = Cow::Borrowed(event);
     let mut snapshot = take_snapshot(core_arc, game.as_deref(), eng, &services);
 
     for mod_id in subscribers {
@@ -3895,51 +3982,81 @@ fn dispatch_to(
             &mut snapshot,
             &mod_id,
             InvocationTrigger::Hook { hook, phase },
-            event,
+            &event,
             |i, ctx| i.call_hook(hook, phase, ctx),
         );
         let Some(outcome) = outcome else {
             continue;
         };
 
-        if outcome.action == HookAction::Override {
-            combined.action = HookAction::Override;
-            if outcome.override_i32.is_some() {
-                combined.override_i32 = outcome.override_i32;
+        let changed = outcome.override_i32.is_some()
+            || outcome.override_i32_2.is_some()
+            || outcome.override_f32.is_some()
+            || outcome.override_str.is_some();
+        // The text of a handled command is the answer for who typed it, no change.
+        let command = matches!(hook, HookId::ClientCommand | HookId::ServerCommand);
+        match outcome.action {
+            HookAction::Continue => continue,
+            HookAction::Handled if command || !changed => {
+                if combined.action == HookAction::Continue {
+                    combined.action = HookAction::Handled;
+                    combined.override_str = outcome.override_str;
+                }
+                continue;
             }
-            if outcome.override_i32_2.is_some() {
-                combined.override_i32_2 = outcome.override_i32_2;
-            }
-            if outcome.override_f32.is_some() {
-                combined.override_f32 = outcome.override_f32;
-            }
-            if outcome.override_str.is_some() {
-                combined.override_str = outcome.override_str;
-            }
-        } else if outcome.action == HookAction::Supercede {
-            combined.action = HookAction::Supercede;
-            if outcome.override_i32.is_some() {
-                combined.override_i32 = outcome.override_i32;
-            }
-            if outcome.override_i32_2.is_some() {
-                combined.override_i32_2 = outcome.override_i32_2;
-            }
-            if outcome.override_f32.is_some() {
-                combined.override_f32 = outcome.override_f32;
-            }
-            if outcome.override_str.is_some() {
-                combined.override_str = outcome.override_str;
-            }
+            // What a plugin changed counts, whichever of the two it says.
+            HookAction::Handled | HookAction::Override => combined.action = HookAction::Override,
+            HookAction::Supercede => combined.action = HookAction::Supercede,
+        }
+        tell_changes(hook, phase, &mut event, &outcome);
+        combined.override_i32 = outcome.override_i32.or(combined.override_i32);
+        combined.override_i32_2 = outcome.override_i32_2.or(combined.override_i32_2);
+        combined.override_f32 = outcome.override_f32.or(combined.override_f32);
+        combined.override_str = outcome.override_str.or(combined.override_str);
+        if combined.action == HookAction::Supercede {
             break;
-        } else if outcome.action == HookAction::Handled && combined.action == HookAction::Continue {
-            combined.action = HookAction::Handled;
-            // The answer of a command, for who typed it.
-            combined.override_str = outcome.override_str;
         }
     }
 
     depth_counter.fetch_sub(1, Ordering::SeqCst);
     combined
+}
+
+/// Puts what a plugin changed into the event, for the plugins that come after it.
+fn tell_changes(
+    hook: HookId,
+    phase: HookPhase,
+    event: &mut Cow<'_, ActiveEvent>,
+    done: &ModCallOutcome,
+) {
+    // Where the number, the number with a point and the text of the event are.
+    let (int, float, text) = match hook {
+        HookId::AddToFullPack => (Some(5), None, false),
+        HookId::GetWeaponData => (Some(2), None, false),
+        HookId::UpdateClientData => (Some(2), Some(0), false),
+        // The others can only be changed before they happen.
+        _ if phase == HookPhase::Post => return,
+        HookId::CanBuyItem | HookId::PlayersShouldCollide | HookId::SpawnPoint => {
+            (Some(2), None, false)
+        }
+        HookId::EntityTakeDamage => (None, Some(0), false),
+        HookId::PlayerSay => (None, None, true),
+        HookId::PlayerTakeDamage | HookId::PlayerTraceAttack => (Some(2), Some(0), false),
+        _ => return,
+    };
+    if let (Some(at), Some(new)) = (int, done.override_i32) {
+        let event = event.to_mut();
+        event.i32_args[at] = new;
+        event.new_i32 = Some(new);
+    }
+    if let (Some(at), Some(new)) = (float, done.override_f32.filter(|x| x.is_finite())) {
+        let event = event.to_mut();
+        event.f32_args[at] = new;
+        event.new_f32 = Some(new);
+    }
+    if let (true, Some(new)) = (text, &done.override_str) {
+        event.to_mut().str_args[0].clone_from(new);
+    }
 }
 
 /// Calls a plugin and does everything that follows from it: its errors, what it asked for, the hooks
@@ -3968,7 +4085,18 @@ fn run_callback(
         event,
         call,
     )?;
-    // What a live call caused while the plugin was waiting for it.
+    run_late_hooks(core_arc, game, eng, snapshot, mod_id);
+    Some(outcome)
+}
+
+/// Tells a plugin what a live call caused while the plugin was waiting for it.
+fn run_late_hooks(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    mut game: Option<&mut GameState>,
+    eng: &mut EngineApi<'_>,
+    snapshot: &mut Arc<EngineSnapshot>,
+    mod_id: &str,
+) {
     for round in 0.. {
         let late = {
             let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -3999,7 +4127,6 @@ fn run_callback(
             call,
         );
     }
-    Some(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4413,7 +4540,8 @@ fn send_line(eng: &mut EngineApi<'_>, line: &HudMessageSpec) {
     }
 }
 
-/// Sends what waited for the `ResetHUD` of a spawn, and the status lines that are due.
+/// Sends what waited for the `ResetHUD` of a spawn or for a player to be in the game, and the status
+/// lines that are due.
 fn tick_screens_core(
     core_arc: &Arc<Mutex<ServerModHostCore>>,
     mut game: Option<&mut GameState>,
@@ -4423,9 +4551,11 @@ fn tick_screens_core(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .screens
-        .due(eng.clock(), |slot| {
-            game.as_deref().is_some_and(|g| g.hud_reset_pending(slot))
-        });
+        .due(
+            eng.clock(),
+            |slot| game.as_deref().is_some_and(|g| g.hud_reset_pending(slot)),
+            |slot| eng.is_client_active(slot),
+        );
     for (mod_id, op) in ops {
         apply_ops_core(core_arc, game.as_deref_mut(), eng, &mod_id, vec![op]);
     }
@@ -4688,8 +4818,9 @@ fn run_ops(
                 slot,
                 keys,
                 time_sec,
-                text,
+                mut text,
             } => {
+                fit_screen(core_arc, eng, mod_id, "a menu", &mut text, MAX_MENU_BYTES);
                 send_menu_text(eng, slot, keys, time_sec, &text);
             }
             EngineOp::SendCustomUserMsg { slot, name, data } => {
@@ -4752,6 +4883,15 @@ fn run_ops(
                 let live = HostLive::new(core_arc, mod_id, game.as_deref_mut(), eng);
                 if let (Err(why), _) = live.call(Vec::new(), &name, &args) {
                     warn!("[{mod_id}] {name}: {why}");
+                    let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if core.classes.is_loading(mod_id) {
+                        declaration_failed(
+                            &mut core,
+                            mod_id,
+                            eng.clock(),
+                            format!("{name}: {why}"),
+                        );
+                    }
                 }
             }
             EngineOp::Kick { slot, reason } => {
@@ -4846,7 +4986,12 @@ fn run_ops(
                 model_class,
             } => {
                 if let Some(g) = game.as_deref_mut() {
-                    let _ = cs_hooks::set_player_team(g, eng, slot, team, model_class);
+                    let _ = match team {
+                        cs_mod_api::TeamKind::Spectator => {
+                            cs_hooks::move_to_spectators(g, eng, slot)
+                        }
+                        team => cs_hooks::set_player_team(g, eng, slot, team, model_class),
+                    };
                 }
             }
             EngineOp::RespawnPlayer { slot } => {
@@ -4928,7 +5073,10 @@ fn run_ops(
             }
             EngineOp::GiveItem { slot, item } => {
                 if let Some(g) = game.as_deref_mut() {
-                    let _ = cs_hooks::give_item(g, eng, slot, &item);
+                    match live::item_class(&item) {
+                        Some(class) => drop(cs_hooks::give_item(g, eng, slot, &class)),
+                        None => warn!("[{mod_id}] there is no item `{item}` to give"),
+                    }
                 }
             }
             EngineOp::StripUserWeapons { slot } => {
@@ -4979,6 +5127,9 @@ fn run_ops(
             }
             EngineOp::GiveCustomWeapon { slot, id_name } => {
                 if let Some(g) = game.as_deref_mut() {
+                    if g.custom_weapons.get(&id_name).is_none() {
+                        warn!("[{mod_id}] there is no custom weapon `{id_name}` to give");
+                    }
                     let _ = cs_hooks::give_custom_weapon(g, eng, slot, &id_name);
                 }
             }
@@ -4990,25 +5141,37 @@ fn run_ops(
                     let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
                     let mut svc = core.services.lock();
                     svc.menus.cover_with(spec.slot, spec.menu_id);
-                    svc.menus
-                        .display(spec.slot, spec.menu_id, spec.page, spec.time_sec)
+                    let rendered =
+                        svc.menus
+                            .display(spec.slot, spec.menu_id, spec.page, spec.time_sec);
+                    svc.menus.set_end(spec.slot, menu_end(eng, spec.time_sec));
+                    rendered
                 };
                 if let Some(rendered) = rendered {
+                    if rendered.cut {
+                        too_long(core_arc, eng, mod_id, "a page of a menu", MAX_MENU_BYTES);
+                    }
                     send_rendered_menu(eng, &rendered);
                     live::leave_menu_of_game(game.as_deref_mut(), eng, rendered.slot);
                 }
             }
-            EngineOp::HudMessage(spec) => {
+            EngineOp::HudMessage(mut spec) => {
+                let most = cs_hooks::MAX_HUD_BYTES;
+                fit_screen(core_arc, eng, mod_id, "a HUD text", &mut spec.text, most);
                 live::other_text(core_arc, eng, &spec);
                 cs_hooks::send_hud_message(eng, &spec);
             }
-            EngineOp::DhudMessage(spec) => {
+            EngineOp::DhudMessage(mut spec) => {
+                let most = cs_hooks::MAX_DHUD_BYTES;
+                fit_screen(core_arc, eng, mod_id, "a dhud text", &mut spec.text, most);
                 cs_hooks::send_dhud_message(eng, &spec);
             }
-            EngineOp::PlainHud(spec) => {
+            EngineOp::PlainHud(mut spec) => {
                 if eng.is_fake_client(spec.slot) {
                     continue;
                 }
+                let most = cs_hooks::MAX_HUD_BYTES;
+                fit_screen(core_arc, eng, mod_id, "a HUD text", &mut spec.text, most);
                 let line = {
                     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
                     // The op before may have unloaded the mod.
@@ -5027,7 +5190,9 @@ fn run_ops(
                     send_line(eng, &line);
                 }
             }
-            EngineOp::ShowMotd(spec) => {
+            EngineOp::ShowMotd(mut spec) => {
+                let most = cs_hooks::MAX_MOTD_BYTES;
+                fit_screen(core_arc, eng, mod_id, "a MOTD", &mut spec.body, most);
                 cs_hooks::send_motd_window(eng, &spec);
             }
             EngineOp::ScreenFade(spec) => {
@@ -5376,18 +5541,14 @@ fn plant_armed_c4_at(
                 params: Vec::new(),
             },
         );
-        let ev = ActiveEvent {
-            i32_args: [0, i32::from(c4_id.index), 0, 0, 0, 0],
-            ..Default::default()
+        // Nobody planted it.
+        let ctx = BombEventCtx {
+            slot: None,
+            origin: planted_origin.to_array(),
+            has_kit: false,
         };
-        let _ = dispatch_hook_core(
-            core_arc,
-            Some(g),
-            eng,
-            HookId::BombPlanted,
-            HookPhase::Post,
-            &ev,
-        );
+        let (hook, phase) = (HookId::BombPlanted, HookPhase::Post);
+        dispatch_bomb_hook(core_arc, g, eng, hook, phase, &ctx);
     }
 }
 
@@ -5659,8 +5820,14 @@ fn execute_server_exec_single(
                 warn!("[{who}] server_exec may not touch the protected cvar `{name}`");
                 return;
             }
-            if argv.len() >= 2 && eng.cvar_str(first).is_some() {
-                eng.set_cvar(first, &argv[1]);
+            if let Some(value) = eng.cvar_str(first) {
+                match argv.get(1) {
+                    Some(value) => eng.set_cvar(first, value),
+                    None if live::PluginCvars::protected(eng, first) => {
+                        info!("\"{first}\" is not shown here");
+                    }
+                    None => info!("\"{first}\" is \"{value}\""),
+                }
                 return;
             }
             if let Some(Some(_)) =
@@ -5695,6 +5862,17 @@ fn execute_server_exec_single(
                     HookPhase::Post,
                     &ev,
                 );
+                let core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mods = core.mods.values();
+                if !mods.any(|m| m.registered_commands.contains(first.as_str())) {
+                    warn!(
+                        "[{who}] server_exec: `{first}` is no command for plugins: only cvars, \
+                         changelevel, map, kick, banid, removeid, addip, removeip, exec, say, echo, \
+                         mod_pause, mod_unpause, mod_unload and the commands of plugins"
+                    );
+                }
+            } else if let Some(answer) = pre.override_str.filter(|a| !a.is_empty()) {
+                info!("{answer}");
             }
         }
     }
@@ -6679,6 +6857,12 @@ impl CsHookSink for ServerModHostSink {
                 && let Some(d) = native.override_f32.filter(|d| d.is_finite())
             {
                 *damage = d.max(0.0);
+            }
+            if native.action == HookAction::Override
+                && let Some(group) = native.override_i32
+                && let Some(trace) = &mut g.call.trace
+            {
+                trace.trace.hitgroup = group.clamp(0, 8); // the last one is the shield
             }
         }
         let post = phase == HookPhase::Post;
@@ -7758,6 +7942,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             ..Default::default()
         };
         let core_arc = self.host.core_arc();
+        let outer = self.host.core().screens.entering.replace(slot);
         let pre = dispatch_hook_core(
             &core_arc,
             self.cs_state_mut(),
@@ -7782,6 +7967,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             HookPhase::Post,
             &ev,
         );
+        self.host.core().screens.entering = outer;
         if eng.client_supports_mods(slot) {
             self.pending_catalog_slots.insert(slot);
         }
@@ -7878,6 +8064,8 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             match outcome {
                 MenuSelectOutcome::NotOwned => {}
                 MenuSelectOutcome::PageTurned(rendered) => {
+                    let end = menu_end(eng, rendered.time_sec);
+                    self.host.services().lock().menus.set_end(slot, end);
                     send_rendered_menu(eng, &rendered);
                     return;
                 }
