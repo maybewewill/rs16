@@ -286,6 +286,9 @@ impl BigInt {
 
     /// Digits without a sign.
     pub fn parse(digits: &str, radix: u32) -> Option<Self> {
+        if radix.is_power_of_two() {
+            return Self::parse_bits(digits, radix);
+        }
         let mut mag: Vec<u32> = Vec::new();
         for c in digits.chars() {
             let mut carry = u64::from(c.to_digit(radix)?);
@@ -304,10 +307,59 @@ impl BigInt {
         (!digits.is_empty()).then(|| Self::new(false, mag))
     }
 
+    /// The same where each digit is some bits of its own.
+    fn parse_bits(digits: &str, radix: u32) -> Option<Self> {
+        let width = radix.trailing_zeros();
+        let digits = match digits.trim_start_matches('0') {
+            "" if digits.is_empty() => return None,
+            rest => rest,
+        };
+        if digits.len() as u64 * u64::from(width) > MAX_BITS + u64::from(width) {
+            return None;
+        }
+        let (mut mag, mut part, mut bits) = (Vec::new(), 0u64, 0);
+        for c in digits.chars().rev() {
+            part |= u64::from(c.to_digit(radix)?) << bits;
+            bits += width;
+            if bits >= 32 {
+                mag.push(part as u32);
+                part >>= 32;
+                bits -= 32;
+            }
+        }
+        mag.push(part as u32);
+        let n = Self::new(false, mag);
+        (n.bits() <= MAX_BITS).then_some(n)
+    }
+
+    /// The number with these parts, the lowest first.
+    pub fn from_parts(parts: Vec<u32>) -> Self {
+        Self::new(false, parts)
+    }
+
+    /// What is left of its amount when it is divided by a number below `2 ** 63`.
+    pub fn rest_by(&self, by: u64) -> u64 {
+        let by = u128::from(by);
+        let step = |rest: u128, part: &u32| ((rest << 32) | u128::from(*part)) % by;
+        self.mag.iter().rev().fold(0, step) as u64
+    }
+
     /// Its digits, without the sign.
     pub fn digits(&self, radix: u32) -> String {
         if self.mag.is_empty() {
             return "0".to_string();
+        }
+        if radix.is_power_of_two() {
+            let width = u64::from(radix.trailing_zeros());
+            let digit = |at: u64| {
+                let from = at * width;
+                let (part, bit) = ((from / 32) as usize, from % 32);
+                let next = self.mag.get(part + 1).copied().unwrap_or(0);
+                let pair = u64::from(self.mag[part]) | u64::from(next) << 32;
+                let value = (pair >> bit) as u32 & (radix - 1);
+                char::from_digit(value, radix).unwrap_or('0')
+            };
+            return (0..self.bits().div_ceil(width)).rev().map(digit).collect();
         }
         let (mut chunk, mut len) = (radix, 1);
         while let Some(more) = chunk.checked_mul(radix) {
@@ -454,5 +506,50 @@ impl std::fmt::Display for BigInt {
             f.write_str("-")?;
         }
         f.write_str(&self.digits(10))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digits by dividing over and over.
+    fn slowly(n: &BigInt, radix: u32) -> String {
+        let (by, mut rest, mut out) = (BigInt::from_i64(radix.into()), n.abs(), Vec::new());
+        while !rest.is_zero() {
+            let (next, digit) = rest.div_rem(&by).unwrap();
+            assert_eq!(digit.to_i64().unwrap() as u64, rest.rest_by(radix.into()));
+            out.push(char::from_digit(digit.to_i64().unwrap() as u32, radix).unwrap());
+            rest = next;
+        }
+        match out.is_empty() {
+            true => "0".to_string(),
+            false => out.iter().rev().collect(),
+        }
+    }
+
+    #[test]
+    fn digits_of_some_bits_each_are_those_of_the_division() {
+        let mut n = BigInt::from_i64(0x1234_5678_9abc_def1);
+        let mut all = vec![BigInt::default(), BigInt::from_i64(1), BigInt::from_i64(-8)];
+        for by in [1, 5, 31, 32, 33, 64, 200] {
+            all.push(BigInt::from_i64(1).shl(by));
+            n = n.mul(&n).add(&BigInt::from_i64(by as i64));
+            all.push(n.clone());
+        }
+        for n in &all {
+            for radix in [2, 4, 8, 16, 32] {
+                let digits = n.digits(radix);
+                assert_eq!(digits, slowly(n, radix));
+                assert_eq!(BigInt::parse(&digits, radix), Some(n.abs()));
+                assert_eq!(BigInt::parse(&format!("000{digits}"), radix), Some(n.abs()));
+            }
+        }
+        assert_eq!(BigInt::parse("", 16), None);
+        assert_eq!(BigInt::parse("12", 2), None);
+        let most = MAX_BITS as usize / 4;
+        let largest = BigInt::parse(&"f".repeat(most), 16).unwrap();
+        assert_eq!(largest.bits(), MAX_BITS);
+        assert_eq!(BigInt::parse(&"f".repeat(most + 1), 16), None);
     }
 }

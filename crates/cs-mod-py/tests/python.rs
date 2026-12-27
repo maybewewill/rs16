@@ -53,8 +53,47 @@ fn text(path: &Path) -> String {
         .replace("\r\n", "\n")
 }
 
+/// Whether two lines are the same but for the last digit of numbers such as `math.sin(2)`. These come
+/// from the C library of the system, in real Python too, and the expected texts are from Windows.
+fn same_but_for_last_digits(here: &str, there: &str) -> bool {
+    let end = |c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c));
+    let (mut a, mut b) = (here.split_inclusive(end), there.split_inclusive(end));
+    loop {
+        let (a, b) = match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        };
+        let (x, y) = (a.trim_end_matches(end), b.trim_end_matches(end));
+        let near = x.contains('.')
+            && a[x.len()..] == b[y.len()..]
+            && matches!((x.parse::<f64>(), y.parse::<f64>()),
+                (Ok(x), Ok(y)) if (x - y).abs() <= 4.0 * f64::EPSILON * x.abs());
+        if !near {
+            return false;
+        }
+    }
+}
+
+#[test]
+fn only_a_last_digit_may_differ() {
+    let fits = same_but_for_last_digits;
+    assert!(fits(
+        "a ¦ 0.7470222972386603, 1",
+        "a ¦ 0.7470222972386602, 1"
+    ));
+    assert!(fits("(-1.2451734357184063)", "(-1.2451734357184066)"));
+    assert!(!fits("0.7470222972386603", "0.747022297238661"));
+    assert!(!fits("0.7470222972386603 a", "0.7470222972386602 b"));
+    assert!(!fits("12345678901234567", "12345678901234568"));
+    assert!(!fits("0.5", "0.5, 0.5"));
+    assert!(!fits("nan", "0.5"));
+}
+
 #[test]
 fn programs_print_what_real_python_prints() {
+    let fits = |a: &str, b: &str| a == b || !cfg!(windows) && same_but_for_last_digits(a, b);
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/python");
     let mut all = Vec::new();
     programs(&folder, &mut all);
@@ -76,11 +115,14 @@ fn programs_print_what_real_python_prints() {
             std::fs::write(file, &here).expect("written");
         }
         let there = text(&path.with_extension("txt"));
-        if here == there {
+        if fits(&here, &there) {
             same += 1;
             continue;
         }
-        let line = here.lines().zip(there.lines()).position(|(a, b)| a != b);
+        let line = here
+            .lines()
+            .zip(there.lines())
+            .position(|(a, b)| !fits(a, b));
         let line = line.unwrap_or_else(|| here.lines().count().min(there.lines().count()));
         wrong.push(format!(
             "{name}, line {} of what it prints:\n  here:   {}\n  Python: {}",

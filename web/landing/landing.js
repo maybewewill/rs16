@@ -80,7 +80,7 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
     e.preventDefault(); back = Math.max(0, Math.min(past.length, back + (e.key === 'ArrowUp' ? -1 : 1))); line.value = past[back] || '';
   });
-  say('ReStrike 1.0.2');
+  say('ReStrike 1.0.3');
   // When it comes into view: the scene in its original light, then the first command types itself, once.
   const once = new IntersectionObserver((seen) => {
     if (!seen.some((s) => s.isIntersecting)) return;

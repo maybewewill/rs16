@@ -1,0 +1,28 @@
+a{99999999999999999999} the repetition number is too large
+a{0,99999999999999999999} the repetition number is too large
+a{99999999999999999999,} the repetition number is too large
+a{4294967295} the repetition number is too large
+x(b|a{4294967295}) the repetition number is too large
+[]a]a{4294967295} the repetition number is too large
+[^]]{4294967295} the repetition number is too large
+a\{99999999999999999999} False True
+[{99999999999999999999}]+ False False
+[]{99999999999999999999}]+ False False
+a{99999999999999999999 False False
+a{x99999999999999999999} False False
+a{5000} False False
+(a{300}){3} False False
+a{,3} True False
+a{2} True False
+a{,2} ['aa', 'a', 'aa', 'a', 'a', 'a', '']
+a{,} ['aaaa', 'a', 'aa', 'a', 'a', 'a', '']
+a{,2}b [None, 'ab', 'aab', None, None, None, None]
+(?:ab){,2} ['', 'abab', '', '', '', '', '']
+[a{,2}]+ ['aaaa', 'a', 'aa', 'a{,2}', 'a{}', 'a{', None]
+a\{,2} [None, None, None, 'a{,2}', None, None, None]
+a{} [None, None, None, None, 'a{}', None, None]
+a{ ,2} [None, None, None, None, None, 'a{ ,2}', None]
+a{,2}? ['', '', '', '', '', '', '']
+[]{,2}]+ [None, None, None, None, None, None, ']{,']
+a{,2} -b---c- ['123', '45', '']
+<re.Match object; span=(0, 3), match='aab'>

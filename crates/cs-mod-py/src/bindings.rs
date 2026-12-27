@@ -325,8 +325,8 @@ fn menu_item(vm: &PyVm, item: &PyVal) -> Result<MenuItemSpec, PyError> {
         PyVal::Str(label) => {
             return Ok(MenuItemSpec::selectable(label.clone(), label.clone(), true));
         }
-        PyVal::Tuple(parts) => parts.clone(),
-        other => vm.to_vec(other).map_err(|_| wrong())?,
+        PyVal::Tuple(parts) => parts.to_vec(),
+        other => vm.all_of(other).map_err(|_| wrong())?,
     };
     let (label, info, enabled) = match parts.as_slice() {
         [label, info] => (label, info, true),
@@ -339,7 +339,7 @@ fn menu_item(vm: &PyVm, item: &PyVal) -> Result<MenuItemSpec, PyError> {
 
 fn make_menu_obj(vm: &mut PyVm, args: Args<'_>) -> Result<PyVal, PyError> {
     let label = |name: &str| args.get(name).map(|v| vm.val_to_str(v));
-    let items = args.get("items").map(|items| vm.to_vec(items));
+    let items = args.get("items").map(|items| vm.all_of(items));
     let items = items.transpose()?.unwrap_or_default();
     let items = items.iter().map(|item| menu_item(vm, item));
     let menu = PyMenuObj {
@@ -357,7 +357,7 @@ fn make_menu_obj(vm: &mut PyVm, args: Args<'_>) -> Result<PyVal, PyError> {
         created_id: None,
         shown: Vec::new(),
     };
-    let id = vm.alloc(HeapObj::Native(NativeObjKind::Menu(menu)))?;
+    let id = vm.alloc(HeapObj::Native(NativeObjKind::Menu(Box::new(menu))))?;
     Ok(PyVal::Handle(id))
 }
 
@@ -385,7 +385,7 @@ fn make_custom_weapon_obj(
     if let Some(why) = spec.wrong() {
         return Err(vm.runtime_err("ValueError", format!("{OF}: {why}")));
     }
-    let id = vm.alloc(HeapObj::Native(NativeObjKind::CustomWeapon(spec)))?;
+    let id = vm.alloc(HeapObj::Native(NativeObjKind::CustomWeapon(Box::new(spec))))?;
     Ok(PyVal::Handle(id))
 }
 
@@ -395,7 +395,7 @@ fn spec_of(vm: &PyVm, value: &PyVal) -> Option<CustomWeaponSpec> {
         return None;
     };
     match vm.heap.get(*id) {
-        Some(HeapObj::Native(NativeObjKind::CustomWeapon(spec))) => Some(spec.clone()),
+        Some(HeapObj::Native(NativeObjKind::CustomWeapon(spec))) => Some((**spec).clone()),
         _ => None,
     }
 }
@@ -566,7 +566,7 @@ fn merge_meta(dst: &mut PyPluginMeta, patch: PyPluginMeta) {
     if patch.description.is_some() {
         dst.description = patch.description;
     }
-    if !patch.permissions.is_empty() {
+    if patch.permissions.is_some() {
         dst.permissions = patch.permissions;
     }
     if patch.fuel_per_frame.is_some() {
@@ -718,7 +718,7 @@ pub fn get_native_attr(
         NativeObjKind::ExceptionObj { kind, message } => match attr {
             "kind" => Ok(PyVal::Str(kind)),
             "message" => Ok(PyVal::Str(message)),
-            "args" => Ok(PyVal::Tuple(vec![PyVal::Str(message)])),
+            "args" => Ok(PyVal::tuple(vec![PyVal::Str(message)])),
             _ => Err(vm.runtime_err(
                 "AttributeError",
                 format!("exception has no attribute '{attr}'"),
@@ -790,7 +790,7 @@ fn get_player_attr(
         "money" => Ok(PyVal::Int(client.map_or(0, |c| i64::from(c.money)))),
         "frags" => Ok(PyVal::Int(client.map_or(0, |c| i64::from(c.frags)))),
         "deaths" => Ok(PyVal::Int(client.map_or(0, |c| i64::from(c.deaths)))),
-        "score" => Ok(PyVal::Tuple(vec![
+        "score" => Ok(PyVal::tuple(vec![
             PyVal::Int(client.map_or(0, |c| i64::from(c.frags))),
             PyVal::Int(client.map_or(0, |c| i64::from(c.deaths))),
         ])),
@@ -816,7 +816,7 @@ fn get_player_attr(
         }
         "origin" => {
             let o = ent.map_or([0.0; 3], |e| e.origin);
-            Ok(PyVal::Tuple(vec![
+            Ok(PyVal::tuple(vec![
                 PyVal::Float(f64::from(o[0])),
                 PyVal::Float(f64::from(o[1])),
                 PyVal::Float(f64::from(o[2])),
@@ -824,7 +824,7 @@ fn get_player_attr(
         }
         "velocity" => {
             let v = ent.map_or([0.0; 3], |e| e.velocity);
-            Ok(PyVal::Tuple(vec![
+            Ok(PyVal::tuple(vec![
                 PyVal::Float(f64::from(v[0])),
                 PyVal::Float(f64::from(v[1])),
                 PyVal::Float(f64::from(v[2])),
@@ -832,7 +832,7 @@ fn get_player_attr(
         }
         "aim_origin" => {
             let a = client.map_or([0.0; 3], |c| c.aim_origin);
-            Ok(PyVal::Tuple(vec![
+            Ok(PyVal::tuple(vec![
                 PyVal::Float(f64::from(a[0])),
                 PyVal::Float(f64::from(a[1])),
                 PyVal::Float(f64::from(a[2])),
@@ -886,7 +886,7 @@ fn get_entity_attr(
             .as_deref()
             .and_then(|h| h.snapshot.boxes.get(&ent?.index))
             .map_or(PyVal::None, |b| {
-                PyVal::Tuple(vec![py_vec3(b.absmin), py_vec3(b.absmax)])
+                PyVal::tuple(vec![py_vec3(b.absmin), py_vec3(b.absmax)])
             })),
         "origin" => Ok(py_vec3(ent.map_or([0.0; 3], |e| e.origin))),
         "velocity" => Ok(py_vec3(ent.map_or([0.0; 3], |e| e.velocity))),
@@ -1392,7 +1392,7 @@ fn command_names(vm: &PyVm, function: &str, args: &Args<'_>) -> Result<Vec<Strin
     for value in args.rest.iter().chain(more) {
         match value {
             PyVal::Str(name) => names.push(name.clone()),
-            list => names.extend(vm.to_vec(list)?.iter().map(|name| vm.val_to_str(name))),
+            list => names.extend(vm.all_of(list)?.iter().map(|name| vm.val_to_str(name))),
         }
     }
     if names.iter().any(|name| name.trim().is_empty()) || names.is_empty() {
@@ -1411,7 +1411,7 @@ fn command_about(vm: &PyVm, args: &Args<'_>) -> Result<(String, u32), PyError> {
 }
 
 fn decorator(vm: &mut PyVm, kind: PyDecoratorKind) -> Result<PyVal, PyError> {
-    let id = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(kind)))?;
+    let id = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(Box::new(kind))))?;
     Ok(PyVal::Handle(id))
 }
 
@@ -1419,7 +1419,7 @@ fn decorator(vm: &mut PyVm, kind: PyDecoratorKind) -> Result<PyVal, PyError> {
 fn permission_names(vm: &PyVm, value: &PyVal) -> Result<Vec<String>, PyError> {
     let given = match value {
         PyVal::Str(one) => vec![PyVal::Str(one.clone())],
-        list => vm.to_vec(list)?,
+        list => vm.all_of(list)?,
     };
     let mut names = Vec::with_capacity(given.len());
     for name in given {
@@ -1537,9 +1537,13 @@ fn call_mod_method(
                 version: text("version"),
                 author: text("author"),
                 description: text("description"),
-                permissions: permissions.unwrap_or_default(),
+                permissions,
                 fuel_per_frame: fuel,
             };
+            if patch.permissions.as_ref().is_some_and(Vec::is_empty) {
+                // It may do nothing, so what it does while it is loaded is an error already.
+                vm.permissions.get_or_insert(cs_mod_api::Permissions::NONE);
+            }
             // Apply immediately so standalone `mod.info(...)` works, AND return identity decorator!
             merge_meta(&mut vm.meta, patch.clone());
             decorator(vm, PyDecoratorKind::Info(patch))
@@ -2092,7 +2096,7 @@ fn call_storage_method(
         }
         "items" => {
             let pairs = h.storage_snapshot_map().into_iter();
-            let pairs = pairs.map(|(k, v)| PyVal::Tuple(vec![PyVal::Str(k), PyVal::Str(v)]));
+            let pairs = pairs.map(|(k, v)| PyVal::tuple(vec![PyVal::Str(k), PyVal::Str(v)]));
             let id = vm.alloc(HeapObj::List(pairs.collect()))?;
             Ok(PyVal::Handle(id))
         }
@@ -3026,7 +3030,7 @@ pub fn build_hook_event(
                 PyVal::Int(i64::from(ev.i32_args[4])),
             );
             fields.insert("damage".to_string(), damage);
-            fields.insert("direction".to_string(), PyVal::Tuple(vec![x, y, z]));
+            fields.insert("direction".to_string(), PyVal::tuple(vec![x, y, z]));
         }
         HookId::BuyAttempt => {
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
@@ -3214,7 +3218,7 @@ pub fn build_hook_event(
             fields.insert("has_kit".to_string(), PyVal::Bool(ev.i32_args[1] != 0));
             fields.insert(
                 "origin".to_string(),
-                PyVal::Tuple(vec![
+                PyVal::tuple(vec![
                     PyVal::Float(f64::from(ev.f32_args[0])),
                     PyVal::Float(f64::from(ev.f32_args[1])),
                     PyVal::Float(f64::from(ev.f32_args[2])),
@@ -3490,7 +3494,7 @@ fn default_phase_for_hook(hook: HookId) -> HookPhase {
 }
 
 pub(crate) fn py_vec3(v: [f32; 3]) -> PyVal {
-    PyVal::Tuple(v.iter().map(|&c| PyVal::Float(f64::from(c))).collect())
+    PyVal::tuple(v.map(|c| PyVal::Float(f64::from(c))))
 }
 
 pub(crate) fn py_of_rpc(value: RpcValue) -> PyVal {

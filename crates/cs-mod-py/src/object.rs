@@ -7,7 +7,8 @@ use crate::ast::BinOp;
 use crate::builtins::Args;
 use crate::error::PyError;
 use crate::format::float_repr;
-use crate::run::Next;
+use crate::run::{LONG, Next};
+use crate::shared::Keys;
 use crate::value::{
     Attrs, Has, HeapObj, Inner, Kind, Name, NativeObjKind, ObjId, PyAlias, PyClass, PyInstance,
     PyIter, PyKey, PyVal, UNBOUND, View,
@@ -366,6 +367,7 @@ impl PyVm {
         mut host: Host,
     ) -> Res<Option<bool>> {
         if let PyVal::Tuple(all) = of {
+            self.consume_fuel(all.len() as u64 / 16)?;
             for one in all {
                 match self.is_instance(value, one, host.as_deref_mut())? {
                     Some(false) => {}
@@ -408,7 +410,7 @@ impl PyVm {
                 })
             }
             Some(HeapObj::Alias(alias)) if alias.union => {
-                let args = PyVal::Tuple(alias.args.clone());
+                let args = PyVal::tuple(alias.args.clone());
                 return self.is_instance(value, &args, host);
             }
             Some(HeapObj::Alias(_)) => {
@@ -613,8 +615,10 @@ impl PyVm {
     }
 
     pub(crate) fn get_attr(&mut self, object: &PyVal, name: &str, host: Host) -> Res {
-        let found = self.attr(object, name, host)?;
-        found.ok_or_else(|| self.no_attr(object, name))
+        match self.attr(object, name, host)? {
+            Some(value) => self.copied(value),
+            None => Err(self.no_attr(object, name)),
+        }
     }
 
     /// `None` instead of an `AttributeError`, for `hasattr` and `getattr` with a default.
@@ -626,6 +630,7 @@ impl PyVm {
     ) -> Res<Option<PyVal>> {
         match self.attr(object, name, host) {
             Err(error) if error.exception_kind() == "AttributeError" => Ok(None),
+            Ok(Some(value)) => self.copied(value).map(Some),
             other => other,
         }
     }
@@ -710,6 +715,7 @@ impl PyVm {
                 return self.bound(value.clone(), &object, class, host).map(Some);
             }
         }
+        self.pay_names(id, name)?;
         if let Some(dict) = dict {
             if let Some(HeapObj::Dict(entries)) = self.heap.get(dict)
                 && let Some((_, value)) = entries
@@ -751,6 +757,23 @@ impl PyVm {
                 }
             }
         }
+    }
+
+    /// Pays for the search of a name among very many or for a very long one.
+    #[inline]
+    fn pay_names(&mut self, id: ObjId, name: &str) -> Res<()> {
+        let Some(HeapObj::Instance(obj)) = self.heap.get(id) else {
+            return Ok(());
+        };
+        let many = match obj.dict.and_then(|dict| self.heap.get(dict)) {
+            Some(HeapObj::Dict(entries)) => entries.len(),
+            _ => obj.attrs.len(),
+        };
+        if many < 64 && name.len() <= LONG {
+            return Ok(());
+        }
+        let many = many as u64;
+        self.consume_fuel(many / 64 + many * name.len() as u64 / 32_768)
     }
 
     /// Whether it comes before the attributes of the object itself.
@@ -809,12 +832,12 @@ impl PyVm {
             "__qualname__" => return Ok(Some(PyVal::text(&*class.qualname))),
             "__module__" => return Ok(Some(PyVal::text(&*class.module))),
             "__mro__" => {
-                let mro = class.mro.iter().map(|id| PyVal::Handle(*id)).collect();
-                return Ok(Some(PyVal::Tuple(mro)));
+                let mro = class.mro.iter().map(|id| PyVal::Handle(*id));
+                return Ok(Some(PyVal::tuple(mro.collect::<Vec<_>>())));
             }
             "__bases__" => {
-                let bases = class.bases.iter().map(|id| PyVal::Handle(*id)).collect();
-                return Ok(Some(PyVal::Tuple(bases)));
+                let bases = class.bases.iter().map(|id| PyVal::Handle(*id));
+                return Ok(Some(PyVal::tuple(bases.collect::<Vec<_>>())));
             }
             "__base__" => {
                 return Ok(Some(
@@ -840,7 +863,9 @@ impl PyVm {
                     .into_iter()
                     .map(PyKey::Str)
                     .collect();
-                return self.new_obj(HeapObj::FrozenSet(names)).map(Some);
+                return self
+                    .new_obj(HeapObj::FrozenSet(Keys::members(names)))
+                    .map(Some);
             }
             _ => {}
         }
@@ -916,9 +941,13 @@ impl PyVm {
             "__defaults__" if f.defaults.is_empty() => PyVal::None,
             "__defaults__" => {
                 self.check_depth(&f.defaults)?;
-                PyVal::Tuple(f.defaults.clone())
+                PyVal::tuple(f.defaults.clone())
             }
-            "__closure__" => PyVal::None,
+            "__closure__" if f.cells.is_empty() => PyVal::None,
+            "__closure__" => {
+                let cells = f.cells.iter().map(|id| PyVal::Handle(*id));
+                PyVal::tuple(cells.collect::<Vec<_>>())
+            }
             "__kwdefaults__" => {
                 let names = f.params.only_named.iter().zip(&f.named_defaults);
                 let given = names.filter(|(_, v)| !v.is_unbound());
@@ -949,7 +978,7 @@ impl PyVm {
                     ("co_filename".to_string(), PyVal::text(&*f.file)),
                     ("co_firstlineno".to_string(), PyVal::Int(f.line as i64)),
                     ("co_argcount".to_string(), PyVal::Int(names.len() as i64)),
-                    ("co_varnames".to_string(), PyVal::Tuple(names)),
+                    ("co_varnames".to_string(), PyVal::tuple(names)),
                 ]);
                 self.new_obj(HeapObj::Native(NativeObjKind::Module {
                     name: "code".to_string(),
@@ -1028,10 +1057,17 @@ impl PyVm {
             (Some(HeapObj::Generator(generator)), "__name__" | "__qualname__") => {
                 Some(PyVal::text(&*generator.name))
             }
+            (Some(HeapObj::Cell(value)), "cell_contents") => match value.is_unbound() {
+                true => return Err(self.value_err("Cell is empty")),
+                false => {
+                    let value = value.clone();
+                    Some(self.copied(value)?)
+                }
+            },
             (Some(HeapObj::Alias(alias)), "__origin__") => Some(alias.origin.clone()),
             (Some(HeapObj::Alias(alias)), "__args__") => {
                 self.check_depth(&alias.args)?;
-                Some(PyVal::Tuple(alias.args.clone()))
+                Some(PyVal::tuple(alias.args.clone()))
             }
             (Some(HeapObj::Alias(alias)), _) if !alias.union => {
                 let origin = alias.origin.clone();
@@ -1110,7 +1146,7 @@ impl PyVm {
                 };
                 match (name, &value) {
                     ("__name__", PyVal::Str(text)) => f.name.clone_from(text),
-                    ("__defaults__", PyVal::Tuple(items)) => f.defaults.clone_from(items),
+                    ("__defaults__", PyVal::Tuple(items)) => f.defaults = items.to_vec(),
                     _ => f.attrs.put(name, value),
                 }
                 Ok(())
@@ -1209,6 +1245,7 @@ impl PyVm {
         if added > 128 {
             self.made(added)?;
         }
+        self.pay_names(id, name)?;
         if let Some(HeapObj::Instance(obj)) = self.heap.get_mut(id) {
             match obj.attrs.replace(name, value) {
                 Ok(old) => {
@@ -1388,11 +1425,7 @@ impl PyVm {
             if has & (Has::DATA | GETATTRIBUTE) == 0 {
                 if let Some(at) = obj.attrs.place(name) {
                     let value = obj.attrs.at(at).clone();
-                    if let PyVal::Str(text) = &value
-                        && text.len() > 128
-                    {
-                        self.made(text.len())?;
-                    }
+                    let value = self.copied(value)?;
                     let top = self.stack.len() - 1;
                     self.stack[top] = value;
                     return Ok(Next::Same);
@@ -1527,9 +1560,10 @@ impl PyVm {
         let names = self.alloc(HeapObj::Names(attrs))?;
         let start = self.stack.len();
         // They stay on the stack while the body runs.
-        self.stack.push(PyVal::Tuple(given.clone()));
-        self.stack
-            .push(PyVal::Tuple(words.iter().map(|(_, v)| v.clone()).collect()));
+        self.stack.push(PyVal::tuple(given.clone()));
+        self.stack.push(PyVal::tuple(
+            words.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
+        ));
         let base = self.stack.len();
         self.stack.extend(cells.iter().map(|c| PyVal::Handle(*c)));
         self.stack.resize(base + code.locals.len(), UNBOUND);
@@ -1562,7 +1596,7 @@ impl PyVm {
             _ => None,
         };
         let args = Args {
-            pos: vec![PyVal::text(&*name), PyVal::Tuple(given), space],
+            pos: vec![PyVal::text(&*name), PyVal::tuple(given), space],
             named: words.into_iter().filter_map(word).collect(),
         };
         self.construct(meta, args, host)
@@ -1999,7 +2033,7 @@ impl PyVm {
             .collect();
         self.make_class(
             name.as_str().into(),
-            bases.clone(),
+            bases.to_vec(),
             attrs,
             meta,
             words,
@@ -2155,7 +2189,8 @@ impl PyVm {
                     each(value);
                 }
             }
-            Some(HeapObj::Set(items) | HeapObj::FrozenSet(items)) => {
+            Some(set @ (HeapObj::Set(_) | HeapObj::FrozenSet(_))) => {
+                let items = set.members().unwrap_or(&[]);
                 items
                     .iter()
                     .filter(is_object)
@@ -2384,7 +2419,8 @@ impl PyVm {
             }
             HeapObj::Set(items) if items.is_empty() => out.push_str("set()"),
             HeapObj::FrozenSet(items) if items.is_empty() => out.push_str("frozenset()"),
-            HeapObj::Set(items) | HeapObj::FrozenSet(items) => {
+            HeapObj::Set(_) | HeapObj::FrozenSet(_) => {
+                let items = obj.members().unwrap_or(&[]);
                 let frozen = matches!(obj, HeapObj::FrozenSet(_));
                 out.push_str(if frozen { "frozenset({" } else { "{" });
                 around.push(id);
@@ -2460,9 +2496,11 @@ impl PyVm {
                 _ => format!("range({start}, {stop}, {step})"),
             }),
             HeapObj::Slice(parts) => {
+                around.push(id);
                 out.push_str("slice(");
                 self.write_row(parts.iter(), around, out);
                 out.push(')');
+                around.pop();
             }
             HeapObj::Class(class) => {
                 out.push_str(&format!("<class '{}'>", self.full_name(class)));
@@ -2596,6 +2634,12 @@ impl PyVm {
             (PyVal::None, PyVal::None) => true,
             _ => false,
         };
+        let many = |side: &PyVal| match self.heap.of(side) {
+            Some(HeapObj::Alias(alias)) => alias.args.len() as u64,
+            _ => 1,
+        };
+        let all = many(a) + many(b);
+        self.consume_fuel(all / 8 + all * all / 2048)?;
         for side in [a, b] {
             let parts = match self.heap.of(side) {
                 Some(HeapObj::Alias(alias)) if alias.union => alias.args.clone(),

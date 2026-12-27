@@ -8,6 +8,51 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.0.3] - 2026-12-27
+
+### Added
+
+- **Hints for old habits in Python plugins:** after an error such as `'dict' object has no attribute 'iteritems'` the log says what to write instead. The table below has the most important ones.
+- **`cs-server --help`** prints the most important options.
+- **Plugins with files can be tested:** `--test-plugin` gives every test an empty folder of its own. Before, `mod.read_file` and `mod.write_file` failed there.
+
+### Changed
+
+- **`permissions=[]` gives a plugin no permission at all.** It got the usual ones for the chat, commands, menus, timers, sounds and effects, as if it had no list. Without a list nothing changes.
+- **A call of a Python plugin has a time limit** besides its fuel: 2.5 seconds with the usual fuel, one second more for each million. What the game itself needs for it does not count, and no `except` catches it.
+- **Work with very long texts and large numbers costs fuel** by its size.
+- **Python plugins need less memory:** an object takes a third of what it took, and a tuple that is in many places is there once.
+
+### Fixed
+
+- **A plugin hears of what it did to a full server, in the order in which it did it.** After 64 events of one callback the rest was lost, and what happened at the end of a callback was told first. The limit is 1,024 now. What one hook or chat command causes still ends at 256 hooks, and the log says so.
+- **Python plugins with very deep or very large values** get an error now. Some of them could end or hold up the server before.
+- **Patterns:** `a{,3}` means up to three, it was read as plain text.
+- **Letters with accents** stay as they are in `repr` and in lists; `isalpha`, `isnumeric` and `isidentifier` are right for rare letters.
+- **The game in the browser** keeps its hint to choose the folder of the game while there are no files yet.
+
+### Known problem
+
+- **When the plugin `physics` is stopped while it moves things,** with `mod_unload` or `mod_pause`, they fly on through walls. Set `weapon_physics 0` first. More than about 100 weapons in one pile stop it, too. Both will be repaired in the next version. Dropped weapons with physics are switched off by default.
+
+### Python plugins: old habits and what to write now
+
+Since 1.0.2 Python plugins run as real Python does. Up to 1.0.1 these lines worked, or did nothing without a word; now all but one are errors. `--test-plugin FILE` shows them with their line.
+
+| Before | What happens now | Write |
+| --- | --- | --- |
+| `for k in d: del d[k]`, the same with a `set` | `RuntimeError: dictionary changed size during iteration` | `for k in list(d): del d[k]` |
+| `d.items()[0]`, `d.keys()[0]`, `d.keys().sort()` | `TypeError`, `AttributeError` | `list(d.items())[0]`, `sorted(d)` |
+| going twice through one `map`, `zip`, `filter` or generator | no error: the second time there is nothing left | `names = list(map(...))` |
+| `x.sort(lambda a, b: ...)` | `TypeError: sort() takes no positional arguments` | `x.sort(key=lambda p: p.frags)`, or `key=functools.cmp_to_key(f)` |
+| `"%s" % (1, 2)` | `TypeError: not all arguments converted` | `"%s %s" % (1, 2)`, or `f"{pair}"` |
+| a function changes a global variable without `global` | `UnboundLocalError` | `global score` as the first line of the function |
+| `e` after the `except ... as e:` block | `NameError` | keep it in the block: `error = e` |
+| `print "a"` | `SyntaxError` | `print("a")` |
+| `0777` | `SyntaxError` | `0o777` |
+
+---
+
 ## [1.0.2] - 2026-12-27
 
 ### Before you update

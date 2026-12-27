@@ -174,7 +174,7 @@ pub(super) fn with_func(
             args,
             func_at,
         };
-        let decorator = HeapObj::Native(NativeObjKind::Decorator(kind));
+        let decorator = HeapObj::Native(NativeObjKind::Decorator(Box::new(kind)));
         return Ok(PyVal::Handle(vm.alloc(decorator)?));
     }
     let answer = give(vm, method, args, func_at, func.clone(), host)?;

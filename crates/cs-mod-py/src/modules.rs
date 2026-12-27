@@ -257,7 +257,7 @@ impl PyVm {
         let all: Vec<(String, PyVal)> = match self.heap.of(module) {
             Some(HeapObj::Lib(at)) => {
                 let globals = &self.libs[*at as usize].globals;
-                let listed = globals.get("__all__").and_then(|all| self.to_vec(all).ok());
+                let listed = globals.get("__all__").and_then(|all| self.all_of(all).ok());
                 match listed {
                     Some(names) => {
                         let names = names.iter().filter_map(PyVal::as_str);
@@ -1049,16 +1049,15 @@ impl PyVm {
         if count > crate::bigint::MAX_BITS {
             return Err(self.too_big());
         }
-        let mut all = BigInt::default();
+        self.consume_fuel(count / 256)?;
+        let mut all = Vec::with_capacity(count as usize / 32 + 1);
         let mut done = 0;
         while done < count {
             let left = count - done;
-            let part = self.random_u32() >> 32u64.saturating_sub(left);
-            all = all.add(&BigInt::from_i64(i64::from(part)).shl(done));
+            all.push(self.random_u32() >> 32u64.saturating_sub(left));
             done += 32;
         }
-        self.consume_fuel(count / 256)?;
-        Ok(all)
+        Ok(BigInt::from_parts(all))
     }
 
     /// A number below `n`, which is above 0, as CPython finds it.
@@ -1099,6 +1098,7 @@ impl PyVm {
                 return Ok(());
             }
             (PyVal::Str(text), _) => {
+                self.consume_fuel(text.len() as u64 / 16)?;
                 let mut bytes = text.into_bytes();
                 let hash = sha512(&bytes);
                 bytes.extend(hash);
@@ -1106,6 +1106,7 @@ impl PyVm {
             }
             (_, Some(HeapObj::Bytes(bytes))) => {
                 let mut bytes = bytes.to_vec();
+                self.consume_fuel(bytes.len() as u64 / 16)?;
                 let hash = sha512(&bytes);
                 bytes.extend(hash);
                 bytes_number(&bytes)
@@ -1479,7 +1480,7 @@ static NATIVE: &[Native] = &[
     func("time.local", 1, 1, &[], |vm, a, _| {
         let at = vm.whole_arg(&a.pos[0])?;
         Ok(match cs_amxx::clock::local_time(at) {
-            Some(parts) => PyVal::Tuple(parts.map(PyVal::Int).to_vec()),
+            Some(parts) => PyVal::tuple(parts.map(PyVal::Int)),
             None => PyVal::None,
         })
     }),
@@ -1562,8 +1563,8 @@ static NATIVE: &[Native] = &[
             .positional
             .iter()
             .map(|n| PyVal::text(&**n))
-            .collect();
-        Ok(PyVal::Tuple(names))
+            .collect::<Vec<_>>();
+        Ok(PyVal::tuple(names))
     }),
     func("_native.nothing", 0, ANY, NAMES, |_, _, _| Ok(PyVal::None)),
 ];

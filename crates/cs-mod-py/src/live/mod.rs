@@ -333,7 +333,7 @@ pub(crate) fn call(
             return crate::runtime::testing::act(vm, h, name, args);
         }
         Some(h) => {
-            let (result, fuel) = h.live_at_a_price(name, args);
+            let (result, fuel) = vm.in_game(|| h.live_at_a_price(name, args));
             vm.consume_fuel(fuel)?;
             result
         }
@@ -426,7 +426,7 @@ fn value_to_live(
             Some(HeapObj::Native(NativeObjKind::Entity(e))) => LiveValue::Entity(*e),
             Some(HeapObj::Native(NativeObjKind::Player(s))) => LiveValue::Entity(i64::from(*s) + 1),
             Some(HeapObj::Native(NativeObjKind::Made { key, .. })) => key.clone(),
-            _ => row_to_live(vm, &vm.to_vec(val)?, deep, left)?,
+            _ => row_to_live(vm, &vm.all_of(val)?, deep, left)?,
         },
         PyVal::Tuple(items) => row_to_live(vm, items, deep, left)?,
     })

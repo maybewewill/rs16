@@ -37,6 +37,7 @@ pub mod reload;
 mod run;
 pub mod runtime;
 mod scope;
+mod shared;
 mod signature;
 mod text;
 pub mod value;
@@ -48,7 +49,7 @@ pub use reload::PyHotReloader;
 pub use reload::{PyDiscoveredMod, discover_python_mods, load_python_mod_file};
 pub use runtime::{
     PyModInstance, PyModRuntime, PySourceSyntaxCheck, PySyntaxReport, default_python_permissions,
-    synthesize_manifest_from_py,
+    standalone_fallback_python_permissions, synthesize_manifest_from_py,
 };
 pub use value::PyPluginMeta;
 

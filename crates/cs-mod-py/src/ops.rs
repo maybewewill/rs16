@@ -7,6 +7,8 @@ use crate::ast::{BinOp, CmpOp, UnaryOp};
 use crate::builtins::Args;
 use crate::error::PyError;
 use crate::number::Num;
+use crate::run::LONG;
+use crate::shared::Keys;
 use crate::value::{
     Has, HeapObj, Inner, Kind, NativeObjKind, ObjId, ObjKey, PyInstance, PyKey, PyVal, Same, View,
 };
@@ -100,6 +102,32 @@ fn key_of_letter(text: &str, at: usize) -> Option<String> {
     }
 }
 
+/// Whether the bytes `part` are in others. The search in a text takes no longer for a long part.
+fn has_bytes(all: &[u8], part: &[u8]) -> bool {
+    if part.len() <= 8 {
+        return part.is_empty() || all.windows(part.len()).any(|w| w == part);
+    }
+    let text = |bytes: &[u8]| bytes.iter().map(|b| char::from(*b)).collect::<String>();
+    match (std::str::from_utf8(all), std::str::from_utf8(part)) {
+        (Ok(all), Ok(part)) => all.contains(part),
+        _ => text(all).contains(&text(part)),
+    }
+}
+
+/// What it costs to look for each of some keys among others.
+fn all_looks(some: &[PyKey], keys: &[PyKey]) -> u64 {
+    let long = some.iter().filter(|key| key.approx_size() > LONG);
+    long.map(|key| looks(key, keys.iter())).sum()
+}
+
+/// What it costs to look for a large key, with the keys that differ only somewhere inside.
+fn looks<'a>(key: &PyKey, keys: impl Iterator<Item = &'a PyKey>) -> u64 {
+    let (all, like) = keys.fold((0, 0), |(all, like), k| {
+        (all + 1, like + u64::from(key.is_like(k)))
+    });
+    all / KEYS_PER_FUEL + like * (key.approx_size() as u64 / 2048 + 1)
+}
+
 impl PyVm {
     // Truth
 
@@ -114,7 +142,8 @@ impl PyVm {
             PyVal::Handle(id) => match self.heap.get(*id) {
                 Some(HeapObj::List(items)) => !items.is_empty(),
                 Some(HeapObj::Dict(entries)) => !entries.is_empty(),
-                Some(HeapObj::Set(items) | HeapObj::FrozenSet(items)) => !items.is_empty(),
+                Some(HeapObj::Set(items)) => !items.is_empty(),
+                Some(HeapObj::FrozenSet(items)) => !items.is_empty(),
                 Some(HeapObj::Deque { items, .. }) => !items.is_empty(),
                 Some(HeapObj::Bytes(bytes)) => !bytes.is_empty(),
                 Some(HeapObj::Range { start, stop, step }) => range_len(*start, *stop, *step) > 0,
@@ -171,11 +200,15 @@ impl PyVm {
             _ => match self.heap.of(&value) {
                 Some(HeapObj::List(items)) => items.len(),
                 Some(HeapObj::Dict(entries)) => entries.len(),
-                Some(HeapObj::Set(items) | HeapObj::FrozenSet(items)) => items.len(),
+                Some(HeapObj::Set(items)) => items.len(),
+                Some(HeapObj::FrozenSet(items)) => items.len(),
                 Some(HeapObj::Deque { items, .. }) => items.len(),
                 Some(HeapObj::Bytes(bytes)) => bytes.len(),
                 Some(HeapObj::Range { start, stop, step }) => {
-                    range_len(*start, *stop, *step) as usize
+                    let len = range_len(*start, *stop, *step);
+                    let most = i64::try_from(len).ok();
+                    most.and_then(|len| usize::try_from(len).ok())
+                        .ok_or_else(|| self.too_long_range())?
                 }
                 Some(HeapObj::View { dict, .. }) => {
                     return self.len_of(&PyVal::Handle(*dict), host);
@@ -191,6 +224,11 @@ impl PyVm {
                 }
             },
         })
+    }
+
+    fn too_long_range(&self) -> PyError {
+        let why = "Python int too large to convert to C ssize_t";
+        self.runtime_err("OverflowError", why)
     }
 
     // Arithmetic
@@ -310,7 +348,8 @@ impl PyVm {
     /// The keys of a set or of what is like one.
     pub(crate) fn keys_of(&self, value: &PyVal) -> Option<Vec<PyKey>> {
         match self.heap.of(value)? {
-            HeapObj::Set(items) | HeapObj::FrozenSet(items) => Some(items.clone()),
+            HeapObj::Set(items) => Some(items.clone()),
+            HeapObj::FrozenSet(items) => Some(items.to_vec()),
             HeapObj::View {
                 dict,
                 what: View::Keys,
@@ -353,13 +392,14 @@ impl PyVm {
                 text.push_str(more);
                 self.new_text(text).map(Some)
             }
-            (BinOp::Add, PyVal::Tuple(mut items)) => {
+            (BinOp::Add, PyVal::Tuple(items)) => {
                 let PyVal::Tuple(more) = b else {
                     return Ok(None);
                 };
                 self.may_have(items.len() + more.len())?;
-                self.consume_fuel(more.len() as u64 / 16)?;
-                items.extend(more.iter().cloned());
+                self.consume_fuel((items.len() + more.len()) as u64 / 16)?;
+                self.check_memory_budget(items.bytes() + more.bytes())?;
+                let items = [&items[..], &more[..]].concat();
                 self.new_tuple(items).map(Some)
             }
             (BinOp::Mod, PyVal::Str(text)) => {
@@ -512,7 +552,7 @@ impl PyVm {
                 let y = self.collect_keys(b, host.as_deref_mut())?;
                 let keys = self.combine(op, x, y, host)?;
                 self.new_obj(match frozen {
-                    true => HeapObj::FrozenSet(keys),
+                    true => HeapObj::FrozenSet(Keys::members(keys)),
                     false => HeapObj::Set(keys),
                 })
                 .map(Some)
@@ -748,6 +788,10 @@ impl PyVm {
     // Comparisons
 
     pub(crate) fn compare(&mut self, op: CmpOp, a: &PyVal, b: &PyVal, host: Host) -> Res {
+        if matches!(op, CmpOp::Is | CmpOp::IsNot) && !matches!(a, PyVal::Handle(_)) {
+            let bytes = a.approx_size().min(b.approx_size());
+            self.consume_fuel(bytes as u64 / 2048)?;
+        }
         Ok(match op {
             CmpOp::Is => PyVal::Bool(self.is_same(a, b)),
             CmpOp::IsNot => PyVal::Bool(!self.is_same(a, b)),
@@ -766,7 +810,7 @@ impl PyVm {
             (PyVal::Float(a), PyVal::Float(b)) => a.to_bits() == b.to_bits(),
             (PyVal::Str(a), PyVal::Str(b)) => a == b,
             (PyVal::Tuple(a), PyVal::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.is_same(a, b))
+                a.is(b) || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.is_same(a, b))
             }
             (PyVal::Handle(a), PyVal::Handle(b)) => {
                 a == b
@@ -830,6 +874,9 @@ impl PyVm {
                 );
             }
             (PyVal::Tuple(a), PyVal::Tuple(b)) => {
+                if a.is(b) {
+                    return Some(true);
+                }
                 if a.len() != b.len() {
                     return Some(false);
                 }
@@ -870,7 +917,9 @@ impl PyVm {
             if a.len() != b.len() {
                 return Some(false);
             }
-            if !self.step(a.len() as u64 * b.len() as u64 / KEYS_PER_FUEL) {
+            if !self.step(a.len() as u64 * b.len() as u64 / KEYS_PER_FUEL)
+                || !self.step(all_looks(a, b))
+            {
                 return Some(false);
             }
             if a.iter().chain(b).any(PyKey::asks) {
@@ -903,6 +952,10 @@ impl PyVm {
                 }
                 for (at, (key, value)) in a.iter().enumerate() {
                     // Mostly they came in the same order.
+                    if key.approx_size() > LONG && !self.step(looks(key, b.iter().map(|(k, _)| k)))
+                    {
+                        return Some(false);
+                    }
                     let there = match &b[at] {
                         (k, v) if k == key => Some(v),
                         _ => b.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -917,8 +970,9 @@ impl PyVm {
                 }
                 true
             }
-            (HeapObj::Set(a) | HeapObj::FrozenSet(a), HeapObj::Set(b) | HeapObj::FrozenSet(b)) => {
-                return keys(a, b);
+            (HeapObj::FrozenSet(a), HeapObj::FrozenSet(b)) if a.is(b) => true,
+            (HeapObj::Set(_) | HeapObj::FrozenSet(_), HeapObj::Set(_) | HeapObj::FrozenSet(_)) => {
+                return keys(x.members().unwrap_or(&[]), y.members().unwrap_or(&[]));
             }
             (HeapObj::View { .. }, _) | (_, HeapObj::View { .. }) => {
                 match (self.keys_of(a), self.keys_of(b)) {
@@ -926,7 +980,10 @@ impl PyVm {
                     _ => return None,
                 }
             }
-            (HeapObj::Bytes(a), HeapObj::Bytes(b)) => a == b,
+            (HeapObj::Bytes(a), HeapObj::Bytes(b)) => {
+                std::sync::Arc::ptr_eq(a, b)
+                    || a.len() == b.len() && self.step(a.len() as u64 / 512) && a == b
+            }
             (
                 HeapObj::Range { start, stop, step },
                 HeapObj::Range {
@@ -1165,10 +1222,15 @@ impl PyVm {
             (Some(HeapObj::Deque { items: a, .. }), Some(HeapObj::Deque { items: b, .. })) => {
                 row(&mut a.iter(), &mut b.iter())
             }
-            (Some(HeapObj::Bytes(a)), Some(HeapObj::Bytes(b))) => Order::Is(fits(op, a.cmp(b))),
+            (Some(HeapObj::Bytes(a)), Some(HeapObj::Bytes(b))) => {
+                self.step(a.len().min(b.len()) as u64 / KEYS_PER_FUEL);
+                Order::Is(fits(op, a.cmp(b)))
+            }
             _ => match (self.keys_of(a), self.keys_of(b)) {
                 (Some(x), Some(y)) => {
-                    if !self.step(x.len() as u64 * y.len() as u64 / KEYS_PER_FUEL) {
+                    if !self.step(x.len() as u64 * y.len() as u64 / KEYS_PER_FUEL)
+                        || !self.step(all_looks(&x, &y))
+                    {
                         return Order::Is(false);
                     }
                     if x.iter().chain(&y).any(PyKey::asks) {
@@ -1277,7 +1339,7 @@ impl PyVm {
                 for item in items {
                     keys.push(self.key_at(item, deep + 1, host.as_deref_mut())?);
                 }
-                return Ok(PyKey::Tuple(keys));
+                return Ok(PyKey::Tuple(Keys::row(keys)));
             }
             PyVal::Handle(id) => *id,
         };
@@ -1300,10 +1362,10 @@ impl PyVm {
             Some(HeapObj::Native(NativeObjKind::Made { class, key })) => {
                 Same::Bytes(format!("\0{class} {key:?}").into_bytes().into())
             }
-            Some(HeapObj::BigInt(n)) => Same::Big(n.clone()),
+            Some(HeapObj::BigInt(n)) => Same::Big(n.clone().into()),
             Some(HeapObj::Bytes(bytes)) => Same::Bytes(bytes.clone()),
             Some(HeapObj::FrozenSet(keys)) => {
-                if deep + keys.iter().map(PyKey::levels).max().unwrap_or(0) >= DEEPEST_KEY {
+                if deep + keys.levels() > DEEPEST_KEY {
                     return Err(self.value_err("the frozenset is too deeply nested for a key"));
                 }
                 Same::Frozen(keys.clone())
@@ -1371,7 +1433,7 @@ impl PyVm {
         match self.heap.of(value) {
             Some(HeapObj::Set(members)) => {
                 let members = members.clone();
-                let same = self.new_obj(HeapObj::FrozenSet(members))?;
+                let same = self.new_obj(HeapObj::FrozenSet(Keys::members(members)))?;
                 self.set_key(&same, host)
             }
             _ => self.set_key(value, host),
@@ -1385,6 +1447,9 @@ impl PyVm {
         key: &PyKey,
         mut host: Host,
     ) -> Res<Option<usize>> {
+        if key.approx_size() > LONG {
+            self.consume_fuel(looks(key, keys.iter()))?;
+        }
         if let Some(place) = key.place_in(keys.iter()) {
             return Ok(place);
         }
@@ -1405,10 +1470,41 @@ impl PyVm {
         let Some(HeapObj::Dict(entries)) = self.heap.get(dict) else {
             return Ok(None);
         };
-        let fuel = entries.len() as u64 / KEYS_PER_FUEL;
+        let mut fuel = entries.len() as u64 / KEYS_PER_FUEL;
+        if key.approx_size() > LONG {
+            fuel += looks(key, entries.iter().map(|(k, _)| k));
+        }
         let Some(place) = key.place_in(entries.iter().map(|(k, _)| k)) else {
-            let keys: Vec<PyKey> = entries.iter().map(|(k, _)| k.clone()).collect();
-            self.consume_fuel(fuel)?;
+            let bytes: usize = entries.iter().map(|(k, _)| k.approx_size()).sum();
+            self.consume_fuel(fuel + bytes as u64 / 512)?;
+            let keys = self.keys_of_dict(dict);
+            return self.find_key(&keys, key, host);
+        };
+        self.consume_fuel(fuel)?;
+        Ok(place)
+    }
+
+    fn keys_of_dict(&self, dict: ObjId) -> Vec<PyKey> {
+        match self.heap.get(dict) {
+            Some(HeapObj::Dict(entries)) => entries.iter().map(|(k, _)| k.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The place of a key in a set or frozenset.
+    fn place_among(&mut self, set: ObjId, key: &PyKey, host: Host) -> Res<Option<usize>> {
+        let Some(keys) = self.heap.get(set).and_then(HeapObj::members) else {
+            return Ok(None);
+        };
+        let mut fuel = keys.len() as u64 / KEYS_PER_FUEL;
+        if key.approx_size() > LONG {
+            fuel += looks(key, keys.iter());
+        }
+        let Some(place) = key.place_in(keys.iter()) else {
+            let bytes: usize = keys.iter().map(PyKey::approx_size).sum();
+            self.consume_fuel(fuel + bytes as u64 / 512)?;
+            let keys = self.heap.get(set).and_then(HeapObj::members);
+            let keys = keys.map_or(Vec::new(), <[PyKey]>::to_vec);
             return self.find_key(&keys, key, host);
         };
         self.consume_fuel(fuel)?;
@@ -1453,19 +1549,7 @@ impl PyVm {
 
     /// Puts a key into a set. `false`: it was there.
     pub(crate) fn add_key(&mut self, set: ObjId, key: PyKey, host: Host) -> Res<bool> {
-        let Some(HeapObj::Set(keys)) = self.heap.get(set) else {
-            return Ok(false);
-        };
-        let fuel = keys.len() as u64 / KEYS_PER_FUEL;
-        let there = match key.place_in(keys.iter()) {
-            Some(place) => place.is_some(),
-            None => {
-                let keys = keys.clone();
-                self.find_key(&keys, &key, host)?.is_some()
-            }
-        };
-        self.consume_fuel(fuel)?;
-        if there {
+        if self.place_among(set, &key, host)?.is_some() {
             return Ok(false);
         }
         self.grow(key.approx_size())?;
@@ -1536,18 +1620,9 @@ impl PyVm {
                 let key = self.dict_key(one, host.as_deref_mut())?;
                 Ok(self.place_of(id, &key, host)?.is_some())
             }
-            Some(HeapObj::Set(keys) | HeapObj::FrozenSet(keys)) => {
-                let fuel = keys.len() as u64 / KEYS_PER_FUEL;
+            Some(HeapObj::Set(_) | HeapObj::FrozenSet(_)) => {
                 let key = self.key_to_find(one, host.as_deref_mut())?;
-                self.consume_fuel(fuel)?;
-                let Some(HeapObj::Set(keys) | HeapObj::FrozenSet(keys)) = self.heap.get(id) else {
-                    return Ok(false);
-                };
-                if let Some(place) = key.place_in(keys.iter()) {
-                    return Ok(place.is_some());
-                }
-                let keys = keys.clone();
-                Ok(self.find_key(&keys, &key, host)?.is_some())
+                Ok(self.place_among(id, &key, host)?.is_some())
             }
             Some(HeapObj::List(items)) => {
                 // Numbers and texts are compared where they are.
@@ -1585,9 +1660,9 @@ impl PyVm {
             }
             Some(HeapObj::Bytes(bytes)) => {
                 let bytes = bytes.clone();
-                self.consume_fuel(bytes.len() as u64 / 1024)?;
+                self.consume_fuel(bytes.len() as u64 / 256)?;
                 if let Some(HeapObj::Bytes(part)) = self.heap.of(one) {
-                    return Ok(part.is_empty() || bytes.windows(part.len()).any(|w| w == &part[..]));
+                    return Ok(has_bytes(&bytes, part));
                 }
                 match self.index_of(one) {
                     Some(n @ 0..=255) => Ok(bytes.contains(&(n as u8))),
@@ -1711,7 +1786,7 @@ impl PyVm {
                 }
                 let at = self.index_in(idx, "tuple", host)?;
                 let at = place_in(at, items.len()).ok_or_else(|| self.out_of("tuple index"))?;
-                return Ok(items[at].clone());
+                return self.copied(items[at].clone());
             }
             _ => {}
         }
@@ -1723,12 +1798,7 @@ impl PyVm {
                 if let PyVal::Int(at) = idx {
                     let at = place_in(*at, items.len()).ok_or_else(|| self.out_of("list index"))?;
                     let value = items[at].clone();
-                    if let PyVal::Str(text) = &value
-                        && text.len() > 128
-                    {
-                        self.made(text.len())?;
-                    }
-                    return Ok(value);
+                    return self.copied(value);
                 }
                 if let Some(part) = self.slice_parts(idx) {
                     return self.get_slice(obj, &part, host);
@@ -1742,12 +1812,7 @@ impl PyVm {
                     Some(at) => match self.heap.get(*id) {
                         Some(HeapObj::Dict(entries)) => {
                             let value = entries[at].1.clone();
-                            if let PyVal::Str(text) = &value
-                                && text.len() > 128
-                            {
-                                self.made(text.len())?;
-                            }
-                            Ok(value)
+                            self.copied(value)
                         }
                         _ => Ok(PyVal::None),
                     },
@@ -1771,14 +1836,17 @@ impl PyVm {
                 self.item_or_missing(obj, &inner, idx, host)
             }
             Some(HeapObj::Range { start, stop, step }) => {
-                let (start, step) = (*start, *step);
-                let len = range_len(start, *stop, step) as usize;
+                let (start, step) = (i128::from(*start), i128::from(*step));
+                let len = i128::from(range_len(start as i64, *stop, step as i64));
                 if let Some(part) = self.slice_parts(idx) {
                     return self.get_slice(obj, &part, host);
                 }
-                let at = self.index_in(idx, "range", host)?;
-                let at = place_in(at, len).ok_or_else(|| self.out_of("range object index"))?;
-                Ok(PyVal::Int(start + at as i64 * step))
+                let at = i128::from(self.index_in(idx, "range", host)?);
+                let at = if at < 0 { at + len } else { at };
+                if !(0..len).contains(&at) {
+                    return Err(self.out_of("range object index"));
+                }
+                Ok(PyVal::Int((start + at * step) as i64))
             }
             Some(HeapObj::Deque { items, .. }) => {
                 let Some(at) = self.index_of(idx) else {
@@ -1787,7 +1855,8 @@ impl PyVm {
                     return Err(self.type_err(why));
                 };
                 let at = place_in(at, items.len()).ok_or_else(|| self.out_of("deque index"))?;
-                Ok(items[at].clone())
+                let value = items[at].clone();
+                self.copied(value)
             }
             Some(HeapObj::Bytes(bytes)) => {
                 let bytes = bytes.clone();
@@ -1910,7 +1979,7 @@ impl PyVm {
 
     pub(crate) fn new_alias(&mut self, origin: &PyVal, idx: &PyVal) -> Res {
         let args = match idx {
-            PyVal::Tuple(items) => items.clone(),
+            PyVal::Tuple(items) => items.to_vec(),
             other => vec![other.clone()],
         };
         let texts: Vec<String> = args.iter().map(|a| self.type_text(a)).collect();
@@ -2207,11 +2276,20 @@ impl PyVm {
             Some(HeapObj::Bytes(bytes)) => {
                 HeapObj::Bytes(part.places().map(|at| bytes[at]).collect())
             }
-            Some(HeapObj::Range { start, step, .. }) => HeapObj::Range {
-                start: start.saturating_add(part.from.saturating_mul(*step)),
-                stop: start.saturating_add(part.to.saturating_mul(*step)),
-                step: step.saturating_mul(part.step),
-            },
+            Some(HeapObj::Range { start, step, .. }) => {
+                let place = |n: i64| i128::from(*start) + i128::from(n) * i128::from(*step);
+                // `part_of` takes the largest step for one that is larger.
+                let by = self.index_of(&parts[2]).unwrap_or(part.step);
+                let all = [
+                    place(part.from),
+                    place(part.to),
+                    i128::from(*step) * i128::from(by),
+                ];
+                let [Ok(start), Ok(stop), Ok(step)] = all.map(i64::try_from) else {
+                    return Err(self.too_long_range());
+                };
+                HeapObj::Range { start, stop, step }
+            }
             _ => return Ok(PyVal::None),
         };
         self.new_obj(made)

@@ -3,6 +3,7 @@
 use crate::builtins::Args;
 use crate::error::PyError;
 use crate::ops::range_len;
+use crate::run::LONG;
 use crate::value::{HeapObj, IterObj, Kind, NativeObjKind, ObjId, PyIter, PyKey, PyVal, View};
 use crate::vm::{Host, MAX_SEQ_LEN, PyVm, Res};
 
@@ -68,10 +69,10 @@ impl PyVm {
                     _ => 0,
                 },
             },
-            Some(HeapObj::Set(keys) | HeapObj::FrozenSet(keys)) => PyIter::Set {
+            Some(set @ (HeapObj::Set(_) | HeapObj::FrozenSet(_))) => PyIter::Set {
                 set: id,
                 at: 0,
-                len: keys.len(),
+                len: set.members().map_or(0, <[PyKey]>::len),
             },
             Some(HeapObj::Range { start, stop, step }) => PyIter::Range {
                 next: *start,
@@ -139,7 +140,7 @@ impl PyVm {
             View::Items => {
                 let pair = vec![key.to_val(), value.clone()];
                 self.check_depth(&pair)?;
-                PyVal::Tuple(pair)
+                PyVal::tuple(pair)
             }
         }))
     }
@@ -246,7 +247,7 @@ impl PyVm {
             }
             PyIter::Set { set, at, len } => {
                 let (set, at, len) = (*set, *at, *len);
-                let Some(HeapObj::Set(keys) | HeapObj::FrozenSet(keys)) = self.heap.get(set) else {
+                let Some(keys) = self.heap.get(set).and_then(HeapObj::members) else {
                     return Ok(Step::End);
                 };
                 if keys.len() != len {
@@ -351,12 +352,7 @@ impl PyVm {
         }
         let item = match self.quick(*id)? {
             Step::Item(item) => {
-                if let PyVal::Str(text) = &item
-                    && text.len() > 128
-                {
-                    self.made(text.len())?;
-                }
-                return Ok(Some(item));
+                return self.copied(item).map(Some);
             }
             Step::End => return Ok(None),
             Step::Work => self.work(*id, host)?,
@@ -539,14 +535,23 @@ impl PyVm {
     }
 
     /// The values of a list or of something else that has all of them there already.
-    pub fn to_vec(&self, value: &PyVal) -> Res<Vec<PyVal>> {
+    pub fn to_vec(&mut self, value: &PyVal) -> Res<Vec<PyVal>> {
+        let items = self.all_of(value)?;
+        let texts = items.iter().filter_map(PyVal::as_str);
+        let long: usize = texts.map(str::len).filter(|len| *len > LONG).sum();
+        self.pay_copy(long)?;
+        Ok(items)
+    }
+
+    /// The same, where the texts among them are few.
+    pub fn all_of(&self, value: &PyVal) -> Res<Vec<PyVal>> {
         let keys = |keys: &[PyKey]| keys.iter().map(PyKey::to_val).collect::<Vec<_>>();
         let items = match value {
             PyVal::Str(text) => {
                 self.may_have(text.len().min(MAX_SEQ_LEN * 4) / 4)?;
                 text.chars().map(|c| PyVal::Str(c.to_string())).collect()
             }
-            PyVal::Tuple(items) => items.clone(),
+            PyVal::Tuple(items) => items.to_vec(),
             PyVal::Handle(id) => match self.heap.get(*id) {
                 Some(HeapObj::List(items)) => {
                     self.check_memory_budget(items.len() * 24)?;
@@ -554,7 +559,8 @@ impl PyVm {
                 }
                 Some(HeapObj::Deque { items, .. }) => items.iter().cloned().collect(),
                 Some(HeapObj::Dict(entries)) => entries.iter().map(|(k, _)| k.to_val()).collect(),
-                Some(HeapObj::Set(all) | HeapObj::FrozenSet(all)) => keys(all),
+                Some(HeapObj::Set(all)) => keys(all),
+                Some(HeapObj::FrozenSet(all)) => keys(all),
                 Some(HeapObj::Bytes(bytes)) => {
                     bytes.iter().map(|b| PyVal::Int((*b).into())).collect()
                 }
@@ -577,12 +583,12 @@ impl PyVm {
                 Some(HeapObj::Iter(IterObj {
                     iter: PyIter::Seq { of, at },
                     ..
-                })) => self.to_vec(of)?.split_off(*at),
+                })) => self.all_of(of)?.split_off(*at),
                 Some(HeapObj::Instance(_)) => {
                     let inner = self.plain(value.clone());
                     match self.is_same(&inner, value) {
                         true => return Err(self.not_iterable(value)),
-                        false => return self.to_vec(&inner),
+                        false => return self.all_of(&inner),
                     }
                 }
                 _ => return Err(self.not_iterable(value)),
@@ -643,7 +649,7 @@ impl PyVm {
                 }
                 // A text would be gone through again for each letter.
                 let of = match &of {
-                    PyVal::Str(_) => PyVal::Tuple(self.to_vec(&of)?),
+                    PyVal::Str(_) => PyVal::tuple(self.to_vec(&of)?),
                     _ => of,
                 };
                 let left = self.len_of(&of, host)?;

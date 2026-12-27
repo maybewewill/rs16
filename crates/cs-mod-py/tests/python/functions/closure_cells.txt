@@ -1,0 +1,8 @@
+None None
+2 tuple
+[5, [5]]
+(5, [5, 6])
+1 2 2
+ValueError Cell is empty
+3
+cell

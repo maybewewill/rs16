@@ -25,6 +25,7 @@ cargo build --release -p cs-server --features mod-py --bin cs-server
 
 | Flag / Alias | Value | Description |
 |---|---|---|
+| `--help` / `-h` | _(switch)_ | Prints the most important options and exits. |
 | `--proto48` / `-console` | _(switch)_ | Protocol 48 dedicated server mode (HLDS-compatible no-op). |
 | `--gamedir` / `-g` | `<path>` | Half-Life root containing `cstrike/` and `valve/` (or `CS16_GAMEDIR`). |
 | `-game` | `<mod>` | Mod subdir under `--gamedir` (default `cstrike`). |

@@ -18,6 +18,7 @@ Limits
   texts of more than 262,144 bytes, lists of more than 65,536 values, tuples nested more than 100 deep, more than 100 classes above a class - MemoryError, ValueError or TypeError
   more than 1,000 calls inside each other, or 40 through sorted(key=...), map and the like - RecursionError
   the memory or the steps of a call used up - the call ends; no except or finally of the plugin runs - else a plugin could go on for ever
+  a{n} in a pattern of re with an n of more than 65,535, and (?:a{1000}){1000} - re.error - it would make a very large program of the pattern
   patterns of re that would search for ever - re.error "the search gave up"
 
 Other results
@@ -33,12 +34,14 @@ Other results
   e.__traceback__, and the third value of __exit__ - None - the lines are in the log
   e.kind and e.message - there on the errors of the interpreter - older plugins read them
   type(iter([])).__name__ and the like - "iterator" - one class for all iterators; the texts of errors have the names of CPython
+  len() and [n] of a map, zip, filter, enumerate, reversed or iter(list) - as with a list of what is left in it - older plugins used them so; CPython has a TypeError
   [nan] == [nan] - True also for two different nan objects - floats have no identity
   "is" between equal numbers, texts and tuples - True - they have no identity either
   the texts of re.error - other words
   "\ud800" and the other halves of surrogate pairs - an error - a text is always valid Unicode
+  isalpha, isprintable, isupper and the like of letters newer than Unicode 16, isidentifier of some 50 rare signs - may have another answer - the tables of Rust are used
   a class derived from property - TypeError - write a descriptor with __get__
   an Enum with a name given twice - the second one counts - CPython has a TypeError
 
 Missing names: AttributeError or ImportError
-  ExceptionGroup, UnicodeTranslateError, aiter, anext, sys.maxsize, random.Random, random.betavariate and other rare distributions, math.erf, math.gamma, re.Match.expand, re.Match.re, inspect of functions (__code__.co_code, __globals__), codecs other than utf-8, ascii and latin-1, map(strict=True), functools.singledispatchmethod
+  ExceptionGroup, UnicodeTranslateError, json.JSONEncoder, json.JSONDecoder (json.dumps(value, default=f) does most of it), aiter, anext, sys.maxsize, random.Random, random.betavariate and other rare distributions, math.erf, math.gamma, re.Match.expand, re.Match.re, inspect of functions (__code__.co_code, __globals__), codecs other than utf-8, ascii and latin-1, map(strict=True), functools.singledispatchmethod

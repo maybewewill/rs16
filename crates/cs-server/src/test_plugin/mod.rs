@@ -246,6 +246,10 @@ impl Runner {
         let mut host = ServerModHost::new();
         cs_mod_py::attach_python_runtime(&mut host);
         host.set_configs_dir(self.folder.0.join("configs"));
+        // Each run of the server begins without files.
+        let files = self.folder.0.join("files");
+        let _ = std::fs::remove_dir_all(&files);
+        host.set_files_dir(files);
         for file in &self.options.with {
             load(&mut host, file)?;
         }

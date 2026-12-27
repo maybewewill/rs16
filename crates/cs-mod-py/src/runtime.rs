@@ -168,10 +168,9 @@ pub fn synthesize_manifest_from_py(
         id
     };
 
-    let (permissions, http_hosts) = if report.meta.permissions.is_empty() {
-        (standalone_fallback_python_permissions(), Vec::new())
-    } else {
-        parse_py_permissions(&report.meta.permissions)
+    let (permissions, http_hosts) = match &report.meta.permissions {
+        None => (standalone_fallback_python_permissions(), Vec::new()),
+        Some(list) => parse_py_permissions(list),
     };
 
     Ok(ModManifest {
@@ -315,8 +314,10 @@ impl PyModInstance {
         tell_of_yields(mod_id, file_name, &program);
         let mut effective_perms = permissions;
         let mut extra_hosts = Vec::new();
-        if !vm.meta.permissions.is_empty() && effective_perms == Permissions::NONE {
-            let (p, h) = parse_py_permissions(&vm.meta.permissions);
+        if let Some(list) = &vm.meta.permissions
+            && effective_perms == Permissions::NONE
+        {
+            let (p, h) = parse_py_permissions(list);
             effective_perms = p;
             extra_hosts = h;
         }

@@ -276,6 +276,28 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(opts)
 }
 
+/// What `cs-server --help` prints. All of the options are in `docs/DEPLOYMENT.md`.
+pub const HELP: &str = "\
+cs-server [OPTIONS] [+CVAR VALUE]...
+  --gamedir DIR         the folder of the game with cstrike and valve in it
+  --map NAME            the first map (de_dust2)
+  --ip ADDRESS          the address to listen on (all)
+  --port PORT           the UDP port of the game (27015)
+  --maxplayers N        slots for players, 1 to 32
+  --hostname NAME       the name in the server browser
+  --bots N              bots from the start
+  --mods-dir DIR        loads every plugin of a folder (.py, .csmod)
+  --plugins-toml FILE   loads the plugins that the file names
+  --amxx-dir DIR        loads the plugins of AMX Mod X
+  --web-port PORT       the game and the plugin documentation for the browser
+  --admin               the web page for admins, with rcon_password
+  --master IP:PORT      registers the server there
+
+cs-server --test-plugin FILE    runs the tests of a plugin, without a game or a network
+cs-server --check-maps PLACE    plays through maps and says what is wrong with them
+
+`+rcon_password secret` sets a cvar. docs/DEPLOYMENT.md has all options.";
+
 /// Runs the server until the operator types `quit` or `exit` or presses Ctrl+C, then exits
 /// with code 0 after telling every client why. A start-up error (bad arguments, map not found,
 /// port taken) is printed and ends the process with exit code 1.
@@ -2502,6 +2524,20 @@ mod tests {
         assert!(server.decal_index("{shot1") >= 0);
         assert!(server.decal_index("{blood1") >= 0);
         assert_eq!(server.decal_index("{no such decal"), -1);
+    }
+
+    #[test]
+    fn the_help_names_only_options_that_there_are() {
+        let named = HELP.lines().take_while(|l| !l.is_empty());
+        let named = named.filter_map(|l| l.strip_prefix("  --")?.split(' ').next());
+        let mut count = 0;
+        for option in named {
+            let words = [format!("--{option}"), "1".to_string()];
+            let said = parse(&words[..]).err().unwrap_or_default();
+            assert!(!said.contains(&format!("unknown argument `--{option}`")));
+            count += 1;
+        }
+        assert_eq!(count, 13);
     }
 
     fn args(list: &[&str]) -> Vec<String> {

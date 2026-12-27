@@ -635,7 +635,7 @@ impl Reader {
         }
         self.at += 1;
         if let Some(hook) = self.pairs_hook.clone() {
-            let pair = |(k, v): (String, PyVal)| PyVal::Tuple(vec![PyVal::Str(k), v]);
+            let pair = |(k, v): (String, PyVal)| PyVal::tuple(vec![PyVal::Str(k), v]);
             let pairs = vm.new_list(pairs.into_iter().map(pair).collect())?;
             return vm.call1(&hook, pairs, host);
         }
@@ -765,13 +765,13 @@ impl PyVm {
         while let Some(value) = left.pop() {
             let value = self.plain(value);
             match (&value, self.heap.of(&value)) {
-                (PyVal::Tuple(items), _) | (_, Some(HeapObj::List(items))) => {
+                (PyVal::Tuple(_), _) | (_, Some(HeapObj::List(_))) => {
                     if let PyVal::Handle(id) = &value
                         && !seen.insert(*id)
                     {
                         continue;
                     }
-                    left.extend(items.iter().rev().cloned());
+                    left.extend(self.all_of(&value).unwrap_or_default().into_iter().rev());
                 }
                 (PyVal::Handle(id), Some(HeapObj::Dict(entries))) => {
                     if !seen.insert(*id) {

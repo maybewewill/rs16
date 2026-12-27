@@ -98,8 +98,21 @@ pub use typed::{CONSOLE_ID, PythonLines};
 const MAX_HOOK_DEPTH: u8 = 4;
 /// Hook calls that may follow from one event of the engine.
 const MAX_HOOK_CHAIN: u32 = 256;
-/// Hooks that wait for one plugin.
-const MAX_LATE_EVENTS: usize = 64;
+/// Hooks that wait for one plugin: what one of its callbacks may cause to 32 players at once.
+const MAX_LATE_EVENTS: usize = 1024;
+/// Hooks that a plugin may cause while it is told of those that waited. One that causes itself again
+/// and again ends here.
+const MAX_LATE_ANSWERS: usize = 256;
+
+/// The hooks that a plugin caused itself and that wait until its callback is over.
+#[derive(Default)]
+struct Late {
+    waiting: VecDeque<(HookId, ActiveEvent)>,
+    /// It is told of them now.
+    telling: bool,
+    /// How many it caused in the meantime.
+    answers: usize,
+}
 
 /// [`ConfigStorage`] key storing the persisted JSON snapshot of shared [`NVaultStore`] vaults.
 pub const NVAULT_STORAGE_KEY: &str = STORAGE_NVAULT_KEY;
@@ -323,7 +336,7 @@ struct ServerModHostCore {
     /// The plugin whose wishes are being carried out.
     acting: Option<String>,
     /// What happened to plugins that were waiting for a live call.
-    late: BTreeMap<String, VecDeque<(HookId, ActiveEvent)>>,
+    late: BTreeMap<String, Late>,
     messages: live::messages::Messages,
     /// What players look through for a plugin.
     cameras: Cameras,
@@ -373,20 +386,27 @@ impl ServerModHostCore {
     /// Keeps a hook for a plugin that is waiting for a live call.
     fn come_back(&mut self, mod_id: &str, hook: HookId, event: &ActiveEvent) {
         let late = self.late.entry(mod_id.to_string()).or_default();
-        if late.len() < MAX_LATE_EVENTS {
-            late.push_back((hook, event.clone()));
-        } else {
-            self.tell_late(mod_id);
+        late.answers += usize::from(late.telling);
+        if late.waiting.len() < MAX_LATE_EVENTS && late.answers <= MAX_LATE_ANSWERS {
+            late.waiting.push_back((hook, event.clone()));
+        } else if self.told.insert((mod_id.to_string(), "late")) {
+            warn!(
+                "[{mod_id}] caused more than {MAX_LATE_EVENTS} hooks in one callback, or more than \
+                 {MAX_LATE_ANSWERS} in its own hooks; it does not get the rest"
+            );
         }
     }
 
-    fn tell_late(&mut self, mod_id: &str) {
-        if self.told.insert((mod_id.to_string(), "late")) {
-            warn!(
-                "[{mod_id}] caused more than {MAX_LATE_EVENTS} hooks in one callback; it does \
-                 not get the rest"
-            );
-        }
+    /// Puts a hook behind those that wait already, so that a plugin hears of everything in the
+    /// order in which it came. `None` when nothing waits; else whether to tell it of them now.
+    fn queue_up(&mut self, mod_id: &str, hook: HookId, event: &ActiveEvent) -> Option<bool> {
+        let late = self.late.get(mod_id)?;
+        let (some, telling) = (!late.waiting.is_empty(), late.telling);
+        let plugin = self.mods.get(mod_id)?.instance.clone()?;
+        // Taken: the plugin is waiting for a live call, further up.
+        let free = plugin.try_lock().is_ok();
+        some.then(|| self.come_back(mod_id, hook, event))?;
+        Some(free && !telling)
     }
 
     /// Hooks that cause hooks that cause hooks end here.
@@ -4075,6 +4095,18 @@ fn run_callback(
         &ModExecContext<'_>,
     ) -> Result<ModCallOutcome, crate::RuntimeError>,
 ) -> Option<ModCallOutcome> {
+    if let InvocationTrigger::Hook { hook, phase } = trigger
+        && phase == HookPhase::Post
+    {
+        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = core.queue_up(mod_id, hook, event) {
+            drop(core);
+            if now {
+                run_late_hooks(core_arc, game, eng, snapshot, mod_id);
+            }
+            return None;
+        }
+    }
     let outcome = call_once(
         core_arc,
         game.as_deref_mut(),
@@ -4097,19 +4129,23 @@ fn run_late_hooks(
     snapshot: &mut Arc<EngineSnapshot>,
     mod_id: &str,
 ) {
-    for round in 0.. {
-        let late = {
+    let mut outer = None;
+    loop {
+        let next = {
             let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-            let late = core.late.get_mut(mod_id).and_then(VecDeque::pop_front);
-            // A hook that causes itself again and again ends here.
-            if late.is_some() && round >= MAX_LATE_EVENTS {
-                core.late.remove(mod_id);
-                core.tell_late(mod_id);
+            let Some(late) = core.late.get_mut(mod_id) else {
                 break;
+            };
+            // Nested in itself: the outer one counts on.
+            let outer = *outer.get_or_insert(late.telling);
+            if !outer && !late.telling {
+                late.answers = 0;
             }
-            late
+            let next = late.waiting.pop_front();
+            late.telling = outer || next.is_some();
+            next
         };
-        let Some((hook, event)) = late else {
+        let Some((hook, event)) = next else {
             break;
         };
         let phase = HookPhase::Post;

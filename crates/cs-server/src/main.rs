@@ -50,6 +50,10 @@ fn main() -> ExitCode {
         return code;
     }
     let testing = args.iter().any(|a| a == "--test-plugin");
+    if !testing && args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", proto48::HELP);
+        return ExitCode::SUCCESS;
+    }
     // A run of tests says itself what went wrong; RUST_LOG=info shows what the plugin prints.
     let usual = if testing { "off" } else { "info" };
     tracing_subscriber::fmt()

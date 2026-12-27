@@ -627,7 +627,7 @@ export async function hydrateAssetsFromDb(onFile, onProgress) {
     req.onerror = () => reject(req.error);
   });
   db.close();
-  if (onProgress) onProgress(count, 'cached');
+  if (count > 0 && onProgress) onProgress(count, 'cached');
   return count;
 }
 

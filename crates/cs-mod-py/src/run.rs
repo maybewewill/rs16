@@ -121,7 +121,7 @@ fn ordered<T: PartialOrd>(op: CmpOp, a: &T, b: &T) -> Option<bool> {
 }
 
 /// Texts longer than this are counted when they are copied.
-const LONG: usize = 128;
+pub(crate) const LONG: usize = 128;
 
 impl PyVm {
     #[inline]
@@ -140,18 +140,24 @@ impl PyVm {
         self.stack.split_off(from)
     }
 
-    /// A copy of a variable for the stack; a long text counts.
+    /// A value that was copied; a long text counts.
     #[inline]
-    fn copied(&mut self, value: PyVal) -> Res {
-        match &value {
-            PyVal::Str(text) if text.len() > LONG => self.made(text.len())?,
-            PyVal::Tuple(_) => {
-                let bytes = value.approx_size();
-                if bytes > LONG {
-                    self.made(bytes)?;
-                }
-            }
-            _ => {}
+    pub(crate) fn copied(&mut self, value: PyVal) -> Res {
+        if let PyVal::Str(text) = &value
+            && text.len() > LONG
+        {
+            self.made(text.len())?;
+        }
+        Ok(value)
+    }
+
+    /// A value that a function gave; a long text counts from here on.
+    #[inline]
+    pub(crate) fn counted(&mut self, value: PyVal) -> Res {
+        if let PyVal::Str(text) = &value
+            && text.len() > LONG
+        {
+            self.count(text.len())?;
         }
         Ok(value)
     }
@@ -287,12 +293,17 @@ impl PyVm {
                 }
                 match op {
                     Op::LoadFast(slot) => {
-                        let value = self.stack[base + slot as usize].clone();
+                        let value = &self.stack[base + slot as usize];
+                        if let PyVal::Int(n) = *value {
+                            self.stack.push(PyVal::Int(n));
+                            continue;
+                        }
+                        let value = value.clone();
                         match &value {
                             PyVal::Handle(_) if value.is_unbound() => {
                                 return Err(self.unbound(&code, slot));
                             }
-                            PyVal::Str(_) | PyVal::Tuple(_) => {
+                            PyVal::Str(_) => {
                                 let value = self.copied(value)?;
                                 self.stack.push(value);
                             }
@@ -304,7 +315,12 @@ impl PyVm {
                         self.stack[base + slot as usize] = value;
                     }
                     Op::Const(at) => {
-                        let value = self.copied(code.consts[at as usize].clone())?;
+                        let value = &code.consts[at as usize];
+                        if let PyVal::Int(n) = *value {
+                            self.stack.push(PyVal::Int(n));
+                            continue;
+                        }
+                        let value = self.copied(value.clone())?;
                         self.stack.push(value);
                     }
                     Op::None => self.stack.push(PyVal::None),
@@ -908,12 +924,21 @@ impl PyVm {
                         let code = Arc::clone(&f.code);
                         let space = f.space;
                         let base = at + 2 - usize::from(method);
+                        let mut long = 0;
                         if missing > 0 {
-                            let from = f.defaults.len() - missing;
-                            self.stack.extend(f.defaults[from..].iter().cloned());
+                            let given = &f.defaults[f.defaults.len() - missing..];
+                            let texts = given.iter().filter_map(PyVal::as_str);
+                            long = texts.map(str::len).filter(|len| *len > LONG).sum();
+                            self.stack.extend(given.iter().cloned());
                         }
                         self.stack.extend(f.cells.iter().map(|c| PyVal::Handle(*c)));
                         self.stack.resize(base + code.locals.len(), UNBOUND);
+                        if long > 0
+                            && let Err(error) = self.made(long)
+                        {
+                            self.stack.truncate(at);
+                            return Err(error);
+                        }
                         self.push_frame(Frame {
                             code,
                             pc: 0,
@@ -1120,7 +1145,7 @@ impl PyVm {
         let first = count - f.defaults.len();
         for at in first..count {
             if values[at].is_unbound() {
-                values[at] = f.defaults[at - first].clone();
+                values[at] = self.copied(f.defaults[at - first].clone())?;
             }
         }
         let missing = |from: &[PyVal], names: &[Name]| -> Vec<Name> {
@@ -1133,7 +1158,7 @@ impl PyVm {
         }
         for (at, value) in f.named_defaults.iter().enumerate() {
             if values[count + at].is_unbound() {
-                values[count + at] = value.clone();
+                values[count + at] = self.copied(value.clone())?;
             }
         }
         let gone = missing(
@@ -1292,7 +1317,7 @@ impl PyVm {
             Some(HeapObj::Class(_)) => self.construct(id, args, host),
             Some(HeapObj::Native(crate::value::NativeObjKind::Decorator(decorator))) => {
                 let decorator = decorator.clone();
-                crate::bindings::apply_decorator(self, decorator, args.pos, host)
+                crate::bindings::apply_decorator(self, *decorator, args.pos, host)
             }
             _ => Err(self.not_callable(&PyVal::Handle(id))),
         }
@@ -1611,7 +1636,7 @@ impl PyVm {
         let named_defaults = self.pop();
         let defaults = self.pop();
         let items = |v: PyVal| match v {
-            PyVal::Tuple(items) => items,
+            PyVal::Tuple(items) => items.into_vec(),
             _ => Vec::new(),
         };
         let cells = items(cells).into_iter().filter_map(|c| match c {
@@ -1630,7 +1655,7 @@ impl PyVm {
             space: self.frames.last().map_or(0, |f| f.space),
             attrs: Attrs::default(),
         };
-        let func = self.new_obj(HeapObj::Function(func))?;
+        let func = self.new_obj(HeapObj::Function(Box::new(func)))?;
         self.push(func);
         Ok(())
     }

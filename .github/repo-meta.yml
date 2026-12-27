@@ -1,4 +1,4 @@
-description: "Counter-Strike 1.6 rewritten in Rust and compared with the original picture by picture: game client, dedicated server, bots and plugins. Works with original clients and servers. Needs your own copy of the game."
+description: "ReStrike: Counter-Strike 1.6 rewritten in Rust. Client, server, bots and plugins."
 homepage: "https://maybewewill.github.io/rs16/"
 topics:
   - rust

@@ -12,6 +12,7 @@ use crate::builtins::Native;
 use crate::code::{Code, Params};
 use crate::live::Method;
 use crate::run::Frame;
+use crate::shared::{Keys, Tuple};
 
 /// Handle into the VM's owned object arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,7 +29,7 @@ pub enum PyVal {
     Int(i64),
     Float(f64),
     Str(String),
-    Tuple(Vec<PyVal>),
+    Tuple(Tuple),
     Handle(ObjId),
 }
 
@@ -72,12 +73,15 @@ impl PyVal {
         Self::Str(text.into())
     }
 
+    pub fn tuple(items: impl Into<Vec<Self>>) -> Self {
+        Self::Tuple(Tuple::new(items.into()))
+    }
+
+    #[inline]
     pub fn approx_size(&self) -> usize {
         match self {
             Self::Str(s) => 24 + s.len(),
-            Self::Tuple(items) => items
-                .iter()
-                .fold(24usize, |n, item| n.saturating_add(item.approx_size())),
+            Self::Tuple(items) => items.bytes(),
             _ => 24,
         }
     }
@@ -93,7 +97,7 @@ pub enum PyKey {
     Whole(i64),
     FloatBits(u64),
     Str(String),
-    Tuple(Vec<PyKey>),
+    Tuple(Keys),
     Object(ObjKey),
 }
 
@@ -111,10 +115,10 @@ pub enum Same {
     Player(u8),
     Entity(i64),
     Object(ObjId),
-    Big(BigInt),
+    Big(Arc<BigInt>),
     Bytes(Arc<[u8]>),
     /// The members of a frozenset.
-    Frozen(Vec<PyKey>),
+    Frozen(Keys),
     /// An object with a plain value in it, as a member of an `IntEnum`.
     Value(Box<PyKey>),
     /// An object with a `__hash__` of its own: its `__eq__` says whether it is the same.
@@ -123,7 +127,7 @@ pub enum Same {
 
 impl PyKey {
     /// The key without the object around it.
-    fn core(&self) -> &Self {
+    pub(crate) fn core(&self) -> &Self {
         match self {
             Self::Object(ObjKey {
                 same: Same::Value(inner),
@@ -146,7 +150,10 @@ impl PyKey {
             (Self::None, Self::None) => true,
             (Self::FloatBits(a), Self::FloatBits(b)) => a == b,
             (Self::Tuple(a), Self::Tuple(b)) => {
-                if a.len() != b.len() {
+                if a.is(b) {
+                    return Some(true);
+                }
+                if a.len() != b.len() || !a.asks() && !b.asks() && a.hash() != b.hash() {
                     return Some(false);
                 }
                 let mut sure = true;
@@ -166,9 +173,7 @@ impl PyKey {
                 (Same::Object(a), Same::Object(b)) => a == b,
                 (Same::Big(a), Same::Big(b)) => a == b,
                 (Same::Bytes(a), Same::Bytes(b)) => a == b,
-                (Same::Frozen(a), Same::Frozen(b)) => {
-                    a.len() == b.len() && a.iter().all(|k| b.contains(k))
-                }
+                (Same::Frozen(a), Same::Frozen(b)) => a.same_members(b),
                 (Same::Hashed(a), Same::Hashed(b)) if a == b => return None,
                 (Same::Hashed(n), _) if *n == crate::builtins::hash_of(other) => return None,
                 (_, Same::Hashed(n)) if *n == crate::builtins::hash_of(self) => return None,
@@ -238,11 +243,10 @@ impl PyKey {
 
     /// How many keys are inside each other in it.
     pub fn levels(&self) -> usize {
-        let deepest = |keys: &[Self]| 1 + keys.iter().map(Self::levels).max().unwrap_or(0);
         match self {
-            Self::Tuple(keys) => deepest(keys),
+            Self::Tuple(keys) => keys.levels(),
             Self::Object(key) => match &key.same {
-                Same::Frozen(keys) => deepest(keys),
+                Same::Frozen(keys) => keys.levels(),
                 Same::Value(inner) => 1 + inner.levels(),
                 _ => 1,
             },
@@ -253,7 +257,7 @@ impl PyKey {
     /// Whether a comparison of it can need an `__eq__`.
     pub fn asks(&self) -> bool {
         match self {
-            Self::Tuple(items) => items.iter().any(Self::asks),
+            Self::Tuple(items) => items.asks(),
             Self::Object(key) => matches!(key.same, Same::Hashed(_)),
             _ => false,
         }
@@ -262,15 +266,14 @@ impl PyKey {
     pub fn approx_size(&self) -> usize {
         match self {
             Self::Str(s) => 24 + s.len(),
-            Self::Tuple(items) => items.iter().fold(24, |n, k| n + k.approx_size()),
-            Self::Object(ObjKey {
-                same: Same::Frozen(items),
-                ..
-            }) => items.iter().fold(24, |n, k| n + k.approx_size()),
-            Self::Object(ObjKey {
-                same: Same::Value(inner),
-                ..
-            }) => 24 + inner.approx_size(),
+            Self::Tuple(items) => items.bytes(),
+            Self::Object(key) => match &key.same {
+                Same::Frozen(items) => items.bytes(),
+                Same::Value(inner) => 24 + inner.approx_size(),
+                Same::Big(n) => 24 + n.parts() * 4,
+                Same::Bytes(bytes) => 24 + bytes.len(),
+                _ => 24,
+            },
             _ => 24,
         }
     }
@@ -283,7 +286,7 @@ impl PyKey {
             Self::Whole(n) => PyVal::Float(*n as f64),
             Self::FloatBits(b) => PyVal::Float(f64::from_bits(*b)),
             Self::Str(s) => PyVal::Str(s.clone()),
-            Self::Tuple(items) => PyVal::Tuple(items.iter().map(Self::to_val).collect()),
+            Self::Tuple(items) => PyVal::tuple(items.iter().map(Self::to_val).collect::<Vec<_>>()),
             Self::Object(key) => PyVal::Handle(key.id),
         }
     }
@@ -305,7 +308,8 @@ pub struct PyPluginMeta {
     pub version: Option<String>,
     pub author: Option<String>,
     pub description: Option<String>,
-    pub permissions: Vec<String>,
+    /// `None` when the plugin does not say; an empty list asks for none.
+    pub permissions: Option<Vec<String>>,
     pub fuel_per_frame: Option<u64>,
 }
 
@@ -656,8 +660,8 @@ pub enum NativeObjKind {
     /// Its handle, see `cs_mod_host::natives::entity_handle`, or only its index.
     Entity(i64),
     Event(PyEventObj),
-    Menu(PyMenuObj),
-    CustomWeapon(CustomWeaponSpec),
+    Menu(Box<PyMenuObj>),
+    CustomWeapon(Box<CustomWeaponSpec>),
     /// A cvar by its name; `fallback` is its value while the plugin is loaded.
     Cvar {
         name: String,
@@ -677,7 +681,7 @@ pub enum NativeObjKind {
         name: String,
         attrs: BTreeMap<String, PyVal>,
     },
-    Decorator(PyDecoratorKind),
+    Decorator(Box<PyDecoratorKind>),
     /// An object of a class in `live`; `key` is what its live calls start with.
     Made {
         class: &'static str,
@@ -820,7 +824,7 @@ pub enum HeapObj {
     List(Vec<PyVal>),
     Dict(Vec<(PyKey, PyVal)>),
     Set(Vec<PyKey>),
-    Function(PyFunc),
+    Function(Box<PyFunc>),
     BoundMethod {
         receiver: PyVal,
         func: PyVal,
@@ -841,7 +845,7 @@ pub enum HeapObj {
     },
     BigInt(BigInt),
     Bytes(Arc<[u8]>),
-    FrozenSet(Vec<PyKey>),
+    FrozenSet(Keys),
     Range {
         start: i64,
         stop: i64,
@@ -886,7 +890,25 @@ fn vals_size(items: &[PyVal]) -> usize {
         .fold(0usize, |n, v| n.saturating_add(v.approx_size()))
 }
 
+/// The bytes of a name that is no usual one.
+fn long_name(name: &str) -> usize {
+    match name.len() {
+        0..=128 => 0,
+        len => len,
+    }
+}
+
 impl HeapObj {
+    /// The members of a set or frozenset.
+    #[inline]
+    pub fn members(&self) -> Option<&[PyKey]> {
+        match self {
+            Self::Set(keys) => Some(keys),
+            Self::FrozenSet(keys) => Some(keys),
+            _ => None,
+        }
+    }
+
     pub fn approx_size(&self) -> usize {
         match self {
             Self::List(items) => 48usize.saturating_add(vals_size(items)),
@@ -902,14 +924,15 @@ impl HeapObj {
                         .saturating_add(v.approx_size())
                 })
             }
-            Self::Set(items) | Self::FrozenSet(items) => {
+            Self::Set(items) => {
                 48 + items
                     .iter()
                     .fold(0usize, |n, k| n.saturating_add(k.approx_size()))
             }
+            Self::FrozenSet(items) => 24 + items.bytes(),
             Self::Function(f) => {
                 let inside = vals_size(&f.defaults) + vals_size(&f.named_defaults);
-                128 + inside + f.cells.len() * 8 + f.attrs.bytes()
+                128 + inside + f.cells.len() * 8 + f.attrs.bytes() + long_name(&f.name)
             }
             Self::BoundMethod { receiver, func } => 48usize
                 .saturating_add(receiver.approx_size())
@@ -919,7 +942,10 @@ impl HeapObj {
                 .saturating_add(receiver.approx_size())
                 .saturating_add(method.len()),
             Self::BoundBuiltin { receiver, .. } => 48usize.saturating_add(receiver.approx_size()),
-            Self::Class(c) => 96 + (c.bases.len() + c.mro.len()) * 8 + c.attrs.bytes(),
+            Self::Class(c) => {
+                let names = long_name(&c.name) + long_name(&c.qualname) + long_name(&c.module);
+                96 + (c.bases.len() + c.mro.len()) * 8 + c.attrs.bytes() + names
+            }
             Self::Instance(i) => {
                 let inner = match &i.inner {
                     Inner::None => 0,
@@ -988,7 +1014,12 @@ impl HeapObj {
                     collect_val_handles(v, stack);
                 }
             }
-            Self::Set(keys) | Self::FrozenSet(keys) => {
+            Self::Set(keys) => {
+                for k in keys {
+                    collect_key_handles(k, stack);
+                }
+            }
+            Self::FrozenSet(keys) => {
                 for k in keys {
                     collect_key_handles(k, stack);
                 }
@@ -1135,6 +1166,9 @@ struct Slot {
     /// The count of objects when it was made.
     born: u64,
 }
+
+// Every object takes as much as the largest kind, so what is large is in a box.
+const _: () = assert!(size_of::<Slot>() <= 96);
 
 /// Owned object arena with exact memory cap tracking and mark-and-sweep GC.
 #[derive(Debug)]
@@ -1326,7 +1360,7 @@ impl Heap {
 pub fn collect_val_handles(val: &PyVal, out: &mut Vec<ObjId>) {
     match val {
         PyVal::Handle(id) => out.push(*id),
-        PyVal::Tuple(items) => {
+        PyVal::Tuple(items) if items.has_handles() => {
             for it in items {
                 collect_val_handles(it, out);
             }

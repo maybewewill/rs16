@@ -587,3 +587,64 @@ def test_it_answers(t):
     let (_, done) = files.run("asks.py", &[]);
     assert!(done.unwrap_err().contains("gone.py"));
 }
+
+const WORDS: &str = r#"
+from cs16 import mod
+mod.info(id="words", permissions=["files"])
+
+@mod.hook("server_activate", phase="post")
+def read(ev):
+    if mod.read_file("words.txt") is None:
+        mod.write_file("words.txt", "first\n")
+
+@mod.chat_command("/word")
+def word(player, args):
+    mod.write_file("words.txt", "more\n", append=True)
+
+def test_a_word_is_kept(t):
+    t.say(t.player("Ann"), "/word")
+    assert mod.read_file("words.txt") == "first\nmore\n"
+
+def test_the_next_test_begins_without_it(t):
+    assert mod.read_file("words.txt") == "first\n"
+"#;
+
+/// Each test has files of its own, and none of them stays.
+#[test]
+fn a_plugin_with_files_can_be_tested() {
+    let files = Files::new("words", &[("words.py", WORDS)]);
+    let (lines, done) = files.run("words.py", &[]);
+    assert_eq!(done, Ok((3, 0)), "{lines:#?}");
+    assert!(!files.0.0.join("words").exists());
+}
+
+const NO_RIGHTS: &str = r#"
+from cs16 import mod
+mod.info(id="nothing", permissions=[])
+
+def test_it_may_do_nothing(t):
+    ann = t.player("Ann")
+    for what in (
+        lambda: ann.kick("x"),
+        lambda: ann.chat("x"),
+        lambda: mod.server_exec("echo x"),
+        lambda: mod.set_timer(1, print),
+    ):
+        try:
+            what()
+        except PermissionError:
+            continue
+        assert False, "it was allowed to"
+    assert ann.name == "Ann"
+"#;
+
+#[test]
+fn an_empty_list_of_permissions_gives_none() {
+    let files = Files::new("nothing", &[("nothing.py", NO_RIGHTS)]);
+    let (lines, done) = files.run("nothing.py", &[]);
+    assert_eq!(done, Ok((2, 0)), "{lines:#?}");
+    let without = NO_RIGHTS.replace(", permissions=[]", "");
+    let files = Files::new("usual", &[("usual.py", &without)]);
+    let (lines, done) = files.run("usual.py", &[]);
+    assert_eq!(done, Ok((1, 1)), "{lines:#?}");
+}

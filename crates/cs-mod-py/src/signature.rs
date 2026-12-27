@@ -745,7 +745,7 @@ pub(crate) fn entity(vm: &PyVm, what: &str, value: &PyVal) -> Result<u16, PyErro
 /// Three finite numbers.
 pub(crate) fn place(vm: &PyVm, what: &str, value: &PyVal) -> Result<[f32; 3], PyError> {
     let wrong = || not(vm, what, "three numbers (x, y, z)", value);
-    let all = vm.to_vec(value).map_err(|_| wrong())?;
+    let all = vm.all_of(value).map_err(|_| wrong())?;
     let mut out = [0.0; 3];
     if all.len() != out.len() {
         let why = format!(
@@ -780,7 +780,7 @@ pub(crate) fn color<const N: usize>(
         _ => "a color (r, g, b) or (r, g, b, a)",
     };
     let wrong = || not(vm, what, wanted, value);
-    let all = vm.to_vec(value).map_err(|_| wrong())?;
+    let all = vm.all_of(value).map_err(|_| wrong())?;
     if !(3..=4).contains(&all.len()) {
         let why = format!("{what} must be {wanted}, not {} numbers", all.len());
         return Err(vm.runtime_err("ValueError", why));

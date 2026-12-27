@@ -229,11 +229,64 @@ fn text_of(vm: &PyVm, value: &PyVal, of: &str) -> Result<Arc<str>, PyError> {
     }
 }
 
+/// A pattern with its counts as the engine reads them: `a{,3}` is `a{0,3}` in Python and plain text
+/// in PCRE. Nothing if one is larger than CPython can count, as in `a{99999999999}`.
+fn with_counts(source: &str, verbose: bool) -> Option<String> {
+    let (mut class, mut rest) = (false, source.chars());
+    let mut out = String::with_capacity(source.len());
+    while let Some(c) = rest.next() {
+        out.push(c);
+        match c {
+            '\\' => out.extend(rest.next()),
+            '[' if !class => {
+                class = true;
+                // As the first one a bracket is a sign like any other.
+                for first in ['^', ']'] {
+                    if let Some(inside) = rest.as_str().strip_prefix(first) {
+                        out.push(first);
+                        rest = inside.chars();
+                    }
+                }
+            }
+            ']' => class = false,
+            '#' if verbose && !class => {
+                let text = rest.as_str();
+                let (comment, code) = text.split_at(text.find('\n').unwrap_or(text.len()));
+                out.push_str(comment);
+                rest = code.chars();
+            }
+            '{' if !class => {
+                let Some((inside, _)) = rest.as_str().split_once('}') else {
+                    continue;
+                };
+                let (least, most) = inside.split_once(',').unwrap_or((inside, ""));
+                let number = |n: &str| n.bytes().all(|b| b.is_ascii_digit());
+                let large = |n: &str| {
+                    !n.is_empty() && n.parse::<u64>().map_or(true, |n| n >= u64::from(u32::MAX))
+                };
+                if number(least) && number(most) {
+                    if large(least) || large(most) {
+                        return None;
+                    }
+                    if least.is_empty() && !inside.is_empty() {
+                        out.push('0');
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 fn compile(vm: &mut PyVm, source: &str, flags: i64) -> Result<PyPattern, PyError> {
     vm.consume_fuel(source.len() as u64)?;
     let on = |flag: i64| flags & flag != 0;
+    let Some(counted) = with_counts(source, on(VERBOSE)) else {
+        return Err(vm.runtime_err("OverflowError", "the repetition number is too large"));
+    };
     let regex = Pattern::new(
-        source,
+        &counted,
         on(IGNORECASE),
         on(MULTILINE),
         on(DOTALL),
@@ -393,7 +446,7 @@ fn run(
                 out.push(match pattern.regex.groups() {
                     0 => group(0),
                     1 => group(1),
-                    n => PyVal::Tuple((1..=n).map(group).collect()),
+                    n => PyVal::tuple((1..=n).map(group).collect::<Vec<_>>()),
                 });
             }
             let list = PyVal::Handle(vm.alloc(HeapObj::List(out))?);
@@ -455,7 +508,7 @@ fn run(
             out.push_str(slice(&text, last, text.len()));
             Ok(match name {
                 "sub" => PyVal::Str(out),
-                _ => PyVal::Tuple(vec![PyVal::Str(out), PyVal::Int(count as i64)]),
+                _ => PyVal::tuple(vec![PyVal::Str(out), PyVal::Int(count as i64)]),
             })
         }
         _ => {
@@ -599,10 +652,10 @@ pub(crate) fn call_match(
     Ok(match name {
         "group" if args.len() > 1 => {
             let all: Result<Vec<PyVal>, PyError> = args.iter().map(|a| item(vm, &m, a)).collect();
-            PyVal::Tuple(all?)
+            PyVal::tuple(all?)
         }
         "group" => item(vm, &m, &which)?,
-        "groups" => PyVal::Tuple((1..m.places.len()).map(group).collect()),
+        "groups" => PyVal::tuple((1..m.places.len()).map(group).collect::<Vec<_>>()),
         "groupdict" => {
             let entries = m.names.iter();
             let entries = entries.map(|(n, at)| (PyKey::Str(n.clone()), group(*at)));
@@ -613,7 +666,7 @@ pub(crate) fn call_match(
         "end" => span(vm)?.1,
         _ => {
             let (from, to) = span(vm)?;
-            PyVal::Tuple(vec![from, to])
+            PyVal::tuple(vec![from, to])
         }
     })
 }

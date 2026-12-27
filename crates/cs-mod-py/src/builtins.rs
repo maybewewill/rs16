@@ -3,6 +3,8 @@
 use crate::ast::{BinOp, CmpOp};
 use crate::error::PyError;
 use crate::number::Num;
+use crate::run::LONG;
+use crate::shared::Keys;
 use crate::value::{
     Has, HeapObj, Kind, Name, NativeObjKind, ObjId, PyIter, PyKey, PyVal, Same, UNBOUND,
 };
@@ -161,6 +163,12 @@ impl PyVm {
     pub(crate) fn call_native(&mut self, native: &'static Native, args: Args, host: Host) -> Res {
         let mut args = self.checked(native, args)?;
         let mut host = host;
+        // Most methods of a text look at all of it.
+        let texts = args.pos.iter().filter_map(PyVal::as_str);
+        let long: usize = texts.map(str::len).filter(|len| *len > LONG).sum();
+        if long > 0 {
+            self.consume_fuel(long as u64 / 512)?;
+        }
         if native.kind == Kind::Deque
             && !matches!(native.name, "copy" | "count" | "index")
             && !native.name.starts_with("__")
@@ -181,7 +189,8 @@ impl PyVm {
                 }
             }
         }
-        (native.call)(self, args, host)
+        let value = (native.call)(self, args, host)?;
+        self.counted(value)
     }
 
     /// What the `__index__` of an object gives, `None` without one.
@@ -576,7 +585,9 @@ impl PyVm {
 
     /// `hash(value)`.
     pub(crate) fn hash(&mut self, value: &PyVal, host: Host) -> Res<i64> {
-        self.key_of(value, host).map(|key| hash_of(&key))
+        let key = self.key_of(value, host)?;
+        self.consume_fuel(key.approx_size() as u64 / 256)?;
+        Ok(hash_of(&key))
     }
 
     fn id(&self, value: &PyVal) -> i64 {
@@ -662,6 +673,7 @@ impl PyVm {
         match self.num(&value) {
             Some(n @ (Num::Int(_) | Num::Big(_))) => {
                 let n = n.big().unwrap_or_default();
+                self.consume_fuel(n.parts() as u64 / 8)?;
                 let text = crate::format::format_int(&n, spec, "int");
                 let text = text.map_err(|why| self.value_err(why))?;
                 self.new_text(text)
@@ -683,6 +695,7 @@ impl PyVm {
         }
         match (of, self.heap.of(of)) {
             (PyVal::Tuple(all), _) => {
+                self.consume_fuel(all.len() as u64 / 16)?;
                 for one in all {
                     if self.class_test(class, one, host.as_deref_mut())? {
                         return Ok(true);
@@ -691,7 +704,7 @@ impl PyVm {
                 Ok(false)
             }
             (_, Some(HeapObj::Alias(alias))) if alias.union => {
-                let all = PyVal::Tuple(alias.args.clone());
+                let all = PyVal::tuple(alias.args.clone());
                 self.class_test(class, &all, host)
             }
             (PyVal::Handle(asked), Some(HeapObj::Class(asked_class))) => {
@@ -940,7 +953,7 @@ fn hash_float(x: f64) -> i64 {
     if x < 0.0 { -n } else { n }
 }
 
-fn hash_row(keys: &[PyKey]) -> i64 {
+pub(crate) fn hash_row(keys: &[PyKey]) -> i64 {
     const P1: u64 = 11_400_714_785_074_694_791;
     const P2: u64 = 14_029_467_366_897_019_727;
     const P5: u64 = 2_870_177_450_012_600_261;
@@ -957,6 +970,13 @@ fn hash_row(keys: &[PyKey]) -> i64 {
     }
 }
 
+/// The order of the members does not count.
+pub(crate) fn hash_members(keys: &[PyKey]) -> i64 {
+    keys.iter().fold(keys.len() as i64 * 1927, |n, k| {
+        n.wrapping_add(hash_of(k).wrapping_mul(0x9E37_79B1) >> 3)
+    })
+}
+
 pub(crate) fn hash_of(key: &PyKey) -> i64 {
     let whole = |n: i64| {
         let rest = (n.unsigned_abs() % PRIME) as i64;
@@ -969,26 +989,18 @@ pub(crate) fn hash_of(key: &PyKey) -> i64 {
         PyKey::FloatBits(bits) => hash_float(f64::from_bits(*bits)),
         PyKey::Str(text) if text.is_empty() => 0,
         PyKey::Str(text) => hash_text(text.as_bytes()),
-        PyKey::Tuple(keys) => hash_row(keys),
+        PyKey::Tuple(keys) => keys.hash(),
         PyKey::Object(key) => match &key.same {
             Same::Player(slot) => 0x5_0000 + i64::from(*slot),
             Same::Entity(entity) => 0x6_0000 + entity,
             Same::Object(id) => id.0 as i64 * 4 + 0x1000,
             Same::Big(n) => {
-                let by = crate::bigint::BigInt::from_i64(PRIME as i64);
-                let rest = n
-                    .abs()
-                    .div_rem(&by)
-                    .and_then(|(_, r)| r.to_i64())
-                    .unwrap_or(0);
+                let rest = n.rest_by(PRIME) as i64;
                 if n.is_negative() { -rest } else { rest }
             }
             Same::Bytes(bytes) if bytes.is_empty() => 0,
             Same::Bytes(bytes) => hash_text(bytes),
-            // The order of the members does not count.
-            Same::Frozen(keys) => keys.iter().fold(keys.len() as i64 * 1927, |n, k| {
-                n.wrapping_add(hash_of(k).wrapping_mul(0x9E37_79B1) >> 3)
-            }),
+            Same::Frozen(keys) => keys.hash(),
             Same::Value(inner) => hash_of(inner),
             Same::Hashed(n) => *n,
         },
@@ -1142,7 +1154,7 @@ static TYPES: &[Native] = &[
             let items = vm.collect_items(value, host)?;
             vm.new_tuple(items)
         }
-        None => Ok(PyVal::Tuple(Vec::new())),
+        None => Ok(PyVal::tuple(Vec::new())),
     }),
     new("list", 0, 1, &[], |vm, a, host| {
         let items = match a.get(0) {
@@ -1177,7 +1189,7 @@ static TYPES: &[Native] = &[
             Some(value) => vm.collect_keys(value, host)?,
             None => Vec::new(),
         };
-        vm.new_obj(HeapObj::FrozenSet(keys))
+        vm.new_obj(HeapObj::FrozenSet(Keys::members(keys)))
     }),
     new("range", 1, 3, &[], |vm, a, _| {
         let mut n = Vec::new();
@@ -1340,6 +1352,7 @@ static FUNCTIONS: &[Native] = &[
     }),
     func("ascii", 1, 1, &[], |vm, a, host| {
         let text = vm.text_of(&a.pos[0], true, host)?;
+        vm.consume_fuel(text.len() as u64 / 64)?;
         vm.new_text(crate::text::ascii(&text))
     }),
     func("bin", 1, 1, &[], |vm, a, host| {
@@ -1401,7 +1414,7 @@ static FUNCTIONS: &[Native] = &[
         }
         let div = vm.binary(BinOp::FloorDiv, x.clone(), y.clone(), host.as_deref_mut())?;
         let rest = vm.binary(BinOp::Mod, x, y, host)?;
-        Ok(PyVal::Tuple(vec![div, rest]))
+        Ok(PyVal::tuple(vec![div, rest]))
     }),
     func("format", 1, 2, &[], |vm, a, host| {
         let spec = match a.get(1) {

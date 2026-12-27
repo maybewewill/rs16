@@ -129,6 +129,11 @@ fn a_call_that_comes_back_to_itself_is_an_error_and_no_crash() {
             "ValueError",
         ),
         ("s = None\nfor i in range(5000): s = slice(s)\nhash(s)", ""),
+        ("s = None\nfor i in range(5000): s = slice(s)\nrepr(s)", ""),
+        (
+            "s = None\nfor i in range(5000): s = slice(s, [s])\nstr(s)",
+            "",
+        ),
         (
             "x = []\ny = []\nfor i in range(5000): x = [x]; y = [y]\nx < y",
             "ValueError",
@@ -356,4 +361,135 @@ fn the_limit_of_the_memory_stands() {
         );
         assert!(vm.used_memory_bytes() <= 2 * MEMORY, "{case}");
     }
+}
+
+/// Work that one step starts costs steps by its size.
+#[test]
+fn a_large_operation_costs_many_steps() {
+    // What is there, what is done, and the least that it may cost.
+    let long = "s = 'a' * 200000\nt = 'a' * 199999 + 'b'";
+    let keys = "s = {'a' * 90000 + str(i) for i in range(9)}\nt = set(reversed(list(s)))";
+    let dicts =
+        "s = {'a' * 90000 + str(i): 1 for i in range(9)}\nt = dict(reversed(list(s.items())))";
+    let bytes = "s = b'a' * 200000\nt = b'a' * 99999 + b'b'";
+    let big = "n = (1 << 65000) - 1";
+    let cases = [
+        (long, "s.find('b')", 1000),
+        (long, "s.count('b')", 1000),
+        (long, "s.upper()", 300),
+        (long, "s.strip(t)", 300),
+        (long, "s.startswith(t)", 300),
+        (long, "s == t", 300),
+        (long, "s < t", 300),
+        (long, "'b' in s", 100),
+        (long, "hash(s)", 300),
+        (long, "s.title()", 1500),
+        ("s = '\\u0301' * 60000 + 'Σ'", "s.title()", 1500),
+        ("s = '\\u0301' * 60000 + 'Σ'", "s.istitle()", 1500),
+        ("s = '\\t' * 30000", "s.expandtabs()", 300),
+        (bytes, "t in s", 300),
+        (bytes, "s == s[:]", 0),
+        (bytes, "hash(s)", 300),
+        (bytes, "s.find(t)", 100),
+        (keys, "s == t", 1000),
+        (keys, "s <= t", 1000),
+        (keys, "s.isdisjoint(t)", 100),
+        (dicts, "s == t", 1000),
+        (big, "hex(n)", 100),
+        (big, "hash(n)", 10),
+        (big, "f'{n:b}'", 100),
+        ("import random", "random.getrandbits(60000)", 200),
+        ("import random", "random.seed('a' * 200000)", 10_000),
+        ("t = ((int,) * 1000,) * 10", "isinstance('a', t)", 600),
+        ("t = ((int,) * 1000,) * 10", "issubclass(str, t)", 600),
+        (
+            "x = int\nfor i in range(1000): x = x | type('A%d' % i, (), {})",
+            "x | str",
+            500,
+        ),
+        (
+            "class A: pass\na = A()\nfor i in range(2000): setattr(a, 'x' + str(i), i)",
+            "getattr(a, 'x1999')",
+            30,
+        ),
+        (
+            "class A: pass\na = A()\nfor i in range(500): setattr(a, 'x' * 5000 + str(1000 + i), i)",
+            "getattr(a, 'x' * 5000 + '1499')",
+            70,
+        ),
+    ];
+    for (there, done, least) in cases {
+        let mut used = [0, 0];
+        for (times, used) in [1, 11].into_iter().zip(&mut used) {
+            let mut vm = new_vm();
+            let source = format!("{there}\ndef f():\n    {done}\nfor i in range({times}): f()");
+            let said = go_on(&mut vm, &source, MUCH_FUEL);
+            assert_eq!(said, "", "{source:.200}");
+            *used = vm.fuel_used();
+        }
+        let cost = (used[1] - used[0]) / 10;
+        assert!(cost >= least, "{done} costs {cost}: {there:.80}");
+        // A call of a hook still has enough for some of them.
+        assert!(cost <= 100_000, "{done} costs {cost}: {there:.80}");
+    }
+}
+
+/// A long text on the stack is a copy of it, wherever it comes from.
+#[test]
+fn copies_of_a_long_text_fill_the_memory() {
+    let cases = [
+        "def f(a='a' * 262144): f()\nf()",
+        "def f(*, a='a' * 262144): f()\nf()",
+        "class A:\n    def f(self, b=1, a='a' * 262144): self.f(b=2)\nA().f()",
+        "import functools\ndef f(a): g()\ng = functools.partial(f, 'a' * 262144)\ng()",
+        "s = 'a' * 262144\ndef f(a): f(s)\nf(s)",
+        "def g():\n    s = 'a' * 262144\n    def f():\n        x = s\n        f()\n    f()\ng()",
+        "from collections import deque\nd = deque(['a' * 262144])\ndef f(a): f(d[0])\nf(1)",
+        "class A: x = 'a' * 262144\ndef f(a): f(A.x)\nf(1)",
+        "d = {1: 'a' * 262144}\ndef f(a): f(d[1])\nf(1)",
+        "t = ('a' * 262144,)\ndef f(*a): f(*t, *t)\nf()",
+        "s = 'a' * 262144\nx = [s] * 60000",
+        "d = {1: 'a' * 262144}\ndef f(a): f(d.get(1))\nf(1)",
+        "import re\nm = re.match('(a*)', 'a' * 50000)\ndef f(a): f(m.group(1))\nf(1)",
+        "s = 'a' * 262144\ndef g(i):\n    def f(): pass\n    f.__name__ = s\n    return f\n\
+         x = [g(i) for i in range(1000)]",
+        "x = [type('a' * 60000 + str(i), (), {}) for i in range(1000)]",
+    ];
+    for case in cases {
+        let mut vm = new_vm();
+        let said = go_on(&mut vm, case, FUEL);
+        assert!(said.contains("MemoryError"), "{case}: {said}");
+        assert!(vm.used_memory_bytes() <= 2 * MEMORY, "{case}");
+    }
+}
+
+/// What a plugin prints is kept until the call is over.
+#[test]
+fn what_a_call_prints_has_an_end() {
+    let mut vm = new_vm();
+    let source = "while True: print('a' * 200000)";
+    let program = parse_source("try.py", source).unwrap();
+    let error = vm.exec_program(&program, FUEL, None).unwrap_err();
+    assert!(error.is_out_of_fuel(), "{error}");
+    let bytes: usize = vm.pending_logs.iter().map(String::len).sum();
+    assert!((1_000_000..1_400_000).contains(&bytes), "{bytes}");
+}
+
+/// The program in the file `PROGRAM` by itself, to look at its time and at the memory of the process:
+/// `PROGRAM=slow.py cargo test --release --test closed_room one_program -- --ignored --nocapture`
+#[test]
+#[ignore = "for looking at one program"]
+fn one_program() {
+    let file = std::env::var("PROGRAM").expect("PROGRAM is the file");
+    let source = std::fs::read_to_string(file).expect("the file");
+    let work = move || {
+        let mut vm = new_vm();
+        let begun = Instant::now();
+        let out = go_on(&mut vm, &source, FUEL);
+        let (took, fuel, bytes) = (begun.elapsed(), vm.fuel_used(), vm.used_memory_bytes());
+        let last = out.lines().rfind(|l| !l.starts_with("  ")).unwrap_or("");
+        println!("| {took:?} fuel {fuel} memory {bytes} | {last}");
+    };
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(work);
+    thread.unwrap().join().unwrap();
 }

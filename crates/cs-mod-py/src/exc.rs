@@ -292,7 +292,7 @@ impl PyVm {
         Ok(Some(match name {
             "args" => {
                 self.check_depth(&exc.args)?;
-                PyVal::Tuple(exc.args.clone())
+                PyVal::tuple(exc.args.clone())
             }
             "__cause__" => exc.cause.clone(),
             "__context__" => exc.context.clone(),
@@ -418,7 +418,7 @@ impl PyVm {
                     self.write(file, true, around, out);
                 }
             }
-            all => self.write(&PyVal::Tuple(all.to_vec()), true, around, out),
+            all => self.write(&PyVal::tuple(all.to_vec()), true, around, out),
         }
     }
 

@@ -35,8 +35,20 @@ pub const MAX_NATIVE_DEPTH: usize = 40;
 pub(crate) const MAX_NESTED: usize = 100;
 pub const MAX_STR_LEN: usize = 256 * 1024;
 pub const MAX_SEQ_LEN: usize = 65_536;
-/// So much fuel is used between two looks at the clock when a call has a limit of time.
-const FUEL_PART: u64 = 100;
+/// So much fuel is used between two looks at the clock: more of it when that took less than
+/// `SHORT`, less of it when it took longer than `LONG`.
+const FUEL_PART: (u64, u64) = (64, 1024);
+const SHORT: Duration = Duration::from_millis(1);
+const LONG: Duration = Duration::from_millis(8);
+/// The most time in the game itself that does not count for a call.
+const MOST_IN_GAME: Duration = Duration::from_secs(5);
+
+/// How long one call from outside may take. The fuel ends a call long before, this is for what costs
+/// more than its fuel: it is far above what a plugin needs on a slow and busy computer.
+fn most_time(budget: u64) -> Duration {
+    let time = Duration::from_millis(2000 + budget / 1000);
+    time * if cfg!(debug_assertions) { 10 } else { 1 }
+}
 /// The most steps of the comparisons in one expression.
 const MAX_COMPARED: u64 = 200_000;
 /// How many keys are compared for one fuel where a key is looked for in a set or dict.
@@ -51,12 +63,14 @@ const DEEPEST_TUPLE: usize = 100;
 pub type Res<T = PyVal> = Result<T, PyError>;
 pub type Host<'a, 'b> = Option<&'a mut HostBridge<'b>>;
 
-fn deeper_than(items: &[PyVal], most: usize) -> bool {
-    let deeper = |item: &PyVal| match item {
-        PyVal::Tuple(inner) => most <= 1 || deeper_than(inner, most - 1),
-        _ => false,
-    };
-    items.iter().any(deeper)
+/// For the time of a call, see [`PyVm::reset_fuel_and_time`].
+#[derive(Debug, Default)]
+struct Clock {
+    most: Duration,
+    seen: Option<Instant>,
+    part: u64,
+    in_game: Duration,
+    late: bool,
 }
 
 /// Registered `@mod.hook(...)` callback.
@@ -276,6 +290,8 @@ pub struct PyVm {
     /// A comparison gave up; the expression that asked for it says so.
     too_far: Cell<bool>,
     deadline: Option<Instant>,
+    /// The time that led to the deadline, the last look at the clock and the fuel until the next.
+    clock: Clock,
     /// The bytes of texts and tuples that are not in the heap, when they were last counted.
     outside: usize,
     /// Those made since.
@@ -368,6 +384,7 @@ impl PyVm {
             compared: Default::default(),
             too_far: Default::default(),
             deadline: None,
+            clock: Clock::default(),
             outside: 0,
             loose: 0,
             copied: 0,
@@ -471,7 +488,8 @@ impl PyVm {
     fn weigh_outside(&self) -> usize {
         let one = |v: &PyVal| match v {
             PyVal::Str(text) => text.len(),
-            PyVal::Tuple(_) => v.approx_size(),
+            // It is there once, however many places have it.
+            PyVal::Tuple(items) => items.share(),
             _ => 0,
         };
         let stack: usize = self.stack.iter().map(one).sum();
@@ -481,7 +499,7 @@ impl PyVm {
     }
 
     #[cold]
-    fn pay_copy(&mut self, bytes: usize) -> Res<()> {
+    pub(crate) fn pay_copy(&mut self, bytes: usize) -> Res<()> {
         self.copied = self.copied.saturating_add(bytes);
         match self.copied > FREE_BYTES {
             true => self.consume_fuel((bytes / BYTES_PER_FUEL) as u64),
@@ -489,7 +507,7 @@ impl PyVm {
         }
     }
 
-    /// Counts a text or tuple that was made or copied, and pays for the copying.
+    /// Counts a text that was made or copied, and pays for the copying.
     pub(crate) fn made(&mut self, bytes: usize) -> Res<()> {
         if bytes >= BYTES_PER_FUEL {
             if bytes > self.heap.max_bytes() {
@@ -497,6 +515,11 @@ impl PyVm {
             }
             self.pay_copy(bytes)?;
         }
+        self.count(bytes)
+    }
+
+    /// Counts a text or tuple that is outside of the heap now.
+    pub(crate) fn count(&mut self, bytes: usize) -> Res<()> {
         self.loose = self.loose.saturating_add(bytes);
         if self.used_memory_bytes() > self.heap.max_bytes() {
             if !self.starved.get() {
@@ -545,13 +568,25 @@ impl PyVm {
     /// Copying, comparing and dropping a tuple go through all its levels on the server's stack.
     pub(crate) fn new_tuple(&mut self, items: Vec<PyVal>) -> Res {
         self.check_depth(&items)?;
-        let tuple = PyVal::Tuple(items);
-        self.made(tuple.approx_size())?;
+        let own = items
+            .iter()
+            .map(|v| v.as_str().map_or(24, |t| 24 + t.len()));
+        let own: usize = own.sum();
+        let tuple = PyVal::tuple(items);
+        let bytes = tuple.approx_size();
+        if bytes > self.heap.max_bytes() {
+            return Err(self.memory_limit_err());
+        }
+        if own >= BYTES_PER_FUEL {
+            self.pay_copy(own)?;
+        }
+        self.count(bytes)?;
         Ok(tuple)
     }
 
     pub(crate) fn check_depth(&self, items: &[PyVal]) -> Res<()> {
-        if deeper_than(items, DEEPEST_TUPLE) {
+        let deep = |v: &PyVal| matches!(v, PyVal::Tuple(all) if all.levels() >= DEEPEST_TUPLE);
+        if items.iter().any(deep) {
             let why = format!("a tuple is nested more than {DEEPEST_TUPLE} deep");
             return Err(self.value_err(why));
         }
@@ -611,7 +646,7 @@ impl PyVm {
         (self.fuel_remaining, self.fuel_later, self.fuel_budget) = (FUEL, 0, FUEL);
         let memory = (self.outside, self.loose);
         (self.outside, self.loose, self.gc_after) = (0, 0, usize::MAX);
-        let old = self.heap.born();
+        let (old, begun) = (self.heap.born(), Instant::now());
         let result = work(self);
         (
             self.fuel_remaining,
@@ -619,6 +654,7 @@ impl PyVm {
             self.fuel_budget,
             self.deadline,
         ) = fuel;
+        self.deadline = self.deadline.map(|end| end + begun.elapsed());
         // What it left behind goes at once, so that what stays can be counted.
         let mut roots = self.roots();
         roots.extend(
@@ -715,7 +751,7 @@ impl PyVm {
         // A copy of a text would be for nothing.
         let holds = |v: &&PyVal| match v {
             PyVal::Handle(_) => !v.is_unbound(),
-            PyVal::Tuple(_) => true,
+            PyVal::Tuple(items) => items.has_handles(),
             _ => false,
         };
         roots.extend(self.stack.iter().filter(holds).cloned());
@@ -777,32 +813,72 @@ impl PyVm {
     }
 
     pub fn reset_fuel(&mut self, budget: u64) {
-        self.fuel_budget = budget;
-        self.fuel_remaining = budget;
-        self.fuel_later = 0;
-        self.deadline = None;
-        self.copied = 0;
+        self.reset_fuel_and_time(budget, most_time(budget));
     }
 
-    /// The same, and the call also ends when it has taken longer than `time`: a function such as
-    /// `json.dumps` can take much longer than what it costs. The fuel comes in parts, and the clock
-    /// is read before each.
+    /// The same with a limit of its own for the time. The fuel comes in parts, and the clock is read
+    /// before each: a function of the interpreter can take longer than what it costs.
     pub fn reset_fuel_and_time(&mut self, budget: u64, time: Duration) {
-        self.reset_fuel(budget);
-        self.fuel_remaining = budget.min(FUEL_PART);
+        self.copied = 0;
+        self.fuel_budget = budget;
+        self.fuel_remaining = budget.min(FUEL_PART.0);
         self.fuel_later = budget - self.fuel_remaining;
-        self.deadline = Some(Instant::now() + time);
+        let now = Instant::now();
+        self.deadline = Some(now + time);
+        self.clock = Clock {
+            most: time,
+            seen: Some(now),
+            part: FUEL_PART.0,
+            in_game: Duration::ZERO,
+            late: false,
+        };
+    }
+
+    /// Asks the game for something. The time that it takes there is not that of the plugin.
+    pub(crate) fn in_game<T>(&mut self, ask: impl FnOnce() -> T) -> T {
+        let Some(end) = self.deadline else {
+            return ask();
+        };
+        let before = Instant::now();
+        let answer = ask();
+        let took = before.elapsed().min(MOST_IN_GAME - self.clock.in_game);
+        self.clock.in_game += took;
+        self.deadline = Some(end + took);
+        self.clock.seen = self.clock.seen.map(|seen| seen + took);
+        answer
+    }
+
+    /// Looks at the clock. `false`: the time is over.
+    fn in_time(&mut self) -> bool {
+        let Some(end) = self.deadline else {
+            return true;
+        };
+        let now = Instant::now();
+        let took = self
+            .clock
+            .seen
+            .map(|seen| now.saturating_duration_since(seen));
+        self.clock.part = match took {
+            Some(took) if took > LONG => (self.clock.part / 8).max(1),
+            Some(took) if took > SHORT => self.clock.part,
+            _ => (self.clock.part * 2).min(FUEL_PART.1),
+        };
+        self.clock.seen = Some(now);
+        self.clock.late = now >= end;
+        !self.clock.late
     }
 
     #[cold]
     fn next_fuel(&mut self, cost: u64) -> bool {
-        if self.deadline.is_some_and(|end| Instant::now() >= end) {
-            return false;
-        }
         let part = match (self.starved.get(), self.deadline) {
             (true, _) => cost - self.fuel_remaining,
-            (false, Some(_)) => cost.max(FUEL_PART),
             (false, None) => u64::MAX,
+            (false, Some(_)) => {
+                if !self.in_time() {
+                    return false;
+                }
+                cost.max(self.clock.part)
+            }
         };
         let part = self.fuel_later.min(part);
         self.fuel_later -= part;
@@ -830,11 +906,15 @@ impl PyVm {
     }
 
     #[cold]
-    fn out_of_fuel(&mut self) -> PyError {
+    pub(crate) fn out_of_fuel(&mut self) -> PyError {
         self.fuel_remaining = 0;
         self.fuel_later = 0;
         PyError::OutOfFuel {
             budget: self.fuel_budget,
+            time: self
+                .clock
+                .late
+                .then_some(self.clock.most.as_millis() as u64),
             frames: self.trace(),
         }
     }
@@ -1306,7 +1386,7 @@ impl PyVm {
         };
         self.shown.clear();
         self.truths.clear();
-        result
+        result.and_then(|value| self.counted(value))
     }
 
     /// The server would call it, get a generator, and nothing would run.
@@ -1332,11 +1412,12 @@ impl PyVm {
 
     pub(crate) fn say(&mut self, line: String, host: Host) {
         const MOST: usize = 128;
+        const MOST_BYTES: usize = 4 * MAX_STR_LEN;
         let logs = match host {
             Some(host) => &mut host.logs,
             None => &mut self.pending_logs,
         };
-        if logs.len() < MOST {
+        if logs.len() < MOST && logs.iter().map(String::len).sum::<usize>() < MOST_BYTES {
             logs.push(line);
         }
     }
@@ -1396,5 +1477,71 @@ impl PyVm {
             Some(HeapObj::Native(kind)) => Some(kind),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(source: &str, budget: u64, time: Duration) -> (PyError, Duration) {
+        let mut vm = PyVm::new("slow", "slow.py", 4 << 20).unwrap();
+        let program = crate::parser::parse_source("slow.py", source).unwrap();
+        let begun = Instant::now();
+        vm.reset_fuel_and_time(budget, time);
+        let error = vm
+            .exec(&"slow.py".into(), &program, false, None)
+            .unwrap_err();
+        (error, begun.elapsed())
+    }
+
+    #[test]
+    fn a_call_ends_when_its_time_is_over_and_nothing_catches_that() {
+        let source = "
+n = 0
+while True:
+    try:
+        while True:
+            n += 1
+    except BaseException:
+        n = 0
+    finally:
+        n = 1
+";
+        let (error, took) = run(source, u64::MAX / 4, Duration::from_millis(200));
+        assert!(error.is_out_of_fuel(), "{error}");
+        assert_eq!(
+            error.message_text(),
+            "this call took longer than 0.2 seconds, and all players waited for it"
+        );
+        // The time can be over at any line of the inner loop.
+        let place = |line| {
+            error
+                .to_string()
+                .contains(&format!("slow.py\", line {line}"))
+        };
+        assert!(place(5) || place(6), "{error}");
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn the_fuel_ends_a_call_long_before_its_time() {
+        let (error, _) = run("while True: pass", 500_000, most_time(500_000));
+        let text = error.message_text();
+        assert_eq!(text, "exceeded per-call instruction fuel budget (500000)");
+        assert!(most_time(500_000) >= Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn the_time_in_the_game_does_not_count_but_not_for_ever() {
+        let mut vm = PyVm::new("slow", "slow.py", 4 << 20).unwrap();
+        vm.reset_fuel_and_time(1000, Duration::from_millis(50));
+        let wait = |time| move || std::thread::sleep(Duration::from_millis(time));
+        vm.in_game(wait(120));
+        assert!(vm.in_time());
+        vm.clock.in_game = MOST_IN_GAME;
+        vm.in_game(wait(120));
+        assert!(!vm.in_time());
     }
 }

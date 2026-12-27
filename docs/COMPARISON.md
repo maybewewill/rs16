@@ -218,6 +218,8 @@ middle values.
 | Grenades | 1666, 1953, 2018, 1979 | 3341, 3308, 3388, 3365 |
 | Bomb | 1643, 2155, 2136, 2113 | 3507, 3309, 3369, 3466 |
 
+The run through de_dust2 in the film, 4 runs each: 1396 in the original, 2537 in ReStrike (+82 %).
+
 Measured in a window with NVIDIA's driver only. Real full screen, other cards and other drivers were not
 measured.
 

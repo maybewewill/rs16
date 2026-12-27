@@ -1,10 +1,13 @@
 //! The methods of the types of the interpreter.
 
+use std::collections::HashSet;
+
 use crate::ast::{BinOp, CmpOp, UnaryOp};
 use crate::bigint::BigInt;
 use crate::builtins::{ANY, Args, NAMES, Native, func, method};
 use crate::error::PyError;
 use crate::number::Num;
+use crate::shared::Keys;
 use crate::text::{self, is_space};
 use crate::value::{HeapObj, Kind, ObjId, PyKey, PyVal, View};
 use crate::vm::{Host, MAX_STR_LEN, PyVm, Res};
@@ -136,7 +139,7 @@ impl PyVm {
     fn find_text(&mut self, args: &Args, name: &str, last: bool) -> Res<Option<usize>> {
         let part = text_arg(self, args, 1, &format!("{name}()"))?;
         let text = own(args);
-        self.consume_fuel(text.len() as u64 / 1024)?;
+        self.consume_fuel(text.len() as u64 / 256)?;
         let len = letters(text);
         let Some((from, to)) = self.bounds(args, 2, len)? else {
             return Ok(None);
@@ -178,13 +181,30 @@ impl PyVm {
     /// `strip` on the left, on the right or on both sides.
     fn strip(&mut self, args: &Args, name: &str, left: bool, right: bool) -> Res {
         let mut text = own(args);
-        self.consume_fuel(text.len() as u64 / 1024)?;
+        self.consume_fuel(text.len() as u64 / 256)?;
         let chars = match self.plain(args.at(1)) {
             PyVal::None => None,
             PyVal::Str(chars) => Some(chars),
             _ => return Err(self.type_err(format!("{name} arg must be None or str"))),
         };
-        let gone = |c: char| chars.as_ref().map_or(is_space(c), |all| all.contains(c));
+        // The ASCII letters as bits, and the others.
+        let (mut ascii, mut others) = (0u128, HashSet::new());
+        for c in chars.iter().flat_map(|all| all.chars()) {
+            match c.is_ascii() {
+                true => ascii |= 1 << c as u32,
+                false => {
+                    others.insert(c);
+                }
+            }
+        }
+        if !others.is_empty() {
+            self.consume_fuel(text.len() as u64 / 128)?;
+        }
+        let gone = |c: char| match c.is_ascii() {
+            _ if chars.is_none() => is_space(c),
+            true => ascii >> c as u32 & 1 == 1,
+            false => others.contains(&c),
+        };
         if left {
             text = text.trim_start_matches(gone);
         }
@@ -273,7 +293,7 @@ impl PyVm {
             None => usize::MAX,
         };
         let count = text.matches(old.as_str()).count().min(most);
-        self.consume_fuel(text.len() as u64 / 1024 + count as u64 / 64)?;
+        self.consume_fuel(text.len() as u64 / 256 + count as u64 / 64)?;
         let len = text.len().saturating_add(count.saturating_mul(new.len()));
         let len = len.saturating_sub(count * old.len());
         if len > MAX_STR_LEN {
@@ -420,17 +440,23 @@ impl PyVm {
         self.new_tuple(parts.map(PyVal::text).to_vec())
     }
 
+    /// Pays for a look at each letter of a text. Those outside of ASCII are looked up in tables.
+    fn pay_letters(&mut self, text: &str) -> Res<()> {
+        let price = if text.is_ascii() { 128 } else { 64 };
+        self.consume_fuel(text.len() as u64 / price)
+    }
+
     /// A text with other letters, as `upper` makes it.
     fn changed_text(&mut self, args: &Args, change: impl Fn(&str) -> String) -> Res {
         let text = own(args);
-        self.consume_fuel(text.len() as u64 / 1024)?;
+        self.pay_letters(text)?;
         self.new_text(change(text))
     }
 
     /// Whether all letters are of a kind, and there is one.
     fn all_letters(&mut self, args: &Args, test: impl Fn(char) -> bool) -> Res {
         let text = own(args);
-        self.consume_fuel(text.len() as u64 / 1024)?;
+        self.pay_letters(text)?;
         Ok(PyVal::Bool(!text.is_empty() && text.chars().all(test)))
     }
 
@@ -464,7 +490,7 @@ impl PyVm {
                         };
                         texts.push(PyVal::Str(bytes.iter().map(|b| char::from(*b)).collect()));
                     }
-                    PyVal::Tuple(texts)
+                    PyVal::tuple(texts)
                 }
                 _ => value,
             });
@@ -503,7 +529,7 @@ impl PyVm {
             }
             PyVal::Tuple(items) => {
                 let mut out = Vec::new();
-                for item in items {
+                for item in items.into_vec() {
                     out.push(self.back_to_bytes(item)?);
                 }
                 self.new_tuple(out)
@@ -556,7 +582,7 @@ impl PyVm {
     /// A value that left an object: its bytes are outside of the heap from here on.
     fn handed(&mut self, value: PyVal) -> Res {
         if let PyVal::Str(_) | PyVal::Tuple(_) = value {
-            self.made(value.approx_size())?;
+            self.count(value.approx_size())?;
         }
         Ok(value)
     }
@@ -574,14 +600,14 @@ impl PyVm {
         };
         // They are in no object while they are sorted, and a function of the plugin may run.
         let held = self.stack.len();
-        self.stack.push(PyVal::Tuple(items.clone()));
+        self.stack.push(PyVal::tuple(items.clone()));
         let sorted = self.sort(items, key.as_ref(), reverse, host);
         let before = self.stack.get(held).cloned();
         self.stack.truncate(held);
         let (items, error) = match sorted {
             Ok(items) => (items, None),
             Err(error) => match before {
-                Some(PyVal::Tuple(items)) => (items, Some(error)),
+                Some(PyVal::Tuple(items)) => (items.into_vec(), Some(error)),
                 _ => (Vec::new(), Some(error)),
             },
         };
@@ -820,7 +846,7 @@ impl PyVm {
     fn new_set(&mut self, args: &Args, keys: Vec<PyKey>) -> Res {
         let frozen = self.kind_of(&args.pos[0]) == Kind::FrozenSet;
         self.new_obj(match frozen {
-            true => HeapObj::FrozenSet(keys),
+            true => HeapObj::FrozenSet(Keys::members(keys)),
             false => HeapObj::Set(keys),
         })
     }
@@ -1015,16 +1041,18 @@ static STR: &[Native] = &[
     method(Kind::Str, "capitalize", 0, 0, NO, |vm, a, _| {
         vm.changed_text(&a, |text| {
             let mut out = String::with_capacity(text.len());
-            let mut rest = text.chars();
-            if let Some(c) = rest.next() {
-                text::title_letter(c, &mut out);
+            let mut small = text::Small::of(text);
+            for (at, c) in text.char_indices() {
+                small.letter(c, at > 0, &mut out);
             }
-            out + &rest.as_str().to_lowercase()
+            out
         })
     }),
     method(Kind::Str, "casefold", 0, 0, NO, |vm, a, _| {
         vm.changed_text(&a, |text| {
-            text.to_lowercase().replace('ß', "ss").replace('ς', "σ")
+            let mut out = String::with_capacity(text.len());
+            text.chars().for_each(|c| text::fold_letter(c, &mut out));
+            out
         })
     }),
     method(Kind::Str, "center", 1, 2, NO, |vm, a, _| vm.pad_text(&a, 2)),
@@ -1033,7 +1061,7 @@ static STR: &[Native] = &[
     method(Kind::Str, "count", 1, 3, NO, |vm, a, _| {
         let part = text_arg(vm, &a, 1, "count()")?;
         let text = own(&a);
-        vm.consume_fuel(text.len() as u64 / 1024)?;
+        vm.consume_fuel(text.len() as u64 / 256)?;
         let Some((from, to)) = vm.bounds(&a, 2, letters(text))? else {
             return Ok(PyVal::Int(0));
         };
@@ -1075,7 +1103,7 @@ static STR: &[Native] = &[
                     if out.len().saturating_add(more) > MAX_STR_LEN {
                         return Err(vm.too_long(more));
                     }
-                    out.push_str(&" ".repeat(more));
+                    out.extend(std::iter::repeat_n(' ', more));
                     column += more;
                 }
                 '\n' | '\r' => {
@@ -1088,6 +1116,7 @@ static STR: &[Native] = &[
                 }
             }
         }
+        vm.consume_fuel(out.len() as u64 / 256)?;
         vm.new_text(out)
     }),
     method(Kind::Str, "find", 1, 3, NO, |vm, a, _| {
@@ -1118,10 +1147,10 @@ static STR: &[Native] = &[
         vm.str_format(own(&a), &Args::default(), Some(&a.pos[1]), host)
     }),
     method(Kind::Str, "isalnum", 0, 0, NO, |vm, a, _| {
-        vm.all_letters(&a, |c| c.is_alphanumeric() || text::is_digit(c))
+        vm.all_letters(&a, |c| text::is_letter(c) || text::is_number(c))
     }),
     method(Kind::Str, "isalpha", 0, 0, NO, |vm, a, _| {
-        vm.all_letters(&a, char::is_alphabetic)
+        vm.all_letters(&a, text::is_letter)
     }),
     method(Kind::Str, "isascii", 0, 0, NO, |_, a, _| {
         Ok(PyVal::Bool(own(&a).is_ascii()))
@@ -1133,34 +1162,34 @@ static STR: &[Native] = &[
         vm.all_letters(&a, text::is_digit)
     }),
     method(Kind::Str, "isnumeric", 0, 0, NO, |vm, a, _| {
-        vm.all_letters(&a, |c| c.is_numeric() || text::is_digit(c))
+        vm.all_letters(&a, text::is_number)
     }),
-    method(Kind::Str, "isidentifier", 0, 0, NO, |_, a, _| {
+    method(Kind::Str, "isidentifier", 0, 0, NO, |vm, a, _| {
+        vm.pay_letters(own(&a))?;
         let mut letters = own(&a).chars();
-        let first = letters
-            .next()
-            .is_some_and(|c| c == '_' || c.is_alphabetic());
-        let fine = first && letters.all(|c| c == '_' || c.is_alphanumeric());
+        let first = letters.next().is_some_and(|c| text::is_in_name(c, true));
+        let fine = first && letters.all(|c| text::is_in_name(c, false));
         Ok(PyVal::Bool(fine))
     }),
     method(Kind::Str, "islower", 0, 0, NO, |vm, a, _| {
-        vm.consume_fuel(own(&a).len() as u64 / 1024)?;
-        let other = |c: char| c.is_uppercase() || matches!(c, 'ǅ' | 'ǈ' | 'ǋ' | 'ǲ');
+        vm.pay_letters(own(&a))?;
+        let other = |c: char| c.is_uppercase() || text::is_title_letter(c);
         Ok(PyVal::Bool(text::all_cased(own(&a), other)))
     }),
     method(Kind::Str, "isupper", 0, 0, NO, |vm, a, _| {
-        vm.consume_fuel(own(&a).len() as u64 / 1024)?;
-        let other = |c: char| c.is_lowercase() || matches!(c, 'ǅ' | 'ǈ' | 'ǋ' | 'ǲ');
+        vm.pay_letters(own(&a))?;
+        let other = |c: char| c.is_lowercase() || text::is_title_letter(c);
         Ok(PyVal::Bool(text::all_cased(own(&a), other)))
     }),
     method(Kind::Str, "isprintable", 0, 0, NO, |vm, a, _| {
-        vm.consume_fuel(own(&a).len() as u64 / 256)?;
+        vm.pay_letters(own(&a))?;
         Ok(PyVal::Bool(own(&a).chars().all(text::is_printable)))
     }),
     method(Kind::Str, "isspace", 0, 0, NO, |vm, a, _| {
         vm.all_letters(&a, is_space)
     }),
-    method(Kind::Str, "istitle", 0, 0, NO, |_, a, _| {
+    method(Kind::Str, "istitle", 0, 0, NO, |vm, a, _| {
+        vm.pay_letters(own(&a))?;
         Ok(PyVal::Bool(text::is_title(own(&a))))
     }),
     method(Kind::Str, "join", 1, 1, NO, |vm, a, host| vm.join(&a, host)),
@@ -1173,10 +1202,12 @@ static STR: &[Native] = &[
     method(Kind::Str, "swapcase", 0, 0, NO, |vm, a, _| {
         vm.changed_text(&a, |text| {
             let mut out = String::with_capacity(text.len());
+            let mut small = text::Small::of(text);
             for c in text.chars() {
-                match c.is_uppercase() {
-                    true => out.extend(c.to_lowercase()),
-                    false => out.extend(c.to_uppercase()),
+                match (c.is_uppercase(), c.is_lowercase()) {
+                    (true, _) => small.letter(c, true, &mut out),
+                    (_, true) => out.extend(c.to_uppercase()),
+                    _ => out.push(c),
                 }
             }
             out
@@ -2085,8 +2116,8 @@ static SLICE: &[Native] = &[method(Kind::Slice, "indices", 1, 1, NO, |vm, a, hos
         _ => return Ok(PyVal::None),
     };
     let part = vm.part_of(&parts, len, host)?;
-    Ok(PyVal::Tuple(
-        [part.from, part.to, part.step].map(PyVal::Int).to_vec(),
+    Ok(PyVal::tuple(
+        [part.from, part.to, part.step].map(PyVal::Int),
     ))
 })];
 

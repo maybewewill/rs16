@@ -93,6 +93,8 @@ pub enum PyError {
     },
     OutOfFuel {
         budget: u64,
+        /// The most milliseconds of the call, if it is the time that has run out.
+        time: Option<u64>,
         frames: Vec<CallFrame>,
     },
     MemoryLimit {
@@ -151,6 +153,12 @@ impl PyError {
     pub fn message_text(&self) -> String {
         match self {
             Self::Syntax { message, .. } => message.clone(),
+            Self::OutOfFuel {
+                time: Some(time), ..
+            } => format!(
+                "this call took longer than {} seconds, and all players waited for it",
+                *time as f64 / 1000.0
+            ),
             Self::OutOfFuel { budget, .. } => {
                 format!("exceeded per-call instruction fuel budget ({budget})")
             }
@@ -179,8 +187,10 @@ impl PyError {
                 },
                 message,
             ) => {
+                let hint = hint("SyntaxError", &message).map(|hint| format!("\n  {hint}"));
                 return format!(
-                    "  File \"{file}\", line {line}, column {col}\nSyntaxError: {message}"
+                    "  File \"{file}\", line {line}, column {col}\nSyntaxError: {message}{}",
+                    hint.unwrap_or_default()
                 );
             }
             (_, message) if message.is_empty() => self.exception_kind().to_string(),
@@ -247,6 +257,57 @@ fn hint(kind: &str, message: &str) -> Option<String> {
                  {name}`) in the first line of the function."
             ))
         }
-        _ => None,
+        "OutOfFuel" if message.starts_with("this call took") => Some(
+            "Hint: do less at once. A long work can go on a little in each call of a `@mod.timer(0.1)`."
+                .to_string(),
+        ),
+        _ => habit(message).map(|better| format!("Hint: {better}")),
     }
+}
+
+/// What to write instead of what Python 2 and ReStrike up to 1.0.1 took.
+fn habit(message: &str) -> Option<&'static str> {
+    Some(match message {
+        "dictionary changed size during iteration" | "Set changed size during iteration" => {
+            "a loop goes on wrong when what it goes over grows or shrinks. Go over a copy: \
+             `for key in list(d):`, for the items `for key, value in list(d.items()):`."
+        }
+        "'dict_keys' object is not subscriptable"
+        | "'dict_values' object is not subscriptable"
+        | "'dict_items' object is not subscriptable" => {
+            "make a list of it first, as in `list(d.items())[0]`."
+        }
+        "'dict_keys' object has no attribute 'sort'"
+        | "'dict_values' object has no attribute 'sort'"
+        | "'dict_items' object has no attribute 'sort'" => {
+            "`sorted(d.keys())` gives a sorted list."
+        }
+        "sort() takes no positional arguments" | "sorted expected 1 argument, got 2" => {
+            "name a function that gives for each value what to sort by, as in \
+             `key=lambda p: p.frags`. One that compares two values goes in as \
+             `key=functools.cmp_to_key(f)`."
+        }
+        "not all arguments converted during string formatting" => {
+            "a tuple after `%` holds one value for each `%s`. An f-string takes everything: \
+             `f\"{value}\"`."
+        }
+        "can only concatenate str (not \"int\") to str"
+        | "can only concatenate str (not \"float\") to str" => {
+            "make a text of the number with `str(n)`, or write `f\"... {n}\"`."
+        }
+        "multiple exception types must be parenthesized" => {
+            "`except ValueError as e:` keeps the error in `e`, and \
+             `except (ValueError, KeyError):` catches both."
+        }
+        "'dict' object has no attribute 'has_key'" => "write `key in d`.",
+        "'dict' object has no attribute 'iteritems'" => "write `d.items()`.",
+        "'dict' object has no attribute 'itervalues'" => "write `d.values()`.",
+        "'dict' object has no attribute 'iterkeys'" => "write `for key in d:`.",
+        "name 'xrange' is not defined" => "write `range`.",
+        "name 'unichr' is not defined" => "write `chr`.",
+        "name 'unicode' is not defined" => "write `str`.",
+        "name 'long' is not defined" => "write `int`.",
+        "name 'reduce' is not defined" => "it is in a module: `from functools import reduce`.",
+        _ => return None,
+    })
 }

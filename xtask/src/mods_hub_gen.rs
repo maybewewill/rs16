@@ -189,6 +189,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     Ok(copied)
 }
 
+/// What a Python plugin may do that does not say what it needs.
+fn usual_permissions() -> Vec<String> {
+    let usual = cs_mod_py::standalone_fallback_python_permissions().names();
+    usual.into_iter().map(str::to_string).collect()
+}
+
 fn load_python_file_plugin(
     _workspace_root: &Path,
     py_path: &Path,
@@ -229,11 +235,7 @@ fn load_python_file_plugin(
                     .description
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| infer_summary_from_source(&id, &name, &content));
-                let perms = if report.meta.permissions.is_empty() {
-                    vec!["entities".to_string(), "messages".to_string()]
-                } else {
-                    report.meta.permissions
-                };
+                let perms = report.meta.permissions.unwrap_or_else(usual_permissions);
                 (id, name, version, summary, perms)
             }
             Err(_) => (
@@ -241,7 +243,7 @@ fn load_python_file_plugin(
                 title_case_slug(stem),
                 "1.0.0".to_string(),
                 infer_summary_from_source(stem, &title_case_slug(stem), &content),
-                vec!["entities".to_string(), "messages".to_string()],
+                usual_permissions(),
             ),
         };
 

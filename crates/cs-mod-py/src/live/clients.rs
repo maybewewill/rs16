@@ -118,7 +118,7 @@ pub(super) fn tuple(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
     for value in all {
         items.push(from_live(vm, value)?);
     }
-    Ok(PyVal::Tuple(items))
+    Ok(PyVal::tuple(items))
 }
 
 /// The color is whole numbers, as `set_rendering` takes them.
@@ -129,13 +129,15 @@ fn rendering(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
     let mut items = Vec::with_capacity(all.len());
     for value in all.drain(..) {
         items.push(match value {
-            LiveValue::Vec3(rgb) => {
-                PyVal::Tuple(rgb.iter().map(|c| PyVal::Int(*c as i64)).collect())
-            }
+            LiveValue::Vec3(rgb) => PyVal::tuple(
+                rgb.iter()
+                    .map(|c| PyVal::Int(*c as i64))
+                    .collect::<Vec<_>>(),
+            ),
             value => from_live(vm, value)?,
         });
     }
-    Ok(PyVal::Tuple(items))
+    Ok(PyVal::tuple(items))
 }
 
 /// Who hurt the player last, with what and where: the first is a `Player` or `None`.
@@ -153,5 +155,5 @@ fn attacker(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
             value => from_live(vm, value)?,
         });
     }
-    Ok(PyVal::Tuple(items))
+    Ok(PyVal::tuple(items))
 }

@@ -157,3 +157,102 @@ fn a_plugin_of_amxx_sees_the_same_entities() {
     let (said, lines) = logged(|| play_on(host, &[("shared", "")], 0, 1.5));
     assert_eq!(said[0], "11 3 True 41", "{lines:#?}");
 }
+
+const MANY: &str = r#"
+heard = {}
+done = {"hurt": 0, "killed": 0, "death": 0}
+
+def count(what):
+    heard[what] = heard.get(what, 0) + 1
+
+@mod.timer(2.0, repeat=False)
+def nuke():
+    heard.clear()
+    for p in mod.players(alive_only=True):
+        p.health = 2000
+        p.armor = 0
+        for _ in range(20):
+            p.entity.damage(100)
+        done["hurt"] += 20
+        done["killed"] += 1
+        done["death"] += 1
+
+@mod.timer(2.2, repeat=False)
+def later():
+    note(f"{heard == done} {done['killed'] > 5} {heard} {done}")
+
+@mod.hook(HookId.PLAYER_TAKE_DAMAGE, 1)
+def hurt(e):
+    count("hurt")
+
+@mod.hook(HookId.PLAYER_KILLED, 1)
+def killed(e):
+    count("killed")
+
+@mod.hook(HookId.PLAYER_DEATH, 1)
+def death(e):
+    count("death")
+"#;
+
+/// Twenty hits for everybody who lives, and the last one kills: far more than 64 hooks.
+#[test]
+fn a_plugin_hears_of_everything_it_did_to_a_full_server() {
+    let heard = said(&[("many", MANY)], 28, 2.0);
+    assert!(heard[0].starts_with("True True"), "{}", heard[0]);
+}
+
+const IN_ORDER: &str = r#"
+@mod.timer(2.0, repeat=False)
+def both():
+    a, b, c = mod.players()[:3]
+    # At once, and heard of when the callback is over.
+    a.entity.damage(10)
+    b.entity.damage(10)
+    # When the callback is over.
+    c.damage(20)
+
+@mod.hook(HookId.PLAYER_TAKE_DAMAGE, 1)
+def hurt(e):
+    note(f"hurt:{e.victim.slot}")
+"#;
+
+#[test]
+fn a_plugin_hears_of_what_it_did_in_the_order_it_did_it() {
+    let heard = said(&[("in_order", IN_ORDER)], 3, 1.5);
+    let hits: Vec<&str> = heard[0]
+        .split(' ')
+        .filter(|w| w.starts_with("hurt:"))
+        .collect();
+    assert_eq!(hits, ["hurt:0", "hurt:1", "hurt:2"]);
+}
+
+const ITSELF: &str = r#"
+count = [0]
+
+@mod.timer(2.0, repeat=False)
+def begin():
+    p = mod.players()[0]
+    p.set_max_health(100000); p.health = 100000
+    p.entity.damage(1)
+
+@mod.hook(HookId.PLAYER_TAKE_DAMAGE, 1)
+def again(e):
+    count[0] += 1
+    mod.storage.set("said", str(count[0]))
+    e.victim.entity.damage(1)
+    e.victim.damage(1, None)
+
+@mod.timer(2.5, repeat=False)
+def later():
+    mod.storage.set("first", str(count[0]))
+"#;
+
+/// It is told in the log, and the plugin goes on to hear of what comes later.
+#[test]
+fn a_hook_that_causes_itself_comes_to_an_end() {
+    let (counts, lines) = logged(|| play(&[("itself", ITSELF)], 1, 3.0));
+    let count: u32 = counts[0].parse().unwrap();
+    assert!((64..=2000).contains(&count), "{count}");
+    let told = lines.iter().filter(|l| l.contains("in one callback"));
+    assert_eq!(told.count(), 1, "{lines:#?}");
+}

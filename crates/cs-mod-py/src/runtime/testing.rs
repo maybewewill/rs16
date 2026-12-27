@@ -225,11 +225,7 @@ pub(crate) fn act(
     vm.reset_fuel(FUEL);
     let Some(acted) = acted else {
         // It caught the error that should have ended it.
-        vm.fuel_remaining = 0;
-        return Err(vm.consume_fuel(1).err().unwrap_or(PyError::OutOfFuel {
-            budget: FUEL,
-            frames: Vec::new(),
-        }));
+        return Err(vm.out_of_fuel());
     };
     host.stored_now(acted.storage);
     host.snapshot.refresh(acted.now);

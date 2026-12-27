@@ -140,6 +140,101 @@ fn what_is_left_out_says_what_to_use() {
     }
 }
 
+/// The lines that plugins for 1.0.1 have, and those of Python 2, with what the change log says to
+/// write now.
+#[test]
+fn old_habits_get_a_hint() {
+    // The program, the error, a part of the hint, and the line as it is right.
+    let cases = [
+        (
+            "d = {1: 1, 2: 2}\nfor k in d: del d[k]",
+            "RuntimeError: dictionary changed size during iteration",
+            "for key in list(d):",
+            "d = {1: 1, 2: 2}\nfor k in list(d): del d[k]\nprint(d == {})",
+        ),
+        (
+            "d = {1, 2}\nfor k in d: d.discard(k)",
+            "RuntimeError: Set changed size during iteration",
+            "for key in list(d):",
+            "d = {1, 2}\nfor k in list(d): d.discard(k)\nprint(d == set())",
+        ),
+        (
+            "d = {1: 2}\nd.items()[0]",
+            "TypeError: 'dict_items' object is not subscriptable",
+            "list(d.items())[0]",
+            "d = {1: 2}\nprint(list(d.items())[0] == (1, 2))",
+        ),
+        (
+            "d = {2: 2, 1: 1}\nd.keys().sort()",
+            "AttributeError: 'dict_keys' object has no attribute 'sort'",
+            "sorted(d.keys())",
+            "d = {2: 2, 1: 1}\nprint(sorted(d.keys()) == [1, 2])",
+        ),
+        (
+            "x = [2, 1]\nx.sort(lambda a, b: a - b)",
+            "TypeError: sort() takes no positional arguments",
+            "key=functools.cmp_to_key(f)",
+            "import functools\nx = [2, 1]\nx.sort(key=functools.cmp_to_key(lambda a, b: a - b))\n\
+             print(x == [1, 2])",
+        ),
+        (
+            "'%s' % (1, 2)",
+            "TypeError: not all arguments converted during string formatting",
+            "f\"{value}\"",
+            "pair = (1, 2)\nprint(f'{pair}' == '(1, 2)', '%s %s' % pair == '1 2')",
+        ),
+        (
+            "n = 0\ndef f(): n += 1\nf()",
+            "UnboundLocalError",
+            "global n",
+            "n = 0\ndef f():\n    global n\n    n += 1\nf()\nprint(n == 1)",
+        ),
+        (
+            "'a' + 1",
+            "TypeError: can only concatenate str (not \"int\") to str",
+            "str(n)",
+            "print('a' + str(1) == 'a1')",
+        ),
+        (
+            "try: pass\nexcept ValueError, e: pass",
+            "SyntaxError: multiple exception types must be parenthesized",
+            "except ValueError as e:",
+            "try: int('a')\nexcept ValueError as e: print(True)",
+        ),
+        (
+            "{}.has_key(1)",
+            "AttributeError",
+            "key in d",
+            "print(1 in {1: 1})",
+        ),
+        (
+            "{}.iteritems()",
+            "AttributeError",
+            "d.items()",
+            "print(True)",
+        ),
+        ("xrange(3)", "NameError", "`range`", "print(True)"),
+        (
+            "reduce(max, [1])",
+            "NameError",
+            "from functools import reduce",
+            "from functools import reduce\nprint(reduce(max, [1]) == 1)",
+        ),
+        ("print 'a'", "SyntaxError", "print(...)", "print(True)"),
+        ("x = 0777", "SyntaxError", "0o", "print(0o777 == 511)"),
+    ];
+    for (old, error, hint, new) in cases {
+        let said = run(old, 500_000);
+        assert!(said.contains(error), "{old}: {said}");
+        assert!(said.contains(hint), "{old}: {said}");
+        let said = run(new, 500_000);
+        assert!(
+            said.starts_with("True") && !said.contains("False"),
+            "{new}: {said}"
+        );
+    }
+}
+
 #[test]
 fn wrong_syntax_is_named_with_its_line() {
     let cases = [

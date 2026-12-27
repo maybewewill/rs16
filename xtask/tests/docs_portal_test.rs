@@ -573,7 +573,10 @@ fn the_scripts_do_what_the_page_says() {
         let read = PySourceSyntaxCheck::check("plugin.py", &code);
         let read = read.unwrap_or_else(|e| panic!("{e}\n{code}"));
         assert_eq!(read.chat_command_count, 1, "{code}");
-        assert!(!read.meta.permissions.is_empty(), "{code}");
+        assert!(
+            read.meta.permissions.is_some_and(|p| !p.is_empty()),
+            "{code}"
+        );
     }
 }
 
