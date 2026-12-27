@@ -1,0 +1,5 @@
+[('cy', 1), ('bo', 3), ('al', 3), ('di', 9)] [('di', 9), ('al', 3), ('bo', 3), ('cy', 1)] [('di', 9), ('bo', 3), ('al', 3), ('cy', 1)] [('al', 3), ('bo', 3), ('cy', 1), ('di', 9)] [True, 1.5, 3] ['A', 'B', 'a', 'b'] ['a', 'A', 'b', 'B'] ['a', 'b'] ['hello', 'world'] [[1], [1, 5], [2]] [None, None]
+None [3, 2, 1] None [3, 2, 1] False
+[1, 2, 3] True 5 1
+'<' not supported between instances of 'int' and 'V'
+1 [1, 2]

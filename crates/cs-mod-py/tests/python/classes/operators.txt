@@ -1,0 +1,10 @@
+V(4, 6) V(-2, -2) V(2, 4) V(2, 4) V(1.5, 2.0) V(1, 2) V(1, 0) V(1, 4) 11 V(-1, -2) V(1, 2) V(2, 1) 5.0
+True True False True 1 True False False
+3 4 [1, 2] (1, 2) 7 V(1.2, 5.7) and or xor << >> divmod
+7 7.5 30 c 0x2 range(0, 2) [1, 2]
+V(4, 6) False
+unsupported operand type(s) for +: 'V' and 'int'
+unsupported operand type(s) for +: 'int' and 'V'
+'<' not supported between instances of 'V' and 'V'
+[1, 2] True ('radd', 5) ('rsub', 5)
+radd

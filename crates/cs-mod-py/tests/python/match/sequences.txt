@@ -1,0 +1,21 @@
+[] -> empty
+[1] -> one
+(2, 2) -> same 2
+[1, 2] -> two 1 2
+['sum', 1, 2, 3] -> 6
+[1, 5, 6, 9] -> 1..9
+[0, [1, 2], 3, 4] -> nested 0 1 2
+ab -> no list
+[5, 6, 7] -> three 567
+[1, 2, 3, 4] -> all 4
+{1, 2} -> no list
+range(0, 2) -> two 0 1
+b'ab' -> no list
+{} -> no list
+go north
+what is go
+take lamp +0
+take a +2
+bye
+say something
+what is dance

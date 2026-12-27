@@ -1,0 +1,8 @@
+knife: 10 Weapon False ['Weapon', 'object'] None
+ak: 60 Rifle True ['Rifle', 'Weapon', 'object'] 30
+AWP: 60 Awp True ['Awp', 'Rifle', 'Weapon', 'object'] 9
+x: 10 Plain False ['Plain', 'Weapon', 'object'] None
+True False True 30 Rifle Rifle True True True True
+p: 1 r: 60
+AWP: 7
+q: 7

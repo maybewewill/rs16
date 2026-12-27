@@ -1,0 +1,12 @@
+20 68.0
+25 77.0 {'_c': 25}
+gone
+0 Fahrenheit. True
+ValueError too cold
+AttributeError property 'f' of 'Temp' object has no setter
+ValueError too cold
+AttributeError property 'f' of 'Temp' object has no deleter
+101 213.8
+load
+[1, 2]
+'Err' object has no attribute 'nothing'

@@ -110,7 +110,7 @@ def bad(player, args):
     for wrong in ({"fire_rate": 0}, {"clip": 0}, {"colour": 1}, {"damage": "much"}):
         try:
             mod.register_custom_weapon(Weapon.custom("x", WeaponId.AK47, **wrong))
-        except ValueError:
+        except (ValueError, TypeError):
             note("no")
 "#;
 

@@ -6,14 +6,15 @@ use super::*;
 pub(super) const TOPIC: Topic = Topic {
     classes: &[Class {
         name: "Skins",
+        params: &["command?", "title?", "currency?"],
         new: Some(new),
         methods: &[
             Method(
                 "add",
                 "skins_add",
                 &[
-                    "name", "model", "weapon", "view", "hand", "world", "team", "access", "price",
-                    "prize",
+                    "name", "model?", "weapon?", "view?", "hand?", "world?", "team?", "access?",
+                    "price?", "prize?",
                 ],
                 from_live,
             ),
@@ -21,13 +22,13 @@ pub(super) const TOPIC: Topic = Topic {
             Method(
                 "choose",
                 "skins_choose",
-                &["player", "name", "weapon"],
+                &["player", "name?", "weapon?"],
                 from_live,
             ),
-            Method("chosen", "skins_chosen", &["player", "weapon"], from_live),
-            Method("give", "skins_give", &["player", "name", "weapon"], yes_no),
-            Method("take", "skins_take", &["player", "name", "weapon"], yes_no),
-            Method("owns", "skins_owns", &["player", "name", "weapon"], yes_no),
+            Method("chosen", "skins_chosen", &["player", "weapon?"], from_live),
+            Method("give", "skins_give", &["player", "name", "weapon?"], yes_no),
+            Method("take", "skins_take", &["player", "name", "weapon?"], yes_no),
+            Method("owns", "skins_owns", &["player", "name", "weapon?"], yes_no),
         ],
         ..Class::EMPTY
     }],
@@ -37,16 +38,10 @@ pub(super) const TOPIC: Topic = Topic {
 /// `Skins(command="/skins", title="Skins", currency=None)`
 fn new(
     vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<LiveValue, PyError> {
-    let params = [
-        ("command", Some("/skins")),
-        ("title", Some("Skins")),
-        ("currency", None),
-    ];
-    let args = fields(vm, "Skins", &params, args, kwargs)?;
+    let args = fields(vm, args, &[("command", "/skins"), ("title", "Skins")])?;
     call(vm, host, "skins_open", &args)?;
     Ok(args[0].clone())
 }

@@ -1,0 +1,8 @@
+point 1 2 circle {'r': 5} one a list 7 a dict a dict None
+origin on x 3 on y 4 diagonal 2 somewhere Q 1 2 Q of 1 2 Q number row dict 1 None
+Q() accepts 0 positional sub-patterns (1 given)
+P() accepts 2 positional sub-patterns (3 given)
+1 2
+small 5
+3 4
+3

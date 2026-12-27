@@ -1,0 +1,11 @@
+Point(x=1, y=1) Point(x=7, y=5) 10
+breadth_first: 10 steps, 22 places looked at
+a_star: 10 steps, 17 places looked at
+##########
+#S..#....#
+#*#.#.##.#
+#*#...#..#
+#*#####.##
+#******E.#
+##########
+[Point(x=1, y=1), Point(x=1, y=2), Point(x=1, y=3)] None [Point(x=2, y=1), Point(x=1, y=2)]

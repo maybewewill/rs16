@@ -1,0 +1,6 @@
+done Plant
+done Kill
+[x] Kill: 3/3
+[x] Plant: 1/1
+1300
+True 4

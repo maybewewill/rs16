@@ -1,0 +1,21 @@
+<b>
+B
+</b>
+<v>
+saw bad
+</v>
+<k>
+</k>
+key out 'key'
+next
+C
+closed
+5
+generator didn't yield
+generator didn't stop
+<deco>
+working
+</deco>
+3 work
+{'a': 2}
+{'a': 1}

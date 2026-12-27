@@ -1,0 +1,15 @@
+cheapest of nothing: None
+Item(price=400, name='glock', category=<Category.PISTOL: 1>)
+pistol  | glock ($400)
+rifle   | ak47 ($2500), m4a1 ($3100)
+gear    | vest ($650)
+  bought ak47, 3500 left
+  ak47: ak47 is sold out
+  bought m4a1, 400 left
+  error: no such item: 'bazooka'
+  vest: need $650, have $400 (missing 250)
+  bought glock, 0 left
+{'ak47': 1, 'm4a1': 1, 'glock': 1} {'glock': 1, 'ak47': 0, 'm4a1': 2, 'vest': 1}
+Item(price=2187, name='ak47', category=<Category.RIFLE: 2>) True
+     total: 6,000.00
+====================

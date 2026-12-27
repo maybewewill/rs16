@@ -1,0 +1,3 @@
+xxyyzz-d heLL 12c ab
+bc ab abc o e ['e', 'h', 'l', 'l', 'o'] True ['a', 'b', 'c'] ('a', 'b')  ababab ab True 2 2 1 2 3 0
+0 a 1 b a-b x 1 01234 True False True

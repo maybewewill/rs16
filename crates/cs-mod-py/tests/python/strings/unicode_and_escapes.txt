@@ -1,0 +1,1 @@
+15 😀 😀 本 NAÏVE CAFÉ 日本 😀 b'na\xc3\xafve' [26412, 32, 128512] 11 ['naïve', 'café', '日本', '😀'] ··naïve café 日本 😀··· True naïve cafe 日本 😀 False True • ss àé Straße False True 3 True False True ['a', 'e', 'é'] é 日x本 日本--    日本|    日本| False ['a', 'b', 'c', 'd'] ['a', 'b', 'c'] x k

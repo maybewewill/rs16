@@ -1,0 +1,11 @@
+[1, 2, 3, 4] [2, 3] [1] [1, 4] False True True True True [1, 2, 3, 7, 8] [1] [2, 3] 3 True
+[6, 7, 8] set() True [0, 1, 2] ['e', 'h', 'l', 'o'] f 3 True 2 dict set True False frozenset({'a'}) True
+KeyError 2
+KeyError 'pop from an empty set'
+TypeError cannot use 'list' as a set element (unhashable type: 'list')
+TypeError unsupported operand type(s) for +: 'set' and 'set'
+TypeError 'set' object is not subscriptable
+TypeError unsupported operand type(s) for |: 'set' and 'list'
+AttributeError 'frozenset' object has no attribute 'add'
+TypeError '<' not supported between instances of 'set' and 'int'
+TypeError 'int' object is not iterable

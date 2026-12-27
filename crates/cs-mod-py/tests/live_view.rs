@@ -40,7 +40,7 @@ def cam(p, args):
 @mod.console_command("eyes")
 def eyes(p, args):
     p.view_entity = None
-    note(f"eyes {p.view_entity.index}")
+    note(f"eyes {p.view_entity}")
 
 @mod.console_command("turn")
 def turn(p, args):
@@ -103,6 +103,6 @@ fn a_player_looks_through_an_entity_and_a_camera() {
     b.finish();
     let said = b.server.game().host.stored("views").unwrap()["said"].clone();
     let expected =
-        "model entity True behind True above True refused eyes 1 [30, 90, 0] -0.00 0.87 -0.50 ";
+        "model entity True behind True above True refused eyes None [30, 90, 0] -0.00 0.87 -0.50 ";
     assert_eq!(said, expected);
 }

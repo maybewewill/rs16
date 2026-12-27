@@ -1,0 +1,7 @@
+time.struct_time(tm_year=1971, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=4, tm_yday=1, tm_isdst=0) 1971 1971 1 (1971, 1, 1) 9
+1971-01-01 00:00:00 Fri Jan  1 00:00:00 1971 time.struct_time(tm_year=2024, tm_mon=5, tm_mday=6, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=0, tm_yday=127, tm_isdst=-1)
+True True True True True
+True 8 24 True
+TypeError | strftime() argument 1 must be str, not int
+TypeError | 'str' object cannot be interpreted as an integer
+TypeError | strftime(): illegal time tuple argument

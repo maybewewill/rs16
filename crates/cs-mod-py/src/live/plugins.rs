@@ -12,6 +12,7 @@ pub(super) const TOPIC: Topic = Topic {
     module: &[Method("plugins", "plugins", &[], infos)],
     classes: &[Class {
         name: PLUGIN,
+        params: &["name"],
         new: Some(named),
         ..Class::EMPTY
     }],
@@ -32,12 +33,11 @@ fn infos(vm: &mut PyVm, all: LiveValue) -> Result<PyVal, PyError> {
 /// `Plugin("physics")`: what the names of its functions start with.
 fn named(
     vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     _: Option<&mut HostBridge<'_>>,
 ) -> Result<LiveValue, PyError> {
-    match (args.as_slice(), kwargs.is_empty()) {
-        ([PyVal::Str(name)], true) if !name.is_empty() => Ok(name.as_str().into()),
+    match args.given("name") {
+        Some(PyVal::Str(name)) if !name.is_empty() => Ok(name.as_str().into()),
         _ => Err(vm.runtime_err("TypeError", "Plugin(name) takes the name of a plugin")),
     }
 }
@@ -80,6 +80,18 @@ pub(crate) fn call_fn(
     let mut given = Vec::with_capacity(args.len());
     for arg in args {
         add_arg(vm, arg, &mut given);
+    }
+    let own = {
+        let services = h.services.lock();
+        let entry = services.rpc.resolve_fn(name);
+        entry
+            .filter(|e| e.owner_id == h.mod_id && e.runtime == h.runtime_kind)
+            .map(|e| e.callback_id)
+    };
+    // The server cannot call a plugin that is at work.
+    if let Some((_, func)) = own.and_then(|id| vm.rpc_exports.get(&id)).cloned() {
+        let given = given.iter().filter_map(RpcValue::to_live).collect();
+        return crate::runtime::call_export(vm, func, given, h).map(py_of_rpc);
     }
     let host_direct = h.services.lock().rpc.call_host_fn(name, &given);
     let answer = host_direct.or_else(|| h.rpc_dispatcher?.call_rpc(name, &given));

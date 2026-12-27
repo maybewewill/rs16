@@ -1,0 +1,8 @@
+abcdefghijklmnopqrstuvwxyz 0123456789 !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~ Ab Cd 1 2 $ 0123456789abcdefABCDEF 1 $y
+['the quick', 'brown fox', 'jumps'] a b
+c d a
+  b
+c hello [...] - a
+- b
+[1, [2, {'k': [3, 5]}, 4]] [1, [2, {'k': [3, 5]}, 4]] [1, [2, {'k': [3]}]]
+[1] [1, 2] True True

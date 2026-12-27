@@ -1,0 +1,12 @@
+Item(name='ak', price=2500) Item(name='awp', price=4750) True True ak {'name': 'awp', 'price': 4750, 'tags': ['sniper']} ('ak', 2500, []) Item(name='ak', price=1) ['name', 'price', 'tags'] True False
+[]
+Pos(x=3.0, y=4) 5.0 1 True
+FrozenInstanceError cannot assign to field 'x'
+More(a=1, b=2, c=3, total=6) 12 True False
+K(x=1, y=1)
+Item.__init__() missing 1 required positional argument: 'name'
+Item.__init__() takes from 2 to 4 positional arguments but 5 were given
+K.__init__() takes 1 positional argument but 2 were given
+Item.__init__() got an unexpected keyword argument 'nope'
+unhashable type: 'Item'
+'<' not supported between instances of 'Item' and 'int'

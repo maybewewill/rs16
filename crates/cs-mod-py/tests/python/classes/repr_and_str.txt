@@ -1,0 +1,6 @@
+A! A! A! [A!] A! b text B? [B?] (B?,) {'k': B?} {A!: 1} b text B? b text B? True <class '__main__.C'> <class '__main__.A'> b text
+__repr__ returned non-string (type int)
+__str__ returned non-string (type NoneType)
+<abc> <>
+<x>
+unsupported format string passed to C.__format__

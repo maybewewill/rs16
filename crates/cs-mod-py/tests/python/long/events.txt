@@ -1,0 +1,11 @@
+Ann -20
+first: player.hurt
+any player.hurt ['armour', 'damage', 'who']
+any player.jump ['who']
+Cy -99
+any round.end []
+20 {'name': 'round.end', 'stopped': False} False 3
+player.hurt: everything: AttributeError: event 'player.hurt' has no 'nothing_here'
+player.jump: everything: AttributeError: event 'player.jump' has no 'nothing_here'
+round.end: everything: AttributeError: event 'round.end' has no 'nothing_here'
+{'player.hurt': 3, '*': 1}

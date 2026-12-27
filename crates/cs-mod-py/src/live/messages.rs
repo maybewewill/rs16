@@ -7,7 +7,7 @@ pub(super) const TOPIC: Topic = Topic {
         Method(
             "send_message",
             "message_send",
-            &["name", "values", "to", "reliable", "heard", "hooks"],
+            &["name", "values?", "to?", "reliable?", "heard?", "hooks?"],
             from_live,
         ),
         Method(

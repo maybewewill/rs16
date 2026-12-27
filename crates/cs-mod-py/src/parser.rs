@@ -1,66 +1,24 @@
-//! Recursive-descent Python 3 parser supporting decorators, type annotations, comprehensions,
-//! f-strings, classes, try/except/finally, slicing, lambda, and tuple unpacking.
+//! Recursive-descent Python 3 parser.
 
 use crate::ast::{
     BinOp, BoolOp, CallArg, CmpOp, Comprehension, ExceptHandler, Expr, ExprKind, FStringPart,
-    Param, Params, Program, SlicePart, Stmt, StmtKind, Target, UnaryOp,
+    MatchCase, Param, Params, Pattern, Program, Stmt, StmtKind, Target, UnaryOp,
 };
 use crate::error::PyError;
-use crate::lexer::{MAX_NESTING_DEPTH, Token, TokenKind, tokenize, unescape_python_str};
+use crate::lexer::{FPart, MAX_NESTING_DEPTH, Token, TokenKind, tokenize, tokenize_at};
 
-pub fn parse_source(file: &str, src: &str) -> Result<Program, PyError> {
-    let tokens = tokenize(file, src)?;
-    let mut parser = Parser {
-        file: file.to_string(),
-        tokens,
-        pos: 0,
-        depth: 0,
-        yields: Vec::new(),
-        with_yield: Vec::new(),
-    };
-    parser.parse_program()
+type Parsed<T> = Result<T, PyError>;
+
+/// The most signs, calls or attributes in one row: `a + b + c`, `a.b().c`.
+const LONGEST_ROW: usize = 150;
+
+pub fn parse_source(file: &str, src: &str) -> Parsed<Program> {
+    let mut parser = Parser::new(file, tokenize(file, src)?, 0);
+    parser.program()
 }
 
-pub fn parse_expr_str(file: &str, line_offset: usize, src: &str) -> Result<Expr, PyError> {
-    parse_expr_str_with_depth(file, line_offset, src, 0)
-}
-
-fn parse_expr_str_with_depth(
-    file: &str,
-    line_offset: usize,
-    src: &str,
-    initial_depth: usize,
-) -> Result<Expr, PyError> {
-    if initial_depth >= MAX_NESTING_DEPTH {
-        return Err(PyError::syntax(
-            file,
-            line_offset,
-            1,
-            "maximum nesting depth exceeded",
-        ));
-    }
-    let mut tokens = tokenize(file, src)?;
-    for t in &mut tokens {
-        t.line = line_offset;
-    }
-    let mut parser = Parser {
-        file: file.to_string(),
-        tokens,
-        pos: 0,
-        depth: initial_depth,
-        yields: Vec::new(),
-        with_yield: Vec::new(),
-    };
-    let expr = parser.parse_expr()?;
-    parser.skip_newlines();
-    if !matches!(parser.peek_kind(), TokenKind::Eof) {
-        return Err(parser.err("unexpected trailing token in expression"));
-    }
-    Ok(expr)
-}
-
-struct Parser {
-    file: String,
+struct Parser<'a> {
+    file: &'a str,
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
@@ -69,80 +27,263 @@ struct Parser {
     with_yield: Vec<(String, usize)>,
 }
 
-impl Parser {
-    fn peek(&self) -> &Token {
-        self.tokens
-            .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().expect("EOF token"))
+fn binary_op(kind: &TokenKind) -> Option<(BinOp, u8)> {
+    Some(match kind {
+        TokenKind::Pipe => (BinOp::BitOr, 1),
+        TokenKind::Caret => (BinOp::BitXor, 2),
+        TokenKind::Amp => (BinOp::BitAnd, 3),
+        TokenKind::LShift => (BinOp::LShift, 4),
+        TokenKind::RShift => (BinOp::RShift, 4),
+        TokenKind::Plus => (BinOp::Add, 5),
+        TokenKind::Minus => (BinOp::Sub, 5),
+        TokenKind::Star => (BinOp::Mul, 6),
+        TokenKind::Slash => (BinOp::Div, 6),
+        TokenKind::DoubleSlash => (BinOp::FloorDiv, 6),
+        TokenKind::Percent => (BinOp::Mod, 6),
+        TokenKind::At => (BinOp::MatMul, 6),
+        _ => return None,
+    })
+}
+
+fn augmented_op(kind: &TokenKind) -> Option<BinOp> {
+    Some(match kind {
+        TokenKind::PlusEq => BinOp::Add,
+        TokenKind::MinusEq => BinOp::Sub,
+        TokenKind::StarEq => BinOp::Mul,
+        TokenKind::SlashEq => BinOp::Div,
+        TokenKind::DoubleSlashEq => BinOp::FloorDiv,
+        TokenKind::PercentEq => BinOp::Mod,
+        TokenKind::DoubleStarEq => BinOp::Pow,
+        TokenKind::AmpEq => BinOp::BitAnd,
+        TokenKind::PipeEq => BinOp::BitOr,
+        TokenKind::CaretEq => BinOp::BitXor,
+        TokenKind::LShiftEq => BinOp::LShift,
+        TokenKind::RShiftEq => BinOp::RShift,
+        TokenKind::AtEq => BinOp::MatMul,
+        _ => return None,
+    })
+}
+
+/// What `expr` is, in the words of the errors of Python.
+fn named(expr: &Expr) -> &'static str {
+    match &expr.kind {
+        ExprKind::None => "None",
+        ExprKind::Bool(true) => "True",
+        ExprKind::Bool(false) => "False",
+        ExprKind::Ellipsis => "ellipsis",
+        ExprKind::Int(_)
+        | ExprKind::Big(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bytes(_) => "literal",
+        ExprKind::FString(_) => "f-string expression",
+        ExprKind::Name(_) => "name",
+        ExprKind::List(_) => "list",
+        ExprKind::Tuple(_) => "tuple",
+        ExprKind::Set(_) => "set display",
+        ExprKind::Dict(_) => "dict literal",
+        ExprKind::ListComp { .. } => "list comprehension",
+        ExprKind::SetComp { .. } => "set comprehension",
+        ExprKind::DictComp { .. } => "dict comprehension",
+        ExprKind::Generator { .. } => "generator expression",
+        ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::BoolOp { .. } => "expression",
+        ExprKind::Compare { .. } => "comparison",
+        ExprKind::IfExp { .. } => "conditional expression",
+        ExprKind::Lambda { .. } => "lambda",
+        ExprKind::Call { .. } => "function call",
+        ExprKind::Attribute { .. } => "attribute",
+        ExprKind::Subscript { .. } => "subscript",
+        ExprKind::Slice(_) => "slice",
+        ExprKind::Named { .. } => "named expression",
+        ExprKind::Starred(_) => "starred",
+        ExprKind::Yield(_) | ExprKind::YieldFrom(_) => "yield expression",
+    }
+}
+
+/// An annotation as a text, as far as annotations go.
+fn written(expr: &Expr) -> String {
+    let all = |items: &[Expr]| items.iter().map(written).collect::<Vec<_>>().join(", ");
+    match &expr.kind {
+        ExprKind::None => "None".to_string(),
+        ExprKind::Ellipsis => "...".to_string(),
+        ExprKind::Bool(true) => "True".to_string(),
+        ExprKind::Bool(false) => "False".to_string(),
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Str(text) => text.clone(),
+        ExprKind::Name(name) => name.clone(),
+        ExprKind::Attribute { value, attr } => format!("{}.{attr}", written(value)),
+        ExprKind::Subscript { value, index } => match &index.kind {
+            ExprKind::Tuple(items) => format!("{}[{}]", written(value), all(items)),
+            _ => format!("{}[{}]", written(value), written(index)),
+        },
+        ExprKind::List(items) => format!("[{}]", all(items)),
+        ExprKind::Tuple(items) => format!("({})", all(items)),
+        ExprKind::Binary {
+            left,
+            op: BinOp::BitOr,
+            right,
+        } => format!("{} | {}", written(left), written(right)),
+        _ => "...".to_string(),
+    }
+}
+
+/// Whether a decorator gives the function to the server: `@mod.timer(1)`, `@zone.on_enter`.
+/// Python's own decorators may stand over a generator.
+fn for_server(decorator: &Expr) -> bool {
+    let mut at = decorator;
+    loop {
+        at = match &at.kind {
+            ExprKind::Call { func, .. } => func,
+            ExprKind::Attribute { value, attr } => {
+                if matches!(attr.as_str(), "setter" | "getter" | "deleter" | "register") {
+                    return false;
+                }
+                value
+            }
+            ExprKind::Name(name) => {
+                return !matches!(
+                    name.as_str(),
+                    "staticmethod"
+                        | "classmethod"
+                        | "property"
+                        | "contextmanager"
+                        | "contextlib"
+                        | "functools"
+                        | "wraps"
+                        | "lru_cache"
+                        | "cache"
+                        | "abstractmethod"
+                        | "abc"
+                        | "typing"
+                        | "override"
+                ) && !matches!(decorator.kind, ExprKind::Name(_));
+            }
+            _ => return false,
+        };
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn new(file: &'a str, tokens: Vec<Token>, depth: usize) -> Self {
+        Self {
+            file,
+            tokens,
+            pos: 0,
+            depth,
+            yields: Vec::new(),
+            with_yield: Vec::new(),
+        }
     }
 
-    fn peek_kind(&self) -> &TokenKind {
+    fn peek(&self) -> &Token {
+        let at = self.pos.min(self.tokens.len() - 1);
+        &self.tokens[at]
+    }
+
+    fn kind(&self) -> &TokenKind {
         &self.peek().kind
     }
 
-    fn peek_kind_at(&self, offset: usize) -> Option<&TokenKind> {
-        self.tokens.get(self.pos + offset).map(|t| &t.kind)
+    fn kind_at(&self, offset: usize) -> &TokenKind {
+        let at = (self.pos + offset).min(self.tokens.len() - 1);
+        &self.tokens[at].kind
     }
 
-    fn bump(&mut self) -> Token {
-        let tok = self.peek().clone();
+    fn line(&self) -> usize {
+        self.peek().line
+    }
+
+    fn bump(&mut self) -> TokenKind {
+        let kind = self.kind().clone();
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
-        tok
+        kind
+    }
+
+    fn is(&self, kind: &TokenKind) -> bool {
+        self.kind() == kind
+    }
+
+    fn eat(&mut self, kind: &TokenKind) -> bool {
+        let there = self.is(kind);
+        if there {
+            self.bump();
+        }
+        there
+    }
+
+    fn is_word(&self, word: &str) -> bool {
+        matches!(self.kind(), TokenKind::Ident(name) if name == word)
     }
 
     fn err(&self, msg: impl Into<String>) -> PyError {
         let t = self.peek();
-        PyError::syntax(&self.file, t.line, t.col, msg)
+        PyError::syntax(self.file, t.line, t.col, msg)
     }
 
-    fn expect(&mut self, expected: &TokenKind) -> Result<Token, PyError> {
-        if self.peek_kind() == expected {
-            Ok(self.bump())
-        } else {
-            Err(self.err(format!(
-                "expected {:?}, found {:?}",
-                expected,
-                self.peek_kind()
-            )))
+    fn err_on(&self, line: usize, msg: impl Into<String>) -> PyError {
+        PyError::syntax(self.file, line, 1, msg)
+    }
+
+    fn unexpected(&self) -> PyError {
+        match self.kind() {
+            TokenKind::Indent => self.err("unexpected indent"),
+            TokenKind::Async | TokenKind::Await => self.err(
+                "`async` and `await` do not work here: a function does all its work at once. For \
+                 what comes later use `mod.after(seconds, function)` or a `Scheduler`",
+            ),
+            kind => self.err(format!(
+                "invalid syntax: {} was not expected here",
+                kind.shown()
+            )),
         }
     }
 
-    fn expect_ident(&mut self) -> Result<String, PyError> {
-        match self.peek_kind().clone() {
-            TokenKind::Ident(s) => {
-                self.bump();
-                Ok(s)
+    fn expect(&mut self, kind: &TokenKind) -> Parsed<()> {
+        if self.eat(kind) {
+            return Ok(());
+        }
+        let found = self.kind().shown();
+        Err(self.err(match kind {
+            TokenKind::Colon if self.is(&TokenKind::Eq) => {
+                "invalid syntax. Maybe you meant '==' or ':=' instead of '='?".to_string()
             }
-            other => Err(self.err(format!("expected identifier, found {other:?}"))),
+            _ => format!("expected {}, but there is {found}", kind.shown()),
+        }))
+    }
+
+    fn name(&mut self) -> Parsed<String> {
+        if let TokenKind::Ident(name) = self.kind() {
+            let name = name.clone();
+            self.bump();
+            return Ok(name);
         }
+        Err(self.err(format!(
+            "expected a name, but there is {}",
+            self.kind().shown()
+        )))
     }
 
     fn skip_newlines(&mut self) {
-        while matches!(self.peek_kind(), TokenKind::Newline) {
-            self.bump();
-        }
+        while self.eat(&TokenKind::Newline) {}
     }
 
-    fn with_depth<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, PyError>,
-    ) -> Result<T, PyError> {
+    fn deeper<T>(&mut self, parse: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
         if self.depth >= MAX_NESTING_DEPTH {
-            return Err(self.err("maximum nesting depth exceeded"));
+            return Err(self.err("too many levels of brackets, blocks or signs inside each other"));
         }
         self.depth += 1;
-        let res = f(self);
+        let result = parse(self);
         self.depth -= 1;
-        res
+        result
     }
 
-    fn parse_program(&mut self) -> Result<Program, PyError> {
+    fn program(&mut self) -> Parsed<Program> {
         let mut body = Vec::new();
         self.skip_newlines();
-        while !matches!(self.peek_kind(), TokenKind::Eof) {
-            body.extend(self.parse_stmt()?);
+        while !self.is(&TokenKind::Eof) {
+            self.statement(&mut body)?;
             self.skip_newlines();
         }
         Ok(Program {
@@ -151,965 +292,1144 @@ impl Parser {
         })
     }
 
-    fn parse_block(&mut self) -> Result<Vec<Stmt>, PyError> {
-        self.with_depth(|this| {
-            if matches!(this.peek_kind(), TokenKind::Newline) {
-                this.skip_newlines();
-                this.expect(&TokenKind::Indent)?;
-                let mut stmts = Vec::new();
-                this.skip_newlines();
-                while !matches!(this.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
-                    stmts.extend(this.parse_stmt()?);
-                    this.skip_newlines();
-                }
-                this.expect(&TokenKind::Dedent)?;
-                Ok(stmts)
-            } else {
-                // Single-line suite: `if cond: return 1`
-                this.parse_simple_stmt_line()
+    /// The colon and what belongs to it. `after` is what the block is for, as Python says it.
+    fn block(&mut self, after: &str, line: usize) -> Parsed<Vec<Stmt>> {
+        self.expect(&TokenKind::Colon)?;
+        self.deeper(|this| {
+            let mut body = Vec::new();
+            if !this.is(&TokenKind::Newline) {
+                this.simple_line(&mut body)?;
+                return Ok(body);
             }
+            this.skip_newlines();
+            if !this.eat(&TokenKind::Indent) {
+                let why = format!("expected an indented block after {after} on line {line}");
+                return Err(this.err(why));
+            }
+            this.skip_newlines();
+            while !matches!(this.kind(), TokenKind::Dedent | TokenKind::Eof) {
+                this.statement(&mut body)?;
+                this.skip_newlines();
+            }
+            this.eat(&TokenKind::Dedent);
+            Ok(body)
         })
     }
 
-    fn parse_stmt(&mut self) -> Result<Vec<Stmt>, PyError> {
-        match self.peek_kind() {
-            TokenKind::At => Ok(vec![self.parse_decorated()?]),
-            TokenKind::Def => Ok(vec![self.parse_funcdef(Vec::new())?]),
-            TokenKind::Class => Ok(vec![self.parse_classdef(Vec::new())?]),
-            TokenKind::If => Ok(vec![self.parse_if()?]),
-            TokenKind::While => Ok(vec![self.parse_while()?]),
-            TokenKind::For => Ok(vec![self.parse_for()?]),
-            TokenKind::Try => Ok(vec![self.parse_try()?]),
-            _ => self.parse_simple_stmt_line(),
-        }
+    fn statement(&mut self, out: &mut Vec<Stmt>) -> Parsed<()> {
+        let line = self.line();
+        let kind = match self.kind() {
+            TokenKind::At => self.decorated()?,
+            TokenKind::Def => self.function(Vec::new())?,
+            TokenKind::Class => self.class(Vec::new())?,
+            TokenKind::If => self.if_statement()?,
+            TokenKind::While => self.while_statement()?,
+            TokenKind::For => self.for_statement()?,
+            TokenKind::Try => self.try_statement()?,
+            TokenKind::With => self.with_statement()?,
+            TokenKind::Indent | TokenKind::Async => return Err(self.unexpected()),
+            TokenKind::Ident(word) if word == "match" => match self.match_statement()? {
+                Some(kind) => kind,
+                None => return self.simple_line(out),
+            },
+            _ => return self.simple_line(out),
+        };
+        out.push(Stmt { line, kind });
+        Ok(())
     }
 
-    fn parse_simple_stmt_line(&mut self) -> Result<Vec<Stmt>, PyError> {
-        let mut stmts = Vec::new();
-        stmts.push(self.parse_simple_stmt()?);
-        while matches!(self.peek_kind(), TokenKind::Semi) {
-            self.bump();
-            if matches!(
-                self.peek_kind(),
-                TokenKind::Newline | TokenKind::Eof | TokenKind::Dedent
-            ) {
+    fn simple_line(&mut self, out: &mut Vec<Stmt>) -> Parsed<()> {
+        loop {
+            let line = self.line();
+            let kind = self.simple_statement()?;
+            out.push(Stmt { line, kind });
+            if !self.eat(&TokenKind::Semi) || self.at_end_of_line() {
                 break;
             }
-            stmts.push(self.parse_simple_stmt()?);
         }
-        if matches!(self.peek_kind(), TokenKind::Newline) {
-            self.bump();
+        if self.eat(&TokenKind::Newline) || self.is(&TokenKind::Eof) {
+            return Ok(());
         }
-        Ok(stmts)
+        // `print "x"`, which was right long ago.
+        if let Some(Stmt {
+            kind: StmtKind::Expr(e),
+            ..
+        }) = out.last()
+            && let ExprKind::Name(name) = &e.kind
+            && name == "print"
+        {
+            let why = "Missing parentheses in call to 'print'. Did you mean print(...)?";
+            return Err(self.err(why));
+        }
+        Err(self.unexpected())
     }
 
-    fn parse_decorated(&mut self) -> Result<Stmt, PyError> {
+    fn at_end_of_line(&self) -> bool {
+        matches!(
+            self.kind(),
+            TokenKind::Newline | TokenKind::Semi | TokenKind::Eof | TokenKind::Dedent
+        )
+    }
+
+    fn decorated(&mut self) -> Parsed<StmtKind> {
         let mut decorators = Vec::new();
-        while matches!(self.peek_kind(), TokenKind::At) {
-            self.bump();
-            let expr = self.parse_expr()?;
-            decorators.push(expr);
-            self.expect(&TokenKind::Newline)?;
+        while self.eat(&TokenKind::At) {
+            decorators.push(self.named_expr()?);
+            if !self.eat(&TokenKind::Newline) {
+                return Err(self.unexpected());
+            }
             self.skip_newlines();
         }
-        match self.peek_kind() {
-            TokenKind::Def => self.parse_funcdef(decorators),
-            TokenKind::Class => self.parse_classdef(decorators),
-            _ => Err(self.err("decorator must be followed by `def` or `class`")),
+        match self.kind() {
+            TokenKind::Def => self.function(decorators),
+            TokenKind::Class => self.class(decorators),
+            TokenKind::Async => Err(self.unexpected()),
+            _ => Err(self.err("a decorator needs a `def` or `class` in the next line")),
         }
     }
 
-    fn parse_funcdef(&mut self, decorators: Vec<Expr>) -> Result<Stmt, PyError> {
-        let line = self.peek().line;
+    /// `[T, U: int]` behind a name says nothing at run time.
+    fn type_params(&mut self) -> Parsed<()> {
+        if self.eat(&TokenKind::LBracket) {
+            while !self.is(&TokenKind::RBracket) {
+                let _ = self.eat(&TokenKind::Star) || self.eat(&TokenKind::DoubleStar);
+                self.name()?;
+                if self.eat(&TokenKind::Colon) || self.eat(&TokenKind::Eq) {
+                    self.expr()?;
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBracket)?;
+        }
+        Ok(())
+    }
+
+    fn function(&mut self, decorators: Vec<Expr>) -> Parsed<StmtKind> {
+        let line = self.line();
         self.expect(&TokenKind::Def)?;
-        let name = self.expect_ident()?;
+        let name = self.name()?;
+        self.type_params()?;
         self.expect(&TokenKind::LParen)?;
-        let params = self.parse_params(TokenKind::RParen)?;
+        let params = self.params(&TokenKind::RParen)?;
         self.expect(&TokenKind::RParen)?;
-        if matches!(self.peek_kind(), TokenKind::Arrow) {
-            self.bump();
-            let _ret_ann = self.parse_expr()?;
+        if self.eat(&TokenKind::Arrow) {
+            self.expr()?;
         }
-        self.expect(&TokenKind::Colon)?;
         self.yields.push(None);
-        let mut body = self.parse_block()?;
-        if let Some(line) = self.yields.pop().flatten() {
-            // Python would only make a generator of it: nothing in it runs.
+        let body = self.block("function definition", line)?;
+        if let Some(line) = self.yields.pop().flatten()
+            && decorators.iter().any(for_server)
+        {
             self.with_yield.push((name.clone(), line));
-            body = vec![Stmt {
-                line,
-                kind: StmtKind::Pass,
-            }];
         }
-        Ok(Stmt {
-            line,
-            kind: StmtKind::FuncDef {
-                name,
-                params,
-                decorators,
-                body,
-            },
+        Ok(StmtKind::FuncDef {
+            name,
+            params,
+            decorators,
+            body,
         })
     }
 
-    fn parse_params(&mut self, end_tok: TokenKind) -> Result<Params, PyError> {
+    fn params(&mut self, end: &TokenKind) -> Parsed<Params> {
         let mut params = Params::default();
-        while self.peek_kind() != &end_tok && !matches!(self.peek_kind(), TokenKind::Eof) {
-            match self.peek_kind() {
-                TokenKind::DoubleStar => {
-                    self.bump();
-                    let name = self.expect_ident()?;
-                    if matches!(self.peek_kind(), TokenKind::Colon) && end_tok == TokenKind::RParen
-                    {
-                        self.bump();
-                        let _ann = self.parse_expr()?;
-                    }
-                    params.kwarg = Some(name);
+        let mut names: Vec<String> = Vec::new();
+        let mut star = false;
+        let mut bare = false;
+        let annotated = end == &TokenKind::RParen;
+        while !self.is(end) {
+            if params.kwarg.is_some() {
+                return Err(self.err("parameters cannot follow var-keyword parameter"));
+            }
+            if self.eat(&TokenKind::Slash) {
+                if params.positional.is_empty() {
+                    return Err(self.err("at least one parameter must precede /"));
                 }
-                TokenKind::Star => {
-                    self.bump();
-                    if matches!(self.peek_kind(), TokenKind::Comma) {
-                        // Bare `*` keyword-only separator — accept silently
-                        self.bump();
-                        continue;
-                    }
-                    let name = self.expect_ident()?;
-                    if matches!(self.peek_kind(), TokenKind::Colon) && end_tok == TokenKind::RParen
-                    {
-                        self.bump();
-                        let _ann = self.parse_expr()?;
-                    }
-                    params.vararg = Some(name);
+                if star || params.only_positional > 0 {
+                    return Err(self.err("/ must be ahead of *"));
                 }
-                TokenKind::Slash => {
-                    // Positional-only `/` separator
-                    self.bump();
+                params.only_positional = params.positional.len();
+            } else if self.is(&TokenKind::Star) && matches!(self.kind_at(1), TokenKind::Comma) {
+                if star {
+                    return Err(self.err("* may appear only once"));
                 }
-                _ => {
-                    let name = self.expect_ident()?;
-                    if matches!(self.peek_kind(), TokenKind::Colon) && end_tok == TokenKind::RParen
-                    {
-                        self.bump();
-                        let _ann = self.parse_expr()?;
+                self.bump();
+                (star, bare) = (true, true);
+            } else {
+                let stars = match self.kind() {
+                    TokenKind::Star => 1,
+                    TokenKind::DoubleStar => 2,
+                    _ => 0,
+                };
+                if stars > 0 {
+                    self.bump();
+                    if stars == 1 && star {
+                        return Err(self.err("* may appear only once"));
                     }
-                    let default = if matches!(self.peek_kind(), TokenKind::Eq) {
-                        self.bump();
-                        Some(self.parse_expr()?)
-                    } else {
-                        None
-                    };
-                    params.positional.push(Param { name, default });
+                    if self.is(end) {
+                        return Err(self.err("named parameters must follow bare *"));
+                    }
+                }
+                let name = self.name()?;
+                if names.contains(&name) {
+                    let why = format!("duplicate parameter '{name}' in function definition");
+                    return Err(self.err(why));
+                }
+                names.push(name.clone());
+                if annotated && self.eat(&TokenKind::Colon) {
+                    self.eat(&TokenKind::Star);
+                    self.expr()?;
+                }
+                match stars {
+                    1 => {
+                        params.vararg = Some(name);
+                        star = true;
+                    }
+                    2 => params.kwarg = Some(name),
+                    _ => {
+                        let default = match self.eat(&TokenKind::Eq) {
+                            true => Some(self.expr()?),
+                            false => None,
+                        };
+                        let after = params
+                            .positional
+                            .last()
+                            .is_some_and(|p| p.default.is_some());
+                        if !star && default.is_none() && after {
+                            let why =
+                                "parameter without a default follows parameter with a default";
+                            return Err(self.err(why));
+                        }
+                        let param = Param { name, default };
+                        match star {
+                            true => params.only_named.push(param),
+                            false => params.positional.push(param),
+                        }
+                    }
                 }
             }
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-            } else {
+            if !self.eat(&TokenKind::Comma) {
                 break;
             }
+        }
+        if bare && params.only_named.is_empty() {
+            return Err(self.err("named parameters must follow bare *"));
         }
         Ok(params)
     }
 
-    fn parse_classdef(&mut self, decorators: Vec<Expr>) -> Result<Stmt, PyError> {
-        let line = self.peek().line;
+    fn class(&mut self, decorators: Vec<Expr>) -> Parsed<StmtKind> {
+        let line = self.line();
         self.expect(&TokenKind::Class)?;
-        let name = self.expect_ident()?;
-        let mut bases = Vec::new();
-        if matches!(self.peek_kind(), TokenKind::LParen) {
-            self.bump();
-            while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-                bases.push(self.parse_expr()?);
-                if matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen)?;
-        }
-        self.expect(&TokenKind::Colon)?;
-        let body = self.parse_block()?;
-        Ok(Stmt {
-            line,
-            kind: StmtKind::ClassDef {
-                name,
-                bases,
-                decorators,
-                body,
-            },
+        let name = self.name()?;
+        self.type_params()?;
+        let args = match self.eat(&TokenKind::LParen) {
+            true => self.call_args()?,
+            false => Vec::new(),
+        };
+        let body = self.block("class definition", line)?;
+        Ok(StmtKind::ClassDef {
+            name,
+            args,
+            decorators,
+            body,
         })
     }
 
-    fn parse_if(&mut self) -> Result<Stmt, PyError> {
-        let line = self.peek().line;
+    fn else_block(&mut self, of: &str) -> Parsed<Vec<Stmt>> {
+        self.skip_newlines();
+        let line = self.line();
+        match self.eat(&TokenKind::Else) {
+            true => self.block(of, line),
+            false => Ok(Vec::new()),
+        }
+    }
+
+    fn if_statement(&mut self) -> Parsed<StmtKind> {
+        let line = self.line();
         self.expect(&TokenKind::If)?;
-        let test = self.parse_expr()?;
-        self.expect(&TokenKind::Colon)?;
-        let body = self.parse_block()?;
+        let test = self.named_expr()?;
+        let body = self.block("'if' statement", line)?;
         let mut elifs = Vec::new();
         self.skip_newlines();
-        while matches!(self.peek_kind(), TokenKind::Elif) {
+        while self.is(&TokenKind::Elif) {
+            let line = self.line();
             self.bump();
-            let e_test = self.parse_expr()?;
-            self.expect(&TokenKind::Colon)?;
-            let e_body = self.parse_block()?;
-            elifs.push((e_test, e_body));
+            let test = self.named_expr()?;
+            elifs.push((test, self.block("'elif' statement", line)?));
             self.skip_newlines();
         }
-        let orelse = if matches!(self.peek_kind(), TokenKind::Else) {
-            self.bump();
-            self.expect(&TokenKind::Colon)?;
-            self.parse_block()?
-        } else {
-            Vec::new()
-        };
-        Ok(Stmt {
-            line,
-            kind: StmtKind::If {
-                test,
-                body,
-                elifs,
-                orelse,
-            },
+        Ok(StmtKind::If {
+            test,
+            body,
+            elifs,
+            orelse: self.else_block("'else' statement")?,
         })
     }
 
-    fn parse_while(&mut self) -> Result<Stmt, PyError> {
-        let line = self.peek().line;
+    fn while_statement(&mut self) -> Parsed<StmtKind> {
+        let line = self.line();
         self.expect(&TokenKind::While)?;
-        let test = self.parse_expr()?;
-        self.expect(&TokenKind::Colon)?;
-        let body = self.parse_block()?;
-        self.skip_newlines();
-        let orelse = if matches!(self.peek_kind(), TokenKind::Else) {
-            self.bump();
-            self.expect(&TokenKind::Colon)?;
-            self.parse_block()?
-        } else {
-            Vec::new()
-        };
-        Ok(Stmt {
-            line,
-            kind: StmtKind::While { test, body, orelse },
+        Ok(StmtKind::While {
+            test: self.named_expr()?,
+            body: self.block("'while' statement", line)?,
+            orelse: self.else_block("'else' statement")?,
         })
     }
 
-    fn parse_for(&mut self) -> Result<Stmt, PyError> {
-        let line = self.peek().line;
+    fn for_statement(&mut self) -> Parsed<StmtKind> {
+        let line = self.line();
         self.expect(&TokenKind::For)?;
-        let target = self.parse_target_list()?;
+        let target = self.loop_target()?;
         self.expect(&TokenKind::In)?;
-        let iter = self.parse_expr_or_tuple()?;
-        self.expect(&TokenKind::Colon)?;
-        let body = self.parse_block()?;
-        self.skip_newlines();
-        let orelse = if matches!(self.peek_kind(), TokenKind::Else) {
-            self.bump();
-            self.expect(&TokenKind::Colon)?;
-            self.parse_block()?
-        } else {
-            Vec::new()
-        };
-        Ok(Stmt {
-            line,
-            kind: StmtKind::For {
-                target,
-                iter,
-                body,
-                orelse,
-            },
+        Ok(StmtKind::For {
+            target,
+            iter: self.exprs()?,
+            body: self.block("'for' statement", line)?,
+            orelse: self.else_block("'else' statement")?,
         })
     }
 
-    fn parse_try(&mut self) -> Result<Stmt, PyError> {
-        let line = self.peek().line;
+    fn try_statement(&mut self) -> Parsed<StmtKind> {
+        let line = self.line();
         self.expect(&TokenKind::Try)?;
-        self.expect(&TokenKind::Colon)?;
-        let body = self.parse_block()?;
-        let mut handlers = Vec::new();
+        let body = self.block("'try' statement", line)?;
+        let mut handlers: Vec<ExceptHandler> = Vec::new();
         self.skip_newlines();
-        while matches!(self.peek_kind(), TokenKind::Except) {
-            let h_line = self.peek().line;
+        while self.is(&TokenKind::Except) {
+            let line = self.line();
             self.bump();
-            let (exc_type, name) = if matches!(self.peek_kind(), TokenKind::Colon) {
-                (None, None)
-            } else {
-                let ty = self.parse_expr()?;
-                let alias = if matches!(self.peek_kind(), TokenKind::As) {
-                    self.bump();
-                    Some(self.expect_ident()?)
-                } else {
-                    None
-                };
-                (Some(ty), alias)
+            if self.is(&TokenKind::Star) {
+                return Err(self.err("`except*` is not supported here: use `except`"));
+            }
+            if handlers.last().is_some_and(|h| h.exc_type.is_none()) {
+                return Err(self.err("default 'except:' must be last"));
+            }
+            let mut handler = ExceptHandler {
+                exc_type: None,
+                name: None,
+                body: Vec::new(),
+                line,
             };
-            self.expect(&TokenKind::Colon)?;
-            let h_body = self.parse_block()?;
-            handlers.push(ExceptHandler {
-                exc_type,
-                name,
-                body: h_body,
-                line: h_line,
-            });
+            if !self.is(&TokenKind::Colon) {
+                handler.exc_type = Some(self.expr()?);
+                if self.is(&TokenKind::Comma) {
+                    return Err(self.err("multiple exception types must be parenthesized"));
+                }
+                if self.eat(&TokenKind::As) {
+                    handler.name = Some(self.name()?);
+                }
+            }
+            handler.body = self.block("'except' statement", line)?;
+            handlers.push(handler);
             self.skip_newlines();
         }
-        let orelse = if matches!(self.peek_kind(), TokenKind::Else) {
-            self.bump();
-            self.expect(&TokenKind::Colon)?;
-            let b = self.parse_block()?;
-            self.skip_newlines();
-            b
-        } else {
-            Vec::new()
+        let orelse = match handlers.is_empty() {
+            true => Vec::new(),
+            false => self.else_block("'else' statement")?,
         };
-        let finalbody = if matches!(self.peek_kind(), TokenKind::Finally) {
-            self.bump();
-            self.expect(&TokenKind::Colon)?;
-            self.parse_block()?
-        } else {
-            Vec::new()
+        self.skip_newlines();
+        let line = self.line();
+        let ends = self.eat(&TokenKind::Finally);
+        let finalbody = match ends {
+            true => self.block("'finally' statement", line)?,
+            false => Vec::new(),
         };
-        if handlers.is_empty() && finalbody.is_empty() {
-            return Err(self.err("`try` statement must have at least one `except` or `finally`"));
+        if handlers.is_empty() && !ends {
+            return Err(self.err("expected 'except' or 'finally' block"));
         }
-        Ok(Stmt {
-            line,
-            kind: StmtKind::Try {
-                body,
-                handlers,
-                orelse,
-                finalbody,
-            },
+        Ok(StmtKind::Try {
+            body,
+            handlers,
+            orelse,
+            finalbody,
         })
     }
 
-    fn parse_simple_stmt(&mut self) -> Result<Stmt, PyError> {
-        let line = self.peek().line;
-        match self.peek_kind() {
+    fn with_statement(&mut self) -> Parsed<StmtKind> {
+        let line = self.line();
+        self.expect(&TokenKind::With)?;
+        // `with (a as b, c as d):` or a value in brackets: look for the one, then for the other.
+        let start = self.pos;
+        if self.eat(&TokenKind::LParen)
+            && let Ok(items) = self.with_items(true)
+            && self.eat(&TokenKind::RParen)
+            && self.is(&TokenKind::Colon)
+        {
+            let body = self.block("'with' statement", line)?;
+            return Ok(StmtKind::With { items, body });
+        }
+        self.pos = start;
+        let items = self.with_items(false)?;
+        let body = self.block("'with' statement", line)?;
+        Ok(StmtKind::With { items, body })
+    }
+
+    fn with_items(&mut self, brackets: bool) -> Parsed<Vec<(Expr, Option<Target>)>> {
+        let mut items = Vec::new();
+        loop {
+            let value = self.expr()?;
+            let target = match self.eat(&TokenKind::As) {
+                true => {
+                    let target = self.postfix()?;
+                    Some(self.target(target, "assign to")?)
+                }
+                false => None,
+            };
+            items.push((value, target));
+            if !self.eat(&TokenKind::Comma) || (brackets && self.is(&TokenKind::RParen)) {
+                return Ok(items);
+            }
+        }
+    }
+
+    /// `None`: `match` is a plain name here.
+    fn match_statement(&mut self) -> Parsed<Option<StmtKind>> {
+        let start = self.pos;
+        let line = self.line();
+        self.bump();
+        let subject = self.exprs();
+        let yes = self.is(&TokenKind::Colon)
+            && matches!(self.kind_at(1), TokenKind::Newline)
+            && matches!(self.kind_at(2), TokenKind::Indent)
+            && matches!(self.kind_at(3), TokenKind::Ident(word) if word == "case");
+        let (Ok(subject), true) = (subject, yes) else {
+            self.pos = start;
+            return Ok(None);
+        };
+        for _ in 0..3 {
+            self.bump();
+        }
+        let cases = self.deeper(|this| {
+            let mut cases = Vec::new();
+            this.skip_newlines();
+            while !matches!(this.kind(), TokenKind::Dedent | TokenKind::Eof) {
+                if !this.is_word("case") {
+                    return Err(this.err("expected 'case'"));
+                }
+                let line = this.line();
+                this.bump();
+                let pattern = this.open_pattern()?;
+                let guard = match this.eat(&TokenKind::If) {
+                    true => Some(this.named_expr()?),
+                    false => None,
+                };
+                cases.push(MatchCase {
+                    line,
+                    pattern,
+                    guard,
+                    body: this.block("'case' statement", line)?,
+                });
+                this.skip_newlines();
+            }
+            this.eat(&TokenKind::Dedent);
+            Ok(cases)
+        })?;
+        if cases.is_empty() {
+            let why = format!("expected an indented block after 'match' statement on line {line}");
+            return Err(self.err(why));
+        }
+        Ok(Some(StmtKind::Match { subject, cases }))
+    }
+
+    /// A pattern after `case`, which may be a row without brackets.
+    fn open_pattern(&mut self) -> Parsed<Pattern> {
+        let first = self.star_pattern()?;
+        if !self.is(&TokenKind::Comma) {
+            return match first {
+                Pattern::Star(_) => Err(self.err("a starred pattern needs a row: `case [*rest]`")),
+                pattern => Ok(pattern),
+            };
+        }
+        let mut all = vec![first];
+        while self.eat(&TokenKind::Comma) {
+            if matches!(self.kind(), TokenKind::Colon | TokenKind::If) {
+                break;
+            }
+            all.push(self.star_pattern()?);
+        }
+        self.sequence(all)
+    }
+
+    fn sequence(&self, all: Vec<Pattern>) -> Parsed<Pattern> {
+        if all.iter().filter(|p| matches!(p, Pattern::Star(_))).count() > 1 {
+            return Err(self.err("multiple starred expressions in sequence pattern"));
+        }
+        Ok(Pattern::Sequence(all))
+    }
+
+    fn star_pattern(&mut self) -> Parsed<Pattern> {
+        if self.eat(&TokenKind::Star) {
+            let name = self.name()?;
+            return Ok(Pattern::Star((name != "_").then_some(name)));
+        }
+        self.pattern()
+    }
+
+    fn pattern(&mut self) -> Parsed<Pattern> {
+        self.deeper(|this| {
+            let first = this.closed_pattern()?;
+            let mut pattern = first;
+            if this.is(&TokenKind::Pipe) {
+                let mut all = vec![pattern];
+                while this.eat(&TokenKind::Pipe) {
+                    all.push(this.closed_pattern()?);
+                }
+                pattern = Pattern::Or(all);
+            }
+            if this.eat(&TokenKind::As) {
+                let name = this.name()?;
+                if name == "_" {
+                    return Err(this.err("cannot use '_' as a target"));
+                }
+                pattern = Pattern::As(Box::new(pattern), name);
+            }
+            Ok(pattern)
+        })
+    }
+
+    fn closed_pattern(&mut self) -> Parsed<Pattern> {
+        let line = self.line();
+        match self.kind() {
+            TokenKind::None | TokenKind::True | TokenKind::False => Ok(Pattern::Same(self.atom()?)),
+            TokenKind::Int(_)
+            | TokenKind::Big(_)
+            | TokenKind::Float(_)
+            | TokenKind::Str(_)
+            | TokenKind::Bytes(_)
+            | TokenKind::Minus => {
+                let neg = self.eat(&TokenKind::Minus);
+                let operand = self.atom()?;
+                let value = match neg {
+                    true => Expr {
+                        line,
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            operand: Box::new(operand),
+                        },
+                    },
+                    false => operand,
+                };
+                Ok(Pattern::Value(value))
+            }
+            TokenKind::FStr(_) => {
+                Err(self.err("patterns may only match literals and attribute lookups"))
+            }
+            TokenKind::LParen | TokenKind::LBracket => {
+                let round = self.bump() == TokenKind::LParen;
+                let end = if round {
+                    TokenKind::RParen
+                } else {
+                    TokenKind::RBracket
+                };
+                let mut all = Vec::new();
+                let mut comma = false;
+                while !self.is(&end) {
+                    all.push(self.star_pattern()?);
+                    comma = self.eat(&TokenKind::Comma);
+                    if !comma {
+                        break;
+                    }
+                }
+                self.expect(&end)?;
+                match <[Pattern; 1]>::try_from(all) {
+                    Ok([Pattern::Star(name)]) => Ok(Pattern::Sequence(vec![Pattern::Star(name)])),
+                    Ok([one]) if round && !comma => Ok(one),
+                    Ok(one) => Ok(Pattern::Sequence(one.into())),
+                    Err(all) => self.sequence(all),
+                }
+            }
+            TokenKind::LBrace => {
+                self.bump();
+                let (mut entries, mut rest) = (Vec::new(), None);
+                while !self.is(&TokenKind::RBrace) {
+                    if self.eat(&TokenKind::DoubleStar) {
+                        rest = Some(self.name()?);
+                    } else {
+                        let key = match self.closed_pattern()? {
+                            Pattern::Value(key) | Pattern::Same(key) => key,
+                            _ => {
+                                let why = "mapping pattern keys may only match literals and \
+                                           attribute lookups";
+                                return Err(self.err(why));
+                            }
+                        };
+                        self.expect(&TokenKind::Colon)?;
+                        entries.push((key, self.pattern()?));
+                    }
+                    if !self.eat(&TokenKind::Comma) || rest.is_some() {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace)?;
+                Ok(Pattern::Mapping { entries, rest })
+            }
+            TokenKind::Ident(_) => {
+                let name = self.name()?;
+                let dotted = self.is(&TokenKind::Dot);
+                if !dotted && !self.is(&TokenKind::LParen) {
+                    return Ok(match name == "_" {
+                        true => Pattern::Any,
+                        false => Pattern::Name(name),
+                    });
+                }
+                let mut class = Expr {
+                    line,
+                    kind: ExprKind::Name(name),
+                };
+                while self.eat(&TokenKind::Dot) {
+                    let attr = self.name()?;
+                    class = Expr {
+                        line,
+                        kind: ExprKind::Attribute {
+                            value: Box::new(class),
+                            attr,
+                        },
+                    };
+                }
+                if !self.eat(&TokenKind::LParen) {
+                    return Ok(Pattern::Value(class));
+                }
+                let (mut positional, mut named) = (Vec::new(), Vec::new());
+                while !self.is(&TokenKind::RParen) {
+                    if matches!(self.kind_at(1), TokenKind::Eq) {
+                        let name = self.name()?;
+                        self.bump();
+                        named.push((name, self.pattern()?));
+                    } else if named.is_empty() {
+                        positional.push(self.pattern()?);
+                    } else {
+                        return Err(self.err("positional patterns follow keyword patterns"));
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen)?;
+                Ok(Pattern::Class {
+                    class,
+                    positional,
+                    named,
+                })
+            }
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn simple_statement(&mut self) -> Parsed<StmtKind> {
+        match self.kind() {
             TokenKind::Pass => {
                 self.bump();
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Pass,
-                })
+                Ok(StmtKind::Pass)
             }
             TokenKind::Break => {
                 self.bump();
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Break,
-                })
+                Ok(StmtKind::Break)
             }
             TokenKind::Continue => {
                 self.bump();
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Continue,
-                })
+                Ok(StmtKind::Continue)
             }
             TokenKind::Return => {
                 self.bump();
-                let val = if matches!(
-                    self.peek_kind(),
-                    TokenKind::Newline | TokenKind::Semi | TokenKind::Eof | TokenKind::Dedent
-                ) {
-                    None
-                } else {
-                    Some(self.parse_expr_or_tuple()?)
-                };
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Return(val),
-                })
+                Ok(StmtKind::Return(match self.at_end_of_line() {
+                    true => None,
+                    false => Some(self.exprs()?),
+                }))
             }
             TokenKind::Raise => {
                 self.bump();
-                let exc = if matches!(
-                    self.peek_kind(),
-                    TokenKind::Newline | TokenKind::Semi | TokenKind::Eof | TokenKind::Dedent
-                ) {
-                    None
-                } else {
-                    Some(self.parse_expr()?)
+                let exc = match self.at_end_of_line() {
+                    true => None,
+                    false => Some(self.expr()?),
                 };
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Raise(exc),
-                })
+                let cause = match exc.is_some() && self.eat(&TokenKind::From) {
+                    true => Some(self.expr()?),
+                    false => None,
+                };
+                Ok(StmtKind::Raise { exc, cause })
             }
             TokenKind::Assert => {
                 self.bump();
-                let test = self.parse_expr()?;
-                let msg = if matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.bump();
-                    Some(self.parse_expr()?)
-                } else {
-                    None
+                let test = self.expr()?;
+                let msg = match self.eat(&TokenKind::Comma) {
+                    true => Some(self.expr()?),
+                    false => None,
                 };
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Assert { test, msg },
-                })
+                Ok(StmtKind::Assert { test, msg })
             }
             TokenKind::Del => {
                 self.bump();
                 let mut targets = Vec::new();
                 loop {
-                    let expr = self.parse_expr()?;
-                    targets.push(expr_to_target(expr, &self.file)?);
-                    if matches!(self.peek_kind(), TokenKind::Comma) {
-                        self.bump();
-                        if matches!(
-                            self.peek_kind(),
-                            TokenKind::Newline | TokenKind::Semi | TokenKind::Eof
-                        ) {
-                            break;
-                        }
-                    } else {
-                        break;
+                    let value = self.postfix()?;
+                    targets.push(self.target(value, "delete")?);
+                    if !self.eat(&TokenKind::Comma) || self.at_end_of_line() {
+                        return Ok(StmtKind::Delete(targets));
                     }
                 }
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Delete(targets),
-                })
             }
-            TokenKind::Global => {
-                self.bump();
-                let mut names = vec![self.expect_ident()?];
-                while matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.bump();
-                    names.push(self.expect_ident()?);
+            TokenKind::Global | TokenKind::Nonlocal => {
+                let global = self.bump() == TokenKind::Global;
+                let mut names = vec![self.name()?];
+                while self.eat(&TokenKind::Comma) {
+                    names.push(self.name()?);
                 }
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Global(names),
+                Ok(match global {
+                    true => StmtKind::Global(names),
+                    false => StmtKind::Nonlocal(names),
                 })
             }
-            TokenKind::Nonlocal => {
+            TokenKind::Import => self.import(),
+            TokenKind::From => self.import_from(),
+            // `type Name = ...`
+            TokenKind::Ident(word)
+                if word == "type"
+                    && matches!(self.kind_at(1), TokenKind::Ident(_))
+                    && matches!(self.kind_at(2), TokenKind::Eq | TokenKind::LBracket) =>
+            {
+                let line = self.line();
                 self.bump();
-                let mut names = vec![self.expect_ident()?];
-                while matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.bump();
-                    names.push(self.expect_ident()?);
-                }
-                Ok(Stmt {
-                    line,
-                    kind: StmtKind::Nonlocal(names),
+                let name = self.name()?;
+                self.type_params()?;
+                self.expect(&TokenKind::Eq)?;
+                let value = self.expr()?;
+                Ok(StmtKind::Assign {
+                    targets: vec![Target::Name(name)],
+                    value: Expr {
+                        line,
+                        kind: ExprKind::Str(written(&value)),
+                    },
                 })
             }
-            TokenKind::Import => self.parse_import(line),
-            TokenKind::From => self.parse_from_import(line),
-            _ => self.parse_assign_or_expr(line),
+            _ => self.assignment(),
         }
     }
 
-    fn parse_dotted_name(&mut self) -> Result<String, PyError> {
-        let mut s = self.expect_ident()?;
-        while matches!(self.peek_kind(), TokenKind::Dot) {
-            self.bump();
-            s.push('.');
-            s.push_str(&self.expect_ident()?);
+    fn dotted_name(&mut self) -> Parsed<String> {
+        let mut name = self.name()?;
+        while self.eat(&TokenKind::Dot) {
+            name.push('.');
+            name.push_str(&self.name()?);
         }
-        Ok(s)
+        Ok(name)
     }
 
-    fn parse_import(&mut self, line: usize) -> Result<Stmt, PyError> {
-        self.expect(&TokenKind::Import)?;
+    fn alias(&mut self) -> Parsed<Option<String>> {
+        match self.eat(&TokenKind::As) {
+            true => self.name().map(Some),
+            false => Ok(None),
+        }
+    }
+
+    fn import(&mut self) -> Parsed<StmtKind> {
+        self.bump();
         let mut names = Vec::new();
         loop {
-            let mod_name = self.parse_dotted_name()?;
-            let alias = if matches!(self.peek_kind(), TokenKind::As) {
-                self.bump();
-                Some(self.expect_ident()?)
-            } else {
-                None
-            };
-            names.push((mod_name, alias));
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
+            let module = self.dotted_name()?;
+            names.push((module, self.alias()?));
+            if !self.eat(&TokenKind::Comma) {
+                return Ok(StmtKind::Import(names));
             }
         }
-        Ok(Stmt {
-            line,
-            kind: StmtKind::Import(names),
-        })
     }
 
-    fn parse_from_import(&mut self, line: usize) -> Result<Stmt, PyError> {
-        self.expect(&TokenKind::From)?;
-        let module = self.parse_dotted_name()?;
+    fn import_from(&mut self) -> Parsed<StmtKind> {
+        self.bump();
+        if matches!(self.kind(), TokenKind::Dot | TokenKind::Ellipsis) {
+            let why = "a plugin is one file: it cannot import other files beside it";
+            return Err(self.err(why));
+        }
+        let module = self.dotted_name()?;
         self.expect(&TokenKind::Import)?;
-        if matches!(self.peek_kind(), TokenKind::Star) {
-            self.bump();
-            return Ok(Stmt {
-                line,
-                kind: StmtKind::FromImport {
-                    module,
-                    names: Vec::new(),
-                    star: true,
-                },
-            });
-        }
-        let parenthesized = matches!(self.peek_kind(), TokenKind::LParen);
-        if parenthesized {
-            self.bump();
-        }
         let mut names = Vec::new();
-        while !matches!(self.peek_kind(), TokenKind::Eof) {
-            if parenthesized && matches!(self.peek_kind(), TokenKind::RParen) {
-                break;
-            }
-            let name = self.expect_ident()?;
-            let alias = if matches!(self.peek_kind(), TokenKind::As) {
-                self.bump();
-                Some(self.expect_ident()?)
-            } else {
-                None
-            };
-            names.push((name, alias));
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-                if parenthesized && matches!(self.peek_kind(), TokenKind::RParen) {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-        if parenthesized {
-            self.expect(&TokenKind::RParen)?;
-        }
-        Ok(Stmt {
-            line,
-            kind: StmtKind::FromImport {
+        if self.eat(&TokenKind::Star) {
+            return Ok(StmtKind::FromImport {
                 module,
                 names,
-                star: false,
-            },
-        })
-    }
-
-    fn parse_assign_or_expr(&mut self, line: usize) -> Result<Stmt, PyError> {
-        let first = self.parse_expr_or_tuple()?;
-
-        // Type annotation assignment: `x: int = 0` or `x: int`
-        if matches!(self.peek_kind(), TokenKind::Colon) {
-            self.bump();
-            let _ann = self.parse_expr()?;
-            if matches!(self.peek_kind(), TokenKind::Eq) {
-                self.bump();
-                let value = self.parse_expr_or_tuple()?;
-                let target = expr_to_target(first, &self.file)?;
-                return Ok(Stmt {
-                    line,
-                    kind: StmtKind::Assign {
-                        targets: vec![target],
-                        value,
-                    },
-                });
-            }
-            return Ok(Stmt {
-                line,
-                kind: StmtKind::Pass,
+                star: true,
             });
         }
-
-        // Augmented assignment (`+=`, `-=`, ...)
-        if let Some(op) = aug_assign_op(self.peek_kind()) {
-            self.bump();
-            let value = self.parse_expr_or_tuple()?;
-            let target = expr_to_target(first, &self.file)?;
-            return Ok(Stmt {
-                line,
-                kind: StmtKind::AugAssign { target, op, value },
-            });
-        }
-
-        // Plain or chained assignment (`a = b = val`)
-        if matches!(self.peek_kind(), TokenKind::Eq) {
-            let mut targets = vec![expr_to_target(first, &self.file)?];
-            let mut value = None;
-            while matches!(self.peek_kind(), TokenKind::Eq) {
-                self.bump();
-                let rhs = self.parse_expr_or_tuple()?;
-                if matches!(self.peek_kind(), TokenKind::Eq) {
-                    targets.push(expr_to_target(rhs, &self.file)?);
-                } else {
-                    value = Some(rhs);
-                }
-            }
-            return Ok(Stmt {
-                line,
-                kind: StmtKind::Assign {
-                    targets,
-                    value: value.expect("rhs present"),
-                },
-            });
-        }
-
-        Ok(Stmt {
-            line,
-            kind: StmtKind::Expr(first),
-        })
-    }
-
-    fn parse_target_list(&mut self) -> Result<Target, PyError> {
-        let mut items = Vec::new();
-        let mut had_comma = false;
+        let brackets = self.eat(&TokenKind::LParen);
         loop {
-            let expr = self.parse_target_atom()?;
-            items.push(expr_to_target(expr, &self.file)?);
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                had_comma = true;
-                self.bump();
-                if matches!(self.peek_kind(), TokenKind::In) {
-                    break;
+            let name = self.name()?;
+            names.push((name, self.alias()?));
+            if !self.eat(&TokenKind::Comma) || (brackets && self.is(&TokenKind::RParen)) {
+                break;
+            }
+            if !brackets && self.at_end_of_line() {
+                let why = "trailing comma not allowed without surrounding parentheses";
+                return Err(self.err(why));
+            }
+        }
+        if brackets {
+            self.expect(&TokenKind::RParen)?;
+        }
+        Ok(StmtKind::FromImport {
+            module,
+            names,
+            star: false,
+        })
+    }
+
+    fn assignment(&mut self) -> Parsed<StmtKind> {
+        let brackets = self.is(&TokenKind::LParen);
+        let first = self.exprs()?;
+        if self.is(&TokenKind::ColonEq) {
+            return Err(self.err("invalid syntax: use `=` here, or put brackets around it"));
+        }
+        if self.is(&TokenKind::Colon) {
+            let why = match &first.kind {
+                ExprKind::List(_) => "only single target (not list) can be annotated",
+                ExprKind::Tuple(_) => "only single target (not tuple) can be annotated",
+                ExprKind::Name(_) | ExprKind::Attribute { .. } | ExprKind::Subscript { .. } => "",
+                _ => "illegal target for annotation",
+            };
+            if !why.is_empty() {
+                return Err(self.err(why));
+            }
+            self.bump();
+            let annotation = written(&self.expr()?);
+            let mut target = self.target(first, "assign to")?;
+            if let (Target::Name(name), true) = (&target, brackets) {
+                // `(x): int` says nothing about a variable `x`.
+                target = Target::Name(name.clone());
+            }
+            let value = match self.eat(&TokenKind::Eq) {
+                true => Some(self.assigned()?),
+                false => None,
+            };
+            return Ok(StmtKind::Annotated {
+                target,
+                annotation,
+                value,
+            });
+        }
+        if let Some(op) = augmented_op(self.kind()) {
+            if !matches!(
+                first.kind,
+                ExprKind::Name(_) | ExprKind::Attribute { .. } | ExprKind::Subscript { .. }
+            ) {
+                let what = named(&first);
+                let why = format!("'{what}' is an illegal expression for augmented assignment");
+                return Err(self.err(why));
+            }
+            self.bump();
+            let value = self.assigned()?;
+            let target = self.target(first, "assign to")?;
+            return Ok(StmtKind::AugAssign { target, op, value });
+        }
+        if !self.is(&TokenKind::Eq) {
+            return Ok(StmtKind::Expr(first));
+        }
+        let mut targets = Vec::new();
+        let mut value = first;
+        while self.eat(&TokenKind::Eq) {
+            let next = self.assigned()?;
+            targets.push(self.target(std::mem::replace(&mut value, next), "assign to")?);
+        }
+        if let [Target::Starred(_)] = &targets[..] {
+            return Err(self.err("starred assignment target must be in a list or tuple"));
+        }
+        if matches!(value.kind, ExprKind::Starred(_)) {
+            return Err(self.err("can't use starred expression here"));
+        }
+        Ok(StmtKind::Assign { targets, value })
+    }
+
+    /// What stands behind a `=`.
+    fn assigned(&mut self) -> Parsed<Expr> {
+        if self.at_end_of_line() {
+            return Err(self.err("invalid syntax: there is nothing behind the `=`"));
+        }
+        self.exprs()
+    }
+
+    /// The place that `expr` names. `doing` is what it is needed for: `assign to` or `delete`.
+    fn target(&self, mut expr: Expr, doing: &str) -> Parsed<Target> {
+        let line = expr.line;
+        let what = named(&expr);
+        match std::mem::replace(&mut expr.kind, ExprKind::None) {
+            ExprKind::Name(name) => Ok(Target::Name(name)),
+            ExprKind::Attribute { value, attr } => Ok(Target::Attr { value, attr }),
+            ExprKind::Subscript { value, index } => Ok(Target::Subscript { value, index }),
+            ExprKind::Tuple(items) | ExprKind::List(items) => {
+                let stars = items
+                    .iter()
+                    .filter(|e| matches!(e.kind, ExprKind::Starred(_)));
+                if stars.count() > 1 {
+                    return Err(self.err_on(line, "multiple starred expressions in assignment"));
                 }
-            } else {
+                let targets = items.into_iter().map(|e| self.target(e, doing));
+                Ok(Target::Tuple(targets.collect::<Parsed<_>>()?))
+            }
+            ExprKind::Starred(inner) if doing != "delete" => {
+                Ok(Target::Starred(Box::new(self.target(*inner, doing)?)))
+            }
+            _ => {
+                let hint = match (what, doing) {
+                    ("None" | "True" | "False" | "ellipsis", _) | (_, "delete") => "",
+                    _ => " here. Maybe you meant '==' instead of '='?",
+                };
+                Err(self.err_on(line, format!("cannot {doing} {what}{hint}")))
+            }
+        }
+    }
+
+    /// The names of a `for`, up to its `in`.
+    fn loop_target(&mut self) -> Parsed<Target> {
+        let line = self.line();
+        let mut items = Vec::new();
+        let mut row = false;
+        loop {
+            let star = self.eat(&TokenKind::Star);
+            let one = self.postfix()?;
+            items.push(match star {
+                true => Expr {
+                    line,
+                    kind: ExprKind::Starred(Box::new(one)),
+                },
+                false => one,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            row = true;
+            if self.is(&TokenKind::In) {
                 break;
             }
         }
-        if had_comma || items.len() > 1 {
-            Ok(Target::Tuple(items))
-        } else {
-            Ok(items.remove(0))
-        }
-    }
-
-    fn parse_target_atom(&mut self) -> Result<Expr, PyError> {
-        if matches!(self.peek_kind(), TokenKind::Star) {
-            let line = self.peek().line;
-            self.bump();
-            let inner = self.parse_postfix()?;
-            return Ok(Expr {
+        let whole = match row {
+            false => items.remove(0),
+            true => Expr {
                 line,
-                kind: ExprKind::Starred(Box::new(inner)),
-            });
-        }
-        self.parse_postfix()
+                kind: ExprKind::Tuple(items),
+            },
+        };
+        self.target(whole, "assign to")
     }
 
-    fn parse_expr_or_tuple(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        let first = self.parse_star_expr()?;
-        if !matches!(self.peek_kind(), TokenKind::Comma) {
+    /// One value or a row of them without brackets.
+    fn exprs(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        let first = self.star_expr()?;
+        if !self.is(&TokenKind::Comma) {
             return Ok(first);
         }
-        let mut elts = vec![first];
-        while matches!(self.peek_kind(), TokenKind::Comma) {
-            self.bump();
-            if matches!(
-                self.peek_kind(),
-                TokenKind::Newline
-                    | TokenKind::Semi
-                    | TokenKind::Eof
-                    | TokenKind::Eq
-                    | TokenKind::Colon
-                    | TokenKind::RParen
-                    | TokenKind::RBracket
-                    | TokenKind::RBrace
-                    | TokenKind::Dedent
-            ) {
+        let mut items = vec![first];
+        while self.eat(&TokenKind::Comma) {
+            if self.at_end_of_line()
+                || matches!(
+                    self.kind(),
+                    TokenKind::Eq
+                        | TokenKind::Colon
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::RBrace
+                )
+            {
                 break;
             }
-            elts.push(self.parse_star_expr()?);
+            items.push(self.star_expr()?);
         }
         Ok(Expr {
             line,
-            kind: ExprKind::Tuple(elts),
+            kind: ExprKind::Tuple(items),
         })
     }
 
-    fn parse_star_expr(&mut self) -> Result<Expr, PyError> {
-        if matches!(self.peek_kind(), TokenKind::Star) {
-            let line = self.peek().line;
-            self.bump();
-            let inner = self.with_depth(|this| this.parse_expr())?;
-            Ok(Expr {
+    fn star_expr(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        if self.eat(&TokenKind::Star) {
+            let value = self.deeper(|this| this.binary(1))?;
+            return Ok(Expr {
                 line,
-                kind: ExprKind::Starred(Box::new(inner)),
-            })
-        } else {
-            self.parse_expr()
+                kind: ExprKind::Starred(Box::new(value)),
+            });
         }
+        if self.is(&TokenKind::Yield) {
+            return self.yield_expr();
+        }
+        self.expr()
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, PyError> {
-        // Walrus operator `name := expr`
-        if let TokenKind::Ident(name) = self.peek_kind().clone()
-            && self.peek_kind_at(1) == Some(&TokenKind::ColonEq)
+    fn yield_expr(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        self.bump();
+        if let Some(first) = self.yields.last_mut() {
+            first.get_or_insert(line);
+        }
+        let kind = if self.eat(&TokenKind::From) {
+            ExprKind::YieldFrom(Box::new(self.deeper(Self::expr)?))
+        } else if self.at_end_of_line()
+            || matches!(
+                self.kind(),
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Eq
+            )
         {
-            let line = self.peek().line;
+            ExprKind::Yield(None)
+        } else {
+            ExprKind::Yield(Some(Box::new(self.deeper(Self::exprs)?)))
+        };
+        Ok(Expr { line, kind })
+    }
+
+    /// An expression, or `name := value`.
+    fn named_expr(&mut self) -> Parsed<Expr> {
+        if let TokenKind::Ident(name) = self.kind()
+            && matches!(self.kind_at(1), TokenKind::ColonEq)
+        {
+            let (target, line) = (name.clone(), self.line());
             self.bump();
             self.bump();
-            let val = self.with_depth(|this| this.parse_expr())?;
+            let value = self.deeper(Self::expr)?;
             return Ok(Expr {
                 line,
                 kind: ExprKind::Named {
-                    target: name,
-                    value: Box::new(val),
+                    target,
+                    value: Box::new(value),
                 },
             });
         }
-
-        if matches!(self.peek_kind(), TokenKind::Lambda) {
-            return self.with_depth(|this| this.parse_lambda());
+        let value = self.expr()?;
+        if self.is(&TokenKind::Eq) {
+            let why = "invalid syntax. Maybe you meant '==' or ':=' instead of '='?";
+            return Err(self.err(why));
         }
+        Ok(value)
+    }
 
-        let body = self.parse_or()?;
-        if matches!(self.peek_kind(), TokenKind::If) {
-            let line = body.line;
-            self.bump();
-            let (test, orelse) = self.with_depth(|this| {
-                let test = this.parse_or()?;
-                this.expect(&TokenKind::Else)?;
-                let orelse = this.parse_expr()?;
-                Ok((test, orelse))
-            })?;
-            return Ok(Expr {
+    fn expr(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        if self.is(&TokenKind::Lambda) {
+            return self.deeper(|this| {
+                this.bump();
+                let params = this.params(&TokenKind::Colon)?;
+                this.expect(&TokenKind::Colon)?;
+                this.yields.push(None);
+                let body = this.expr()?;
+                this.yields.pop();
+                Ok(Expr {
+                    line,
+                    kind: ExprKind::Lambda {
+                        params,
+                        body: Box::new(body),
+                    },
+                })
+            });
+        }
+        let body = self.bool_expr(BoolOp::Or)?;
+        if !self.eat(&TokenKind::If) {
+            return Ok(body);
+        }
+        self.deeper(|this| {
+            let test = this.bool_expr(BoolOp::Or)?;
+            if !this.eat(&TokenKind::Else) {
+                return Err(this.err("expected 'else' after 'if' expression"));
+            }
+            let orelse = this.expr()?;
+            Ok(Expr {
                 line,
                 kind: ExprKind::IfExp {
                     test: Box::new(test),
                     body: Box::new(body),
                     orelse: Box::new(orelse),
                 },
-            });
-        }
-        Ok(body)
+            })
+        })
     }
 
-    fn parse_lambda(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        self.expect(&TokenKind::Lambda)?;
-        let params = if matches!(self.peek_kind(), TokenKind::Colon) {
-            Params::default()
-        } else {
-            self.parse_params(TokenKind::Colon)?
+    fn bool_expr(&mut self, op: BoolOp) -> Parsed<Expr> {
+        let line = self.line();
+        let sign = match op {
+            BoolOp::Or => TokenKind::Or,
+            BoolOp::And => TokenKind::And,
         };
-        self.expect(&TokenKind::Colon)?;
-        let body = self.parse_expr()?;
-        Ok(Expr {
-            line,
-            kind: ExprKind::Lambda {
-                params,
-                body: Box::new(body),
-            },
-        })
-    }
-
-    fn parse_or(&mut self) -> Result<Expr, PyError> {
-        let first = self.parse_and()?;
-        if !matches!(self.peek_kind(), TokenKind::Or) {
+        let part = |this: &mut Self| match op {
+            BoolOp::Or => this.bool_expr(BoolOp::And),
+            BoolOp::And => this.not_expr(),
+        };
+        let first = part(self)?;
+        if !self.is(&sign) {
             return Ok(first);
         }
-        let line = first.line;
         let mut values = vec![first];
-        while matches!(self.peek_kind(), TokenKind::Or) {
-            self.bump();
-            values.push(self.parse_and()?);
+        while self.eat(&sign) {
+            values.push(part(self)?);
         }
         Ok(Expr {
             line,
-            kind: ExprKind::BoolOp {
-                op: BoolOp::Or,
-                values,
-            },
+            kind: ExprKind::BoolOp { op, values },
         })
     }
 
-    fn parse_and(&mut self) -> Result<Expr, PyError> {
-        let first = self.parse_not()?;
-        if !matches!(self.peek_kind(), TokenKind::And) {
-            return Ok(first);
-        }
-        let line = first.line;
-        let mut values = vec![first];
-        while matches!(self.peek_kind(), TokenKind::And) {
-            self.bump();
-            values.push(self.parse_not()?);
-        }
-        Ok(Expr {
-            line,
-            kind: ExprKind::BoolOp {
-                op: BoolOp::And,
-                values,
-            },
-        })
-    }
-
-    fn parse_not(&mut self) -> Result<Expr, PyError> {
-        if matches!(self.peek_kind(), TokenKind::Not) {
-            let line = self.peek().line;
-            self.bump();
-            let operand = self.with_depth(|this| this.parse_not())?;
-            Ok(Expr {
+    fn not_expr(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        if self.eat(&TokenKind::Not) {
+            let operand = self.deeper(Self::not_expr)?;
+            return Ok(Expr {
                 line,
                 kind: ExprKind::Unary {
                     op: UnaryOp::Not,
                     operand: Box::new(operand),
                 },
-            })
-        } else {
-            self.parse_compare()
+            });
         }
-    }
-
-    fn parse_compare(&mut self) -> Result<Expr, PyError> {
-        let left = self.parse_bitor()?;
-        let mut ops = Vec::new();
-        let mut comparators = Vec::new();
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::EqEq => {
-                    self.bump();
-                    CmpOp::Eq
-                }
-                TokenKind::NotEq => {
-                    self.bump();
-                    CmpOp::NotEq
-                }
-                TokenKind::Lt => {
-                    self.bump();
-                    CmpOp::Lt
-                }
-                TokenKind::LtEq => {
-                    self.bump();
-                    CmpOp::LtE
-                }
-                TokenKind::Gt => {
-                    self.bump();
-                    CmpOp::Gt
-                }
-                TokenKind::GtEq => {
-                    self.bump();
-                    CmpOp::GtE
-                }
-                TokenKind::In => {
-                    self.bump();
-                    CmpOp::In
-                }
-                TokenKind::Not if self.peek_kind_at(1) == Some(&TokenKind::In) => {
-                    self.bump();
-                    self.bump();
-                    CmpOp::NotIn
-                }
-                TokenKind::Is => {
-                    self.bump();
-                    if matches!(self.peek_kind(), TokenKind::Not) {
-                        self.bump();
-                        CmpOp::IsNot
-                    } else {
-                        CmpOp::Is
-                    }
-                }
-                _ => break,
-            };
+        let left = self.binary(1)?;
+        let (mut ops, mut comparators) = (Vec::new(), Vec::new());
+        while let Some(op) = self.comparison() {
             ops.push(op);
-            comparators.push(self.parse_bitor()?);
+            comparators.push(self.binary(1)?);
         }
         if ops.is_empty() {
-            Ok(left)
-        } else {
-            let line = left.line;
-            Ok(Expr {
-                line,
-                kind: ExprKind::Compare {
-                    left: Box::new(left),
-                    ops,
-                    comparators,
-                },
-            })
+            return Ok(left);
         }
+        Ok(Expr {
+            line,
+            kind: ExprKind::Compare {
+                left: Box::new(left),
+                ops,
+                comparators,
+            },
+        })
     }
 
-    fn parse_bitor(&mut self) -> Result<Expr, PyError> {
-        let mut left = self.parse_bitxor()?;
-        let mut chain = 0usize;
-        while matches!(self.peek_kind(), TokenKind::Pipe) {
-            chain += 1;
-            if self.depth + chain > MAX_NESTING_DEPTH {
-                return Err(self.err("maximum nesting depth exceeded"));
-            }
-            let line = left.line;
+    fn comparison(&mut self) -> Option<CmpOp> {
+        let op = match self.kind() {
+            TokenKind::EqEq => CmpOp::Eq,
+            TokenKind::NotEq => CmpOp::NotEq,
+            TokenKind::Lt => CmpOp::Lt,
+            TokenKind::LtEq => CmpOp::LtE,
+            TokenKind::Gt => CmpOp::Gt,
+            TokenKind::GtEq => CmpOp::GtE,
+            TokenKind::In => CmpOp::In,
+            TokenKind::Not if matches!(self.kind_at(1), TokenKind::In) => CmpOp::NotIn,
+            TokenKind::Is if matches!(self.kind_at(1), TokenKind::Not) => CmpOp::IsNot,
+            TokenKind::Is => CmpOp::Is,
+            _ => return None,
+        };
+        self.bump();
+        if matches!(op, CmpOp::NotIn | CmpOp::IsNot) {
             self.bump();
-            let right = self.parse_bitxor()?;
-            left = Expr {
-                line,
-                kind: ExprKind::Binary {
-                    left: Box::new(left),
-                    op: BinOp::BitOr,
-                    right: Box::new(right),
-                },
-            };
         }
-        Ok(left)
+        Some(op)
     }
 
-    fn parse_bitxor(&mut self) -> Result<Expr, PyError> {
-        let mut left = self.parse_bitand()?;
-        let mut chain = 0usize;
-        while matches!(self.peek_kind(), TokenKind::Caret) {
-            chain += 1;
-            if self.depth + chain > MAX_NESTING_DEPTH {
-                return Err(self.err("maximum nesting depth exceeded"));
+    /// Signs that bind at least as tightly as `least`.
+    fn binary(&mut self, least: u8) -> Parsed<Expr> {
+        let line = self.line();
+        let mut left = self.unary()?;
+        let mut row = 0;
+        while let Some((op, tight)) = binary_op(self.kind()).filter(|(_, tight)| *tight >= least) {
+            row += 1;
+            if row > LONGEST_ROW {
+                return Err(
+                    self.err("this expression is too long: put a part of it into a variable")
+                );
             }
-            let line = left.line;
             self.bump();
-            let right = self.parse_bitand()?;
-            left = Expr {
-                line,
-                kind: ExprKind::Binary {
-                    left: Box::new(left),
-                    op: BinOp::BitXor,
-                    right: Box::new(right),
-                },
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bitand(&mut self) -> Result<Expr, PyError> {
-        let mut left = self.parse_shift()?;
-        let mut chain = 0usize;
-        while matches!(self.peek_kind(), TokenKind::Amp) {
-            chain += 1;
-            if self.depth + chain > MAX_NESTING_DEPTH {
-                return Err(self.err("maximum nesting depth exceeded"));
-            }
-            let line = left.line;
-            self.bump();
-            let right = self.parse_shift()?;
-            left = Expr {
-                line,
-                kind: ExprKind::Binary {
-                    left: Box::new(left),
-                    op: BinOp::BitAnd,
-                    right: Box::new(right),
-                },
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_shift(&mut self) -> Result<Expr, PyError> {
-        let mut left = self.parse_add()?;
-        let mut chain = 0usize;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::LShift => BinOp::LShift,
-                TokenKind::RShift => BinOp::RShift,
-                _ => break,
-            };
-            chain += 1;
-            if self.depth + chain > MAX_NESTING_DEPTH {
-                return Err(self.err("maximum nesting depth exceeded"));
-            }
-            let line = left.line;
-            self.bump();
-            let right = self.parse_add()?;
+            let right = self.binary(tight + 1)?;
             left = Expr {
                 line,
                 kind: ExprKind::Binary {
@@ -1122,769 +1442,521 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_add(&mut self) -> Result<Expr, PyError> {
-        let mut left = self.parse_mul()?;
-        let mut chain = 0usize;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Plus => BinOp::Add,
-                TokenKind::Minus => BinOp::Sub,
-                _ => break,
-            };
-            chain += 1;
-            if self.depth + chain > MAX_NESTING_DEPTH {
-                return Err(self.err("maximum nesting depth exceeded"));
-            }
-            let line = left.line;
-            self.bump();
-            let right = self.parse_mul()?;
-            left = Expr {
-                line,
-                kind: ExprKind::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                },
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_mul(&mut self) -> Result<Expr, PyError> {
-        let mut left = self.parse_unary()?;
-        let mut chain = 0usize;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Star => BinOp::Mul,
-                TokenKind::Slash => BinOp::Div,
-                TokenKind::DoubleSlash => BinOp::FloorDiv,
-                TokenKind::Percent => BinOp::Mod,
-                _ => break,
-            };
-            chain += 1;
-            if self.depth + chain > MAX_NESTING_DEPTH {
-                return Err(self.err("maximum nesting depth exceeded"));
-            }
-            let line = left.line;
-            self.bump();
-            let right = self.parse_unary()?;
-            left = Expr {
-                line,
-                kind: ExprKind::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                },
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        match self.peek_kind() {
-            TokenKind::Plus => {
-                self.bump();
-                let operand = self.with_depth(|this| this.parse_unary())?;
-                Ok(Expr {
+    fn unary(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        let op = match self.kind() {
+            TokenKind::Minus => UnaryOp::Neg,
+            TokenKind::Plus => UnaryOp::Pos,
+            TokenKind::Tilde => UnaryOp::BitNot,
+            _ => {
+                let base = self.postfix()?;
+                if !self.eat(&TokenKind::DoubleStar) {
+                    return Ok(base);
+                }
+                let right = self.deeper(Self::unary)?;
+                return Ok(Expr {
                     line,
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::Pos,
-                        operand: Box::new(operand),
+                    kind: ExprKind::Binary {
+                        left: Box::new(base),
+                        op: BinOp::Pow,
+                        right: Box::new(right),
                     },
-                })
+                });
             }
-            TokenKind::Minus => {
-                self.bump();
-                let operand = self.with_depth(|this| this.parse_unary())?;
-                Ok(Expr {
-                    line,
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::Neg,
-                        operand: Box::new(operand),
-                    },
-                })
-            }
-            TokenKind::Tilde => {
-                self.bump();
-                let operand = self.with_depth(|this| this.parse_unary())?;
-                Ok(Expr {
-                    line,
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::BitNot,
-                        operand: Box::new(operand),
-                    },
-                })
-            }
-            _ => self.parse_power(),
-        }
+        };
+        self.bump();
+        let operand = self.deeper(Self::unary)?;
+        Ok(Expr {
+            line,
+            kind: ExprKind::Unary {
+                op,
+                operand: Box::new(operand),
+            },
+        })
     }
 
-    fn parse_power(&mut self) -> Result<Expr, PyError> {
-        let base = self.parse_postfix()?;
-        if matches!(self.peek_kind(), TokenKind::DoubleStar) {
-            let line = base.line;
-            self.bump();
-            let exp = self.with_depth(|this| this.parse_unary())?;
-            Ok(Expr {
-                line,
-                kind: ExprKind::Binary {
-                    left: Box::new(base),
-                    op: BinOp::Pow,
-                    right: Box::new(exp),
-                },
-            })
-        } else {
-            Ok(base)
-        }
-    }
-
-    fn parse_postfix(&mut self) -> Result<Expr, PyError> {
-        let mut expr = self.parse_primary()?;
-        let mut chain = 0usize;
+    fn postfix(&mut self) -> Parsed<Expr> {
+        let mut value = self.atom()?;
+        let mut row = 0;
         loop {
-            let line = self.peek().line;
-            match self.peek_kind() {
+            let line = self.line();
+            let kind = match self.kind() {
                 TokenKind::Dot => {
-                    chain += 1;
-                    if self.depth + chain > MAX_NESTING_DEPTH {
-                        return Err(self.err("maximum nesting depth exceeded"));
-                    }
                     self.bump();
-                    let attr = self.expect_ident()?;
-                    expr = Expr {
-                        line,
-                        kind: ExprKind::Attribute {
-                            value: Box::new(expr),
-                            attr,
-                        },
-                    };
+                    ExprKind::Attribute {
+                        attr: self.name()?,
+                        value: Box::new(value),
+                    }
                 }
                 TokenKind::LParen => {
-                    chain += 1;
-                    if self.depth + chain > MAX_NESTING_DEPTH {
-                        return Err(self.err("maximum nesting depth exceeded"));
-                    }
                     self.bump();
-                    let args = self.with_depth(|this| this.parse_call_args())?;
-                    self.expect(&TokenKind::RParen)?;
-                    expr = Expr {
-                        line,
-                        kind: ExprKind::Call {
-                            func: Box::new(expr),
-                            args,
-                        },
-                    };
+                    ExprKind::Call {
+                        args: self.deeper(Self::call_args)?,
+                        func: Box::new(value),
+                    }
                 }
                 TokenKind::LBracket => {
-                    chain += 1;
-                    if self.depth + chain > MAX_NESTING_DEPTH {
-                        return Err(self.err("maximum nesting depth exceeded"));
-                    }
                     self.bump();
-                    let slice = self.with_depth(|this| this.parse_subscript_slice())?;
-                    self.expect(&TokenKind::RBracket)?;
-                    expr = Expr {
-                        line,
-                        kind: ExprKind::Subscript {
-                            value: Box::new(expr),
-                            slice: Box::new(slice),
-                        },
-                    };
+                    ExprKind::Subscript {
+                        index: Box::new(self.deeper(Self::index)?),
+                        value: Box::new(value),
+                    }
                 }
-                _ => break,
+                _ => return Ok(value),
+            };
+            row += 1;
+            if row > LONGEST_ROW {
+                return Err(
+                    self.err("this expression is too long: put a part of it into a variable")
+                );
             }
+            value = Expr { line, kind };
         }
-        Ok(expr)
     }
 
-    fn parse_call_args(&mut self) -> Result<Vec<CallArg>, PyError> {
+    /// The arguments up to and with the closing bracket.
+    fn call_args(&mut self) -> Parsed<Vec<CallArg>> {
         let mut args = Vec::new();
-        while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            if matches!(self.peek_kind(), TokenKind::DoubleStar) {
+        let mut names: Vec<String> = Vec::new();
+        let mut unpacked = false;
+        while !self.is(&TokenKind::RParen) {
+            let line = self.line();
+            if self.eat(&TokenKind::DoubleStar) {
+                unpacked = true;
+                args.push(CallArg::KwStarred(self.expr()?));
+            } else if self.eat(&TokenKind::Star) {
+                if unpacked {
+                    let why = "iterable argument unpacking follows keyword argument unpacking";
+                    return Err(self.err(why));
+                }
+                args.push(CallArg::Starred(self.expr()?));
+            } else if let (TokenKind::Ident(name), TokenKind::Eq) = (self.kind(), self.kind_at(1)) {
+                let name = name.clone();
                 self.bump();
-                args.push(CallArg::KwStarred(self.parse_expr()?));
-            } else if matches!(self.peek_kind(), TokenKind::Star) {
                 self.bump();
-                args.push(CallArg::Starred(self.parse_expr()?));
-            } else if let TokenKind::Ident(k) = self.peek_kind().clone()
-                && self.peek_kind_at(1) == Some(&TokenKind::Eq)
-            {
-                self.bump();
-                self.bump();
-                args.push(CallArg::Keyword(k, self.parse_expr()?));
+                if names.contains(&name) {
+                    return Err(self.err(format!("keyword argument repeated: {name}")));
+                }
+                names.push(name.clone());
+                args.push(CallArg::Keyword(name, self.expr()?));
             } else {
-                let first = self.parse_expr()?;
-                // Generator expression as sole argument: `sum(x for x in xs)`
-                if matches!(self.peek_kind(), TokenKind::For) {
-                    let line = first.line;
-                    let generators = self.parse_comprehensions()?;
+                let value = self.named_expr()?;
+                if self.is(&TokenKind::For) {
+                    let generators = self.comprehensions()?;
+                    if !args.is_empty() || !self.is(&TokenKind::RParen) {
+                        return Err(self.err("Generator expression must be parenthesized"));
+                    }
+                    let elt = Box::new(value);
                     args.push(CallArg::Positional(Expr {
                         line,
-                        kind: ExprKind::ListComp {
-                            elt: Box::new(first),
-                            generators,
-                        },
+                        kind: ExprKind::Generator { elt, generators },
                     }));
-                } else {
-                    args.push(CallArg::Positional(first));
+                    break;
                 }
+                if unpacked {
+                    return Err(self.err("positional argument follows keyword argument unpacking"));
+                }
+                if !names.is_empty() {
+                    return Err(self.err("positional argument follows keyword argument"));
+                }
+                args.push(CallArg::Positional(value));
             }
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-            } else {
+            if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
+        self.close(&TokenKind::RParen)?;
         Ok(args)
     }
 
-    fn parse_subscript_slice(&mut self) -> Result<SlicePart, PyError> {
-        let mut lower: Option<Expr> = None;
-        if !matches!(self.peek_kind(), TokenKind::Colon) {
-            let first = self.parse_expr()?;
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                // Tuple index `a[0, 1]`
-                let line = first.line;
-                let mut elts = vec![first];
-                while matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.bump();
-                    if matches!(self.peek_kind(), TokenKind::RBracket) {
-                        break;
-                    }
-                    elts.push(self.parse_expr()?);
-                }
-                return Ok(SlicePart::Index(Expr {
-                    line,
-                    kind: ExprKind::Tuple(elts),
-                }));
-            }
-            if !matches!(self.peek_kind(), TokenKind::Colon) {
-                return Ok(SlicePart::Index(first));
-            }
-            lower = Some(first);
+    /// The closing bracket of a row, in which a comma may be missing.
+    fn close(&mut self, end: &TokenKind) -> Parsed<()> {
+        if self.eat(end) {
+            return Ok(());
         }
-        // We saw `:` -> slice
-        self.expect(&TokenKind::Colon)?;
-        let upper = if matches!(self.peek_kind(), TokenKind::Colon | TokenKind::RBracket) {
-            None
-        } else {
-            Some(Box::new(self.parse_expr()?))
-        };
-        let step = if matches!(self.peek_kind(), TokenKind::Colon) {
-            self.bump();
-            if matches!(self.peek_kind(), TokenKind::RBracket) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr()?))
-            }
-        } else {
-            None
-        };
-        Ok(SlicePart::Slice {
-            lower: lower.map(Box::new),
-            upper,
-            step,
+        let starts = matches!(
+            self.kind(),
+            TokenKind::Ident(_)
+                | TokenKind::Int(_)
+                | TokenKind::Float(_)
+                | TokenKind::Str(_)
+                | TokenKind::FStr(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::None
+                | TokenKind::LBrace
+        );
+        Err(match starts {
+            true => self.err("invalid syntax. Perhaps you forgot a comma?"),
+            false => self.unexpected(),
         })
     }
 
-    /// `yield`, `yield x` and `yield from x`: noted for the function they are in.
-    fn parse_yield(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        match self.yields.last_mut() {
-            Some(first) => first.get_or_insert(line),
-            None => return Err(self.err("'yield' outside function")),
-        };
-        self.expect(&TokenKind::Yield)?;
-        if matches!(self.peek_kind(), TokenKind::From) {
-            self.bump();
+    fn index(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        if self.is(&TokenKind::RBracket) {
+            return Err(self.err("invalid syntax: there is nothing between the brackets"));
         }
-        if !matches!(
-            self.peek_kind(),
-            TokenKind::Newline
-                | TokenKind::Semi
-                | TokenKind::Dedent
-                | TokenKind::Eof
-                | TokenKind::RParen
-                | TokenKind::RBracket
-                | TokenKind::RBrace
-                | TokenKind::Comma
-                | TokenKind::Eq
-        ) {
-            self.with_depth(Self::parse_expr)?;
-        }
-        Ok(Expr {
-            line,
-            kind: ExprKind::None,
-        })
-    }
-
-    fn parse_primary(&mut self) -> Result<Expr, PyError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Yield => self.parse_yield(),
-            TokenKind::None => {
-                self.bump();
-                Ok(Expr {
-                    line: tok.line,
-                    kind: ExprKind::None,
-                })
-            }
-            TokenKind::True => {
-                self.bump();
-                Ok(Expr {
-                    line: tok.line,
-                    kind: ExprKind::Bool(true),
-                })
-            }
-            TokenKind::False => {
-                self.bump();
-                Ok(Expr {
-                    line: tok.line,
-                    kind: ExprKind::Bool(false),
-                })
-            }
-            TokenKind::Int(n) => {
-                self.bump();
-                Ok(Expr {
-                    line: tok.line,
-                    kind: ExprKind::Int(n),
-                })
-            }
-            TokenKind::Float(f) => {
-                self.bump();
-                Ok(Expr {
-                    line: tok.line,
-                    kind: ExprKind::Float(f),
-                })
-            }
-            TokenKind::Ellipsis => {
-                self.bump();
-                Ok(Expr {
-                    line: tok.line,
-                    kind: ExprKind::None,
-                })
-            }
-            TokenKind::Str(_) | TokenKind::FStr { .. } => self.parse_string_concat(),
-            TokenKind::Ident(name) => {
-                self.bump();
-                Ok(Expr {
-                    line: tok.line,
-                    kind: ExprKind::Name(name),
-                })
-            }
-            TokenKind::LParen => self.with_depth(|this| this.parse_paren_expr()),
-            TokenKind::LBracket => self.with_depth(|this| this.parse_list_or_comp()),
-            TokenKind::LBrace => self.with_depth(|this| this.parse_dict_or_set()),
-            other => Err(self.err(format!("unexpected token {other:?} in expression"))),
-        }
-    }
-
-    fn parse_string_concat(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        let mut parts: Vec<FStringPart> = Vec::new();
-        let mut has_fstr = false;
-
-        while matches!(self.peek_kind(), TokenKind::Str(_) | TokenKind::FStr { .. }) {
-            let t = self.bump();
-            match t.kind {
-                TokenKind::Str(s) => {
-                    if let Some(FStringPart::Literal(prev)) = parts.last_mut() {
-                        prev.push_str(&s);
-                    } else {
-                        parts.push(FStringPart::Literal(s));
-                    }
-                }
-                TokenKind::FStr { raw, content } => {
-                    has_fstr = true;
-                    let sub = parse_fstring_parts(&self.file, t.line, raw, &content, self.depth)?;
-                    parts.extend(sub);
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        if !has_fstr {
-            let text = match parts.into_iter().next() {
-                Some(FStringPart::Literal(s)) => s,
-                _ => String::new(),
-            };
-            Ok(Expr {
-                line,
-                kind: ExprKind::Str(text),
-            })
-        } else {
-            Ok(Expr {
-                line,
-                kind: ExprKind::FString(parts),
-            })
-        }
-    }
-
-    fn parse_paren_expr(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        self.expect(&TokenKind::LParen)?;
-        if matches!(self.peek_kind(), TokenKind::RParen) {
-            self.bump();
-            return Ok(Expr {
-                line,
-                kind: ExprKind::Tuple(Vec::new()),
-            });
-        }
-        let first = self.parse_star_expr()?;
-        if matches!(self.peek_kind(), TokenKind::For) {
-            // Generator expression `(x for x in xs)` -> evaluate eagerly as list comprehension
-            let generators = self.parse_comprehensions()?;
-            self.expect(&TokenKind::RParen)?;
-            return Ok(Expr {
-                line,
-                kind: ExprKind::ListComp {
-                    elt: Box::new(first),
-                    generators,
-                },
-            });
-        }
-        if matches!(self.peek_kind(), TokenKind::Comma) {
-            let mut elts = vec![first];
-            while matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-                if matches!(self.peek_kind(), TokenKind::RParen) {
-                    break;
-                }
-                elts.push(self.parse_star_expr()?);
-            }
-            self.expect(&TokenKind::RParen)?;
-            return Ok(Expr {
-                line,
-                kind: ExprKind::Tuple(elts),
-            });
-        }
-        self.expect(&TokenKind::RParen)?;
-        Ok(first)
-    }
-
-    fn parse_list_or_comp(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        self.expect(&TokenKind::LBracket)?;
-        if matches!(self.peek_kind(), TokenKind::RBracket) {
-            self.bump();
-            return Ok(Expr {
-                line,
-                kind: ExprKind::List(Vec::new()),
-            });
-        }
-        let first = self.parse_star_expr()?;
-        if matches!(self.peek_kind(), TokenKind::For) {
-            let generators = self.parse_comprehensions()?;
-            self.expect(&TokenKind::RBracket)?;
-            return Ok(Expr {
-                line,
-                kind: ExprKind::ListComp {
-                    elt: Box::new(first),
-                    generators,
-                },
-            });
-        }
-        let mut elts = vec![first];
-        while matches!(self.peek_kind(), TokenKind::Comma) {
-            self.bump();
-            if matches!(self.peek_kind(), TokenKind::RBracket) {
-                break;
-            }
-            elts.push(self.parse_star_expr()?);
-        }
-        self.expect(&TokenKind::RBracket)?;
-        Ok(Expr {
-            line,
-            kind: ExprKind::List(elts),
-        })
-    }
-
-    fn parse_dict_or_set(&mut self) -> Result<Expr, PyError> {
-        let line = self.peek().line;
-        self.expect(&TokenKind::LBrace)?;
-        if matches!(self.peek_kind(), TokenKind::RBrace) {
-            self.bump();
-            return Ok(Expr {
-                line,
-                kind: ExprKind::Dict(Vec::new()),
-            });
-        }
-        let first = self.parse_expr()?;
-        if matches!(self.peek_kind(), TokenKind::Colon) {
-            self.bump();
-            let first_val = self.parse_expr()?;
-            if matches!(self.peek_kind(), TokenKind::For) {
-                let generators = self.parse_comprehensions()?;
-                self.expect(&TokenKind::RBrace)?;
+        let first = self.slice()?;
+        if self.eat(&TokenKind::RBracket) {
+            if matches!(first.kind, ExprKind::Starred(_)) {
                 return Ok(Expr {
                     line,
-                    kind: ExprKind::DictComp {
-                        key: Box::new(first),
-                        value: Box::new(first_val),
+                    kind: ExprKind::Tuple(vec![first]),
+                });
+            }
+            return Ok(first);
+        }
+        let mut items = vec![first];
+        while self.eat(&TokenKind::Comma) && !self.is(&TokenKind::RBracket) {
+            items.push(self.slice()?);
+        }
+        self.close(&TokenKind::RBracket)?;
+        Ok(Expr {
+            line,
+            kind: ExprKind::Tuple(items),
+        })
+    }
+
+    fn slice(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        let mut parts = [None, None, None];
+        let mut at = 0;
+        if self.is(&TokenKind::Star) {
+            return self.star_expr();
+        }
+        if !self.is(&TokenKind::Colon) {
+            let value = self.named_expr()?;
+            if !self.is(&TokenKind::Colon) {
+                return Ok(value);
+            }
+            parts[0] = Some(Box::new(value));
+        }
+        while self.eat(&TokenKind::Colon) {
+            at += 1;
+            if at > 2 {
+                return Err(self.err("invalid syntax: a slice has at most three parts"));
+            }
+            let empty = matches!(
+                self.kind(),
+                TokenKind::Colon | TokenKind::Comma | TokenKind::RBracket
+            );
+            if !empty {
+                parts[at] = Some(Box::new(self.expr()?));
+            }
+        }
+        Ok(Expr {
+            line,
+            kind: ExprKind::Slice(parts),
+        })
+    }
+
+    fn comprehensions(&mut self) -> Parsed<Vec<Comprehension>> {
+        let mut all = Vec::new();
+        while self.is(&TokenKind::For) {
+            self.bump();
+            let target = self.loop_target()?;
+            self.expect(&TokenKind::In)?;
+            let iter = self.bool_expr(BoolOp::Or)?;
+            let mut ifs = Vec::new();
+            while self.eat(&TokenKind::If) {
+                ifs.push(match self.is(&TokenKind::Lambda) {
+                    true => self.expr()?,
+                    false => self.condition()?,
+                });
+            }
+            all.push(Comprehension { target, iter, ifs });
+            if all.len() > 16 {
+                return Err(self.err("too many `for` in one comprehension"));
+            }
+        }
+        if self.is(&TokenKind::Async) {
+            return Err(self.unexpected());
+        }
+        Ok(all)
+    }
+
+    /// A condition in a comprehension, where an `if` starts the next one.
+    fn condition(&mut self) -> Parsed<Expr> {
+        if matches!(self.kind(), TokenKind::Ident(_))
+            && matches!(self.kind_at(1), TokenKind::ColonEq)
+        {
+            return self.named_expr();
+        }
+        self.bool_expr(BoolOp::Or)
+    }
+
+    fn atom(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        let kind = match self.kind() {
+            TokenKind::Str(_) | TokenKind::FStr(_) | TokenKind::Bytes(_) => return self.texts(),
+            TokenKind::LParen => return self.deeper(Self::brackets),
+            TokenKind::LBracket => {
+                return self.deeper(|this| {
+                    this.bump();
+                    let (items, generators) = this.items(&TokenKind::RBracket)?;
+                    Ok(Expr {
+                        line,
+                        kind: Self::list_or_comp(items, generators),
+                    })
+                });
+            }
+            TokenKind::LBrace => return self.deeper(Self::braces),
+            TokenKind::Ident(name) => ExprKind::Name(name.clone()),
+            TokenKind::Int(n) => ExprKind::Int(*n),
+            TokenKind::Big(n) => ExprKind::Big(n.clone()),
+            TokenKind::Float(x) => ExprKind::Float(*x),
+            TokenKind::True => ExprKind::Bool(true),
+            TokenKind::False => ExprKind::Bool(false),
+            TokenKind::None => ExprKind::None,
+            TokenKind::Ellipsis => ExprKind::Ellipsis,
+            TokenKind::Lambda | TokenKind::Not => {
+                // `1 + lambda: 2` and `1 + not x` need brackets.
+                return Err(self.unexpected());
+            }
+            _ => return Err(self.unexpected()),
+        };
+        self.bump();
+        Ok(Expr { line, kind })
+    }
+
+    fn list_or_comp(mut items: Vec<Expr>, generators: Vec<Comprehension>) -> ExprKind {
+        if generators.is_empty() {
+            return ExprKind::List(items);
+        }
+        ExprKind::ListComp {
+            elt: Box::new(items.remove(0)),
+            generators,
+        }
+    }
+
+    /// The values up to and with the closing bracket, or one value and its `for`.
+    fn items(&mut self, end: &TokenKind) -> Parsed<(Vec<Expr>, Vec<Comprehension>)> {
+        let mut items = Vec::new();
+        while !self.is(end) {
+            let one = match self.is(&TokenKind::Star) {
+                true => self.star_expr()?,
+                false => self.named_expr()?,
+            };
+            let starred = matches!(one.kind, ExprKind::Starred(_));
+            items.push(one);
+            if self.is(&TokenKind::For) && items.len() == 1 {
+                if starred {
+                    return Err(self.err("iterable unpacking cannot be used in comprehension"));
+                }
+                let generators = self.comprehensions()?;
+                self.close(end)?;
+                return Ok((items, generators));
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.close(end)?;
+        Ok((items, Vec::new()))
+    }
+
+    fn brackets(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        self.bump();
+        if self.is(&TokenKind::Yield) {
+            let value = self.yield_expr()?;
+            self.close(&TokenKind::RParen)?;
+            return Ok(value);
+        }
+        let mut items = Vec::new();
+        let mut row = false;
+        while !self.is(&TokenKind::RParen) {
+            items.push(match self.is(&TokenKind::Star) {
+                true => self.star_expr()?,
+                false => self.named_expr()?,
+            });
+            if self.is(&TokenKind::For) && items.len() == 1 && !row {
+                let generators = self.comprehensions()?;
+                self.close(&TokenKind::RParen)?;
+                return Ok(Expr {
+                    line,
+                    kind: ExprKind::Generator {
+                        elt: Box::new(items.remove(0)),
                         generators,
                     },
                 });
             }
-            let mut entries = vec![(first, first_val)];
-            while matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-                if matches!(self.peek_kind(), TokenKind::RBrace) {
-                    break;
-                }
-                let k = self.parse_expr()?;
-                self.expect(&TokenKind::Colon)?;
-                let v = self.parse_expr()?;
-                entries.push((k, v));
+            if !self.eat(&TokenKind::Comma) {
+                break;
             }
-            self.expect(&TokenKind::RBrace)?;
+            row = true;
+        }
+        self.close(&TokenKind::RParen)?;
+        if items.len() == 1 && !row {
+            let one = items.remove(0);
+            if matches!(one.kind, ExprKind::Starred(_)) {
+                return Err(self.err_on(line, "cannot use starred expression here"));
+            }
+            return Ok(one);
+        }
+        Ok(Expr {
+            line,
+            kind: ExprKind::Tuple(items),
+        })
+    }
+
+    fn braces(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        self.bump();
+        let mut entries: Vec<(Option<Expr>, Expr)> = Vec::new();
+        if self.eat(&TokenKind::RBrace) {
             return Ok(Expr {
                 line,
                 kind: ExprKind::Dict(entries),
             });
         }
-
-        // Set comprehension or set literal
-        if matches!(self.peek_kind(), TokenKind::For) {
-            let generators = self.parse_comprehensions()?;
-            self.expect(&TokenKind::RBrace)?;
-            return Ok(Expr {
-                line,
-                kind: ExprKind::SetComp {
-                    elt: Box::new(first),
-                    generators,
-                },
-            });
-        }
-        let mut elts = vec![first];
-        while matches!(self.peek_kind(), TokenKind::Comma) {
-            self.bump();
-            if matches!(self.peek_kind(), TokenKind::RBrace) {
+        loop {
+            if self.is(&TokenKind::RBrace) {
                 break;
             }
-            elts.push(self.parse_expr()?);
+            if self.eat(&TokenKind::DoubleStar) {
+                entries.push((None, self.binary(1)?));
+            } else {
+                let key = match self.is(&TokenKind::Star) {
+                    true => self.star_expr()?,
+                    false => self.named_expr()?,
+                };
+                if entries.is_empty() && !self.is(&TokenKind::Colon) {
+                    if self.is(&TokenKind::For) {
+                        let generators = self.comprehensions()?;
+                        self.close(&TokenKind::RBrace)?;
+                        let elt = Box::new(key);
+                        return Ok(Expr {
+                            line,
+                            kind: ExprKind::SetComp { elt, generators },
+                        });
+                    }
+                    let mut items = vec![key];
+                    if self.eat(&TokenKind::Comma) {
+                        items.extend(self.items(&TokenKind::RBrace)?.0);
+                    } else {
+                        self.close(&TokenKind::RBrace)?;
+                    }
+                    return Ok(Expr {
+                        line,
+                        kind: ExprKind::Set(items),
+                    });
+                }
+                if !self.eat(&TokenKind::Colon) {
+                    return Err(self.err("':' expected after dictionary key"));
+                }
+                if matches!(self.kind(), TokenKind::Comma | TokenKind::RBrace) {
+                    return Err(self.err("expression expected after dictionary key and ':'"));
+                }
+                let value = self.expr()?;
+                if self.is(&TokenKind::For) && entries.is_empty() {
+                    let generators = self.comprehensions()?;
+                    self.close(&TokenKind::RBrace)?;
+                    return Ok(Expr {
+                        line,
+                        kind: ExprKind::DictComp {
+                            key: Box::new(key),
+                            value: Box::new(value),
+                            generators,
+                        },
+                    });
+                }
+                entries.push((Some(key), value));
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
         }
-        self.expect(&TokenKind::RBrace)?;
+        self.close(&TokenKind::RBrace)?;
         Ok(Expr {
             line,
-            kind: ExprKind::Set(elts),
+            kind: ExprKind::Dict(entries),
         })
     }
 
-    fn parse_comprehensions(&mut self) -> Result<Vec<Comprehension>, PyError> {
-        let mut gens = Vec::new();
-        while matches!(self.peek_kind(), TokenKind::For) {
+    /// Texts one after the other are one text.
+    fn texts(&mut self) -> Parsed<Expr> {
+        let line = self.line();
+        let mut parts: Vec<FStringPart> = Vec::new();
+        let mut text = String::new();
+        let mut bytes: Option<Vec<u8>> = None;
+        let (mut formatted, mut plain) = (false, false);
+        loop {
+            match self.kind().clone() {
+                TokenKind::Str(more) => {
+                    plain = true;
+                    text.push_str(&more);
+                }
+                TokenKind::Bytes(more) => bytes.get_or_insert_default().extend(more),
+                TokenKind::FStr(more) => {
+                    (plain, formatted) = (true, true);
+                    if !text.is_empty() {
+                        parts.push(FStringPart::Literal(std::mem::take(&mut text)));
+                    }
+                    parts.extend(self.f_parts(more)?);
+                }
+                _ => break,
+            }
+            if plain && bytes.is_some() {
+                return Err(self.err("cannot mix bytes and nonbytes literals"));
+            }
             self.bump();
-            let target = self.parse_target_list()?;
-            self.expect(&TokenKind::In)?;
-            let iter = self.parse_or()?;
-            let mut ifs = Vec::new();
-            while matches!(self.peek_kind(), TokenKind::If) {
-                self.bump();
-                ifs.push(self.parse_or()?);
-            }
-            gens.push(Comprehension { target, iter, ifs });
         }
-        Ok(gens)
-    }
-}
-
-fn aug_assign_op(kind: &TokenKind) -> Option<BinOp> {
-    match kind {
-        TokenKind::PlusEq => Some(BinOp::Add),
-        TokenKind::MinusEq => Some(BinOp::Sub),
-        TokenKind::StarEq => Some(BinOp::Mul),
-        TokenKind::SlashEq => Some(BinOp::Div),
-        TokenKind::DoubleSlashEq => Some(BinOp::FloorDiv),
-        TokenKind::PercentEq => Some(BinOp::Mod),
-        TokenKind::DoubleStarEq => Some(BinOp::Pow),
-        TokenKind::AmpEq => Some(BinOp::BitAnd),
-        TokenKind::PipeEq => Some(BinOp::BitOr),
-        TokenKind::CaretEq => Some(BinOp::BitXor),
-        TokenKind::LShiftEq => Some(BinOp::LShift),
-        TokenKind::RShiftEq => Some(BinOp::RShift),
-        _ => None,
-    }
-}
-
-fn expr_to_target(mut expr: Expr, file: &str) -> Result<Target, PyError> {
-    let line = expr.line;
-    let kind = std::mem::replace(&mut expr.kind, ExprKind::None);
-    match kind {
-        ExprKind::Name(s) => Ok(Target::Name(s)),
-        ExprKind::Attribute { value, attr } => Ok(Target::Attr { value, attr }),
-        ExprKind::Subscript { value, slice } => match *slice {
-            SlicePart::Index(index) => Ok(Target::Subscript {
-                value,
-                index: Box::new(index),
-            }),
-            SlicePart::Slice { .. } => Err(PyError::syntax(
-                file,
-                line,
-                1,
-                "slice assignment is not supported",
-            )),
-        },
-        ExprKind::Tuple(elts) | ExprKind::List(elts) => {
-            let mut targets = Vec::with_capacity(elts.len());
-            for e in elts {
-                targets.push(expr_to_target(e, file)?);
-            }
-            Ok(Target::Tuple(targets))
-        }
-        ExprKind::Starred(inner) => Ok(Target::Starred(Box::new(expr_to_target(*inner, file)?))),
-        _ => Err(PyError::syntax(
-            file,
-            line,
-            1,
-            "cannot assign to expression",
-        )),
-    }
-}
-
-fn parse_fstring_parts(
-    file: &str,
-    line: usize,
-    raw: bool,
-    content: &str,
-    parent_depth: usize,
-) -> Result<Vec<FStringPart>, PyError> {
-    let chars: Vec<char> = content.chars().collect();
-    let mut parts = Vec::new();
-    let mut lit = String::new();
-    let mut i = 0usize;
-
-    let flush_lit = |lit: &mut String, parts: &mut Vec<FStringPart>| {
-        if !lit.is_empty() {
-            let s = std::mem::take(lit);
-            let decoded = if raw { s } else { unescape_python_str(&s) };
-            parts.push(FStringPart::Literal(decoded));
-        }
-    };
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
-            lit.push(ch);
-            lit.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '{' {
-            if chars.get(i + 1) == Some(&'{') {
-                lit.push('{');
-                i += 2;
-                continue;
-            }
-            flush_lit(&mut lit, &mut parts);
-            i += 1;
-            let start = i;
-            let mut depth = 1usize;
-            let mut in_quote: Option<char> = None;
-            let mut colon_idx: Option<usize> = None;
-            while i < chars.len() && depth > 0 {
-                let c = chars[i];
-                if let Some(q) = in_quote {
-                    if c == '\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if c == q {
-                        in_quote = None;
-                    }
-                    i += 1;
-                    continue;
+        let kind = match bytes {
+            Some(bytes) => ExprKind::Bytes(bytes),
+            None if !formatted => ExprKind::Str(text),
+            None => {
+                if !text.is_empty() {
+                    parts.push(FStringPart::Literal(text));
                 }
-                match c {
-                    '\'' | '"' => in_quote = Some(c),
-                    '{' | '(' | '[' => {
-                        if parent_depth + depth >= MAX_NESTING_DEPTH {
-                            return Err(PyError::syntax(
-                                file,
-                                line,
-                                1,
-                                "maximum nesting depth exceeded in f-string",
-                            ));
-                        }
-                        depth += 1;
-                    }
-                    '}' | ')' | ']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            if c != '}' {
-                                return Err(PyError::syntax(
-                                    file,
-                                    line,
-                                    1,
-                                    "mismatched delimiter in f-string",
-                                ));
-                            }
-                            break;
-                        }
-                    }
-                    ':' if depth == 1 && colon_idx.is_none() => {
-                        colon_idx = Some(i);
-                    }
-                    _ => {}
-                }
-                i += 1;
+                ExprKind::FString(parts)
             }
-            if depth != 0 {
-                return Err(PyError::syntax(file, line, 1, "unclosed '{' in f-string"));
-            }
-            let end = i;
-            i += 1; // consume '}'
+        };
+        Ok(Expr { line, kind })
+    }
 
-            let (expr_slice, format_spec) = if let Some(ci) = colon_idx {
-                let e: String = chars[start..ci].iter().collect();
-                let spec: String = chars[ci + 1..end].iter().collect();
-                (e, Some(spec))
-            } else {
-                let e: String = chars[start..end].iter().collect();
-                (e, None)
-            };
-
-            let (expr_clean, conversion) =
-                if let Some(stripped) = expr_slice.trim_end().strip_suffix("!r") {
-                    (stripped.trim(), Some('r'))
-                } else if let Some(stripped) = expr_slice.trim_end().strip_suffix("!s") {
-                    (stripped.trim(), Some('s'))
-                } else {
-                    (expr_slice.trim(), None)
-                };
-
-            if expr_clean.is_empty() {
-                return Err(PyError::syntax(
-                    file,
+    fn f_parts(&mut self, parts: Vec<FPart>) -> Parsed<Vec<FStringPart>> {
+        let mut out = Vec::new();
+        for part in parts {
+            match part {
+                FPart::Text(text) => out.push(FStringPart::Literal(text)),
+                FPart::Value {
+                    source,
                     line,
-                    1,
-                    "empty expression in f-string",
-                ));
+                    col,
+                    shown,
+                    mut conversion,
+                    spec,
+                } => {
+                    if self.depth + 2 >= MAX_NESTING_DEPTH {
+                        return Err(self.err("f-string: expressions nested too deeply"));
+                    }
+                    // Between brackets the value may go over several lines.
+                    let source = format!("({source}\n)");
+                    let tokens = tokenize_at(self.file, &source, line, col.saturating_sub(1))?;
+                    let mut inner = Parser::new(self.file, tokens, self.depth + 1);
+                    inner.yields = std::mem::take(&mut self.yields);
+                    let expr = inner.atom()?;
+                    self.yields = std::mem::take(&mut inner.yields);
+                    if let Some(shown) = shown {
+                        out.push(FStringPart::Literal(shown));
+                        if conversion.is_none() && spec.is_none() {
+                            conversion = Some('r');
+                        }
+                    }
+                    let format_spec = match spec {
+                        Some(spec) => Some(self.f_parts(spec)?),
+                        None => None,
+                    };
+                    out.push(FStringPart::Formatted {
+                        expr,
+                        format_spec,
+                        conversion,
+                    });
+                }
             }
-            let expr = parse_expr_str_with_depth(file, line, expr_clean, parent_depth + 1)?;
-            parts.push(FStringPart::Formatted {
-                expr,
-                format_spec,
-                conversion,
-            });
-            continue;
         }
-        if ch == '}' {
-            if chars.get(i + 1) == Some(&'}') {
-                lit.push('}');
-                i += 2;
-                continue;
-            }
-            return Err(PyError::syntax(
-                file,
-                line,
-                1,
-                "single '}' is not allowed in f-string",
-            ));
-        }
-        lit.push(ch);
-        i += 1;
+        Ok(out)
     }
-    flush_lit(&mut lit, &mut parts);
-    Ok(parts)
 }

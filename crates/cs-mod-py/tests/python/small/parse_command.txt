@@ -1,0 +1,2 @@
+['say', 'hello world', 'now'] [] ['a', 'b'] ['kick', 'al', 'too loud']
+slap ['bob', '5'] 5

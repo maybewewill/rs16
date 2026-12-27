@@ -1,0 +1,17 @@
+0 zero
+2 few
+-5 minus five
+1.5 float
+'b' letter
+None none
+True few
+'abcdefg' long abcdefg
+'xyz' text xyz
+500 big 500
+50 other
+2.5 a float
+[] other
+1.0 few
+False zero
+red blue ? 3
+None

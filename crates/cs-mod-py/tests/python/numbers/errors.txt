@@ -1,0 +1,37 @@
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | zero to a negative power
+ZeroDivisionError | division by zero
+ValueError | invalid literal for int() with base 10: 'abc'
+ValueError | invalid literal for int() with base 10: '1.5'
+ValueError | invalid literal for int() with base 10: ''
+ValueError | int() base must be >= 2 and <= 36, or 0
+TypeError | int() argument must be a string, a bytes-like object or a real number, not 'NoneType'
+TypeError | int() argument must be a string, a bytes-like object or a real number, not 'list'
+ValueError | could not convert string to float: 'x'
+TypeError | float() argument must be a string or a real number, not 'NoneType'
+TypeError | unsupported operand type(s) for +: 'int' and 'str'
+TypeError | can only concatenate str (not "int") to str
+TypeError | can only concatenate list (not "int") to list
+TypeError | unsupported operand type(s) for +: 'NoneType' and 'int'
+TypeError | bad operand type for unary -: 'str'
+TypeError | bad operand type for unary ~: 'float'
+ValueError | negative shift count
+TypeError | unsupported operand type(s) for <<: 'float' and 'int'
+TypeError | '<' not supported between instances of 'int' and 'str'
+TypeError | '<' not supported between instances of 'list' and 'int'
+TypeError | '>' not supported between instances of 'NoneType' and 'NoneType'
+OverflowError | cannot convert float infinity to integer
+ValueError | cannot convert float NaN to integer
+OverflowError | (34, 'Result too large')
+TypeError | type str doesn't define __round__ method
+TypeError | bad operand type for abs(): 'str'
+TypeError | 'float' object cannot be interpreted as an integer
+ValueError | pow() 3rd argument cannot be 0
+ValueError | chr() arg not in range(0x110000)
+TypeError | ord() expected a character, but string of length 2 found
+TypeError | ord() expected string of length 1, but int found

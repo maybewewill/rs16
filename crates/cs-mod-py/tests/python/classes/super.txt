@@ -1,0 +1,19 @@
+L 5
+R 6
+Base {}
+['D', 'L', 'R', 'Base'] ['D', 'L', 'R', 'Base', 'object'] ['R', 'Base']
+L 1
+R 2
+Base {}
+L 1
+R 2
+Base {}
+['L', 'R', 'Base'] hi
+Cannot create a consistent method resolution order (MRO) for bases Base, L
+super(): no arguments
+<__ ['<__']
+103 K 10 True
+super(type, obj): obj (instance of int) is not an instance or subtype of type (G).
+type object 'D' has no attribute 'nothing'
+Base {}
+'super' object has no attribute 'nothing'

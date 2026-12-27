@@ -1,0 +1,15 @@
+1 made foo made bar False 3
+set x 5
+10
+del x
+{}
+hidden 1
+1 2 None {'a': 1, 'b': 2}
+1
+'Slot' object has no attribute 'b'
+'Slot' object has no attribute 'c' and no __dict__ for setting new attributes
+Acc money
+Acc level
+unset
+5 {'_money': 5} Desc
+_level < 0

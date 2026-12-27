@@ -1,0 +1,5 @@
+5 f
+3 1 False
+1
+3
+int | None list[int] dict[str, int] True True

@@ -1,0 +1,46 @@
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | division by zero
+ZeroDivisionError | zero to a negative power
+ZeroDivisionError | zero to a negative power
+ValueError | invalid literal for int() with base 10: 'x'
+ValueError | invalid literal for int() with base 10: ''
+ValueError | invalid literal for int() with base 10: '1.5'
+ValueError | invalid literal for int() with base 8: '9'
+ValueError | could not convert string to float: 'abc'
+ValueError | could not convert string to float: ''
+TypeError | int() argument must be a string, a bytes-like object or a real number, not 'NoneType'
+TypeError | float() argument must be a string or a real number, not 'list'
+ValueError | cannot convert float NaN to integer
+OverflowError | cannot convert float infinity to integer
+TypeError | unsupported operand type(s) for +: 'int' and 'str'
+TypeError | can only concatenate str (not "int") to str
+TypeError | unsupported operand type(s) for -: 'int' and 'str'
+ValueError | negative shift count
+TypeError | unsupported operand type(s) for &: 'float' and 'int'
+TypeError | bad operand type for unary -: 'str'
+OverflowError | (34, 'Result too large')
+OverflowError | (34, 'Result too large')
+ValueError | pow() 3rd argument cannot be 0
+ValueError | int() base must be >= 2 and <= 36, or 0
+TypeError | bad operand type for abs(): 'str'
+TypeError | type str doesn't define __round__ method
+TypeError | 'int' object is not callable
+TypeError | '<' not supported between instances of 'int' and 'str'
+TypeError | '<' not supported between instances of 'list' and 'int'
+TypeError | unsupported operand type(s) for +: 'NoneType' and 'int'
+TypeError | bad operand type for unary ~: 'float'
+TypeError | unsupported operand type(s) for @: 'int' and 'int'
+ValueError | chr() arg not in range(0x110000)
+TypeError | ord() expected a character, but string of length 2 found
+TypeError | ord() expected string of length 1, but int found
+TypeError | 'float' object cannot be interpreted as an integer
+TypeError | max expected at least 1 argument, got 0
+ValueError | max() iterable argument is empty
+TypeError | 'int' object is not iterable
+TypeError | 'int' object is not iterable
+TypeError | unsupported operand type(s) for +: 'int' and 'str'

@@ -1,0 +1,1 @@
+l = list(range(10)); l[2:5] = ["a"]; print(l); l[1:1] = [7, 8]; print(l); del l[0]; del l[:2]; del l[-1]; print(l); l[:] = [1, 2, 3, 4]; print(l); l[::2] = [9, 9]; print(l); l[5:] = [6]; print(l); del l[::2]; print(l); l[len(l):] = [1]; l[0:0] = (5,); print(l); l[-1:] = []; print(l)

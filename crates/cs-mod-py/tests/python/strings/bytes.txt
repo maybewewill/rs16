@@ -1,0 +1,13 @@
+b'hello' 104 b'el' 5 [97, 98] b'ab' b'hellohello' True True
+b'h\xc3\xa9llo' héllo b'abc' b'AB' b'\x00\x00\x00' b'\xc3\xa9'
+[b'a', b'b'] b'a' b'axc' b'a-b' 2 b'ABC' b'abc'
+00ff27 b'\x00\xffA' b"\x00\xff'" False True True True
+1 True <class 'bytes'> False True b'\n\t\\'
+b'\x00\x00\x03\xe8' b'\xe8\x03' 1000 -1 b'\xff\xfe'
+b'\xe9' é b'a?' b'a' a�
+TypeError | can't concat str to bytes
+ValueError | bytes must be in range(0, 256)
+TypeError | string argument without an encoding
+IndexError | index out of range
+OverflowError | int too big to convert
+OverflowError | can't convert negative int to unsigned

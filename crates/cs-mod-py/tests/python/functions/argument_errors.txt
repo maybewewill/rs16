@@ -1,0 +1,44 @@
+TypeError | f() missing 2 required positional arguments: 'a' and 'b'
+TypeError | f() missing 1 required positional argument: 'b'
+TypeError | f() takes 2 positional arguments but 3 were given
+TypeError | f() got multiple values for argument 'a'
+TypeError | f() got an unexpected keyword argument 'c'
+TypeError | f() missing 1 required positional argument: 'a'
+TypeError | g() missing 1 required keyword-only argument: 'd'
+TypeError | g() missing 1 required positional argument: 'b'
+TypeError | g() takes from 2 to 3 positional arguments but 4 positional arguments (and 1 keyword-only argument) were given
+TypeError | g() missing 2 required positional arguments: 'a' and 'b'
+TypeError | g() takes from 2 to 3 positional arguments but 4 were given
+TypeError | h() takes 0 positional arguments but 1 was given
+TypeError | h() got an unexpected keyword argument 'x'
+TypeError | h() takes 0 positional arguments but 2 were given
+TypeError | p() got some positional-only arguments passed as keyword arguments: 'a'
+TypeError | p() missing 1 required positional argument: 'b'
+TypeError | p() missing 2 required positional arguments: 'a' and 'b'
+TypeError | k() missing 2 required keyword-only arguments: 'x' and 'y'
+TypeError | k() missing 1 required keyword-only argument: 'y'
+TypeError | k() takes 0 positional arguments but 1 was given
+TypeError | k() got an unexpected keyword argument 'z'
+TypeError | v() missing 1 required positional argument: 'a'
+TypeError | C.m() missing 1 required positional argument: 'a'
+TypeError | C.m() takes 2 positional arguments but 3 were given
+TypeError | C.n() takes 1 positional argument but 2 were given
+TypeError | C() takes no arguments
+TypeError | C.m() missing 2 required positional arguments: 'self' and 'a'
+TypeError | <lambda>() missing 1 required positional argument: 'a'
+TypeError | 'int' object is not callable
+TypeError | 'NoneType' object is not callable
+TypeError | 'str' object is not callable
+TypeError | __main__.f() argument after * must be an iterable, not int
+TypeError | __main__.f() argument after ** must be a mapping, not int
+TypeError | keywords must be strings
+TypeError | f() got multiple values for argument 'a'
+TypeError | print() got an unexpected keyword argument 'foo'
+TypeError | len() takes exactly one argument (0 given)
+TypeError | len() takes exactly one argument (2 given)
+TypeError | int expected at most 2 arguments, got 3
+TypeError | isinstance expected 2 arguments, got 1
+TypeError | isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError | str expected at most 3 arguments, got 4
+TypeError | seven() missing 4 required positional arguments: 'a', 'b', 'c', and 'd'
+TypeError | seven() missing 3 required positional arguments: 'b', 'c', and 'd'

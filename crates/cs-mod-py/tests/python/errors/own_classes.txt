@@ -1,0 +1,16 @@
+GameError ('a', 1) GameError('a', 1) ('a', 1)
+GameError  GameError() ()
+NotEnough need 5, have 3 5 3 NotEnough('need 5, have 3') ('need 5, have 3',)
+Coded coded (1, 2) Coded(1, 2) None
+WithDefault  WithDefault() default
+WithDefault m WithDefault('m') m
+GameError x GameError('x') ('x',)
+True GameError True
+GameError()
+exceptions must derive from BaseException
+exceptions must derive from BaseException
+exceptions must derive from BaseException
+catching classes that do not inherit from BaseException is not allowed
+Multi True True
+5 ['note'] ('kept',)
+(1, 2) ValueError(1, 2)

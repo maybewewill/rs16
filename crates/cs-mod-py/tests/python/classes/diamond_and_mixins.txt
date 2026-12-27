@@ -1,0 +1,6 @@
+Base {}
+Fast
+Loud
+['Both', 'Loud', 'Fast', 'Base'] 5 9 ['Both', 'Loud', 'Fast', 'Base', 'object']
+{'x': 1, 'y': 2} True False True
+Cannot create a consistent method resolution order (MRO) for bases Base, Loud

@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, MutexGuard};
 
+use cs_mod_api::TeamKind;
 use cs_mod_host::live::{LiveError, LiveHost};
 use cs_mod_host::natives::{ActiveEvent, EngineSnapshot};
 use cs_mod_host::view::Refresh;
@@ -140,8 +141,9 @@ pub fn run(plugin: &Mutex<Plugin>, test: &str, stage: &dyn Stage) -> Result<(), 
     })();
     vm.frames.clear();
     vm.scopes.clear();
+    let compared = std::mem::take(&mut vm.failed_assert);
     lent.give_back(&mut vm);
-    done.map_err(|why| told(&why))
+    done.map_err(|why| told(&why, &compared))
 }
 
 impl Lent<'_> {
@@ -191,13 +193,33 @@ pub(crate) fn act(
     let Some(lent) = host.lent else {
         return Err(vm.runtime_err("RuntimeError", "this works only in a test"));
     };
+    let mut args = args.to_vec();
+    let team = match name {
+        "test_player" => args.get_mut(1),
+        "test_bot" => args.first_mut(),
+        _ => None,
+    };
+    if let Some(team) = team {
+        // The runner knows one word for each team.
+        let kind = match &*team {
+            LiveValue::Int(number @ 1..=3) => Some(TeamKind::from_i32(*number as i32)),
+            LiveValue::Text(name) => TeamKind::parse(name),
+            _ => None,
+        };
+        match kind {
+            Some(TeamKind::Terrorist) => *team = "t".into(),
+            Some(TeamKind::Ct) => *team = "ct".into(),
+            Some(TeamKind::Spectator) => *team = "spectator".into(),
+            _ => {}
+        }
+    }
     let asked = asked_so_far(vm, host);
     let frames = std::mem::take(&mut vm.frames);
     let scopes = std::mem::take(&mut vm.scopes);
     let error = vm.active_exc.take();
     // Values that only the standing function knows must not be cleared away.
     vm.pinned = vm.heap.all();
-    let acted = lent.act(vm, asked, name, args);
+    let acted = lent.act(vm, asked, name, &args);
     vm.pinned.clear();
     (vm.frames, vm.scopes, vm.active_exc) = (frames, scopes, error);
     vm.reset_fuel(FUEL);
@@ -259,11 +281,13 @@ pub(crate) fn look_until(
 }
 
 /// An error in the words of a test: its last line when it is only an assertion.
-fn told(error: &PyError) -> String {
+fn told(error: &PyError, compared: &str) -> String {
     match (error.exception_kind(), error.frames().last()) {
         (_, None) => error.to_string(),
         ("AssertionError", Some(at)) => {
-            format!("{}, line {}: {}", at.file, at.line, error.message_text())
+            let text = error.message_text();
+            let text = if text.is_empty() { compared } else { &text };
+            format!("{}, line {}: {text}", at.file, at.line)
         }
         ("OutOfFuel", Some(at)) => format!(
             "{}, line {}: stopped, it does not end by itself",

@@ -1,0 +1,44 @@
+What plugins do in another way than Python 3.12 and later (compared with CPython 3.14), and why.
+No program in these folders prints one of these; everything else in them has to be equal.
+Each line: what - what happens here - why.
+
+Left out, with an error that says what to use instead (tests/left_out.rs)
+  os, sys, io, pathlib, subprocess, ctypes, socket, urllib, requests, threading, asyncio, multiprocessing, logging, pickle, inspect, importlib - ModuleNotFoundError - a plugin is a closed room; the text names mod.storage, mod.read_file, mod.http_get, mod.after or Scheduler
+  open - PermissionError - no files of the computer
+  eval, exec, compile, __import__, globals, locals, vars() without an object, input, exit, quit, breakpoint, memoryview - RuntimeError - no text runs as a program, and nobody sits at a keyboard
+  time.sleep - RuntimeError - it would stop the whole server
+  async, await, except* - SyntaxError - a function does all its work at once
+  complex numbers - SyntaxError for 5j, RuntimeError for complex(); a negative number to a broken power is a ValueError - two floats do the same
+  \N{NAME} in a text - SyntaxError - it needs the names of all characters; \uXXXX does the same
+  a plugin function with yield given to a hook, command or timer - an error when the plugin is loaded - nobody would ask it for its values
+
+Limits
+  whole numbers of more than 65,536 bits - OverflowError - 2 ** 10 ** 9 would take all the memory
+  range() with numbers beyond 9,223,372,036,854,775,807 - OverflowError - it counts with 64 bits
+  texts of more than 262,144 bytes, lists of more than 65,536 values, tuples nested more than 100 deep, more than 100 classes above a class - MemoryError, ValueError or TypeError
+  more than 1,000 calls inside each other, or 40 through sorted(key=...), map and the like - RecursionError
+  the memory or the steps of a call used up - the call ends; no except or finally of the plugin runs - else a plugin could go on for ever
+  patterns of re that would search for ever - re.error "the search gave up"
+
+Other results
+  the order of a set - the order in which the values came - CPython has an order by hash, which is another one in every run
+  hash(text) - another number - it is another one in every run of CPython too
+  hash() of a range, a frozenset or nan - another number than CPython has - nobody should print or store it; a range as a key of a dict or in a set finds only itself, not an equal range
+  a number beyond 9,223,372,036,854,775,807 as a place, count or width ("a" * -10 ** 20, [].insert(10 ** 20, 1), "a b".split(" ", 10 ** 20)) - taken as the largest one - CPython has an OverflowError
+  repr of objects without a __repr__, id() - other addresses
+  random without a seed - other numbers; after random.seed(n) they are those of CPython
+  a generator that nobody finished - its finally does not run when it is forgotten; close() runs it - the memory is cleaned up now and then, not at once; __del__ is never called for the same reason
+  annotations - kept as texts, as with "from __future__ import annotations"; those of functions are not kept; dataclasses.Field.type is a text; functools.singledispatch needs register(class)
+  type Name = ... - Name is a text - it is for type hints only
+  e.__traceback__, and the third value of __exit__ - None - the lines are in the log
+  e.kind and e.message - there on the errors of the interpreter - older plugins read them
+  type(iter([])).__name__ and the like - "iterator" - one class for all iterators; the texts of errors have the names of CPython
+  [nan] == [nan] - True also for two different nan objects - floats have no identity
+  "is" between equal numbers, texts and tuples - True - they have no identity either
+  the texts of re.error - other words
+  "\ud800" and the other halves of surrogate pairs - an error - a text is always valid Unicode
+  a class derived from property - TypeError - write a descriptor with __get__
+  an Enum with a name given twice - the second one counts - CPython has a TypeError
+
+Missing names: AttributeError or ImportError
+  ExceptionGroup, UnicodeTranslateError, aiter, anext, sys.maxsize, random.Random, random.betavariate and other rare distributions, math.erf, math.gamma, re.Match.expand, re.Match.re, inspect of functions (__code__.co_code, __globals__), codecs other than utf-8, ascii and latin-1, map(strict=True), functools.singledispatchmethod

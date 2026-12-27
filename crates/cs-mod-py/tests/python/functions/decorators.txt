@@ -1,0 +1,9 @@
+4 12 run run
+hello hello ['hi']
+1548008755920
+42
+1 1
+make 1
+make 2
+apply 2
+apply 1

@@ -1,0 +1,8 @@
+plugin need 5, have 3 NoMoney('need 5, have 3') ('need 5, have 3',) 5
+plugin quiet text Quiet('x') ('x',) None
+coded m 7 ('m',)
+coded m 9 ('m',)
+plugin  PluginError() () None
+plugin ('a', 2) PluginError('a', 2) ('a', 2) None
+True NoMoney True  1 (1, 2) KeyError('a') 'a' False
+['more']

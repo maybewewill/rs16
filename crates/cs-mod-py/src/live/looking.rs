@@ -7,7 +7,7 @@ pub(super) const TOPIC: Topic = Topic {
         Method(
             "trace_texture",
             "trace_texture",
-            &["start", "end", "entity"],
+            &["start", "end", "entity?"],
             from_live,
         ),
         Method("call_times", "call_times", &[], call_times),

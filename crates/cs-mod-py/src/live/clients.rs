@@ -12,27 +12,27 @@ pub(super) const TOPIC: Topic = Topic {
         Method(
             "add_admin",
             "admin_add",
-            &["auth", "access", "password", "account"],
+            &["auth", "access", "password?", "account?"],
             from_live,
         ),
         Method("flush_admins", "admin_flush", &[], from_live),
     ],
     player: &[
-        Method("aiming_at", "player_aim", &["distance"], tuple),
+        Method("aiming_at", "player_aim", &["distance?"], tuple),
         Method("hears", "player_hears", &["other"], yes_no),
         Method(
             "set_hears",
             "player_set_hears",
-            &["other", "listen"],
+            &["other", "listen?"],
             yes_no,
         ),
-        Method("set_zoom", "player_set_zoom", &["kind", "keep"], from_live),
+        Method("set_zoom", "player_set_zoom", &["kind", "keep?"], from_live),
         Method("info", "player_info", &["key"], from_live),
         Method("set_info", "player_set_info", &["key", "value"], from_live),
         Method(
             "set_team_killer",
             "player_set_team_killer",
-            &["on", "subtract"],
+            &["on?", "subtract?"],
             from_live,
         ),
         Method("set_flags", "player_set_flags", &["flags"], from_live),
@@ -57,7 +57,7 @@ pub(super) const TOPIC: Topic = Topic {
         read("maxspeed", "player_maxspeed", from_live),
         read("footsteps", "player_footsteps", yes_no),
         read("model", "player_model", from_live),
-        read("rendering", "player_rendering", tuple),
+        read("rendering", "player_rendering", rendering),
         read("in_buyzone", "player_in_buyzone", yes_no),
         read("can_plant", "player_can_plant", yes_no),
         read("has_shield", "player_has_shield", yes_no),
@@ -117,6 +117,23 @@ pub(super) fn tuple(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
     let mut items = Vec::with_capacity(all.len());
     for value in all {
         items.push(from_live(vm, value)?);
+    }
+    Ok(PyVal::Tuple(items))
+}
+
+/// The color is whole numbers, as `set_rendering` takes them.
+fn rendering(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
+    let LiveValue::List(mut all) = value else {
+        return from_live(vm, value);
+    };
+    let mut items = Vec::with_capacity(all.len());
+    for value in all.drain(..) {
+        items.push(match value {
+            LiveValue::Vec3(rgb) => {
+                PyVal::Tuple(rgb.iter().map(|c| PyVal::Int(*c as i64)).collect())
+            }
+            value => from_live(vm, value)?,
+        });
     }
     Ok(PyVal::Tuple(items))
 }

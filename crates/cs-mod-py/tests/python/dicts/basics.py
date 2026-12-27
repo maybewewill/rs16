@@ -1,0 +1,18 @@
+d = {"a": 1, "b": 2}
+d["c"] = 3; print(d, len(d), d["a"], d.get("z"), d.get("z", 0), "a" in d, 1 in d)
+print(list(d), list(d.keys()), list(d.values()), list(d.items()), d.keys(), d.values(), d.items())
+print(d.pop("a"), d.pop("zz", None), d.popitem(), d)
+d.update({"x": 1}, y=2); d.update([("z", 3)]); print(d, d.setdefault("x", 9), d.setdefault("n", []), d)
+print(dict(a=1), dict([(1, 2)]), dict({1: 2}, b=3), dict(zip("ab", [1, 2])), dict.fromkeys("ab"), dict.fromkeys([1, 2], 0))
+print({**{"a": 1}, "b": 2, **{"a": 3}}, {"a": 1} | {"b": 2}, {1: "a", 1.0: "b", True: "c"})
+e = {"a": 1}; e |= {"b": 2}; print(e, e == {"b": 2, "a": 1}, bool({}), e.copy() is e)
+for k in d: print(k, end=" ")
+for k, v in d.items(): print(k, v, end=";")
+print()
+del d["x"]; print(d, "x" not in d)
+d.clear(); print(d)
+print({(1, 2): "t", None: "n", 1.5: "f", frozenset([1]): "s"}, {1: {2: {3: 4}}}[1][2][3])
+print(list(reversed({"a": 1, "b": 2})), {"a": 1}.keys() & {"a", "b"}, {"a": 1}.keys() | {"b"} == {"a", "b"}, {"a": 1}.items() - {("a", 1)})
+n = {}
+n.setdefault("k", []).append(1); n.setdefault("k", []).append(2); print(n)
+print(type(d.keys()).__name__, type(d.items()).__name__, len({1: 2}.values()), 2 in {1: 2}.values(), (1, 2) in {1: 2}.items())

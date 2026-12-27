@@ -1,0 +1,38 @@
+(6, [1, 6])
+[0, 1, 2] [2, 2, 2]
+give 3 {'n': 'al'} 1 [2, 3]
+zero
+float 1.5
+str s
+tn None
+tn True
+pair 1 2
+nested 1 2 3
+map 1
+neg -3
+bytes
+other {1}
+1 2 [3, 4] 5
+[1]
+[7, 'y']
+{'a': 3, 'b': 2} [0, 1, 2, 'a', 'b'] {1, 2} (1, 2)
+{'a': 1, 'b': 2, 'c': 3}
+3.14 1,234,567 1_234_567.9 0xff 11111111 -5 **ab**   'x' 25.6% 1e+10 1e-07 100000000000000000000 1 00005 -0005 3.0 3.333e-01 q  |
+      a    3.14 w=7 w + 1 = 8 7 {} nested 7 same quotes1
+a 'b'   2.5 c    | 00042 ff % z 1-002 121 9 3    3
+2 4 -2 2.67 1200 -4 2 3.0 0.5 (-4, 1) 1.4142135623730951 0.01 1e+16 1000000000000000.0 0.30000000000000004 1e+22 1.0 -0.0 inf nan 2.5 2.0
+STRASSE ǆ True ss AbC Hello World They'Re Bill'S ['a', 'b', '', 'c'] ['a', 'b'] ['a', 'b', 'c'] 4 ('x', '=', '1=2') ('x=1', '=', '2') **abc*** 00042 -0042 False xy ab True True True
+['A', 'b', 'c'] [3, 2, 1] [4, 6] [1, 'a'] [(1, 3), (2, 4)] False True [1, 2] a [(1, 'a'), (2, 'b')] [2, 1] True True True True True
+ValueError('wrap') E2('boom') 5 ('wrap',) True True
+['n1']
+got hi
+key 'k'
+2
+S
+sub gave R
+1 9
+a=1!
+((1, 2), {'z': 3})
+31 3 42 1000 -0b101 0o10 0xff 3 (3, 2) b'\x00\xff' 256 5 15 255 1000
+2 True
+2 a 0 False True True True True True True True {1, 3} True -6 6 9 4

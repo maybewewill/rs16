@@ -1,0 +1,7 @@
+s = "Hello, World"; print(s.lower(), s.upper(), s.swapcase(), s.title(), "abc def".capitalize(), s.count("l"), s.find("o"), s.rfind("o"), s.find("z"), s.index("W"), s.replace("l", "L", 2), s.startswith("He"), s.endswith(("d", "x")), s.split(", "), s.partition(", "), s.rpartition("o"), s.center(20, "*"), s.ljust(14, "."), s.rjust(14) + "|", s.zfill(15), "-5".zfill(4), s[::-1], s[-5:], s[1:8:2])
+print("  x ".strip() + "|", "xxaxx".strip("x"), "xxa".lstrip("x"), "axx".rstrip("x"), "a,b,,c".split(","), "a b  c".split(), "a b c".split(" ", 1), "a b c".rsplit(" ", 1), "a\nb\r\nc".splitlines(), "a\nb".splitlines(True), ",".join("abc"), "abc".isalpha(), "ab1".isalnum(), "12".isdigit(), "".isdigit(), " ".isspace(), "Ab".istitle(), "AB".isupper(), "a1".islower(), "a_1".isidentifier(), "prefix-x".removeprefix("prefix-"), "x.py".removesuffix(".py"), "a\tb".expandtabs(4), "%d%%" % 5)
+print("ß".upper(), "ÄÖ".lower(), "äö".upper(), "é".isalpha(), len("naïve"), "日本"[1], "a" * 0 == "", "abc" < "abd", "Z" < "a", max("hello"), sorted("hello"), "l" in "hello", "x" not in "hello", ord("€"), chr(8364), "\x41\u0042\101", r"\n", "a" "b", """x
+y""", 'it\'s', "tab\there")
+for f in (lambda: "abc".index("z"), lambda: "a" + 1, lambda: "a" * "b", lambda: "abc"[5], lambda: ",".join([1]), lambda: "a".split(""), lambda: "abc".foo(), lambda: ord("ab"), lambda: chr(-1), lambda: int("a"), lambda: "a" < 1, lambda: "x".center()):
+    try: f()
+    except Exception as e: print(type(e).__name__, e)

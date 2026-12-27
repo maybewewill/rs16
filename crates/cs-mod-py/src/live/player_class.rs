@@ -4,9 +4,26 @@ use super::made::fields;
 use super::*;
 
 pub(super) const TOPIC: Topic = Topic {
-    player: &[Method("leap", "player_leap", &["speed", "up"], yes_no)],
+    player: &[Method("leap", "player_leap", &["speed?", "up?"], yes_no)],
     classes: &[Class {
         name: "PlayerClass",
+        params: &[
+            "name",
+            "health?",
+            "armor?",
+            "speed?",
+            "gravity?",
+            "model?",
+            "glow?",
+            "knife_damage?",
+            "weapons?",
+            "keep?",
+            "menu?",
+            "team?",
+            "access?",
+            "knife?",
+            "voice?",
+        ],
         new: Some(new),
         methods: &[
             Method("on_begin", "class_begin", &["func"], from_live),
@@ -15,7 +32,7 @@ pub(super) const TOPIC: Topic = Topic {
             Method(
                 "ability",
                 "class_ability",
-                &["name", "func", "key", "cooldown"],
+                &["name", "func?", "key?", "cooldown?"],
                 from_live,
             ),
             Method("give", "class_set", &["player"], from_live),
@@ -32,28 +49,10 @@ pub(super) const TOPIC: Topic = Topic {
 /// `PlayerClass("Zombie", health=1500, ...)`; what is left out is as in the game.
 fn new(
     vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<LiveValue, PyError> {
-    let params = [
-        ("name", None),
-        ("health", None),
-        ("armor", None),
-        ("speed", None),
-        ("gravity", None),
-        ("model", None),
-        ("glow", None),
-        ("knife_damage", None),
-        ("weapons", None),
-        ("keep", None),
-        ("menu", None),
-        ("team", None),
-        ("access", None),
-        ("knife", None),
-        ("voice", None),
-    ];
-    let args = fields(vm, "PlayerClass", &params, args, kwargs)?;
+    let args = fields(vm, args, &[])?;
     call(vm, host, "class_open", &args)?;
     Ok(args[0].clone())
 }

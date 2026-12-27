@@ -1,0 +1,22 @@
+(1, 2, (), 3, 4, {}) (1, 2, (3, 4), 5, 4, {'e': 6}) (1, 2, (), 3, 4, {'z': 1}) (1, 2, (3,), 1, 0, {})
+(1, 2, 3) (1, 2, 3)
+[0, 1] [0, 1] [9, 1]
+f() missing 1 required positional argument: 'a'
+f() missing 1 required keyword-only argument: 'c'
+g() got some positional-only arguments passed as keyword arguments: 'a'
+g() takes 2 positional arguments but 3 were given
+f() got multiple values for argument 'a'
+h() takes from 0 to 1 positional arguments but 2 were given
+h() got an unexpected keyword argument 'x'
+__main__.f() got multiple values for keyword argument 'c'
+g() missing 1 required positional argument: 'b'
+<lambda>.<locals>.<lambda>() missing 1 required positional argument: 'y'
+<lambda>.<locals>.<lambda>() takes 0 positional arguments but 1 was given
+__main__.f() argument after * must be an iterable, not int
+__main__.f() argument after ** must be a mapping, not int
+keywords must be strings
+len() takes exactly one argument (0 given)
+len() takes exactly one argument (2 given)
+print() got an unexpected keyword argument 'foo'
+'int' object is not callable
+((1, 2), {'x': 3}) 3 f <lambda> (2,)

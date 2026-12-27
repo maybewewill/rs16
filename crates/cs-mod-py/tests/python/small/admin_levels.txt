@@ -1,0 +1,3 @@
+STEAM_0:1:1 {'kick': True, 'ban': True, 'map': True}
+STEAM_0:1:2 {'kick': True, 'ban': False, 'map': False}
+STEAM_0:0:9 {'kick': False, 'ban': False, 'map': False}

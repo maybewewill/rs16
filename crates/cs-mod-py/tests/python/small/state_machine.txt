@@ -1,0 +1,3 @@
+S.OVER [('WARMUP', 'LIVE'), 'left live', ('LIVE', 'OVER')]
+start not allowed in OVER
+True

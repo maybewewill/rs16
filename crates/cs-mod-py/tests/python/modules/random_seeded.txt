@@ -1,0 +1,9 @@
+[82, 15, 4, 95, 36] 0.24489185380347622 a [3, 3, 3, 1] [6, 0, 8, 7] 1.218637975 8
+[2, 4, 3, 1, 5] ['b', 'b', 'b', 'b', 'b', 'b'] 194 1 -0.29195205 2.78818489 ['b', 'a', 'c']
+6 0.9895832005373244
+0.551763726942059
+IndexError Cannot choose from an empty sequence
+ValueError empty range in randint(5, 1)
+ValueError Sample larger than population or is negative
+ValueError empty range for randrange()
+IndexError list index out of range

@@ -1,0 +1,12 @@
+UnboundLocalError | cannot access local variable 'n' where it is not associated with a value
+UnboundLocalError | cannot access local variable 'n' where it is not associated with a value
+UnboundLocalError | cannot access local variable 'x' where it is not associated with a value
+NameError | cannot access free variable 'later' where it is not associated with a value in enclosing scope
+UnboundLocalError | cannot access local variable 'n' where it is not associated with a value
+UnboundLocalError | cannot access local variable 'i' where it is not associated with a value
+[1]
+UnboundLocalError | cannot access local variable 'items' where it is not associated with a value
+UnboundLocalError | cannot access local variable 'x' where it is not associated with a value
+UnboundLocalError | cannot access local variable 'err' where it is not associated with a value
+NameError | name 'undefined_name' is not defined
+0 [1]

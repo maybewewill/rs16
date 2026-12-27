@@ -1,0 +1,7 @@
+[1, 2] True 2 2 False
+mine [1, 2] True False
+5
+False
+100 3 100 True
+6 [0, 2, 4] in body 2 True False ['big', 'f', 'q', 'v', 'y', 'z']
+6 Made4 False

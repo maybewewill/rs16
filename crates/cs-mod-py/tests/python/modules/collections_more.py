@@ -1,0 +1,5 @@
+from collections import *
+c = Counter("banana"); print(c, c["a"], c["z"], c.most_common(1), sum(c.values()), c + Counter("ab"), c - Counter("aab"), c & Counter("ab"), sorted(c.elements())); c.update("bb"); c["n"] -= 2; print(c, +c, c.total(), Counter(a=1) == Counter("a"), list(c)); d = defaultdict(int); d["x"] += 1; d["y"]; print(d, dict(d), d.get("q"), "q" in d); l = defaultdict(list); l["a"].append(1); print(l["a"], l); n = defaultdict(lambda: defaultdict(int)); n["a"]["b"] += 2; print(n["a"]["b"], {k: dict(v) for k, v in n.items()})
+o = OrderedDict([("a", 1), ("b", 2)]); o.move_to_end("a"); print(o, list(o), o.popitem(last=False), o == {"a": 1}); m = ChainMap({"a": 1}, {"a": 2, "b": 3}); print(m["a"], m["b"], dict(m), len(m)); q = deque(maxlen=2)
+for i in range(4): q.append(i)
+print(q, list(q), q[0]); P = namedtuple("P", ["x", "y"], defaults=[0]); p = P(1); print(p, p.x, p[1], p._replace(x=5), p._asdict(), P(*[3, 4]), P._fields, p == (1, 0), {p: 1}[(1, 0)], [a + b for a, b in [p, P(2, 3)]], sorted([P(2, 1), P(1, 9)]), max(P(1, 2), P(1, 3), key=lambda p: p.y))

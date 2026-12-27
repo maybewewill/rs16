@@ -1,0 +1,5 @@
+al (50) bo (0) True False 2 2 ['al (50)', 'bo (0)'] 
+CT False none {'name': 'al', 'health': 50, 'team': 'CT'}
+1
+False al Player True True
+9 2 2

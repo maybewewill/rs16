@@ -1,0 +1,14 @@
+8 3 True (1,) {'c': 5} 9 5
+24 7 9
+reduce() of empty iterable with no initial value
+1 1 4 9 1 [1, 2, 3, 1] CacheInfo(hits=1, misses=4, maxsize=2, currsize=2) sq
+CacheInfo(hits=0, misses=0, maxsize=2, currsize=0)
+23416728348467685 78
+(1, 1) (1, 1) (1, 1) CacheInfo(hits=0, misses=3, maxsize=128, currsize=3)
+named Named doc. 3 4
+[3, 2, 1] ['a', 'b']
+10 10 1 {'n': 1, 'v': 10}
+20
+True True False True True
+int list object int
+(1, 2)

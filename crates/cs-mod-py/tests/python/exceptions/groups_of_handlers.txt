@@ -1,0 +1,13 @@
+A fin ('C', 'from A', 'A')
+B fin ('B', '2', 'NoneType')
+fin ('C', '3', 'NoneType')
+A fin ('C', 'from A', 'A')
+ValueError('v') True
+5 ('x',)
+name 'e' is not defined
+kept
+ValueError
+TypeError
+5
+A() () False
+catching classes that do not inherit from BaseException is not allowed

@@ -1,18 +1,24 @@
 //! Runtime value representation and mark-and-sweep GC heap (`Send`, zero `unsafe`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use cs_mod_api::{CustomWeaponSpec, HookId, HookPhase, MenuItemSpec};
 
 use cs_mod_host::live::LiveValue;
 
-use crate::ast::{Params, Stmt};
+use crate::bigint::BigInt;
+use crate::builtins::Native;
+use crate::code::{Code, Params};
 use crate::live::Method;
+use crate::run::Frame;
 
 /// Handle into the VM's owned object arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjId(pub usize);
+
+/// The name of a variable or attribute.
+pub type Name = Arc<str>;
 
 /// Runtime Python value.
 #[derive(Debug, Clone)]
@@ -25,6 +31,9 @@ pub enum PyVal {
     Tuple(Vec<PyVal>),
     Handle(ObjId),
 }
+
+/// Stands where a variable has no value.
+pub const UNBOUND: PyVal = PyVal::Handle(ObjId(usize::MAX));
 
 impl PyVal {
     pub fn as_int(&self) -> Option<i64> {
@@ -51,105 +60,242 @@ impl PyVal {
         }
     }
 
+    pub fn is_unbound(&self) -> bool {
+        matches!(self, Self::Handle(ObjId(usize::MAX)))
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Str(text.into())
+    }
+
     pub fn approx_size(&self) -> usize {
-        let mut total = 0usize;
-        let mut stack: Vec<&PyVal> = vec![self];
-        while let Some(v) = stack.pop() {
-            match v {
-                Self::None | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::Handle(_) => {
-                    total = total.saturating_add(24);
-                }
-                Self::Str(s) => {
-                    total = total.saturating_add(24usize.saturating_add(s.len()));
-                }
-                Self::Tuple(items) => {
-                    total = total.saturating_add(24);
-                    for it in items {
-                        stack.push(it);
-                    }
-                }
-            }
+        match self {
+            Self::Str(s) => 24 + s.len(),
+            Self::Tuple(items) => items
+                .iter()
+                .fold(24usize, |n, item| n.saturating_add(item.approx_size())),
+            _ => 24,
         }
-        total
     }
 }
 
 /// Hashable key for Python `dict` and `set`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub enum PyKey {
     None,
+    Bool(bool),
     Int(i64),
+    /// A float that is a whole number: the same key as the `Int`.
+    Whole(i64),
     FloatBits(u64),
     Str(String),
     Tuple(Vec<PyKey>),
+    Object(ObjKey),
+}
+
+/// An object as a key. Two objects of the same player or entity are one key.
+#[derive(Debug, Clone)]
+pub struct ObjKey {
+    pub same: Same,
+    /// The object itself, for who reads the key.
+    pub id: ObjId,
+}
+
+/// What makes two objects one key.
+#[derive(Debug, Clone)]
+pub enum Same {
+    Player(u8),
+    Entity(i64),
+    Object(ObjId),
+    Big(BigInt),
+    Bytes(Arc<[u8]>),
+    /// The members of a frozenset.
+    Frozen(Vec<PyKey>),
+    /// An object with a plain value in it, as a member of an `IntEnum`.
+    Value(Box<PyKey>),
+    /// An object with a `__hash__` of its own: its `__eq__` says whether it is the same.
+    Hashed(i64),
 }
 
 impl PyKey {
-    pub fn approx_size(&self) -> usize {
-        let mut total = 0usize;
-        let mut stack: Vec<&PyKey> = vec![self];
-        while let Some(k) = stack.pop() {
-            match k {
-                Self::None | Self::Int(_) | Self::FloatBits(_) => {
-                    total = total.saturating_add(24);
-                }
-                Self::Str(s) => {
-                    total = total.saturating_add(24usize.saturating_add(s.len()));
-                }
-                Self::Tuple(items) => {
-                    total = total.saturating_add(24);
-                    for it in items {
-                        stack.push(it);
-                    }
-                }
-            }
+    /// The key without the object around it.
+    fn core(&self) -> &Self {
+        match self {
+            Self::Object(ObjKey {
+                same: Same::Value(inner),
+                ..
+            }) => inner.core(),
+            _ => self,
         }
-        total
     }
 
-    pub fn from_val(val: &PyVal) -> Option<Self> {
-        match val {
-            PyVal::None => Some(Self::None),
-            PyVal::Bool(b) => Some(Self::Int(i64::from(*b))),
-            PyVal::Int(n) => Some(Self::Int(*n)),
-            PyVal::Float(f) => {
-                if f.fract() == 0.0
-                    && f.is_finite()
-                    && *f >= i64::MIN as f64
-                    && *f <= i64::MAX as f64
-                {
-                    Some(Self::Int(*f as i64))
-                } else {
-                    let bits = if *f == 0.0 {
-                        0.0f64.to_bits()
-                    } else {
-                        f.to_bits()
-                    };
-                    Some(Self::FloatBits(bits))
+    /// Whether they are one key; `None` if only an `__eq__` can say so.
+    pub fn same_as(&self, other: &Self) -> Option<bool> {
+        let (a, b) = (self.core(), other.core());
+        let whole = |key: &Self| match key {
+            Self::Bool(b) => Some(i64::from(*b)),
+            Self::Int(n) | Self::Whole(n) => Some(*n),
+            _ => None,
+        };
+        Some(match (a, b) {
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::None, Self::None) => true,
+            (Self::FloatBits(a), Self::FloatBits(b)) => a == b,
+            (Self::Tuple(a), Self::Tuple(b)) => {
+                if a.len() != b.len() {
+                    return Some(false);
                 }
-            }
-            PyVal::Str(s) => Some(Self::Str(s.clone())),
-            PyVal::Tuple(items) => {
-                let mut keys = Vec::with_capacity(items.len());
-                for it in items {
-                    keys.push(Self::from_val(it)?);
+                let mut sure = true;
+                for (a, b) in a.iter().zip(b) {
+                    match a.same_as(b) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => sure = false,
+                    }
                 }
-                Some(Self::Tuple(keys))
+                return sure.then_some(true);
             }
-            PyVal::Handle(_) => None,
+            (Self::Object(a), Self::Object(b)) => match (&a.same, &b.same) {
+                _ if a.id == b.id => true,
+                (Same::Player(a), Same::Player(b)) => a == b,
+                (Same::Entity(a), Same::Entity(b)) => a == b,
+                (Same::Object(a), Same::Object(b)) => a == b,
+                (Same::Big(a), Same::Big(b)) => a == b,
+                (Same::Bytes(a), Same::Bytes(b)) => a == b,
+                (Same::Frozen(a), Same::Frozen(b)) => {
+                    a.len() == b.len() && a.iter().all(|k| b.contains(k))
+                }
+                (Same::Hashed(a), Same::Hashed(b)) if a == b => return None,
+                (Same::Hashed(n), _) if *n == crate::builtins::hash_of(other) => return None,
+                (_, Same::Hashed(n)) if *n == crate::builtins::hash_of(self) => return None,
+                _ => false,
+            },
+            (
+                Self::Object(ObjKey {
+                    same: Same::Hashed(n),
+                    ..
+                }),
+                _,
+            ) if *n == crate::builtins::hash_of(other) => {
+                return None;
+            }
+            (
+                _,
+                Self::Object(ObjKey {
+                    same: Same::Hashed(n),
+                    ..
+                }),
+            ) if *n == crate::builtins::hash_of(self) => {
+                return None;
+            }
+            _ => match (whole(a), whole(b)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            },
+        })
+    }
+
+    /// The place of this key among others; `None` if an `__eq__` has to say it.
+    pub fn place_in<'a>(&self, mut keys: impl Iterator<Item = &'a Self>) -> Option<Option<usize>> {
+        let mut asks = self.asks();
+        if asks {
+            return None;
+        }
+        let place = match self {
+            // Most keys are texts.
+            Self::Str(text) => keys.position(|k| match k {
+                Self::Str(other) => other == text,
+                Self::Object(_) => {
+                    asks |= k.asks();
+                    k == self
+                }
+                _ => false,
+            }),
+            // Numbers of the plugin's own come next.
+            Self::Int(n) => keys.position(|k| match k {
+                Self::Int(other) => other == n,
+                Self::Str(_) => false,
+                _ => {
+                    asks |= k.asks();
+                    k == self
+                }
+            }),
+            _ => keys.position(|k| {
+                asks |= k.asks();
+                k == self
+            }),
+        };
+        if place.is_none() && asks {
+            None
+        } else {
+            Some(place)
+        }
+    }
+
+    /// How many keys are inside each other in it.
+    pub fn levels(&self) -> usize {
+        let deepest = |keys: &[Self]| 1 + keys.iter().map(Self::levels).max().unwrap_or(0);
+        match self {
+            Self::Tuple(keys) => deepest(keys),
+            Self::Object(key) => match &key.same {
+                Same::Frozen(keys) => deepest(keys),
+                Same::Value(inner) => 1 + inner.levels(),
+                _ => 1,
+            },
+            _ => 1,
+        }
+    }
+
+    /// Whether a comparison of it can need an `__eq__`.
+    pub fn asks(&self) -> bool {
+        match self {
+            Self::Tuple(items) => items.iter().any(Self::asks),
+            Self::Object(key) => matches!(key.same, Same::Hashed(_)),
+            _ => false,
+        }
+    }
+
+    pub fn approx_size(&self) -> usize {
+        match self {
+            Self::Str(s) => 24 + s.len(),
+            Self::Tuple(items) => items.iter().fold(24, |n, k| n + k.approx_size()),
+            Self::Object(ObjKey {
+                same: Same::Frozen(items),
+                ..
+            }) => items.iter().fold(24, |n, k| n + k.approx_size()),
+            Self::Object(ObjKey {
+                same: Same::Value(inner),
+                ..
+            }) => 24 + inner.approx_size(),
+            _ => 24,
         }
     }
 
     pub fn to_val(&self) -> PyVal {
         match self {
             Self::None => PyVal::None,
+            Self::Bool(b) => PyVal::Bool(*b),
             Self::Int(n) => PyVal::Int(*n),
+            Self::Whole(n) => PyVal::Float(*n as f64),
             Self::FloatBits(b) => PyVal::Float(f64::from_bits(*b)),
             Self::Str(s) => PyVal::Str(s.clone()),
             Self::Tuple(items) => PyVal::Tuple(items.iter().map(Self::to_val).collect()),
+            Self::Object(key) => PyVal::Handle(key.id),
         }
     }
 }
+
+impl PartialEq for PyKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_as(other) == Some(true)
+    }
+}
+
+impl Eq for PyKey {}
 
 /// Metadata extracted from `@mod.info(...)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -163,32 +309,268 @@ pub struct PyPluginMeta {
     pub fuel_per_frame: Option<u64>,
 }
 
+/// The attributes of an object or a class, in the order in which they came.
+#[derive(Debug, Clone, Default)]
+pub struct Attrs(Vec<(Name, PyVal)>);
+
+impl Attrs {
+    pub fn get(&self, name: &str) -> Option<&PyVal> {
+        self.0.iter().find(|(n, _)| **n == *name).map(|(_, v)| v)
+    }
+
+    /// The place of `name`, which is found at once if it is the same text in memory.
+    pub fn place(&self, name: &Name) -> Option<usize> {
+        let same = |n: &Name| Arc::ptr_eq(n, name) || **n == **name;
+        self.0.iter().position(|(n, _)| same(n))
+    }
+
+    pub fn at(&self, place: usize) -> &PyVal {
+        &self.0[place].1
+    }
+
+    /// Gives the value that was there.
+    pub fn set(&mut self, name: &Name, value: PyVal) -> Option<PyVal> {
+        match self.place(name) {
+            Some(at) => Some(std::mem::replace(&mut self.0[at].1, value)),
+            None => {
+                self.0.push((name.clone(), value));
+                None
+            }
+        }
+    }
+
+    /// Gives the old value, or `value` back if there is no such attribute.
+    pub fn replace(&mut self, name: &str, value: PyVal) -> Result<PyVal, PyVal> {
+        match self.0.iter_mut().find(|(n, _)| **n == *name) {
+            Some((_, place)) => Ok(std::mem::replace(place, value)),
+            None => Err(value),
+        }
+    }
+
+    pub fn put(&mut self, name: &str, value: PyVal) {
+        self.set(&Name::from(name), value);
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<PyVal> {
+        let at = self.0.iter().position(|(n, _)| **n == *name)?;
+        Some(self.0.remove(at).1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(Name, PyVal)> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn bytes(&self) -> usize {
+        let one = |(n, v): &(Name, PyVal)| 24 + n.len() + v.approx_size();
+        self.0.iter().map(one).sum()
+    }
+}
+
 /// User-defined Python function or lambda.
 #[derive(Debug, Clone)]
 pub struct PyFunc {
     pub name: String,
     /// The file it was written in, for tracebacks.
     pub file: Arc<str>,
-    pub params: Params,
-    pub defaults: Vec<Option<PyVal>>,
-    pub body: Vec<Stmt>,
-    pub closure: Option<ObjId>,
+    pub params: Arc<Params>,
     pub line: usize,
+    pub code: Arc<Code>,
+    /// Those of the last parameters.
+    pub defaults: Vec<PyVal>,
+    /// Those of the parameters that are given by name; unbound for one without.
+    pub named_defaults: Vec<PyVal>,
+    /// The variables of the functions around it.
+    pub cells: Vec<ObjId>,
+    /// Whose global variables it uses: 0 is the plugin, the others are the modules of Python.
+    pub space: u32,
+    pub attrs: Attrs,
 }
 
-/// User-defined Python class.
+impl PyFunc {
+    /// `Class.method` or `outer.<locals>.inner`, as errors say it.
+    pub fn qualname(&self) -> &str {
+        match self.attrs.get("__qualname__") {
+            Some(PyVal::Str(text)) => text,
+            _ => &self.code.qualname,
+        }
+    }
+}
+
+/// The types that the interpreter itself knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Object,
+    Type,
+    None,
+    Bool,
+    Int,
+    Float,
+    Str,
+    Bytes,
+    Tuple,
+    List,
+    Dict,
+    Set,
+    FrozenSet,
+    Range,
+    Slice,
+    Function,
+    Method,
+    Builtin,
+    BuiltinMethod,
+    Module,
+    Generator,
+    Property,
+    StaticMethod,
+    ClassMethod,
+    Super,
+    Exception,
+    Ellipsis,
+    NotImplemented,
+    Deque,
+    Keys,
+    Values,
+    Items,
+    Zip,
+    Map,
+    Filter,
+    Enumerate,
+    Reversed,
+    Iterator,
+    Alias,
+    Union,
+    Cell,
+    /// An object of the game.
+    Game,
+}
+
+impl Kind {
+    pub const ALL: [(Self, &'static str); 42] = [
+        (Self::Object, "object"),
+        (Self::Type, "type"),
+        (Self::None, "NoneType"),
+        (Self::Bool, "bool"),
+        (Self::Int, "int"),
+        (Self::Float, "float"),
+        (Self::Str, "str"),
+        (Self::Bytes, "bytes"),
+        (Self::Tuple, "tuple"),
+        (Self::List, "list"),
+        (Self::Dict, "dict"),
+        (Self::Set, "set"),
+        (Self::FrozenSet, "frozenset"),
+        (Self::Range, "range"),
+        (Self::Slice, "slice"),
+        (Self::Function, "function"),
+        (Self::Method, "method"),
+        (Self::Builtin, "builtin_function_or_method"),
+        (Self::BuiltinMethod, "method_descriptor"),
+        (Self::Module, "module"),
+        (Self::Generator, "generator"),
+        (Self::Property, "property"),
+        (Self::StaticMethod, "staticmethod"),
+        (Self::ClassMethod, "classmethod"),
+        (Self::Super, "super"),
+        (Self::Exception, "BaseException"),
+        (Self::Ellipsis, "ellipsis"),
+        (Self::NotImplemented, "NotImplementedType"),
+        (Self::Deque, "deque"),
+        (Self::Keys, "dict_keys"),
+        (Self::Values, "dict_values"),
+        (Self::Items, "dict_items"),
+        (Self::Zip, "zip"),
+        (Self::Map, "map"),
+        (Self::Filter, "filter"),
+        (Self::Enumerate, "enumerate"),
+        (Self::Reversed, "reversed"),
+        (Self::Iterator, "iterator"),
+        (Self::Alias, "GenericAlias"),
+        (Self::Union, "Union"),
+        (Self::Cell, "cell"),
+        (Self::Game, "game object"),
+    ];
+}
+
+/// A class: one of the plugin, of a module of Python, or a type of the interpreter.
 #[derive(Debug, Clone)]
 pub struct PyClass {
-    pub name: String,
+    pub name: Name,
+    pub qualname: Name,
+    /// The module it was made in.
+    pub module: Name,
     pub bases: Vec<ObjId>,
-    pub attrs: BTreeMap<String, PyVal>,
+    /// Itself, then where its attributes are looked for, in this order.
+    pub mro: Vec<ObjId>,
+    pub meta: ObjId,
+    pub attrs: Attrs,
+    /// What its objects are made of.
+    pub base: Kind,
+    /// It is the type of the interpreter itself, not one derived from it.
+    pub native: bool,
+    /// See [`Has`].
+    pub has: u16,
 }
 
-/// Instance of a user-defined Python class.
+/// What a class has or gets from its bases, to know it without a search.
+pub struct Has;
+
+impl Has {
+    pub const GETATTR: u16 = 1;
+    pub const SETATTR: u16 = 2;
+    pub const DELATTR: u16 = 4;
+    /// A property, or another object with `__set__`.
+    pub const DATA: u16 = 8;
+    pub const EQ: u16 = 16;
+    pub const HASH: u16 = 32;
+    /// `__hash__ = None`, or an `__eq__` without a `__hash__`.
+    pub const NO_HASH: u16 = 64;
+    /// `__str__`, `__repr__` or `__format__`.
+    pub const TEXT: u16 = 128;
+    /// `__getitem__`, `__iter__`, `__len__`, `__contains__`...: a class derived from a list or
+    /// dict that changes what these do.
+    pub const ITEMS: u16 = 256;
+    /// Abstract methods without a body.
+    pub const ABSTRACT: u16 = 512;
+    pub const SLOTS: u16 = 1024;
+    pub const NEW: u16 = 2048;
+}
+
+/// What an object has in itself besides its attributes.
+#[derive(Debug, Clone)]
+pub enum Inner {
+    None,
+    /// The value of a class derived from `int`, `str`, `list`, `dict`...
+    Value(PyVal),
+    Exc(Box<ExcData>),
+}
+
+/// What an exception knows.
+#[derive(Debug, Clone)]
+pub struct ExcData {
+    pub args: Vec<PyVal>,
+    pub cause: PyVal,
+    pub context: PyVal,
+    pub suppress: bool,
+    /// Where it was raised.
+    pub frames: Vec<crate::error::CallFrame>,
+}
+
+/// Instance of a class.
 #[derive(Debug, Clone)]
 pub struct PyInstance {
     pub class_id: ObjId,
-    pub attrs: BTreeMap<String, PyVal>,
+    pub attrs: Attrs,
+    /// The attributes, once somebody asked for the `__dict__`.
+    pub dict: Option<ObjId>,
+    pub inner: Inner,
 }
 
 /// Mutable hook event object exposed to `@mod.hook(...)` callbacks.
@@ -198,11 +580,11 @@ pub struct PyEventObj {
     pub phase: HookPhase,
     pub fields: BTreeMap<String, PyVal>,
     pub single_player_slot: Option<u8>,
-    pub mutated_damage: Option<f32>,
-    pub mutated_hitgroup: Option<i32>,
-    pub mutated_message: Option<String>,
-    pub mutated_price: Option<i32>,
-    pub mutated_should_collide: Option<bool>,
+    /// What a hook wrote into the fields that can be changed, see [`crate::events`]. An event has
+    /// at most one of each kind.
+    pub new_int: Option<i32>,
+    pub new_float: Option<f32>,
+    pub new_text: Option<String>,
 }
 
 /// Paginated GoldSrc menu builder exposed as `cs16.Menu`.
@@ -218,6 +600,8 @@ pub struct PyMenuObj {
     pub exit_label: Option<String>,
     pub number_color: String,
     pub created_id: Option<u32>,
+    /// All that it made on the server and that are still there, by the last `show`.
+    pub shown: Vec<u32>,
 }
 
 /// Decorator objects produced by `@mod.info(...)`, `@mod.hook(...)`, etc.
@@ -306,6 +690,130 @@ pub enum NativeObjKind {
     },
 }
 
+/// Which part of a dict a view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Keys,
+    Values,
+    Items,
+}
+
+/// What gives one value after the other.
+#[derive(Debug, Clone)]
+pub enum PyIter {
+    Range {
+        next: i64,
+        step: i64,
+        left: u64,
+    },
+    /// A list or tuple.
+    Seq {
+        of: PyVal,
+        at: usize,
+    },
+    Text {
+        text: String,
+        at: usize,
+    },
+    Bytes {
+        bytes: Arc<[u8]>,
+        at: usize,
+    },
+    /// `len` is the length at the start: a dict must not grow in a loop over it.
+    Dict {
+        dict: ObjId,
+        what: View,
+        at: usize,
+        len: usize,
+    },
+    Set {
+        set: ObjId,
+        at: usize,
+        len: usize,
+    },
+    Deque {
+        of: ObjId,
+        at: usize,
+        left: usize,
+        changes: u32,
+    },
+    /// Backwards; `left` items are still to come.
+    Reversed {
+        of: PyVal,
+        left: usize,
+    },
+    /// Backwards over a dict.
+    ReversedDict {
+        dict: ObjId,
+        what: View,
+        left: usize,
+    },
+    Enumerate {
+        inner: PyVal,
+        next: PyVal,
+    },
+    Zip {
+        inners: Vec<PyVal>,
+        strict: bool,
+    },
+    Map {
+        func: PyVal,
+        inners: Vec<PyVal>,
+    },
+    Filter {
+        func: PyVal,
+        inner: PyVal,
+    },
+    /// `iter(func, until)`.
+    Call {
+        func: PyVal,
+        until: PyVal,
+    },
+    /// An object that has only `__getitem__`.
+    Index {
+        of: PyVal,
+        at: i64,
+    },
+    Done,
+}
+
+/// An iterator, and how many others are inside each other in it.
+#[derive(Debug, Clone)]
+pub struct IterObj {
+    pub iter: PyIter,
+    pub depth: u8,
+}
+
+/// A generator: its frame and values while it does not run.
+#[derive(Debug, Clone)]
+pub struct PyGen {
+    pub name: Name,
+    pub state: GenState,
+    /// The exception that is being handled in it.
+    pub handled: Option<PyVal>,
+}
+
+#[derive(Debug, Clone)]
+pub enum GenState {
+    /// It has not run yet, or stands at a `yield`.
+    Waiting {
+        frame: Box<Frame>,
+        values: Vec<PyVal>,
+        started: bool,
+    },
+    Running,
+    Done,
+}
+
+/// `list[int]`, `int | None` and the names of `typing`.
+#[derive(Debug, Clone)]
+pub struct PyAlias {
+    pub text: String,
+    pub origin: PyVal,
+    pub args: Vec<PyVal>,
+    pub union: bool,
+}
+
 /// Heap-allocated Python object stored in [`Heap`].
 #[derive(Debug, Clone)]
 pub enum HeapObj {
@@ -322,42 +830,87 @@ pub enum HeapObj {
         receiver: PyVal,
         method: String,
     },
-    Class(PyClass),
+    Class(Box<PyClass>),
     Instance(PyInstance),
     Native(NativeObjKind),
-    EnvScope {
-        vars: BTreeMap<String, PyVal>,
-        parent: Option<ObjId>,
+    /// A function or method of Python itself.
+    Builtin(&'static Native),
+    BoundBuiltin {
+        receiver: PyVal,
+        native: &'static Native,
     },
+    BigInt(BigInt),
+    Bytes(Arc<[u8]>),
+    FrozenSet(Vec<PyKey>),
+    Range {
+        start: i64,
+        stop: i64,
+        step: i64,
+    },
+    Slice(Box<[PyVal; 3]>),
+    Iter(IterObj),
+    Generator(PyGen),
+    View {
+        dict: ObjId,
+        what: View,
+    },
+    Deque {
+        items: VecDeque<PyVal>,
+        most: Option<usize>,
+        /// Counts up with every change, which must not happen in a loop over it.
+        changes: u32,
+    },
+    Property(Box<[PyVal; 4]>),
+    StaticMethod(PyVal),
+    ClassMethod(PyVal),
+    /// The attributes behind `class` in the order of the classes of `kind`.
+    Super {
+        class: ObjId,
+        receiver: PyVal,
+        kind: ObjId,
+    },
+    Alias(Box<PyAlias>),
+    /// A variable that several functions share.
+    Cell(PyVal),
+    /// A module of Python, by its number in `PyVm::libs`.
+    Lib(u32),
+    /// The variables in the body of a class while it runs.
+    Names(Attrs),
+    Ellipsis,
+    NotImplemented,
+}
+
+fn vals_size(items: &[PyVal]) -> usize {
+    items
+        .iter()
+        .fold(0usize, |n, v| n.saturating_add(v.approx_size()))
 }
 
 impl HeapObj {
     pub fn approx_size(&self) -> usize {
         match self {
-            Self::List(items) => 48usize.saturating_add(
-                items
-                    .iter()
-                    .fold(0usize, |acc, v| acc.saturating_add(v.approx_size())),
-            ),
-            Self::Dict(entries) => {
-                64usize.saturating_add(entries.iter().fold(0usize, |acc, (k, v)| {
-                    acc.saturating_add(k.approx_size())
-                        .saturating_add(v.approx_size())
-                }))
+            Self::List(items) => 48usize.saturating_add(vals_size(items)),
+            Self::Deque { items, .. } => {
+                let (a, b) = items.as_slices();
+                64usize
+                    .saturating_add(vals_size(a))
+                    .saturating_add(vals_size(b))
             }
-            Self::Set(items) => 48usize.saturating_add(
-                items
+            Self::Dict(entries) => {
+                64 + entries.iter().fold(0usize, |n, (k, v)| {
+                    n.saturating_add(k.approx_size())
+                        .saturating_add(v.approx_size())
+                })
+            }
+            Self::Set(items) | Self::FrozenSet(items) => {
+                48 + items
                     .iter()
-                    .fold(0usize, |acc, k| acc.saturating_add(k.approx_size())),
-            ),
-            Self::Function(f) => 128usize
-                .saturating_add(f.body.len().saturating_mul(48))
-                .saturating_add(
-                    f.defaults
-                        .iter()
-                        .flatten()
-                        .fold(0usize, |acc, v| acc.saturating_add(v.approx_size())),
-                ),
+                    .fold(0usize, |n, k| n.saturating_add(k.approx_size()))
+            }
+            Self::Function(f) => {
+                let inside = vals_size(&f.defaults) + vals_size(&f.named_defaults);
+                128 + inside + f.cells.len() * 8 + f.attrs.bytes()
+            }
             Self::BoundMethod { receiver, func } => 48usize
                 .saturating_add(receiver.approx_size())
                 .saturating_add(func.approx_size()),
@@ -365,29 +918,28 @@ impl HeapObj {
             Self::BoundNativeMethod { receiver, method } => 48usize
                 .saturating_add(receiver.approx_size())
                 .saturating_add(method.len()),
-            Self::Class(c) => 96usize
-                .saturating_add(c.bases.len().saturating_mul(8))
-                .saturating_add(c.attrs.iter().fold(0usize, |acc, (k, v)| {
-                    acc.saturating_add(24usize.saturating_add(k.len()))
-                        .saturating_add(v.approx_size())
-                })),
+            Self::BoundBuiltin { receiver, .. } => 48usize.saturating_add(receiver.approx_size()),
+            Self::Class(c) => 96 + (c.bases.len() + c.mro.len()) * 8 + c.attrs.bytes(),
             Self::Instance(i) => {
-                64usize.saturating_add(i.attrs.iter().fold(0usize, |acc, (k, v)| {
-                    acc.saturating_add(24usize.saturating_add(k.len()))
-                        .saturating_add(v.approx_size())
-                }))
+                let inner = match &i.inner {
+                    Inner::None => 0,
+                    Inner::Value(value) => value.approx_size(),
+                    Inner::Exc(exc) => 96 + vals_size(&exc.args) + exc.frames.len() * 32,
+                };
+                64usize
+                    .saturating_add(i.attrs.bytes())
+                    .saturating_add(inner)
             }
             Self::Native(NativeObjKind::Module { attrs, .. }) => {
-                64usize.saturating_add(attrs.iter().fold(0usize, |acc, (k, v)| {
-                    acc.saturating_add(24usize.saturating_add(k.len()))
-                        .saturating_add(v.approx_size())
-                }))
+                64 + attrs
+                    .iter()
+                    .fold(0usize, |n, (k, v)| n + 24 + k.len() + v.approx_size())
             }
             Self::Native(NativeObjKind::Event(ev)) => {
-                128usize.saturating_add(ev.fields.iter().fold(0usize, |acc, (k, v)| {
-                    acc.saturating_add(24usize.saturating_add(k.len()))
-                        .saturating_add(v.approx_size())
-                }))
+                128 + ev
+                    .fields
+                    .iter()
+                    .fold(0usize, |n, (k, v)| n + 24 + k.len() + v.approx_size())
             }
             Self::Native(NativeObjKind::ExceptionObj { kind, message }) => 64usize
                 .saturating_add(kind.len())
@@ -395,92 +947,210 @@ impl HeapObj {
             Self::Native(NativeObjKind::Pattern(pattern)) => pattern.bytes(),
             Self::Native(NativeObjKind::Match(found)) => found.bytes(),
             Self::Native(_) => 128,
-            Self::EnvScope { vars, .. } => {
-                64usize.saturating_add(vars.iter().fold(0usize, |acc, (k, v)| {
-                    acc.saturating_add(24usize.saturating_add(k.len()))
-                        .saturating_add(v.approx_size())
-                }))
-            }
+            Self::BigInt(n) => 32 + n.parts() * 4,
+            Self::Bytes(bytes) => 40 + bytes.len(),
+            Self::Slice(parts) => 24 + vals_size(&parts[..]),
+            Self::Property(parts) => 24 + vals_size(&parts[..]),
+            Self::Iter(it) => 48 + it.iter.bytes(),
+            Self::Generator(g) => match &g.state {
+                GenState::Waiting { values, .. } => 160usize.saturating_add(vals_size(values)),
+                _ => 64,
+            },
+            Self::StaticMethod(v) | Self::ClassMethod(v) | Self::Cell(v) => 24 + v.approx_size(),
+            Self::Super { receiver, .. } => 48 + receiver.approx_size(),
+            Self::Alias(alias) => 64 + alias.text.len() + vals_size(&alias.args),
+            Self::Names(attrs) => 48 + attrs.bytes(),
+            Self::Builtin(_)
+            | Self::Range { .. }
+            | Self::View { .. }
+            | Self::Lib(_)
+            | Self::Ellipsis
+            | Self::NotImplemented => 48,
         }
     }
 
     fn trace_children(&self, stack: &mut Vec<ObjId>) {
-        let push_val = |v: &PyVal, s: &mut Vec<ObjId>| collect_val_handles(v, s);
+        let all = |items: &[PyVal], stack: &mut Vec<ObjId>| {
+            for v in items {
+                collect_val_handles(v, stack);
+            }
+        };
         match self {
-            Self::List(items) => {
-                for v in items {
-                    push_val(v, stack);
-                }
+            Self::List(items) => all(items, stack),
+            Self::Deque { items, .. } => {
+                let (a, b) = items.as_slices();
+                all(a, stack);
+                all(b, stack);
             }
             Self::Dict(entries) => {
-                for (_, v) in entries {
-                    push_val(v, stack);
+                for (k, v) in entries {
+                    collect_key_handles(k, stack);
+                    collect_val_handles(v, stack);
                 }
             }
-            Self::Set(_) | Self::NativeFn(_) => {}
+            Self::Set(keys) | Self::FrozenSet(keys) => {
+                for k in keys {
+                    collect_key_handles(k, stack);
+                }
+            }
             Self::Function(f) => {
-                if let Some(c) = f.closure {
-                    stack.push(c);
-                }
-                for d in f.defaults.iter().flatten() {
-                    push_val(d, stack);
-                }
+                stack.extend(&f.cells);
+                all(&f.defaults, stack);
+                all(&f.named_defaults, stack);
+                f.attrs
+                    .iter()
+                    .for_each(|(_, v)| collect_val_handles(v, stack));
             }
             Self::BoundMethod { receiver, func } => {
-                push_val(receiver, stack);
-                push_val(func, stack);
+                collect_val_handles(receiver, stack);
+                collect_val_handles(func, stack);
             }
-            Self::BoundNativeMethod { receiver, .. } => {
-                push_val(receiver, stack);
+            Self::BoundNativeMethod { receiver, .. } | Self::BoundBuiltin { receiver, .. } => {
+                collect_val_handles(receiver, stack);
             }
             Self::Class(c) => {
-                stack.extend(c.bases.iter().copied());
-                for v in c.attrs.values() {
-                    push_val(v, stack);
-                }
+                stack.extend(c.bases.iter().chain(&c.mro));
+                stack.push(c.meta);
+                c.attrs
+                    .iter()
+                    .for_each(|(_, v)| collect_val_handles(v, stack));
             }
             Self::Instance(i) => {
                 stack.push(i.class_id);
-                for v in i.attrs.values() {
-                    push_val(v, stack);
+                stack.extend(i.dict);
+                i.attrs
+                    .iter()
+                    .for_each(|(_, v)| collect_val_handles(v, stack));
+                match &i.inner {
+                    Inner::None => {}
+                    Inner::Value(v) => collect_val_handles(v, stack),
+                    Inner::Exc(exc) => {
+                        all(&exc.args, stack);
+                        collect_val_handles(&exc.cause, stack);
+                        collect_val_handles(&exc.context, stack);
+                    }
                 }
             }
             Self::Native(NativeObjKind::Module { attrs, .. }) => {
-                for v in attrs.values() {
-                    push_val(v, stack);
-                }
+                attrs.values().for_each(|v| collect_val_handles(v, stack));
             }
             Self::Native(NativeObjKind::Event(ev)) => {
-                for v in ev.fields.values() {
-                    push_val(v, stack);
-                }
+                ev.fields
+                    .values()
+                    .for_each(|v| collect_val_handles(v, stack));
             }
             Self::Native(NativeObjKind::Menu(m)) => {
-                if let Some(ref cb) = m.callback {
-                    push_val(cb, stack);
-                }
+                m.callback
+                    .iter()
+                    .for_each(|v| collect_val_handles(v, stack));
             }
-            Self::Native(_) => {}
-            Self::EnvScope { vars, parent } => {
-                if let Some(p) = parent {
-                    stack.push(*p);
+            Self::Slice(parts) => all(&parts[..], stack),
+            Self::Property(parts) => all(&parts[..], stack),
+            Self::Iter(it) => it.iter.trace(stack),
+            Self::Generator(g) => {
+                if let GenState::Waiting { values, frame, .. } = &g.state {
+                    all(values, stack);
+                    stack.extend(frame.names);
                 }
-                for v in vars.values() {
-                    push_val(v, stack);
-                }
+                g.handled.iter().for_each(|v| collect_val_handles(v, stack));
             }
+            Self::View { dict, .. } => stack.push(*dict),
+            Self::StaticMethod(v) | Self::ClassMethod(v) | Self::Cell(v) => {
+                collect_val_handles(v, stack);
+            }
+            Self::Super {
+                class,
+                receiver,
+                kind,
+            } => {
+                stack.extend([*class, *kind]);
+                collect_val_handles(receiver, stack);
+            }
+            Self::Alias(alias) => {
+                collect_val_handles(&alias.origin, stack);
+                all(&alias.args, stack);
+            }
+            Self::Names(attrs) => {
+                attrs
+                    .iter()
+                    .for_each(|(_, v)| collect_val_handles(v, stack));
+            }
+            Self::NativeFn(_)
+            | Self::Native(_)
+            | Self::Builtin(_)
+            | Self::BigInt(_)
+            | Self::Bytes(_)
+            | Self::Range { .. }
+            | Self::Lib(_)
+            | Self::Ellipsis
+            | Self::NotImplemented => {}
         }
     }
 }
 
-/// Owned object arena with exact memory cap tracking and between-call mark-and-sweep GC.
+impl PyIter {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Seq { of, .. } | Self::Reversed { of, .. } => of.approx_size(),
+            Self::Text { text, .. } => text.len(),
+            Self::Zip { inners, .. } | Self::Map { inners, .. } => inners.len() * 24,
+            _ => 24,
+        }
+    }
+
+    fn trace(&self, stack: &mut Vec<ObjId>) {
+        match self {
+            Self::Seq { of, .. } | Self::Reversed { of, .. } | Self::Index { of, .. } => {
+                collect_val_handles(of, stack);
+            }
+            Self::Dict { dict, .. } | Self::ReversedDict { dict, .. } => stack.push(*dict),
+            Self::Set { set: of, .. } | Self::Deque { of, .. } => stack.push(*of),
+            Self::Enumerate { inner, next } => {
+                collect_val_handles(inner, stack);
+                collect_val_handles(next, stack);
+            }
+            Self::Zip { inners, .. } => {
+                inners.iter().for_each(|v| collect_val_handles(v, stack));
+            }
+            Self::Map { func, inners } => {
+                collect_val_handles(func, stack);
+                inners.iter().for_each(|v| collect_val_handles(v, stack));
+            }
+            Self::Filter { func, inner } => {
+                collect_val_handles(func, stack);
+                collect_val_handles(inner, stack);
+            }
+            Self::Call { func, until } => {
+                collect_val_handles(func, stack);
+                collect_val_handles(until, stack);
+            }
+            Self::Range { .. } | Self::Text { .. } | Self::Bytes { .. } | Self::Done => {}
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Slot {
+    obj: Option<HeapObj>,
+    /// The count of objects when it was made.
+    born: u64,
+}
+
+/// Owned object arena with exact memory cap tracking and mark-and-sweep GC.
 #[derive(Debug)]
 pub struct Heap {
-    slots: Vec<Option<HeapObj>>,
+    slots: Vec<Slot>,
     free_list: Vec<usize>,
     live_count: usize,
     approx_bytes: usize,
     max_bytes: usize,
+    born: u64,
+    /// The bytes of what was made since the last collection.
+    fresh: usize,
+    /// The bytes of the interpreter itself.
+    base: usize,
+    /// While something is made for the interpreter itself: the bytes of the plugin.
+    before: Option<usize>,
 }
 
 impl Heap {
@@ -491,11 +1161,23 @@ impl Heap {
             live_count: 0,
             approx_bytes: 0,
             max_bytes: max_bytes.max(65_536),
+            born: 0,
+            fresh: 0,
+            base: 0,
+            before: None,
         }
     }
 
+    /// The bytes of what the plugin made.
     pub fn approx_bytes(&self) -> usize {
-        self.approx_bytes + self.slots.len() * 16
+        match self.before {
+            Some(_) => 0,
+            None => self.all_bytes().saturating_sub(self.base),
+        }
+    }
+
+    fn all_bytes(&self) -> usize {
+        self.approx_bytes + (self.slots.len() - self.free_list.len()) * 16
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -506,48 +1188,112 @@ impl Heap {
         self.live_count
     }
 
-    pub fn alloc(&mut self, obj: HeapObj) -> Result<ObjId, usize> {
-        let sz = obj.approx_size();
-        if self.approx_bytes().saturating_add(sz) > self.max_bytes {
-            return Err(self.max_bytes);
+    /// How many objects were ever made.
+    pub fn born(&self) -> u64 {
+        self.born
+    }
+
+    /// The bytes of what was made since the last collection.
+    pub fn fresh(&self) -> usize {
+        self.fresh
+    }
+
+    /// What comes from now on belongs to the interpreter and not to the plugin. `false`: it does so
+    /// already.
+    pub fn begin_free(&mut self) -> bool {
+        let first = self.before.is_none();
+        if first {
+            self.before = Some(self.approx_bytes());
         }
-        self.approx_bytes = self.approx_bytes.saturating_add(sz);
+        first
+    }
+
+    pub fn end_free(&mut self) {
+        if let Some(plugin) = self.before.take() {
+            self.base = self.all_bytes().saturating_sub(plugin);
+            self.fresh = 0;
+        }
+    }
+
+    pub fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// An object that is there already takes `bytes` more.
+    #[inline]
+    pub fn grow(&mut self, bytes: usize) {
+        self.approx_bytes = self.approx_bytes.saturating_add(bytes);
+        self.fresh = self.fresh.saturating_add(bytes);
+    }
+
+    #[inline]
+    pub fn shrink(&mut self, bytes: usize) {
+        self.approx_bytes = self.approx_bytes.saturating_sub(bytes);
+    }
+
+    /// `size` is its [`approx_size`](HeapObj::approx_size); who calls has looked whether there is
+    /// room for it.
+    pub fn put(&mut self, obj: HeapObj, size: usize) -> ObjId {
+        self.approx_bytes = self.approx_bytes.saturating_add(size);
+        self.fresh = self.fresh.saturating_add(size + 16);
         self.live_count += 1;
+        self.born += 1;
+        let slot = Slot {
+            obj: Some(obj),
+            born: self.born,
+        };
         if let Some(idx) = self.free_list.pop() {
-            self.slots[idx] = Some(obj);
-            Ok(ObjId(idx))
+            self.slots[idx] = slot;
+            ObjId(idx)
         } else {
             let idx = self.slots.len();
-            self.slots.push(Some(obj));
-            Ok(ObjId(idx))
+            self.slots.push(slot);
+            ObjId(idx)
         }
     }
 
+    #[inline]
     pub fn get(&self, id: ObjId) -> Option<&HeapObj> {
-        self.slots.get(id.0).and_then(Option::as_ref)
+        self.slots.get(id.0).and_then(|slot| slot.obj.as_ref())
     }
 
+    #[inline]
     pub fn get_mut(&mut self, id: ObjId) -> Option<&mut HeapObj> {
-        self.slots.get_mut(id.0).and_then(Option::as_mut)
+        self.slots.get_mut(id.0).and_then(|slot| slot.obj.as_mut())
+    }
+
+    /// The object behind a value.
+    #[inline]
+    pub fn of(&self, val: &PyVal) -> Option<&HeapObj> {
+        match val {
+            PyVal::Handle(id) => self.get(*id),
+            _ => None,
+        }
     }
 
     /// Every value that is there.
     pub fn all(&self) -> Vec<PyVal> {
         let slots = self.slots.iter().enumerate();
-        let there = slots.filter(|(_, slot)| slot.is_some());
+        let there = slots.filter(|(_, slot)| slot.obj.is_some());
         there.map(|(at, _)| PyVal::Handle(ObjId(at))).collect()
     }
 
-    /// Recomputes live bytes and sweeps unreachable objects when called between top-level calls.
-    pub fn gc_collect(&mut self, roots: &[PyVal]) {
-        let mut marked = HashSet::with_capacity(self.live_count.min(1024));
+    /// Recomputes live bytes and sweeps unreachable objects. What was made up to `old` stays.
+    pub fn gc_collect(&mut self, roots: &[PyVal], old: u64) {
+        let mut marked = vec![false; self.slots.len()];
         let mut stack = Vec::new();
         for r in roots {
             collect_val_handles(r, &mut stack);
         }
+        if old > 0 {
+            let old = |slot: &Slot| slot.obj.is_some() && slot.born <= old;
+            let slots = self.slots.iter().enumerate();
+            stack.extend(slots.filter(|(_, slot)| old(slot)).map(|(at, _)| ObjId(at)));
+        }
         while let Some(id) = stack.pop() {
-            if !marked.insert(id) {
-                continue;
+            match marked.get_mut(id.0) {
+                Some(mark) if !*mark => *mark = true,
+                _ => continue,
             }
             if let Some(obj) = self.get(id) {
                 obj.trace_children(&mut stack);
@@ -558,28 +1304,54 @@ impl Heap {
         let mut new_live = 0usize;
         self.free_list.clear();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            let id = ObjId(idx);
-            if marked.contains(&id) {
-                if let Some(ref obj) = *slot {
+            match &slot.obj {
+                Some(obj) if marked[idx] => {
                     new_bytes = new_bytes.saturating_add(obj.approx_size());
                     new_live += 1;
                 }
-            } else {
-                *slot = None;
-                self.free_list.push(idx);
+                _ => {
+                    slot.obj = None;
+                    self.free_list.push(idx);
+                }
             }
         }
+        // What is made next goes to the front.
+        self.free_list.reverse();
         self.approx_bytes = new_bytes;
         self.live_count = new_live;
+        self.fresh = 0;
     }
 }
 
-fn collect_val_handles(val: &PyVal, out: &mut Vec<ObjId>) {
+pub fn collect_val_handles(val: &PyVal, out: &mut Vec<ObjId>) {
     match val {
         PyVal::Handle(id) => out.push(*id),
         PyVal::Tuple(items) => {
             for it in items {
                 collect_val_handles(it, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_key_handles(key: &PyKey, out: &mut Vec<ObjId>) {
+    match key {
+        PyKey::Object(key) => {
+            out.push(key.id);
+            match &key.same {
+                Same::Frozen(items) => {
+                    for it in items {
+                        collect_key_handles(it, out);
+                    }
+                }
+                Same::Value(inner) => collect_key_handles(inner, out),
+                _ => {}
+            }
+        }
+        PyKey::Tuple(items) => {
+            for it in items {
+                collect_key_handles(it, out);
             }
         }
         _ => {}

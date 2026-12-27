@@ -1,0 +1,5 @@
+1 h ['_A__x', '__z__', '_y'] 1
+1 ['_A__x', '_B__x', '__z__', '_y']
+'A' object has no attribute '__x'
+3 Outer.Inner Outer.Inner
+f.<locals>.Local False

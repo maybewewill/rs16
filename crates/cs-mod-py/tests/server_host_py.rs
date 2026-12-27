@@ -26,7 +26,7 @@ fn server_mod_host_python_rpc_and_autoreload_preserves_storage() {
     let py_v1 = r#"
 from cs16 import mod, HookAction
 
-@mod.info(id="vip_rpc", name="VIP RPC", version="1.0.0")
+@mod.info(id="vip_rpc", name="VIP RPC", version="1.0.0", permissions=["rpc", "storage"])
 def _meta():
     pass
 
@@ -103,7 +103,7 @@ permissions = ["rpc", "storage", "commands"]
     let py_v2 = r#"
 from cs16 import mod
 
-@mod.info(id="vip_rpc", name="VIP RPC", version="2.0.0")
+@mod.info(id="vip_rpc", name="VIP RPC", version="2.0.0", permissions=["rpc", "storage"])
 def _meta():
     pass
 

@@ -1,0 +1,64 @@
+{"a": 1, "b": [1.5, null, true], "c": {"d": "\u00e9\n\"q\""}, "e": [], "f": {}, "g": [1, 2]}
+{
+  "a": 1,
+  "b": [
+    1.5,
+    null,
+    true
+  ],
+  "c": {
+    "d": "\u00e9\n\"q\""
+  },
+  "e": [],
+  "f": {},
+  "g": [
+    1,
+    2
+  ]
+}
+{"a":1,"b":[1.5,null,true],"c":{"d":"é\n\"q\""},"e":[],"f":{},"g":[1,2]}
+{
+	"a": {
+		"c": 2,
+		"d": 1
+	},
+	"b": 1
+}
+{"1": 4, "null": 3, "1.5": 5} "a/b\\\t\u0001\u007f\ud83c\udf89" [1e+100, 1e+16, 0.1, -0.0, 100000000000000000000] Infinity 5 null [] [] [
+ []
+]
+{'a': [1, 2.5, -300.0, True, False, None, 'xé\n🎉'], 'b': {}} [1, 2] a 12345678901234567890 [nan, inf, -inf] {'a': 2} [1] <class 'float'>
+JSONDecodeError | Expecting value: line 1 column 1 (char 0)
+JSONDecodeError | Expecting value: line 1 column 4 (char 3)
+JSONDecodeError | Expecting ',' delimiter: line 1 column 4 (char 3)
+JSONDecodeError | Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+JSONDecodeError | Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+JSONDecodeError | Expecting ':' delimiter: line 1 column 6 (char 5)
+JSONDecodeError | Illegal trailing comma before end of object: line 1 column 8 (char 7)
+JSONDecodeError | Illegal trailing comma before end of array: line 1 column 3 (char 2)
+JSONDecodeError | Unterminated string starting at: line 1 column 1 (char 0)
+JSONDecodeError | Expecting value: line 1 column 1 (char 0)
+JSONDecodeError | Extra data: line 1 column 2 (char 1)
+JSONDecodeError | Extra data: line 1 column 5 (char 4)
+JSONDecodeError | Invalid \escape: line 1 column 2 (char 1)
+JSONDecodeError | Invalid control character at: line 1 column 2 (char 1)
+JSONDecodeError | Expecting value: line 1 column 7 (char 6)
+JSONDecodeError | Expecting value: line 1 column 1 (char 0)
+JSONDecodeError | Expecting value: line 1 column 2 (char 1)
+JSONDecodeError | Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+JSONDecodeError | Expecting ':' delimiter: line 1 column 5 (char 4)
+JSONDecodeError | Expecting ',' delimiter: line 4 column 4 (char 11)
+JSONDecodeError | Invalid \uXXXX escape: line 1 column 3 (char 2)
+TypeError | Object of type set is not JSON serializable
+TypeError | keys must be str, int, float, bool or None, not tuple
+TypeError | Object of type type is not JSON serializable
+TypeError | the JSON object must be str, bytes or bytearray, not int
+ValueError | Out of range float values are not JSON compliant: nan
+TypeError | the JSON object must be str, bytes or bytearray, not NoneType
+TypeError | Object of type bytes is not JSON serializable
+[{"x": 1}, {"k": {"x": 1}}] {"s": [3]} {"a": 2}
+TypeError | Object of type C is not JSON serializable
+[('a', [('b', 1)])] ['1.5', 20] [('b', 1), ('a', 2)]
+ValueError | Circular reference detected
+Expecting value 8 3 2 True
+{"e": 1, "1": 2} True

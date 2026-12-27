@@ -1,0 +1,3 @@
+print(sum(x for x in range(4)), max((x * -1 for x in range(3)), default=0), sorted((c for c in "bca"), reverse=True), ",".join(str(i) for i in range(3)), dict((k, 1) for k in "ab"), all(x for x in []), any(x > 2 for x in range(4)), list(zip((x for x in "ab"), (y for y in range(2)))), min((abs(x), x) for x in [3, -1, 2]), tuple(i for i in range(3) if i), set(i % 2 for i in range(5)) == {0, 1}, len([*(i for i in range(4))]), *(i for i in "xy"))
+def take(it, n): return [x for _, x in zip(range(n), it)]
+g = (i * i for i in range(100)); print(take(g, 3), take(g, 2)); print(list(map(lambda x, y: x + y, [1, 2], (i for i in (10, 20)))), next((x for x in range(10) if x > 5), None), next((x for x in [] if x), "none"))

@@ -1,0 +1,11 @@
+t <Team.T: 1> 1 ct ct ct ct [<Team.T: 1>, <Team.CT: 2>, <Team.SPEC: 3>] 3 True False True True x t ['T', 'CT', 'SPEC'] t
+1 11 True 11 [<Lvl.LOW: 1>, <Lvl.HIGH: 10>] HIGH 1 <Lvl.LOW: 1> a 11
+Perm.R|X True False Perm.R 5 Perm.RW Perm.W|X False Perm.R
+red True B b
+ValueError 9 is not a valid Team
+KeyError 'X'
+AttributeError cannot reassign member 'T'
+AttributeError <enum 'Enum'> cannot set attribute 'value'
+TypeError '<' not supported between instances of 'Team' and 'Team'
+AttributeError type object 'Team' has no attribute 'NOPE'
+5.97 (0.64, 3.39) U.A

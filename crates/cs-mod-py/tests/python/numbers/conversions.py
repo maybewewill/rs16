@@ -1,0 +1,2 @@
+print(str(5), str(1.5), str(True), repr("a"), int(True), float(3), bool("False"), complex if False else "", bin(10), hex(255), oct(8), bin(-5), chr(65), ord("a"), chr(8364), ascii("é"), int("१२") if False else 12)
+print(float("1_0.5"), int("0b11", 2), int("z", 36), int(b"12"), float(b"1.5"), str(b"a"), "%d" % 3.99, "%s" % None, format(3, "05"), format(3.14159, ".2f"), format("a", ">3"), format(True), format(None))

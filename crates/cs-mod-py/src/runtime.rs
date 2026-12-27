@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cs_mod_api::services::{
-    PluginRuntimeKind, RpcEventSubscriber, RpcExportEntry, SharedPlatformServices,
+    LangCatalog, PluginRuntimeKind, RpcEventSubscriber, RpcExportEntry, SharedPlatformServices,
 };
 use cs_mod_api::{
     ABI_VERSION, DEFAULT_FUEL_PER_FRAME, DEFAULT_MEMORY_BYTES, HookAction, HookId, HookPhase,
-    ModManifest, ModSide, Permission, Permissions,
+    ModManifest, ModSide, Permission, Permissions, RpcValue,
 };
 use cs_mod_host::live::{LiveValue, at_load};
 use cs_mod_host::natives::{ActiveEvent, EngineOp, HookRegistration, RpcDispatcher, TimerRequest};
@@ -196,6 +196,15 @@ pub fn synthesize_manifest_from_py(
     })
 }
 
+/// Whether [`parse_py_permissions`] knows a name.
+pub(crate) fn is_permission(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    match name.strip_prefix("http:") {
+        Some(host) => cs_mod_api::manifest::is_valid_http_host(host),
+        None => Permission::parse(&name).is_some(),
+    }
+}
+
 fn parse_py_permissions(items: &[String]) -> (Permissions, Vec<String>) {
     let mut perms = Permissions::NONE;
     let mut hosts = Vec::new();
@@ -301,6 +310,7 @@ impl PyModInstance {
             None => parse_source(file_name, source)?,
         };
         let mut vm = PyVm::new(mod_id, file_name, max_memory_bytes)?;
+        vm.permissions = (permissions != Permissions::NONE).then_some(permissions);
         vm.exec_program(&program, DEFAULT_FUEL_PER_FRAME, None)?;
         tell_of_yields(mod_id, file_name, &program);
         let mut effective_perms = permissions;
@@ -353,6 +363,7 @@ impl PyModInstance {
     pub fn reload_source(&mut self, new_source: &str) -> Result<(), PyError> {
         let program = parse_source(&self.file_name, new_source)?;
         let mut fresh_vm = PyVm::new(&self.mod_id, &self.file_name, self.max_memory_bytes)?;
+        fresh_vm.permissions = self.vm.permissions;
         fresh_vm.exec_program(&program, DEFAULT_FUEL_PER_FRAME, None)?;
         tell_of_yields(&self.mod_id, &self.file_name, &program);
         {
@@ -439,6 +450,14 @@ fn make_bridge<'a>(
     }
 }
 
+/// How many texts of a dictionary were taken.
+pub(crate) fn load_texts(to: &mut LangCatalog, amxx: bool, text: &str) -> usize {
+    match amxx {
+        true => to.load_amxx_txt_str(text),
+        false => to.load_toml_str(text),
+    }
+}
+
 fn finish_outcome(
     vm: &mut PyVm,
     bridge: HostBridge<'_>,
@@ -499,6 +518,10 @@ impl ModInstance for PyModInstance {
             self.runtime_kind,
             ctx,
         );
+
+        for (amxx, text) in std::mem::take(&mut self.vm.init_texts) {
+            load_texts(&mut bridge.services.lock().lang, amxx, &text);
+        }
 
         // Flush ops & custom weapons queued at top-level import time
         for op in std::mem::take(&mut self.vm.init_ops) {
@@ -900,51 +923,21 @@ impl ModInstance for PyModInstance {
                 let mut mutated = false;
                 if let Some(HeapObj::Native(NativeObjKind::Event(ev_obj))) = self.vm.heap.get(ev_id)
                 {
-                    if let Some(dmg) = ev_obj.mutated_damage {
-                        bridge.override_f32 = Some(dmg);
+                    bridge.override_f32 = ev_obj.new_float;
+                    bridge.override_i32 = ev_obj.new_int;
+                    mutated = ev_obj.new_float.is_some() || ev_obj.new_int.is_some();
+                    if let Some(text) = &ev_obj.new_text {
+                        bridge.override_str = Some(text.clone());
                         mutated = true;
                     }
-                    if let Some(hg) = ev_obj.mutated_hitgroup {
-                        bridge.override_i32 = Some(hg);
-                        mutated = true;
-                    }
-                    if let Some(ref msg) = ev_obj.mutated_message {
-                        bridge.override_str = Some(msg.clone());
-                        mutated = true;
-                    }
-                    if let Some(price) = ev_obj.mutated_price {
-                        bridge.override_i32 = Some(price);
-                        mutated = true;
-                    }
-                    if let Some(sc) = ev_obj.mutated_should_collide {
-                        bridge.override_i32 = Some(i32::from(sc));
-                        mutated = true;
-                    }
-                    if let Some(fov) = ev_obj.fields.get("__mutated_fov").and_then(PyVal::as_float)
-                    {
-                        bridge.override_f32 = Some(fov as f32);
-                        mutated = true;
-                    }
-                    if let Some(vm) = ev_obj
-                        .fields
-                        .get("__mutated_viewmodel")
-                        .and_then(PyVal::as_int)
-                    {
-                        bridge.override_i32 = Some(vm as i32);
-                        mutated = true;
-                    }
-                    if let Some(PyVal::Int(spot)) = ev_obj.fields.get("__mutated_spot") {
-                        bridge.override_i32 = Some(*spot as i32);
-                        mutated = true;
-                    }
-                    if let Some(PyVal::Bool(inc)) = ev_obj.fields.get("__mutated_included") {
-                        bridge.override_i32 = Some(i32::from(*inc));
-                        mutated = true;
-                    }
-                    if let Some(PyVal::Bool(has_data)) = ev_obj.fields.get("__mutated_has_data") {
-                        bridge.override_i32 = Some(i32::from(*has_data));
-                        mutated = true;
-                    }
+                }
+                // A line that the hook of a command returns is the answer.
+                if let PyVal::Str(reply) = ret
+                    && phase == HookPhase::Pre
+                    && matches!(hook, HookId::ClientCommand | HookId::ServerCommand)
+                {
+                    bridge.override_str = Some(reply);
+                    act = HookAction::Handled;
                 }
                 if mutated && act == HookAction::Continue {
                     act = HookAction::Override;
@@ -1087,16 +1080,7 @@ impl ModInstance for PyModInstance {
                 args.push(LiveValue::Text(ctx.event.str_args[0].clone()));
             }
         }
-        // Texts without a number in front of them come after a 0.
-        if !matches!(args.first(), Some(LiveValue::Int(_) | LiveValue::Float(_))) {
-            args.insert(0, LiveValue::Int(0));
-        }
-        let args = args.into_iter().map(|x| live::from_live(&mut self.vm, x));
-        let ret = args.collect::<Result<Vec<_>, _>>().and_then(|args| {
-            self.vm
-                .call_callback_flexible(func, args, Some(&mut bridge))
-        });
-        let ret = match ret {
+        let ret = match call_export(&mut self.vm, func, args, &mut bridge) {
             Ok(v) => v,
             Err(err) => {
                 let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
@@ -1104,18 +1088,12 @@ impl ModInstance for PyModInstance {
             }
         };
         let rc = match ret {
-            PyVal::Int(n) => n as i32,
-            PyVal::Bool(b) => i32::from(b),
-            PyVal::Float(f) => f as i32,
-            PyVal::Str(s) => {
+            RpcValue::Int(n) => n,
+            RpcValue::Str(s) => {
                 bridge.rpc_return_str = Some(s);
                 0
             }
-            PyVal::None => 0,
-            other => {
-                bridge.rpc_return_str = Some(self.vm.val_to_str(&other));
-                0
-            }
+            _ => 0,
         };
         Ok((
             rc,
@@ -1313,6 +1291,29 @@ impl ModInstance for PyModInstance {
     fn rng_seed(&self) -> u64 {
         self.vm.rng_state
     }
+}
+
+/// Calls an exported function as every plugin does; it answers with a whole number or a text.
+pub(crate) fn call_export(
+    vm: &mut PyVm,
+    func: PyVal,
+    mut args: Vec<LiveValue>,
+    host: &mut HostBridge<'_>,
+) -> Result<RpcValue, PyError> {
+    // Texts without a number in front of them come after a 0.
+    if !matches!(args.first(), Some(LiveValue::Int(_) | LiveValue::Float(_))) {
+        args.insert(0, LiveValue::Int(0));
+    }
+    let args = args.into_iter().map(|x| live::from_live(vm, x));
+    let args = args.collect::<Result<Vec<_>, _>>()?;
+    Ok(match vm.call_callback_flexible(func, args, Some(host))? {
+        PyVal::Int(n) => RpcValue::Int(n as i32),
+        PyVal::Bool(b) => RpcValue::Int(b.into()),
+        PyVal::Float(f) => RpcValue::Int(f as i32),
+        PyVal::Str(text) => RpcValue::Str(text),
+        PyVal::None => RpcValue::Int(0),
+        other => RpcValue::Str(vm.val_to_str(&other)),
+    })
 }
 
 fn extract_hook_action(val: &PyVal) -> HookAction {

@@ -6,24 +6,33 @@ use super::*;
 pub(super) const TOPIC: Topic = Topic {
     classes: &[Class {
         name: "Prop",
+        params: &[
+            "model",
+            "solid?",
+            "falls?",
+            "size?",
+            "animation?",
+            "keep?",
+            "name?",
+        ],
         new: Some(new),
         methods: &[
             Method("on_touch", "prop_touch", &["func"], from_live),
             Method("on_use", "prop_use", &["func"], from_live),
             Method("on_arrive", "prop_arrive", &["func"], from_live),
-            Method("add", "prop_add", &["at", "yaw"], from_live),
+            Method("add", "prop_add", &["at", "yaw?"], from_live),
             Method("all", "prop_all", &[], from_live),
             Method("clear", "prop_clear", &[], from_live),
             Method(
                 "animate",
                 "prop_animate",
-                &["entity", "animation", "speed"],
+                &["entity", "animation", "speed?"],
                 from_live,
             ),
             Method(
                 "move",
                 "prop_move",
-                &["entity", "points", "seconds", "loop", "turn"],
+                &["entity", "points", "seconds", "loop?", "turn?"],
                 from_live,
             ),
             Method("stop", "prop_stop", &["entity"], yes_no),
@@ -33,29 +42,27 @@ pub(super) const TOPIC: Topic = Topic {
     ..Topic::EMPTY
 };
 
-const PARAMS: &[(&str, Option<&str>)] = &[
-    ("model", None),
-    ("solid", None),
-    ("falls", None),
-    ("size", None),
-    ("animation", None),
-    ("keep", None),
-    ("name", None),
-];
-
 /// `Prop("models/w_c4.mdl", ...)`: without a name it is called as its model.
 fn new(
     vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<LiveValue, PyError> {
-    let mut args = fields(vm, "Prop", PARAMS, args, kwargs)?;
+    let mut args = fields(vm, args, &[])?;
     let name = match args.pop() {
         Some(LiveValue::None) | None => args[0].clone(),
         Some(name) => name,
     };
     args.insert(0, name.clone());
-    call(vm, host, "prop_open", &args)?;
+    let names = [
+        "name",
+        "model",
+        "solid",
+        "falls",
+        "size",
+        "animation",
+        "keep",
+    ];
+    call(vm, host, "prop_open", &args).map_err(|e| by_name(e, "Prop(): ", 0, &names))?;
     Ok(name)
 }

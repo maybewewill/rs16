@@ -1,0 +1,53 @@
+1
+checked 1
+ValueError: negative
+checked -1
+TypeError: int wanted, got str
+checked 'a'
+TypeError: int wanted, got NoneType
+checked None
+True ('list index out of range',) True list index out of range
+AttributeError | 'A' object has no attribute 'x'
+AttributeError | type object 'A' has no attribute 'y'
+TypeError | 'A' object is not callable
+TypeError | 'A' object is not subscriptable
+TypeError | object of type 'A' has no len()
+TypeError | unsupported operand type(s) for +: 'A' and 'int'
+TypeError | '<' not supported between instances of 'A' and 'A'
+TypeError | 'A' object is not iterable
+TypeError | argument of type 'A' is not a container or iterable
+TypeError | bad operand type for unary -: 'A'
+TypeError | int() argument must be a string, a bytes-like object or a real number, not 'A'
+TypeError | A() takes no arguments
+AttributeError | 'NoneType' object has no attribute 'x'
+TypeError | 'NoneType' object is not subscriptable
+TypeError | 'NoneType' object is not callable
+TypeError | unsupported operand type(s) for +: 'NoneType' and 'int'
+AttributeError | 'list' object has no attribute 'x'
+AttributeError | 'int' object has no attribute 'foo'
+AttributeError | 'builtin_function_or_method' object has no attribute 'x'
+TypeError | bad operand type for abs(): 'str'
+TypeError | isinstance() arg 2 must be a type, a tuple of types, or a union
+AttributeError | 'int' object has no attribute 'zz'
+TypeError | can only join an iterable
+TypeError | 'str' object cannot be interpreted as an integer
+ValueError | range() arg 3 must not be zero
+TypeError | 'int' object is not iterable
+TypeError | 'int' object is not iterable
+TypeError | map() must have at least two arguments.
+TypeError | 'set' object is not reversible
+TypeError | 'list' object is not an iterator
+TypeError | unsupported operand type(s) for +: 'int' and 'str'
+TypeError | min expected at least 1 argument, got 0
+TypeError | 'int' object is not iterable
+TypeError | int() argument must be a string, a bytes-like object or a real number, not 'list'
+TypeError | unhashable type: 'dict'
+TypeError | unsupported operand type(s) for divmod(): 'str' and 'int'
+TypeError | type str doesn't define __round__ method
+TypeError | 'int' object is not iterable
+TypeError | list expected at most 1 argument, got 2
+TypeError | bool expected at most 1 argument, got 2
+TypeError | str expected at most 3 arguments, got 4
+TypeError | type() takes 1 or 3 arguments
+RuntimeError | super(): no arguments
+fine

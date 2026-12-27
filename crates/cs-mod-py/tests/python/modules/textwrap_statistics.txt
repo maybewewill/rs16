@@ -1,0 +1,13 @@
+['The quick brown fox', 'jumped over the lazy', 'dog and ran away', 'from the well-known', 'farmer.']
+The quick brown fox jumped
+over the lazy dog and ran away
+from the well-known farmer.
+The quick brown fox [...]
+'\na\n  b\n\nc\n' '> a\n\n> b' ['abcd', 'efgh', 'ij', 'klm'] [] * a
+  b
+  c
+2.8 3 4 1.303840481 1.166190379 2.5 2 2.0 1.7 ['a', 'b'] 1.5 2 [1.5, 3.0, 4.5] 48.0
+mean requires at least one data point
+no median for empty data
+no mode for empty data
+stdev requires at least two data points

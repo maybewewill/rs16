@@ -1,0 +1,25 @@
+[3, 1, 2, 4, 5, 6, 8] 9 0 2 1 7
+[1, 2, 3, 4, 5, 6]
+[6, 5, 4, 3, 2, 1] [6, 4, 2] [2, 1] [] [6, 5, 4, 3, 2] [5, 4]
+[6, 'a', 'b', 'c', 3, 2, 1]
+[0, 'a', 0, 'c', 0, 2, 0]
+['a', 0, 2, 0]
+[8, 'a', 0, 2, 0, 7] [8, 'a', 0, 2, 0, 7, 8, 'a', 0, 2, 0, 7] [1, 2] True
+[] True
+True True True True [1, 5] 1 13 [1, 2]
+[[1, 0], [0, 0]] [[1, 0], [1, 0]]
+[3, 2, 1] ['a', 'b', 'c'] [(1, 'b'), (2, 'a')] ['A', 'b', 'c'] [1, 2, -3] [3, 2, 1] True True [(1, 'a'), (2, 'b')] ['1', '2'] [1, 2] [0, 1, 2] ['a', 'b', 'c'] [0, 3, 6, 9] [[], [0], [0, 1]]
+ValueError list.remove(x): x not in list
+IndexError pop from empty list
+IndexError list index out of range
+ValueError list.index(x): x not in list
+TypeError list indices must be integers or slices, not str
+TypeError can only concatenate list (not "tuple") to list
+TypeError '<' not supported between instances of 'str' and 'int'
+TypeError '<' not supported between instances of 'int' and 'str'
+ValueError max() iterable argument is empty
+TypeError list indices must be integers or slices, not float
+TypeError 'int' object is not iterable
+IndexError pop index out of range
+AttributeError 'list' object has no attribute 'foo'
+TypeError unsupported operand type(s) for +: 'int' and 'str'

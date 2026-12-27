@@ -1,0 +1,29 @@
+P(x=1, y=2, tags=[]) True True 2 5 {'x': 1, 'y': 2, 'tags': []} (1, 2, []) P(x=9, y=2, tags=[]) ['x', 'y', 'tags'] True False
+[] P(x=1, y=2, tags=[1]) P(x=3, y=0, tags=['a']) ('x', 'y', 'tags')
+True [V(major=1, minor=0, name=''), V(major=1, minor=5, name=''), V(major=2, minor=0, name='')] True V(major=3, minor=0, name='')
+F(a=1) True 1
+FrozenInstanceError | cannot assign to field 'a'
+FrozenInstanceError | cannot delete field 'a'
+TypeError | P.__init__() missing 1 required positional argument: 'x'
+TypeError | P.__init__() takes from 2 to 4 positional arguments but 5 were given
+TypeError | P.__init__() got an unexpected keyword argument 'z'
+TypeError | unhashable type: 'P'
+TypeError | '<' not supported between instances of 'V' and 'int'
+TypeError | asdict() should be called on dataclass instances
+TypeError | F.__init__() got an unexpected keyword argument 'q'
+Post(w=2, h=3, area=6) 60
+Kid(a=1, b=2, c=3) Kid(a=5, b=6, c=7) True
+TypeError | Kid.__init__() takes from 1 to 3 positional arguments but 4 were given
+Tree(v=1, kids=[Tree(v=2, kids=[]), Tree(v=3, kids=[Tree(v=4, kids=[])])])
+{'v': 1, 'kids': [{'v': 2, 'kids': []}, {'v': 3, 'kids': [{'v': 4, 'kids': []}]}]}
+ValueError | mutable default <class 'list'> for field x is not allowed: use default_factory
+TypeError | non-default argument 'y' follows default argument 'x'
+False NoEq(x=1)
+Sl(x=4)
+AttributeError | 'Sl' object has no attribute 'q' and no __dict__ for setting new attributes
+Kw(a=1, b=2)
+TypeError | Kw.__init__() takes 1 positional argument but 2 were given
+TypeError | Kw.__init__() missing 1 required keyword-only argument: 'a'
+M(x=1, y=5)
+own
+y 2

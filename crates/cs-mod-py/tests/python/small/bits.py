@@ -1,0 +1,1 @@
+FL = {"duck": 1, "ground": 2, "jump": 4}; b = FL["duck"] | FL["jump"]; print(b, [n for n, f in FL.items() if b & f], b & ~FL["duck"], b ^ 7, bool(b & FL["ground"]), f"{b:03b}", bin(b).count("1"), 1 << 3, -1 & 0xFF, int("101", 2), 0b11 << 2)

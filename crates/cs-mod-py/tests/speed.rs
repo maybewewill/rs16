@@ -371,3 +371,121 @@ fn an_endless_typed_line() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Plugin code of every kind, without a server around it: (name, passes, source). `work()` is one
+/// pass.
+const WORK: &[(&str, u32, &str)] = &[
+    (
+        "loops and numbers",
+        20,
+        r#"
+def work():
+    total = 0
+    for i in range(3000):
+        if i % 3 == 0:
+            total += i * 2
+        else:
+            total -= 1
+    n = 0
+    while n < 2000:
+        n += 1
+    return total
+"#,
+    ),
+    (
+        "calls",
+        20,
+        r#"
+def add(a, b=1):
+    return a + b
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def work():
+    x = 0
+    for i in range(1500):
+        x = add(x, i)
+        x = add(x)
+    return x + fib(14)
+"#,
+    ),
+    (
+        "lists, dicts and texts",
+        20,
+        r#"
+def work():
+    seen = {}
+    words = "the quick brown fox jumps over the lazy dog the end".split()
+    for i in range(60):
+        for w in words:
+            seen[w] = seen.get(w, 0) + 1
+    names = [w.upper() for w in words if len(w) > 3]
+    pairs = sorted(seen.items(), key=lambda p: (-p[1], p[0]))
+    text = ", ".join([f"{k}={v}" for k, v in pairs])
+    rows = []
+    for i in range(300):
+        rows.append((i % 7, str(i)))
+    rows.sort()
+    return len(text) + len(names) + len(rows)
+"#,
+    ),
+    (
+        "classes",
+        20,
+        r#"
+class Body:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+        self.hits = 0
+
+    def move(self, dx, dy):
+        self.x += dx
+        self.y += dy
+        return self.x * self.x + self.y * self.y
+
+    def hit(self):
+        self.hits += 1
+
+def work():
+    all = [Body(i, i * 2) for i in range(20)]
+    far = 0
+    for step in range(40):
+        for b in all:
+            if b.move(1, -1) > 500:
+                b.hit()
+                far += 1
+    return far + sum([b.hits for b in all])
+"#,
+    ),
+];
+
+/// The time and the steps of plugin code alone. `OPT=1` in the name of the profile changes the
+/// numbers, so compare only runs of the same build.
+#[test]
+#[ignore = "a measurement"]
+fn plugin_code_alone() {
+    use cs_mod_py::{parser::parse_source, vm::PyVm};
+    for (name, passes, source) in WORK {
+        let text = format!("{source}\nfor _ in range({passes}):\n    result = work()\n");
+        let program = parse_source("work.py", &text).unwrap();
+        let mut best = f64::MAX;
+        let mut fuel = 0;
+        for _ in 0..7 {
+            let mut vm = PyVm::new("work", "work.py", 64 << 20).unwrap();
+            let start = Instant::now();
+            vm.exec_program(&program, 100_000_000, None).unwrap();
+            best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+            fuel = vm.fuel_used();
+        }
+        let each = f64::from(*passes);
+        println!(
+            "{name}: {:.3} ms and {:.0} steps for one pass",
+            best / each,
+            fuel as f64 / each
+        );
+    }
+}

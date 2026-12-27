@@ -1,0 +1,4 @@
+Khoor, Zruog! Hello, World!
+{'the': 3, 'cat': 1, 'and': 2, 'dog': 1, 'bird': 1} [('the', 3), ('and', 2)] the The Cat And The Dog And The Bird ['bird', 'the', 'and', 'dog', 'the', 'and', 'cat', 'the']
+True False
+True

@@ -1,0 +1,14 @@
+{'a': 1, 'b': 2, 'c': 3} 3 1 None 0 True False
+['a', 'b', 'c'] ['a', 'b', 'c'] [1, 2, 3] [('a', 1), ('b', 2), ('c', 3)] dict_keys(['a', 'b', 'c']) dict_values([1, 2, 3]) dict_items([('a', 1), ('b', 2), ('c', 3)])
+1 None ('c', 3) {'b': 2}
+{'b': 2, 'x': 1, 'y': 2, 'z': 3, 'n': []} 1 [] {'b': 2, 'x': 1, 'y': 2, 'z': 3, 'n': []}
+{'a': 1} {1: 2} {1: 2, 'b': 3} {'a': 1, 'b': 2} {'a': None, 'b': None} {1: 0, 2: 0}
+{'a': 3, 'b': 2} {'a': 1, 'b': 2} {1: 'c'}
+{'a': 1, 'b': 2} True False False
+b x y z n b 2;x 1;y 2;z 3;n [];
+{'b': 2, 'y': 2, 'z': 3, 'n': []} True
+{}
+{(1, 2): 't', None: 'n', 1.5: 'f', frozenset({1}): 's'} 4
+['b', 'a'] {'a'} True set()
+{'k': [1, 2]}
+dict_keys dict_items 1 True True

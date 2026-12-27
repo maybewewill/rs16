@@ -1,0 +1,27 @@
+try 0
+else
+finally
+try 1
+except one
+finally
+try 2
+finally
+end handled ret
+try 3
+finally
+outer 'three' KeyError('three') ('three',)
+body 0
+fin 0
+fin 1
+fin 2
+2
+clean
+lost
+again division by zero
+b ValueError('a') ValueError('a') True
+b None ValueError('a')
+None True
+name 'e' is not defined
+10.0
+ZeroDivisionError
+TypeError

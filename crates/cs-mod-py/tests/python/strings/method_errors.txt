@@ -1,0 +1,29 @@
+ValueError | substring not found
+ValueError | empty separator
+TypeError | sequence item 0: expected str instance, int found
+TypeError | can only join an iterable
+AttributeError | 'str' object has no attribute 'foo'
+TypeError | str.upper() takes no arguments (1 given)
+TypeError | replace() takes at least 2 positional arguments (1 given)
+IndexError | string index out of range
+TypeError | string indices must be integers, not 'str'
+TypeError | string indices must be integers, not 'float'
+TypeError | 'str' object cannot be interpreted as an integer
+TypeError | The fill character must be exactly one character long
+TypeError | startswith first arg must be str or a tuple of str, not int
+TypeError | startswith first arg must be str or a tuple of str, not list
+TypeError | strip arg must be None or str
+TypeError | count() argument 1 must be str, not int
+TypeError | can't multiply sequence by non-int of type 'str'
+TypeError | can't multiply sequence by non-int of type 'float'
+TypeError | 'in <string>' requires string as left operand, not int
+TypeError | unsupported operand type(s) for -: 'str' and 'str'
+TypeError | 'str' object is not callable
+LookupError | unknown encoding: nothing
+UnicodeEncodeError | 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+UnicodeDecodeError | 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+TypeError | removeprefix() argument must be str, not int
+TypeError | descriptor 'lower' for 'str' objects doesn't apply to a 'int' object
+TypeError | can only join an iterable
+TypeError | 'str' object does not support item assignment
+TypeError | 'str' object doesn't support item deletion

@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use cs_mod_host::live::{LiveError, LiveValue, at_load};
+use cs_mod_host::live::{LiveError, LiveValue, Trial, at_load};
 use cs_mod_host::natives::EngineOp;
 
-use crate::bindings::py_vec3;
+use crate::bindings::{may_at_load, py_vec3};
 use crate::error::PyError;
+use crate::signature::{self, Args, Params};
 use crate::value::{HeapObj, NativeObjKind, PyVal};
 use crate::vm::{HostBridge, PyVm};
 
@@ -111,13 +112,14 @@ pub(crate) struct Topic {
     pub entity: &'static [Method],
     pub player_attrs: &'static [Attr],
     /// Methods of `mod` that do more than pass their arguments on.
-    pub custom: &'static [(&'static str, Custom)],
+    pub custom: &'static [(&'static str, Params, Custom)],
     pub classes: &'static [Class],
 }
 
 /// A class of objects that keep something together on the server.
 pub(crate) struct Class {
     pub name: &'static str,
+    pub params: Params,
     /// Makes the key of a new object, with which its live calls start: one value, a list of
     /// them, or nothing if they do not need one. `None` when only other objects give such objects.
     pub new: Option<New>,
@@ -131,6 +133,7 @@ pub(crate) struct Class {
 impl Class {
     pub const EMPTY: Self = Self {
         name: "",
+        params: &[],
         new: None,
         methods: &[],
         attrs: None,
@@ -138,12 +141,8 @@ impl Class {
     };
 }
 
-pub(crate) type New = fn(
-    &mut PyVm,
-    Vec<PyVal>,
-    BTreeMap<String, PyVal>,
-    Option<&mut HostBridge<'_>>,
-) -> Result<LiveValue, PyError>;
+pub(crate) type New =
+    fn(&mut PyVm, Args<'_>, Option<&mut HostBridge<'_>>) -> Result<LiveValue, PyError>;
 
 impl Topic {
     pub const EMPTY: Self = Self {
@@ -156,54 +155,19 @@ impl Topic {
     };
 }
 
-pub(crate) type Custom = fn(
-    &mut PyVm,
-    Vec<PyVal>,
-    BTreeMap<String, PyVal>,
-    Option<&mut HostBridge<'_>>,
-) -> Result<PyVal, PyError>;
+pub(crate) type Custom =
+    fn(&mut PyVm, Args<'_>, Option<&mut HostBridge<'_>>) -> Result<PyVal, PyError>;
 
-pub(crate) fn custom(name: &str) -> Option<Custom> {
-    let all = TOPICS.iter().flat_map(|topic| topic.custom);
-    all.into_iter().find(|c| c.0 == name).map(|c| c.1)
+pub(crate) fn custom(name: &str) -> Option<(Params, Custom)> {
+    let mut all = TOPICS.iter().flat_map(|topic| topic.custom);
+    all.find(|c| c.0 == name).map(|c| (c.1, c.2))
 }
 
-/// The arguments of a method in the order of its parameters, `None` for those not given.
-pub(crate) fn take<const N: usize>(
-    vm: &PyVm,
-    name: &str,
-    params: [&str; N],
-    args: Vec<PyVal>,
-    mut kwargs: BTreeMap<String, PyVal>,
-) -> Result<[PyVal; N], PyError> {
-    if args.len() > N {
-        let why = format!("{name}() takes at most {N} arguments");
-        return Err(vm.runtime_err("TypeError", why));
-    }
-    let mut args = args.into_iter();
-    let out = params.map(|param| {
-        let value = args.next().or_else(|| kwargs.remove(param));
-        value.unwrap_or(PyVal::None)
-    });
-    match kwargs.keys().next() {
-        Some(wrong) => {
-            let why = format!("{name}() got an unexpected keyword argument '{wrong}'");
-            Err(vm.runtime_err("TypeError", why))
-        }
-        None => Ok(out),
-    }
-}
-
-/// A method: its name, the live call behind it, the names of its parameters in the order of the
-/// live call, and what becomes of the answer. A parameter `func` takes a function that the server
-/// calls back; without it the method is a decorator.
+/// A method: its name, the live call behind it, its parameters (see [`Params`]) in the order of
+/// the live call, and what becomes of the answer. A parameter `func` takes a function that the
+/// server calls back; without it the method is a decorator.
 #[derive(Debug)]
-pub struct Method(
-    pub &'static str,
-    pub &'static str,
-    pub &'static [&'static str],
-    pub Answer,
-);
+pub struct Method(pub &'static str, pub &'static str, pub Params, pub Answer);
 
 pub type Answer = fn(&mut PyVm, LiveValue) -> Result<PyVal, PyError>;
 
@@ -243,6 +207,25 @@ pub(crate) fn is_method(kind: &str, name: &str) -> bool {
     method(on, name).is_some() || (kind == "mod" && custom(name).is_some())
 }
 
+/// Every class with the parameters of a new object, if a plugin can make one, and its methods.
+#[cfg(test)]
+pub(crate) fn signatures()
+-> impl Iterator<Item = (&'static str, Option<Params>, Vec<(&'static str, Params)>)> {
+    let rows = |methods: &'static [Method]| methods.iter().map(|m| (m.0, m.2)).collect();
+    TOPICS.iter().flat_map(move |topic| {
+        let custom = topic.custom.iter().map(|c| (c.0, c.1)).collect();
+        let of_all = [
+            ("Mod", None, rows(topic.module)),
+            ("Mod", None, custom),
+            ("Player", None, rows(topic.player)),
+            ("Entity", None, rows(topic.entity)),
+        ];
+        let classes = topic.classes.iter();
+        let classes = classes.map(move |c| (c.name, c.new.map(|_| c.params), rows(c.methods)));
+        of_all.into_iter().chain(classes)
+    })
+}
+
 pub(crate) fn player_attr(name: &str) -> Option<&'static Attr> {
     let mut attrs = TOPICS.iter().flat_map(|topic| topic.player_attrs);
     attrs.find(|a| a.name == name)
@@ -254,36 +237,34 @@ pub(crate) fn run(
     method: &'static Method,
     first: impl IntoIterator<Item = LiveValue>,
     args: Vec<PyVal>,
-    mut kwargs: BTreeMap<String, PyVal>,
+    kwargs: BTreeMap<String, PyVal>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
     let Method(name, live, params, answer) = method;
-    if args.len() > params.len() {
-        let why = format!("{name}() takes at most {} arguments", params.len());
-        return Err(vm.runtime_err("TypeError", why));
-    }
+    let args = signature::bind(vm, name, params, args, kwargs)?;
     let mut call_args: Vec<LiveValue> = first.into_iter().collect();
-    let mut args = args.into_iter();
     let mut func = None;
-    for param in *params {
-        let value = args.next().or_else(|| kwargs.remove(*param));
+    for (param, value) in args.into_values() {
         let value = value.unwrap_or(PyVal::None);
-        if *param == "func" {
+        if param == "func" {
+            if params.contains(&param) && !signature::is_function(vm, &value) {
+                let what = format!("{name}(): func");
+                return Err(signature::not(vm, &what, "a function", &value));
+            }
             func = Some((call_args.len(), value));
             call_args.push(LiveValue::None);
         } else {
             call_args.push(to_live(vm, &value)?);
         }
     }
-    if let Some(wrong) = kwargs.keys().next() {
-        let why = format!("{name}() got an unexpected keyword argument '{wrong}'");
-        return Err(vm.runtime_err("TypeError", why));
-    }
     match func {
         Some((func_at, func)) => made::with_func(vm, method, call_args, func_at, func, host),
         None => {
-            let value = call(vm, host, live, &call_args)?;
-            answer(vm, value)
+            let value = call_method(vm, host, method, &call_args)?;
+            match *live {
+                "data_get" | "data_add" => data::value(vm, &call_args, value),
+                _ => answer(vm, value),
+            }
         }
     }
 }
@@ -356,14 +337,61 @@ pub(crate) fn call(
             vm.consume_fuel(fuel)?;
             result
         }
-        None if at_load(name).is_some() => {
-            let (name, args) = (name.to_string(), args.to_vec());
-            vm.init_ops.push(EngineOp::Live { name, args });
-            Ok(LiveValue::None)
-        }
-        None => Err(LiveError::nowhere(name)),
+        None => match at_load(name) {
+            Some(needs) => {
+                may_at_load(vm, needs)?;
+                // It is done when the map starts: what is wrong with it is known now.
+                let trial = vm.trial.get_or_insert_with(|| Trial::new(&vm.mod_id));
+                trial.call(name, args).map(|()| {
+                    let (name, args) = (name.to_string(), args.to_vec());
+                    vm.init_ops.push(EngineOp::Live { name, args });
+                    LiveValue::None
+                })
+            }
+            None => Err(LiveError::nowhere(name)),
+        },
     };
     result.map_err(|e| live_error(vm, e))
+}
+
+/// The live call behind `method`: an error about an argument has the name that the script knows.
+fn call_method(
+    vm: &mut PyVm,
+    host: Option<&mut HostBridge<'_>>,
+    method: &Method,
+    args: &[LiveValue],
+) -> Result<LiveValue, PyError> {
+    call(vm, host, method.1, args).map_err(|e| {
+        let names = method.2.iter().filter(|p| !p.starts_with(['*', '/']));
+        let names: Vec<&str> = names.map(|p| signature::plain(p)).collect();
+        let first = args.len().saturating_sub(names.len());
+        by_name(e, &format!("{}(): ", method.0), first, &names)
+    })
+}
+
+/// The server counts the arguments: "argument 3 must be a price". `names` are theirs, after the
+/// `first` ones, which the script does not write, and `front` stands before them.
+pub(crate) fn by_name(error: PyError, front: &str, first: usize, names: &[&str]) -> PyError {
+    let PyError::Runtime {
+        kind,
+        message,
+        frames,
+        value,
+    } = error
+    else {
+        return error;
+    };
+    let named = message.strip_prefix("argument ").and_then(|rest| {
+        let (number, rest) = rest.split_once(' ')?;
+        let at = number.parse::<usize>().ok()?.checked_sub(first + 1)?;
+        Some(format!("{front}{} {rest}", names.get(at)?))
+    });
+    PyError::Runtime {
+        kind,
+        message: named.unwrap_or(message),
+        frames,
+        value,
+    }
 }
 
 /// The most lists in lists and values that one argument has.

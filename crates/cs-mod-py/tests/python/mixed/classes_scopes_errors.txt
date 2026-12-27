@@ -1,0 +1,96 @@
+A (1,) {'x': 2}
+B.M.A.hi M ['A', 'B'] b ['B', 'M', 'A', 'Base', 'object']
+unset
+5 {'_hp': 5}
+ar must be >= 0
+in 1
+in 2
+1 2
+out 2 KeyError 'k'
+out 1 None None
+after
+body 0
+fin 0
+fin 1
+fin 2
+ret
+(1, 2, (3,), 5, {'a': 6}) (1, 2, (), 4, {})
+TypeError: g() missing 2 required positional arguments: 'a' and 'b'
+TypeError: g() missing 1 required positional argument: 'b'
+TypeError: g() missing 1 required positional argument: 'a'
+TypeError: g() got multiple values for argument 'b'
+TypeError: <lambda>.<locals>.<lambda>() takes 0 positional arguments but 1 was given
+TypeError: <lambda>.<locals>.<lambda>() missing 1 required keyword-only argument: 'k'
+TypeError: list.append() takes exactly one argument (0 given)
+TypeError: can only concatenate str (not "int") to str
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+TypeError: can only concatenate list (not "tuple") to list
+KeyError: 'x'
+IndexError: list index out of range
+AttributeError: 'NoneType' object has no attribute 'x'
+ValueError: invalid literal for int() with base 10: 'z'
+ZeroDivisionError: division by zero
+TypeError: '<' not supported between instances of 'int' and 'str'
+TypeError: object of type 'int' has no len()
+TypeError: cannot use 'list' as a dict key (unhashable type: 'list')
+ValueError: substring not found
+ValueError: list.remove(x): x not in list
+TypeError: %d format: a real number is required, not str
+IndexError: Replacement index 1 out of range for positional args tuple
+KeyError: 'a'
+ValueError: Negative zero coercion (z) not allowed in integer format specifier
+TypeError: int() argument must be a string, a bytes-like object or a real number, not 'NoneType'
+ValueError: could not convert string to float: 'x'
+NameError: name 'a' is not defined
+NameError: name 'zz' is not defined
+AttributeError: 'tuple' object has no attribute 'x'
+TypeError: type str doesn't define __round__ method
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+ValueError: max() iterable argument is empty
+TypeError: '<' not supported between instances of 'str' and 'int'
+ValueError: chr() arg not in range(0x110000)
+TypeError: ord() expected a character, but string of length 2 found
+TypeError: can't multiply sequence by non-int of type 'str'
+TypeError: list indices must be integers or slices, not float
+TypeError: string indices must be integers, not 'str'
+StopIteration: 
+TypeError: object is not iterable
+ValueError: dictionary update sequence element #0 has length 3; 2 is required
+ValueError: range() arg 3 must not be zero
+AttributeError: 'set' object has no attribute 'x'
+TypeError: can't concat str to bytes
+TypeError: sequence item 0: expected str instance, int found
+ValueError: empty separator
+TypeError: bad operand type for unary -: 'str'
+TypeError: 'int' object is not callable
+TypeError: 'int' object is not subscriptable
+TypeError: sep must be None or a string, not int
+TypeError: isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError: 'int' object is not iterable
+TypeError: 'int' object is not iterable
+TypeError: cannot use 'list' as a set element (unhashable type: 'list')
+LookupError: unknown encoding: nope
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ValueError: int() base must be >= 2 and <= 36, or 0
+TypeError: replace() argument 1 must be str, not int
+TypeError: argument of type 'int' is not a container or iterable
+TypeError: 'in <string>' requires string as left operand, not int
+IndexError: pop from empty list
+KeyError: 1
+KeyError: 'pop from an empty set'
+KeyError: 'popitem(): dictionary is empty'
+TypeError: 'str' object cannot be interpreted as an integer
+TypeError: startswith first arg must be str or a tuple of str, not int
+TypeError: 'int' object is not iterable
+ValueError: negative count
+ValueError: bytes must be in range(0, 256)
+TypeError: unhashable type: 'list'
+TypeError: 'int' object is not iterable
+TypeError: bad operand type for abs(): 'str'
+ValueError: base is not invertible for the given modulus
+ValueError: zip() argument 2 is longer than argument 1
+RuntimeError: super(): no arguments
+ok builtin_function_or_method

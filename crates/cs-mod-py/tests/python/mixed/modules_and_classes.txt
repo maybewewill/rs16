@@ -1,0 +1,28 @@
+ak <Weapon.M4: 'm4a1'>    ak True True 2 3 True [<Perm.READ: 1>, <Perm.WRITE: 2>] 0 False
+[P(score=1, name='Bo Cy'), P(score=3, name='Al')] True P(score=9, name='Al') {'score': 1, 'name': 'Bo Cy', 'tags': set()} (3, 'Al', set()) ['score', 'name', 'tags']
+'P' object has no attribute 'zz' and no __dict__ for setting new attributes
+True 1 F(x=1, y=0)
+FrozenInstanceError cannot assign to field 'x'
+Can't instantiate abstract class Shape without an implementation for abstract methods 'area', 'n'
+NT(a=1, b='q') NT(a=1, b='z') {'a': 1, 'b': 'q'} ('a', 'b') NT(a=4, b=5) 1 q True
+1 3 {'a': 1, 'b': 3} 2
+OrderedDict({'a': 1}) ('b', 2) [('l', 2), ('h', 1)] Counter({'a': 2}) Counter({'b': 2, 'a': 1})
+[[1, 1], [2], [3, 3]] [('a', 'b'), ('c', 'd'), ('e',)] [(1, 2), (2, 3)] [3, 3, 3] [('a', 'c'), ('b', '-')] [1, 2, 3]
+True False 5
+2.5 2 1.291 None [1, 2, 4] 3
+hello big [...] a
+  b A Bc D abc ('b', 'a') 3 A
+1 day, 1:01:01 2025-03-01 12:00:00 31.01.24 Wed 29 2024-01-02 03:04:05 90000.0
+{
+  "a": {
+    "x": "\u00e9\n"
+  },
+  "b": [
+    1,
+    2.5,
+    null,
+    true
+  ]
+} {'a': [1, 2000.0, 'é']} [1,2]
+Expecting property name enclosed in double quotes: line 1 column 2 (char 1) 1 1
+cd ab ['1', '22'] ['a', 'b', 'c'] {'x': '1', 'y': None} bAAnAAna

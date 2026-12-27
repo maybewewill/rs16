@@ -1,0 +1,28 @@
+Color.RED <Color.RED: 1> RED 1 Color.GREEN Color.GREEN True True False True Color.RED True Red Color.GREEN 2
+[<Color.RED: 1>, <Color.GREEN: 2>] 2 ['RED', 'GREEN'] ['RED', 'GREEN', 'CRIMSON'] 1 True True <enum 'Color'> <enum 'Color'> True False Color.RED    Color.RED True
+ValueError | 9 is not a valid Color
+KeyError | 'X'
+AttributeError | type object 'Color' has no attribute 'NOPE'
+TypeError | '<' not supported between instances of 'Color' and 'Color'
+TypeError | EnumType.__call__() missing 1 required positional argument: 'value'
+AttributeError | cannot reassign member 'RED'
+AttributeError | <enum 'Enum'> cannot set attribute 'value'
+TypeError | <enum 'More'> cannot extend <enum 'Color'>
+[('X', 1), ('Y', 2), ('Z', 10), ('W', 11)]
+1 <I.LOW: 1> True 6 True [<I.LOW: 1>, <I.HIGH: 5>] 5 005 20 5 a 5 5 1
+a <S.B: 'bee'> True bee BEE a 1 a, bee
+M.X True x <M.X: 'x'> M.X M.X
+5.97e+24 (6.4e+23, 3390000.0) Planet.MARS Planet.MARS
+P.R|X <P.R|X: 5> 5 True False False P(0) <P: 0> P.W|X P.R P.X [<P.R: 1>, <P.X: 4>] [<P.R: 1>, <P.W: 2>, <P.X: 4>] P.RW True 2 RW
+ValueError | <flag 'P'> invalid value 99
+    given 0b0 1100011
+  allowed 0b0 0000111
+3 <IF.A|B: 3> 9 <IF.A|8: 9> 2 1
+ValueError | duplicate values found in <enum 'D'>: B -> A
+F.TWO [<F.ONE: 1>, <F.TWO: 2>]
+5
+Miss.A
+ValueError | 'z' is not a valid Miss
+matched red
+State.IDLE {<State.IDLE: 'idle'>: <State.RUN: 'run'>, <State.RUN: 'run'>: <State.IDLE: 'idle'>}
+['ABAB', 'CC']

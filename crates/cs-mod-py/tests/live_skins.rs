@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bench::wasm::{go_plugin, host_with_wasm, rust_plugin};
 use bench::{plugin, said};
 use cs_engine::ServerAssets;
-use cs_mod_host::ServerModHost;
+use cs_mod_host::{ModStatus, ServerModHost};
 use cs_mod_py::attach_python_runtime;
 use plain::{Bench, map, seen};
 
@@ -56,6 +56,24 @@ fn files() -> ServerAssets {
     }
 }
 
+/// Nothing went wrong but the one skin without a file, which is said and is no silent loss.
+fn finish(b: &Bench) {
+    let host = &b.server.game().host;
+    assert!(
+        host.list_mods()
+            .iter()
+            .all(|m| m.status == ModStatus::Active)
+    );
+    let faults = host.list_faults();
+    assert!(!faults.is_empty());
+    for fault in faults {
+        assert!(
+            fault.error.contains("no file models/v_gone.mdl"),
+            "{fault:?}"
+        );
+    }
+}
+
 fn load(host: &mut ServerModHost, id: &str, body: &str) {
     let source = plugin(id, body);
     host.load_python_source(id, &format!("{id}.py"), &source, None)
@@ -93,7 +111,7 @@ fn a_player_chooses_in_the_menu_and_looks_like_it() {
     b.expect(who, "menuselect 2", "menu", "Gold");
     assert!(!b.players[who].seen.join("\n").contains("Gone"));
     assert!(seen(&b, who, "chat").is_empty());
-    b.finish();
+    finish(&b);
 }
 
 #[test]
@@ -114,7 +132,7 @@ fn weapons_change_in_the_hands_and_on_the_ground() {
     b.send(who, "weapon_glock18");
     b.expect(who, "say /look", "chat", "v_glock18.mdl p_glock18.mdl");
     b.expect(who, "drop", "", "ground models/w_red.mdl");
-    b.finish();
+    finish(&b);
 }
 
 #[test]
@@ -132,7 +150,47 @@ fn a_skin_goes_with_the_team_and_comes_back() {
     b.leave(who);
     let who = b.join_from_afar("Tester", 1);
     b.expect(who, "say /look", "chat", "look arctic.mdl");
-    b.finish();
+    finish(&b);
+}
+
+const DRESSES: &str = r#"
+@mod.chat_command("/dress")
+def dress(player, args):
+    try:
+        player.set_model(args)
+        player.chat("dressed")
+    except ValueError as why:
+        player.chat(f"no: {why}")
+"#;
+
+/// The name of a folder or a file; what the server does not have is an error in the plugin.
+#[test]
+fn a_model_that_is_not_there_is_an_error() {
+    let mut b = server();
+    load(&mut b.server.game_mut().host, "dresses", DRESSES);
+    let who = b.join("Tester", 1, false);
+    b.expect(who, "say /dress vip", "chat", "dressed");
+    b.expect(who, "say /look", "chat", "look vip.mdl");
+    b.expect(
+        who,
+        "say /dress gone",
+        "chat",
+        "no: there is no player model",
+    );
+    b.expect(who, "say /look", "chat", "look vip.mdl");
+    let file = "say /dress models/player/arctic/arctic.mdl";
+    b.expect(who, file, "chat", "dressed");
+    b.expect(who, "say /look", "chat", "look arctic.mdl");
+    for wrong in [
+        "models/player/gone/gone.mdl",
+        "models/../x.mdl",
+        "a/b",
+        "x\\y",
+    ] {
+        b.expect(who, &format!("say /dress {wrong}"), "chat", "no: ");
+    }
+    b.expect(who, "say /look", "chat", "look arctic.mdl");
+    finish(&b);
 }
 
 #[test]
@@ -167,7 +225,7 @@ fn nothing_stays_of_a_plugin_that_goes() {
         "look arctic.mdl v_gold.mdl p_gold.mdl",
     );
     b.expect(who, "say /skins", "menu", "KNIFE");
-    b.finish();
+    finish(&b);
 }
 
 const REFUSED: &str = r#"

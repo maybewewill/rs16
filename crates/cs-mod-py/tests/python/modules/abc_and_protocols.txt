@@ -1,0 +1,5 @@
+square: 9.00 True True ['name']
+Can't instantiate abstract class Shape without an implementation for abstract methods 'area', 'name'
+Can't instantiate abstract class Half without an implementation for abstract method 'name'
+Free
+True False True True True True False True

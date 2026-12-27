@@ -1,0 +1,37 @@
+Stack([1, 2]) 2 2 [1] True False [1, 2] 2 3
+{'hp': 5} a int | None int | str typing.List[int] int | None dict[str, list[int]] typing.Literal['a']
+7 show None None
+3 4
+['z:hi x', 'z:hi x'] ['z:hi q', 'z:hi q'] hi doc hi 0 hi w
+55 50 ['knife']
+100.0 212.0 deg
+None
+'Temp' object has no attribute 'g'
+property 'x' of 'Ro' object has no setter
+cannot access local variable 'x' where it is not associated with a value
+name 'y' is not defined [5, 5]
+[(1, 0), (2, 0), (2, 1)] {'a': 0, 'b': 1} {1, 2} 14
+42 (0, 2) 2
+fin
+once gone
+else 3
+1 a
+[1, 2, 3] None
+{'k': [1], 'z': 1} dflt ('k', [1]) True k
+dictionary changed size during iteration
+AssertionError('bad 1')
+ab1c \n b'A' multi
+line its tab	here éAA
+12
+1 a [1] %
+0x1x2 b'a' "a'b" 'a"b\'c'
+$1,505 $3 3 $4 6 Money
+bb {'a': 1, 'b': 'bb'} 1 True None 2
+[2, 3] True list
+3 -3 3.142 3 1 1024 -4 1000.0 -5 1000.0 1.0 100000000000000000000 10.5 0.30000000000000004 0.3333333333333333
+265252859812191058636308480000000 120
+900
+RecursionError maximum recursion depth exceeded
+[1, 2, 3, 4]
+[1, [...]]
+{'d': {...}}

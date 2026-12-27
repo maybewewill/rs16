@@ -1,0 +1,6 @@
+deep [3, 2, 1, 0, 0, -1, -2, -3]
+5
+none
+[1, 'ValueError', 'TypeError', 3]
+again 0 again 1 2
+again 0 invalid literal for int() with base 10: 'bad'

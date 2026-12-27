@@ -1,0 +1,13 @@
+start
+1
+got 5
+10
+got last
+stop end
+10.0 15.0 20.0
+closed
+TypeError | can't send non-None value to a just-started generator
+StopIteration | 
+TypeError | object of type 'generator' has no len()
+TypeError | 'generator' object is not subscriptable
+ValueError | generator already executing

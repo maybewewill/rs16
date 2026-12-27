@@ -3,7 +3,7 @@
 mod bench;
 mod plain;
 
-use bench::{Bench, host_with, logged, map, plugin, said, walls};
+use bench::{Bench, host_with, map, plugin, said, walls};
 
 /// Notes the first call of each hook.
 const LISTENER: &str = r#"
@@ -283,14 +283,40 @@ fn a_changed_cvar_is_told_once_and_the_password_never() {
 }
 
 #[test]
-fn a_hook_that_never_comes_is_named_in_the_log() {
-    let body = "@mod.hook('log_event', 0)\ndef a(e):\n    pass\n\n\
-                @mod.hook('team_change', 0)\ndef b(e):\n    pass\n\n\
-                @mod.hook('team_change', 1)\ndef c(e):\n    pass\n";
-    let source = plugin("deaf", body);
-    let (_, lines) = logged(|| host_with(&[("deaf", &source)]));
-    let told: Vec<_> = lines.iter().filter(|l| l.contains("never calls")).collect();
-    assert_eq!(told.len(), 2, "{lines:#?}");
+fn a_hook_that_never_comes_is_refused() {
+    let body = r#"
+told = {}
+
+def never(ev):
+    pass
+
+for name, phase in (
+    ("log_event", "pre"), ("team_change", 0), ("team_change", 1), ("player_death", "pre"),
+    ("players_should_collide", "post"), ("round_start", "later"), ("no_such_hook", "pre"),
+):
+    try:
+        mod.hook(name, phase)(never)
+        told[f"{name} {phase}"] = "taken"
+    except ValueError as why:
+        told[f"{name} {phase}"] = str(why)
+
+def on_init():
+    for key in told:
+        mod.storage.set(key, told[key])
+"#;
+    let b = Bench::new(&[("deaf", &plugin("deaf", body))]);
+    let said = |key: &str| b.stored("deaf", key).unwrap();
+    for (key, why) in [
+        ("log_event pre", "only the phase \"post\""),
+        ("team_change 0", "only the phase \"post\""),
+        ("player_death pre", "only the phase \"post\""),
+        ("players_should_collide post", "only the phase \"pre\""),
+        ("round_start later", "\"pre\" or \"post\""),
+        ("no_such_hook pre", "no_such_hook"),
+    ] {
+        assert!(said(key).contains(why), "{key}: {}", said(key));
+    }
+    assert_eq!(said("team_change 1"), "taken");
 }
 
 const BLAST: &str = r#"

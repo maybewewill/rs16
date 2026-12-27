@@ -1,0 +1,3 @@
+[0, 1, 2, 3]
+[None, 'Triple kill', 'Triple kill', 'Monster kill', 'Godlike']
+[('a', 3), ('b', 1), ('c', 2), ('d', 1)] (3, 'a')

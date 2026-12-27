@@ -1,0 +1,4 @@
+UnboundLocalError cannot access local variable 'count' where it is not associated with a value
+0
+UnboundLocalError cannot access local variable 'count' where it is not associated with a value
+1 2 2

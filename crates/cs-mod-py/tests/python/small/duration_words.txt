@@ -1,0 +1,6 @@
+0 now
+1 1 second
+60 1 minute
+3661 1 hour, 1 minute and 1 second
+90061 1 day, 1 hour, 1 minute and 1 second
+172800 2 days

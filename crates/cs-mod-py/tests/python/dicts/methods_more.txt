@@ -1,0 +1,16 @@
+{'b': 1, 'a': 2, 'x': []} ['b', 'a', 'c'] None 0 3 None [] 2 True 3 ['a', 'b', 'x'] [('b', 1), ('a', 2), ('x', [])]
+{'b': 1, 'a': 5, 'x': [], 'y': 6} ('k', 1) [1, 5, [], 6] ('b', 1) {'a': 1} {'x': 1} {'a': 1, 'b': 2} {'b': 1, 'a': 0, 'x': [], 'y': 6} {'b': 1, 'a': 5, 'x': [], 'y': 6, 'n': 1} {'a': 0, 'b': 0}
+{'b': 7, 'a': 5, 'x': [], 'y': 6} {1: 'a'} {1: 'c'} True b
+{} 3 ['b', 'a'] t {'a'} True True False
+KeyError 'a'
+KeyError 5
+TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+KeyError 'a'
+KeyError 'popitem(): dictionary is empty'
+TypeError '<' not supported between instances of 'dict' and 'dict'
+TypeError object is not iterable
+ValueError dictionary update sequence element #0 has length 3; 2 is required
+AttributeError 'dict' object has no attribute 'a'
+TypeError unsupported operand type(s) for +: 'dict' and 'dict'
+TypeError cannot use 'dict' as a dict key (unhashable type: 'dict')
+TypeError 'int' object is not iterable

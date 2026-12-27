@@ -1,0 +1,26 @@
+lt 1 2
+gt 1 2
+eq 1 1
+eq 1 1
+True False True False True False
+eq 2 1
+eq 1 1
+eq 1 1
+eq 1 1
+eq 1 1
+eq 1 1
+eq 1 1
+True True 0 2 True True
+lt 1 2
+gt 2 1
+lt 1 2
+[C1, C2] C2 C1
+eq 1 1
+eq 1 1
+True True False
+unhashable type: 'C'
+cannot use 'C' as a dict key (unhashable type: 'C')
+False False True
+yes no yes True
+eq 1 1
+True

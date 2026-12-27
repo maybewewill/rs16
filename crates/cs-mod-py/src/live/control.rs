@@ -8,8 +8,13 @@ pub(super) const TOPIC: Topic = Topic {
         Method("take_buttons", "take_buttons", &["buttons"], from_live),
         Method("taken_buttons", "taken_buttons", &[], tuple),
         Method("sees", "sees", &["entity"], yes_no),
-        Method("set_sees", "set_sees", &["entity", "sees"], yes_no),
-        Method("observe", "observe", &["origin", "angles", "keys"], yes_no),
+        Method("set_sees", "set_sees", &["entity", "sees?"], yes_no),
+        Method(
+            "observe",
+            "observe",
+            &["origin", "angles?", "keys?"],
+            yes_no,
+        ),
     ],
     ..Topic::EMPTY
 };

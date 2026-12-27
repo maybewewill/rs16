@@ -1,0 +1,18 @@
+P(x=1, y=2) 1 2 True P(x=6, y=5) {'x': 1, 'y': 2} P(x=9, y=2) ('x', 'y') P(x=3, y=4) 2 True
+1 2 1 [P(x=1, y=5), P(x=2, y=1)] P True 1 2 [1, 2] (1, 2, 3)
+D(a=1, b=8, c=9) D(a=1, b=2, c=9) {'b': 8, 'c': 9}
+C(r=1, g=2, b=3)
+TypeError | P.__new__() missing 1 required positional argument: 'y'
+TypeError | P.__new__() takes 3 positional arguments but 4 were given
+TypeError | P.__new__() got an unexpected keyword argument 'z'
+AttributeError | 'P' object has no attribute 'z'
+TypeError | Got unexpected field names: ['q']
+TypeError | Expected 2 arguments, got 1
+ValueError | Encountered duplicate field name: 'a'
+ValueError | Field names cannot start with an underscore: '_a'
+ValueError | Type names and field names cannot be a keyword: 'class'
+ValueError | Type names and field names must be valid identifiers: '1'
+AttributeError | can't set attribute
+('a', '_1', '_2')
+hi Bob E! E(name='Bob', age=5) 5 E! E
+matched 1 2

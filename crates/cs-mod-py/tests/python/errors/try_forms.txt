@@ -1,0 +1,10 @@
+try else finally end
+try value one finally end
+try finally ret
+try ZeroDivisionError division by zero finally end
+try KeyError 'k' finally end
+f 0 f 1 f 2 b finally wins 1
+inner
+outer KeyError('a')
+fine
+bare

@@ -1,0 +1,18 @@
+1,234,567 1_234_567    1234567 1234567   |   1234567   +1234567 000001234567 12d687 12D687 0x12d687 100101101011010000111 4553207 1.234567e+06 1.23e+06 1,234,567.00
+3.14    3.142 3.1     | +3.1 00003.14 3 3.14159 3.14 314.159000% 314.2% -3.1 3.141590e+00
+    text ***text*** te 'text'   'text' text  | None True [1, 'a'] (1,) {'a': 1}
+     3.142 ******text '1234567' n = 1234567 f=3.14 n+1=1234568
+a {literal} t TEXT 4 nested 2 2    1234567 0.30000000000000004 1e+20 1e-07 1.0 1e+17
+1 2 b a b 1    2 2 5 3    a   'a' {} a 5   2.2 ff 'q' l    | 00042 +3 z % 1-002 1 [1, 2] abc 005 2.5   a
+IndexError Replacement index 1 out of range for positional args tuple
+KeyError 'x'
+TypeError %d format: a real number is required, not str
+TypeError not enough arguments for format string
+TypeError not all arguments converted during string formatting
+ValueError Unknown format code 'd' for object of type 'str'
+ValueError Unknown format code 'd' for object of type 'float'
+ValueError Single '{' encountered in format string
+ValueError Unknown format code 'q' for object of type 'int'
+ValueError cannot switch from manual field specification to automatic field numbering
+ValueError unsupported format character 'q' (0x71) at index 1
+TypeError unsupported format string passed to list.__format__

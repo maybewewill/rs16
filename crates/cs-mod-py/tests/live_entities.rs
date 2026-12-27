@@ -117,9 +117,9 @@ fn many_at_once_is_the_same_as_one_after_another() {
         "True 14.0 16.0",
         "a row is an entity and 1 values",
         "an entity has no field `healt`",
-        "argument 2 must be three numbers",
-        "argument 1 must be a list of starts and ends",
-        "argument 2 must be three numbers",
+        "in a row, value 2 must be three numbers",
+        "trace_lines(): lines must be a list of starts and ends",
+        "in a line, value 2 must be three numbers",
     ];
     assert_eq!(seen[0], wanted.join(" "));
 }

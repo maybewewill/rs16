@@ -1,0 +1,29 @@
+TypeError | f() missing 1 required positional argument: 'a'
+TypeError | f() takes from 1 to 2 positional arguments but 3 were given
+TypeError | f() got multiple values for argument 'a'
+TypeError | f() got an unexpected keyword argument 'z'
+TypeError | g() missing 3 required positional arguments: 'a', 'b', and 'c'
+TypeError | g() missing 2 required positional arguments: 'b' and 'c'
+TypeError | g() takes 3 positional arguments but 4 were given
+TypeError | h() missing 1 required keyword-only argument: 'k'
+TypeError | h() takes 0 positional arguments but 1 was given
+TypeError | h() takes 0 positional arguments but 1 positional argument (and 1 keyword-only argument) were given
+TypeError | p() got some positional-only arguments passed as keyword arguments: 'a'
+TypeError | n() takes 0 positional arguments but 1 was given
+TypeError | n() got an unexpected keyword argument 'x'
+TypeError | C.m() missing 1 required positional argument: 'x'
+TypeError | C.m() takes 2 positional arguments but 3 were given
+TypeError | C.m() missing 1 required positional argument: 'x'
+TypeError | C.s() missing 1 required positional argument: 'x'
+TypeError | C.c() missing 1 required positional argument: 'x'
+TypeError | C() takes no arguments
+TypeError | <lambda>.<locals>.<lambda>() missing 1 required positional argument: 'x'
+TypeError | f() got an unexpected keyword argument 'q'
+TypeError | __main__.f() argument after * must be an iterable, not int
+TypeError | __main__.f() argument after ** must be a mapping, not int
+TypeError | keywords must be strings
+x
+TypeError | 'NoneType' object is not callable
+TypeError | 'str' object is not callable
+AttributeError | 'C' object has no attribute 'nope'
+AttributeError | type object 'C' has no attribute 'nope'

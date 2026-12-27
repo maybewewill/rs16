@@ -1,0 +1,6 @@
+NameError name 'x' is not defined
+cannot access local variable 'y' where it is not associated with a value
+UnboundLocalError
+{3: 4}
+[2, 3, 4]
+[]

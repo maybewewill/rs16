@@ -38,6 +38,8 @@ pub struct PyMatch {
     text: Arc<str>,
     places: Places,
     names: Arc<[(String, usize)]>,
+    /// The pattern, for the group that ended last.
+    source: Arc<str>,
 }
 
 const FUNCTIONS: [&str; 10] = [
@@ -58,6 +60,26 @@ impl PyPattern {
         // The sets and names grow with the source.
         128 + self.source.len() * 32 + self.regex.bytes()
     }
+
+    /// Its `repr`.
+    pub(crate) fn shown(&self) -> String {
+        let mut out = "re.compile(".to_string();
+        crate::object::write_text(&self.source, &mut out);
+        let names = [
+            (IGNORECASE, "re.IGNORECASE"),
+            (MULTILINE, "re.MULTILINE"),
+            (DOTALL, "re.DOTALL"),
+            (VERBOSE, "re.VERBOSE"),
+        ];
+        let on = names.iter().filter(|(flag, _)| self.flags & flag != 0);
+        let on: Vec<&str> = on.map(|(_, name)| *name).collect();
+        if !on.is_empty() {
+            out.push_str(", ");
+            out.push_str(&on.join("|"));
+        }
+        out.push(')');
+        out
+    }
 }
 
 impl PyMatch {
@@ -70,6 +92,53 @@ impl PyMatch {
         64 + self.places.len() * size_of::<Option<(usize, usize)>>()
             + part(self.text.len(), Arc::strong_count(&self.text))
             + part(names, Arc::strong_count(&self.names))
+    }
+
+    /// The group that ended last.
+    fn last(&self) -> Option<usize> {
+        // Of two that end at the same place it is the one whose bracket closes later.
+        let (mut open, mut closed, mut count) = (Vec::new(), Vec::new(), 0);
+        let mut letters = self.source.char_indices().peekable();
+        let mut in_set = false;
+        while let Some((at, c)) = letters.next() {
+            match c {
+                '\\' => drop(letters.next()),
+                '[' if !in_set => {
+                    in_set = true;
+                    letters.next_if(|(_, c)| *c == '^');
+                    letters.next_if(|(_, c)| *c == ']');
+                }
+                ']' => in_set = false,
+                '(' if !in_set => {
+                    let rest = &self.source[at + 1..];
+                    let group = !rest.starts_with('?') || rest.starts_with("?P<");
+                    count += usize::from(group);
+                    open.push(group.then_some(count));
+                }
+                ')' if !in_set => closed.extend(open.pop().flatten()),
+                _ => {}
+            }
+        }
+        let place = |group: &usize| self.places.get(*group).copied().flatten();
+        let ended = closed
+            .iter()
+            .filter_map(|group| place(group).map(|(_, end)| (end, *group)));
+        // Of equal ones `max_by_key` gives the last.
+        ended.max_by_key(|(end, _)| *end).map(|(_, group)| group)
+    }
+
+    /// Its `repr`.
+    pub(crate) fn shown(&self) -> String {
+        let (from, to) = self.places.first().copied().flatten().unwrap_or((0, 0));
+        let letters = |byte: usize| slice(&self.text, 0, byte).chars().count();
+        let mut out = format!(
+            "<re.Match object; span=({}, {}), match=",
+            letters(from),
+            letters(to)
+        );
+        crate::object::write_text(slice(&self.text, from, to), &mut out);
+        out.push('>');
+        out
     }
 }
 
@@ -101,9 +170,9 @@ pub(crate) fn install(vm: &mut PyVm) -> Result<(), PyError> {
         attrs.insert(short.to_string(), PyVal::Int(value));
         attrs.insert(long.to_string(), PyVal::Int(value));
     }
-    if let Some(error) = vm.builtins.get("ValueError") {
-        attrs.insert("error".to_string(), error.clone());
-    }
+    let error = PyVal::Handle(vm.make_exception_class("PatternError", "Exception", "re")?);
+    attrs.insert("error".to_string(), error.clone());
+    attrs.insert("PatternError".to_string(), error);
     let module = NativeObjKind::Module {
         name: "re".to_string(),
         attrs,
@@ -113,8 +182,9 @@ pub(crate) fn install(vm: &mut PyVm) -> Result<(), PyError> {
     Ok(())
 }
 
+/// `re.error`: the pattern or the template is wrong, or the search is too much.
 fn refuse(vm: &PyVm, why: impl Into<String>) -> PyError {
-    vm.runtime_err("ValueError", why.into())
+    vm.runtime_err("PatternError", why.into())
 }
 
 /// Runs a search within half of what the fuel left of this call pays for, and charges it.
@@ -270,10 +340,15 @@ fn run(
     let text = text_of(vm, &text, name)?;
     vm.consume_fuel(1 + text.len() as u64 / 16)?;
     let names: Arc<[(String, usize)]> = pattern.regex.names().into();
-    let found = |places: Places| PyMatch {
-        text: text.clone(),
-        places,
-        names: names.clone(),
+    let found = |mut places: Places| {
+        // The engine leaves out the last groups if they matched nothing.
+        places.resize(pattern.regex.groups() + 1, None);
+        PyMatch {
+            text: text.clone(),
+            places,
+            names: names.clone(),
+            source: pattern.source.clone(),
+        }
     };
     match name {
         "search" => {
@@ -321,7 +396,11 @@ fn run(
                     n => PyVal::Tuple((1..=n).map(group).collect()),
                 });
             }
-            Ok(PyVal::Handle(vm.alloc(HeapObj::List(out))?))
+            let list = PyVal::Handle(vm.alloc(HeapObj::List(out))?);
+            match name {
+                "finditer" => vm.new_iter(crate::value::PyIter::Seq { of: list, at: 0 }, &[]),
+                _ => Ok(list),
+            }
         }
         "split" => {
             let most = arg(&args, &kwargs, 1, "maxsplit").as_int().unwrap_or(0);
@@ -557,8 +636,17 @@ pub(crate) fn get_attr(
             ("re.pattern", &PATTERN_METHODS, "Pattern")
         }
         NativeObjKind::Match(m) => {
-            if attr == "string" {
-                return Ok(PyVal::Str(m.text.to_string()));
+            match attr {
+                "string" => return Ok(PyVal::Str(m.text.to_string())),
+                "lastindex" => return Ok(m.last().map_or(PyVal::None, |at| PyVal::Int(at as i64))),
+                "lastgroup" => {
+                    let last = m.last();
+                    let name = m.names.iter().find(|(_, at)| Some(*at) == last);
+                    return Ok(name.map_or(PyVal::None, |(name, _)| PyVal::Str(name.clone())));
+                }
+                "pos" => return Ok(PyVal::Int(0)),
+                "endpos" => return Ok(PyVal::Int(m.text.chars().count() as i64)),
+                _ => {}
             }
             ("re.match", &MATCH_METHODS, "Match")
         }

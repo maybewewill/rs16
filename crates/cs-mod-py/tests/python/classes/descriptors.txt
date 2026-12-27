@@ -1,0 +1,5 @@
+al 6 {'name': 'al', 'age': 6} Typed
+age: int wanted, not str
+work
+42 42
+(3, 'W', (1, 2))

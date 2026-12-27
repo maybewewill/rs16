@@ -1,0 +1,12 @@
+origin
+axis 5
+axis 5
+diagonal 2
+point 1
+boss 3
+al
+two, last Point(x=2, y=1)
+at 9 {'z': 0}
+('a', 1, 2)
+nothing
+Point() accepts 2 positional sub-patterns (3 given)

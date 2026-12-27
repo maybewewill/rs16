@@ -1,0 +1,15 @@
+[0, 1, 2] [1, 4, 7] [5, 3, 1] range(0, 3) range(0, 10, 2) 4 True False 3 9 range(2, 5) [2, 1, 0] True 5050 3 0 [] 3 2 8 1
+[(0, 'a'), (1, 'b')] [(5, 'a'), (6, 'b')] [(1, 'a'), (2, 'b')] [(1, 'a'), (2, 'b')] [] [(1,)] {0: 'a', 1: 'b'} [3, 8] [4, 6] ['1', '2'] [1, 'a'] [2, 3] ['c', 'b', 'a'] [2, 1] [1, 2, 3]
+TypeError | 'float' object cannot be interpreted as an integer
+TypeError | 'str' object cannot be interpreted as an integer
+TypeError | range expected at least 1 argument, got 0
+ValueError | range() arg 3 must not be zero
+ValueError | zip() argument 2 is longer than argument 1
+TypeError | 'int' object is not iterable
+TypeError | 'int' object is not callable
+TypeError | 'set' object is not reversible
+IndexError | range object index out of range
+TypeError | 'int' object is not iterable
+StopIteration | 
+TypeError | 'list' object is not an iterator
+TypeError | <lambda>.<locals>.<lambda>() takes 1 positional argument but 2 were given

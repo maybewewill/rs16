@@ -1,0 +1,2 @@
+1 2 True [1, 2] ('x', 'y')
+'Point' object has no attribute 'z' and no __dict__ for setting new attributes

@@ -1,0 +1,29 @@
+IndexError | list index out of range
+TypeError | list indices must be integers or slices, not str
+TypeError | list indices must be integers or slices, not float
+IndexError | list assignment index out of range
+IndexError | list assignment index out of range
+IndexError | pop index out of range
+IndexError | pop from empty list
+ValueError | list.remove(x): x not in list
+ValueError | list.index(x): x not in list
+TypeError | can only concatenate list (not "tuple") to list
+TypeError | can only concatenate list (not "int") to list
+TypeError | can't multiply sequence by non-int of type 'str'
+TypeError | 'list' object is not callable
+AttributeError | 'list' object has no attribute 'nothing'
+TypeError | slice indices must be integers or None or have an __index__ method
+TypeError | '<' not supported between instances of 'list' and 'tuple'
+TypeError | list.append() takes exactly one argument (0 given)
+TypeError | list.append() takes exactly one argument (2 given)
+TypeError | 'int' object is not iterable
+TypeError | list expected at most 1 argument, got 2
+TypeError | insert expected 2 arguments, got 1
+TypeError | can't multiply sequence by non-int of type 'float'
+TypeError | 'int' object is not iterable
+IndexError | list index out of range
+TypeError | sort() takes no positional arguments
+TypeError | object of type 'int' has no len()
+TypeError | 'int' object is not iterable
+TypeError | unhashable type: 'list'
+TypeError | list indices must be integers or slices, not NoneType

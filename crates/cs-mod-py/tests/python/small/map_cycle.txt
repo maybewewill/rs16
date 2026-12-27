@@ -1,0 +1,3 @@
+['dust2', 'aztec', 'inferno', 'dust2', 'aztec']
+aztec dust2 inferno None
+[('de_dust2', {'min': 4}), ('cs_office', {'max': 10}), ('de_train', {})]

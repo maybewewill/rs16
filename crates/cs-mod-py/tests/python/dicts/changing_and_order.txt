@@ -1,0 +1,8 @@
+['z', 'a', 'm'] {'z': 9, 'a': 2, 'm': 3}
+['a', 'm', 'z']
+dict_keys(['a', 'm', 'z', 'new']) dict_values([2, 3, 9, 0]) dict_items([('a', 2), ('m', 3), ('z', 9), ('new', 0)]) 4 True True True
+{'a': 3, 'b': 2} {'a': 1, 'b': 2} {0: 0, 1: 1, 2: 4} {'a': [], 'b': []}
+{'x': {'y': 2}} True False
+{'l': [1, 2]}
+{'the': 2, 'cat': 1, 'dog': 1} [('the', 2), ('cat', 1), ('dog', 1)] {2: 'the', 1: 'dog'} cat
+cat 1; dog 1; the 2; {1: 'b', '1': 's', 1.5: 'f', None: 'n', (1,): 't'} a x True 1

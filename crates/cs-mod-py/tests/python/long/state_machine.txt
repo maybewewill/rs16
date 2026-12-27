@@ -1,0 +1,17 @@
+round 1
+  waiting -> freeze
+  freeze -> live
+  live -> over
+round 2
+  over -> freeze
+  freeze -> live
+  live -> over
+round 3
+  over -> freeze
+  freeze -> live
+  live -> over
+T win 2:1
+9 9 prepare Players get their money.
+refused: start: state is over, not freeze
+refused: finish: state is over, not live
+(<State.FREEZE: 'freeze'>, <State.LIVE: 'live'>) True

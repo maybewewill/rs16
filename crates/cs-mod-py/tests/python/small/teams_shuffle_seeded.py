@@ -1,0 +1,2 @@
+import random
+random.seed(7); names = [f"p{i}" for i in range(8)]; random.shuffle(names); a, b = names[::2], names[1::2]; print(a, b, random.choice(a), random.sample(b, 2), sorted(a + b) == [f"p{i}" for i in range(8)]); r = [random.random() for _ in range(3)]; random.seed(7); print(r == [random.random() for _ in range(3)], random.randint(1, 6) in range(1, 7)); random.seed(3); print([random.choices(["common", "rare"], [9, 1])[0] for _ in range(12)].count("rare"))

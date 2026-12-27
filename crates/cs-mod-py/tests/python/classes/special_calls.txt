@@ -1,0 +1,13 @@
+5 10 [2, 3] True
+<x> <anything> 5
+True Up of a
+del a
+False ['a', 'b']
+unhashable type: 'Eq'
+True False True True 1
+str rep rep [rep] str rep rep str rep rep {'k': rep} (rep,)
+TypeError __str__ returned non-string (type int)
+ValueError __len__() should return >= 0
+TypeError __bool__ should return bool, returned str
+TypeError __hash__ method should return an integer
+True

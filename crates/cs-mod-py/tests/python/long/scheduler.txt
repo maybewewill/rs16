@@ -1,0 +1,10 @@
+[  0.0] take bomb
+[  0.0] beep 3
+[  1.5] beep 2
+[  2.0] broken failed: ValueError: oops
+[  3.0] beep 1
+-- pause 2 left
+[  3.2] walker finished with 1.75
+[  4.5] give bomb
+[  4.5] bomb finished with 'boom'
+8 4.5

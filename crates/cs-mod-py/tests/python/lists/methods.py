@@ -1,0 +1,3 @@
+l = [3, 1, 2]; l.append(4); l.extend([5, 6]); l.insert(0, 0); l.insert(-1, 9); l.insert(100, 7); print(l, l.pop(), l.pop(0), l.pop(-2), l); l.remove(1); print(l, l.index(2), l.count(2)); l.sort(); print(l); l.sort(reverse=True); print(l); l.reverse(); print(l, l.copy() == l, l.copy() is l); l.clear(); print(l)
+a = [1, 2]; b = a; b.append(3); c = a[:]; c.append(4); print(a, b, c, a is b, a == c[:3]); print([1, 2] + [3], [0] * 3, [[]] * 2, [1, 2, 3][-1], [1, 2, 3][::-1], 2 in [1, 2], 5 not in [1])
+a = [1]; a += [2]; a += "bc"; a *= 2; print(a); a = [[0] * 2 for _ in range(2)]; a[0][0] = 1; print(a); b = [[0] * 2] * 2; b[0][0] = 1; print(b)

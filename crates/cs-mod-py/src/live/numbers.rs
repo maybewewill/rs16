@@ -4,23 +4,22 @@ use super::*;
 
 pub(super) const TOPIC: Topic = Topic {
     custom: &[
-        ("read_binary", |vm, args, kwargs, host| {
-            read(vm, "read_binary", "file_bytes", args, kwargs, host)
+        ("read_binary", READ, |vm, args, host| {
+            read(vm, "read_binary", "file_bytes", args, host)
         }),
-        ("read_game_binary", |vm, args, kwargs, host| {
-            read(
-                vm,
-                "read_game_binary",
-                "game_file_bytes",
-                args,
-                kwargs,
-                host,
-            )
+        ("read_game_binary", READ, |vm, args, host| {
+            read(vm, "read_game_binary", "game_file_bytes", args, host)
         }),
-        ("write_binary", write),
+        (
+            "write_binary",
+            &["path", "numbers", "kind?", "append?"],
+            write,
+        ),
     ],
     ..Topic::EMPTY
 };
+
+const READ: Params = &["path", "kind?", "at?", "count?"];
 
 /// The most numbers that are read at once.
 const MOST: usize = 65_536;
@@ -101,12 +100,10 @@ fn read(
     vm: &mut PyVm,
     function: &str,
     live: &str,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let names = ["path", "kind", "at", "count"];
-    let [path, kind, at, count] = take(vm, function, names, args, kwargs)?;
+    let [path, kind, at, count] = args.list();
     let kind = kind_of(vm, function, &kind)?;
     let wanted = match &count {
         PyVal::None => None,
@@ -139,13 +136,11 @@ fn read(
 
 fn write(
     vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
     const OF: &str = "write_binary";
-    let names = ["path", "numbers", "kind", "append"];
-    let [path, numbers, kind, append] = take(vm, OF, names, args, kwargs)?;
+    let [path, numbers, kind, append] = args.list();
     let kind = kind_of(vm, OF, &kind)?;
     let numbers = vm.to_vec(&numbers)?;
     let mut bytes = Vec::with_capacity(numbers.len() * kind.size);

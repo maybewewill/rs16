@@ -1,0 +1,10 @@
+[('Alice', 30), ('Bob', 25), ('Carol', 25)] [('Bob', 25), ('Carol', 25), ('Alice', 30)] [('Alice', 30), ('Bob', 25), ('Carol', 25)] [('Carol', 25), ('Bob', 25), ('Alice', 30)] ('Bob', 25) ['a', 'b', 'C'] [3, 2, 1] ['a', 'b'] [False, True, 2] ['1', '10', '9'] ['1', '9', '10'] [[1, 2], [1, 5], [2, 1]]
+[('a', 2), ('c', 2), ('b', 1), ('d', 1)]
+[('b', 1), ('d', 1), ('a', 2), ('c', 2)]
+TypeError | '<' not supported between instances of 'str' and 'int'
+TypeError | '<' not supported between instances of 'int' and 'NoneType'
+TypeError | 'int' object is not iterable
+TypeError | 'int' object is not callable
+TypeError | sort() takes no positional arguments
+TypeError | '<' not supported between instances of 'dict' and 'dict'
+TypeError | '<' not supported between instances of 'int' and 'str'

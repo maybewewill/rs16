@@ -1,0 +1,16 @@
+212.0 100
+0.0
+10.0
+property 'c' of 'T' object has no setter
+property 'c' of 'T' object has no deleter
+too cold
+Fahrenheit. property
+gone
+None
+2
+5 41.0
+5
+set 3
+property 'y' of 'W' object has no getter
+'Z' object has no attribute 'nothing'
+False

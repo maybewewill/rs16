@@ -1,0 +1,2 @@
+Khoor, Zruog Hello, World
+{'the': 3, 'cat': 1, 'and': 2, 'hat': 1, 'bat': 1} ['the', 'and'] eht tac dna eht tah dna eht tab the ['cat', 'hat', 'bat'] The Cat And The Hat And The Bat h3 c4 4nd h3 h4 4nd h3 b4 abcdehnt 8

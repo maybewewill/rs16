@@ -14,7 +14,7 @@ pub(super) const TOPIC: Topic = Topic {
         Method(
             "find_target",
             "find_target",
-            &["admin", "word", "flags"],
+            &["admin", "word", "flags?"],
             player_or_none,
         ),
         Method(
@@ -29,7 +29,7 @@ pub(super) const TOPIC: Topic = Topic {
         Method(
             "run_command",
             "player_run_command",
-            &["name", "arg1", "arg2"],
+            &["name", "arg1?", "arg2?"],
             from_live,
         ),
         Method("has_access", "command_access", &["flags"], yes_no),

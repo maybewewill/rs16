@@ -1,0 +1,11 @@
+<A> <A> [<A>] <A>   <A> <A> <A>
+text text
+C text [<A>] [] [x] C text [q] {<A>: 1} (<A>,) {1: <A>}
+<A> text 5 True <class '__main__.B'> <class '__main__.B'>
+Rec(1) [Rec(1)]
+unsupported format string passed to A.__format__
+1[2[3], 4]
+RecursionError
+[1, [...]] [1, [...]]
+{'d': {...}}
+{'d': {...}, 'l': [{...}]}

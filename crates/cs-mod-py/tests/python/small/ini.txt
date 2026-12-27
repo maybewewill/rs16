@@ -1,0 +1,1 @@
+{'weapons': {'ak47': [30, 2500], 'awp': [100, 4750]}, 'game': {'friendly': True, 'rate': 1.5}}

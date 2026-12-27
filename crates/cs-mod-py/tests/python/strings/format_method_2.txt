@@ -1,0 +1,17 @@
+1 2 2 1 1 2 1 2     a|b    |  c  | 0.333 1,000,000 2 1 5 7 'a' a   | {} xx 0003.142 +5
+ 1        [1] x     a   1 ***+1,234
+IndexError | Replacement index 1 out of range for positional args tuple
+KeyError | 'a'
+ValueError | Unknown format code 'd' for object of type 'str'
+ValueError | Unknown format code 'd' for object of type 'float'
+ValueError | Single '{' encountered in format string
+ValueError | Single '}' encountered in format string
+ValueError | cannot switch from manual field specification to automatic field numbering
+ValueError | Negative zero coercion (z) not allowed in string format specifier
+AttributeError | 'int' object has no attribute 'x'
+TypeError | unsupported format string passed to NoneType.__format__
+TypeError | unsupported format string passed to list.__format__
+ValueError | Unknown format code 'd' for object of type 'str'
+ValueError | Unknown conversion specifier x
+ValueError | Unknown format code 'f' for object of type 'str'
+ValueError | Unknown format code 's' for object of type 'int'

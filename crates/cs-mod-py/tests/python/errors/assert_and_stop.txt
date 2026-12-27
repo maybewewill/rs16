@@ -1,0 +1,6 @@
+AssertionError()
+AssertionError('not 1') not 1
+([1],)
+r StopIteration('r')
+generator raised StopIteration
+Exception BaseException; ValueError Exception; KeyError LookupError; IndexError LookupError; LookupError Exception; ArithmeticError Exception; ZeroDivisionError ArithmeticError; OverflowError ArithmeticError; RuntimeError Exception; NotImplementedError RuntimeError; RecursionError RuntimeError; StopIteration Exception; AttributeError Exception; NameError Exception; UnboundLocalError NameError; TypeError Exception; OSError Exception; TimeoutError OSError; FileNotFoundError OSError; ImportError Exception; ModuleNotFoundError ImportError; UnicodeError ValueError; MemoryError Exception; AssertionError Exception; EOFError Exception; KeyboardInterrupt BaseException; SystemExit BaseException; GeneratorExit BaseException; 

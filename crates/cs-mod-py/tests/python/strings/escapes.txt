@@ -1,0 +1,8 @@
+b'a\tb\\nAAAA\x00'
+a\n ab single "double" it's triple "quoted" text a
+b
+x abc one two
+'\r\n\x07\x08\x0c\x0b' '\x7f\x80\xa0\xad' '日本語 🎉' '\u65e5\xe9\U0001f389' 1 🎉
+97 a 🎉 127881 True
+a 97 é 233 🎉 127881 
+é  |  🎉 本日 1 AÉ

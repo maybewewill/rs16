@@ -1,0 +1,10 @@
+b'abc' 97 b'bc' 3 [97, 98, 99] b'abcd' abc 616263 b'AB' b'\x00\x00\x00' True True True b'\n\x00\xff' b'\xc3\xa9' b'ABC' 2 [b'a', b'b'] True b'\xff\x00' b'abcabc' b'xbc' True
+TypeError | can't concat str to bytes
+UnicodeDecodeError | 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+UnicodeEncodeError | 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+ValueError | bytes must be in range(0, 256)
+b''
+b'?'
+�
+TypeError | byte indices must be integers or slices, not str
+TypeError | string argument without an encoding

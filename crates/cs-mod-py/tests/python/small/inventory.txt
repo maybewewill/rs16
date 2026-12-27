@@ -1,0 +1,5 @@
+<empty> False
+<nade x2, kit x1> 3 True False 2 ['kit', 'nade']
+no room for ak
+<empty> True
+KeyError 'zz'

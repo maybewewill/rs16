@@ -1,0 +1,40 @@
+IndexError | list index out of range
+IndexError | tuple index out of range
+TypeError | list indices must be integers or slices, not str
+IndexError | pop from empty list
+IndexError | pop index out of range
+ValueError | list.index(x): x not in list
+ValueError | list.remove(x): x not in list
+AttributeError | 'list' object has no attribute 'foo'
+TypeError | '<' not supported between instances of 'str' and 'int'
+TypeError | '<' not supported between instances of 'NoneType' and 'int'
+TypeError | list.append() takes exactly one argument (0 given)
+TypeError | list.append() takes exactly one argument (2 given)
+TypeError | 'int' object is not iterable
+ValueError | max() iterable argument is empty
+TypeError | min expected at least 1 argument, got 0
+TypeError | unsupported operand type(s) for +: 'int' and 'str'
+TypeError | 'int' object is not iterable
+TypeError | object of type 'int' has no len()
+TypeError | can only concatenate list (not "tuple") to list
+TypeError | can't multiply sequence by non-int of type 'list'
+TypeError | argument of type 'int' is not a container or iterable
+TypeError | 'int' object is not subscriptable
+TypeError | 'NoneType' object is not subscriptable
+AttributeError | 'NoneType' object has no attribute 'x'
+AttributeError | 'int' object has no attribute 'append'
+TypeError | 'list' object is not callable
+TypeError | cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError | cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError | cannot use 'list' as a set element (unhashable type: 'list')
+TypeError | 'int' object is not iterable
+TypeError | '>' not supported between instances of 'str' and 'int'
+TypeError | 'int' object is not iterable
+TypeError | sort() got an unexpected keyword argument 'foo'
+ValueError | not enough values to unpack (expected 2, got 1)
+ValueError | too many values to unpack (expected 2, got 3)
+ValueError | not enough values to unpack (expected at least 2, got 1)
+TypeError | cannot unpack non-iterable int object
+TypeError | 'tuple' object does not support item assignment
+TypeError | 'int' object does not support item assignment
+AttributeError | 'int' object has no attribute 'y' and no __dict__ for setting new attributes

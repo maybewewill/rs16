@@ -34,7 +34,7 @@ fn a_line_finds_the_texture_of_the_world() {
         b.stored("look", "said").as_deref(),
         Some(
             "RH_SPAWNCT None None None the entity 53 is not there any more. \
-             argument 1 must be three numbers. "
+             trace_texture(): start must be three numbers. "
         )
     );
 }

@@ -1,0 +1,18 @@
+<class 'int'> <class 'str'> <class 'float'> <class 'NoneType'> <class 'list'> <class 'dict'> <class 'tuple'> <class 'set'> <class 'bool'> <class 'builtin_function_or_method'> <class 'function'> <class 'type'> <class 'range'> <class 'bytes'>
+<class 'int'> <class 'str'> True False True True True True
+True True True int int type
+False True False False True 1 True 3.0 False
+0  0.0 [] {} () set() False b''
+<class '__main__.A'> <class '__main__.A'> <class 'type'> True True True A A
+True True True True 1
+TypeError | unhashable type: 'list'
+TypeError | unhashable type: 'dict'
+TypeError | isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError | issubclass() arg 1 must be a class
+5
+AttributeError | 'object' object has no attribute 'x'
+AttributeError | type object 'int' has no attribute 'foo'
+AttributeError | type object 'A' has no attribute 'foo'
+AttributeError | 'A' object has no attribute 'foo'
+a
+<object  False <class 'object'> <class 'NotImplementedType'> NotImplemented Ellipsis Ellipsis <class 'ellipsis'>

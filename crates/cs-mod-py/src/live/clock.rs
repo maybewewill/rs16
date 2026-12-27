@@ -4,8 +4,8 @@ use super::*;
 
 pub(super) const TOPIC: Topic = Topic {
     module: &[
-        Method("now", "clock_now", &["at"], moment),
-        Method("format_time", "clock_format", &["format", "at"], from_live),
+        Method("now", "clock_now", &["at?"], moment),
+        Method("format_time", "clock_format", &["format", "at?"], from_live),
         Method("parse_time", "clock_parse", &["text", "format"], from_live),
     ],
     ..Topic::EMPTY

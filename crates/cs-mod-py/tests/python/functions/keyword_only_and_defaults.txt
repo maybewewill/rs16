@@ -1,0 +1,11 @@
+('a', (), 'Exit', 7, []) ('a', (1, 2), 'Exit', 3, []) ('a', (), 'Exit', 7, ['color', 'x'])
+('t', (), 'no', 1, []) ('t', ('i',), 'Exit', 1, []) ('only', (), 'Exit', 7, [])
+([1, 2], {1: 1, 2: 2})
+[2]
+2
+kwonly() missing 1 required keyword-only argument: 'a'
+kwonly() takes 0 positional arguments but 1 was given
+kwonly() got an unexpected keyword argument 'c'
+menu() missing 1 required positional argument: 'title'
+menu() got multiple values for argument 'title'
+None Doc. ann ('x',)

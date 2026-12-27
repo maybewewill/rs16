@@ -1,0 +1,8 @@
+b'ab\x00\xff' 97 b'b\x00' 4 [97, 98, 0, 255] 616200ff b'AB' b'\xc3\xa9' b'\xe9' abc b'\x00\x00\x00' b'ab' b'abab' True b'AB' [b'a', b'b'] b'ABC' 2 False True True True 1
+TypeError can't concat str to bytes
+UnicodeDecodeError 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+UnicodeEncodeError 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+ValueError bytes must be in range(0, 256)
+TypeError string argument without an encoding
+IndexError index out of range
+b'' b'?' True a

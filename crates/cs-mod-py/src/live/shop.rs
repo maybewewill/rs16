@@ -6,6 +6,7 @@ use super::*;
 pub(super) const TOPIC: Topic = Topic {
     classes: &[Class {
         name: "Shop",
+        params: &["title?", "command?", "currency?", "dead?"],
         new: Some(new),
         methods: &[
             Method(
@@ -14,12 +15,12 @@ pub(super) const TOPIC: Topic = Topic {
                 &[
                     "name",
                     "price",
-                    "func",
-                    "per_round",
-                    "per_map",
-                    "team",
-                    "access",
-                    "player_class",
+                    "func?",
+                    "per_round?",
+                    "per_map?",
+                    "team?",
+                    "access?",
+                    "player_class?",
                 ],
                 from_live,
             ),
@@ -34,17 +35,10 @@ pub(super) const TOPIC: Topic = Topic {
 /// `Shop(title="Shop", command="/shop", currency=None, dead=False)`
 fn new(
     vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<LiveValue, PyError> {
-    let params = [
-        ("title", Some("Shop")),
-        ("command", Some("/shop")),
-        ("currency", None),
-        ("dead", None),
-    ];
-    let args = fields(vm, "Shop", &params, args, kwargs)?;
+    let args = fields(vm, args, &[("title", "Shop"), ("command", "/shop")])?;
     call(vm, host, "shop_open", &args)?;
     Ok(args[1].clone())
 }

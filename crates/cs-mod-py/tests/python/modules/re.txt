@@ -1,0 +1,8 @@
+['1', '22', '333'] a b c ['a', 'b', 'c'] False ('me', 'home')
+name Bob Lee name=Bob Lee ('name', 'Bob Lee') {'key': 'name', 'value': 'Bob Lee'} 5 12 (0, 4)
+badc bAnAna ['xX', 'X'] True None a\.b\*c
+['e', 'u', 'a', 'i', 'o'] 1 [('a', 'b'), ('a', ''), ('a', '')] ['a', '-', 'b', '-', 'c'] ('xxx', 3) ['ab', 'cd'] None re.compile('a(b)?') <re.Match object; span=(0, 1), match='a'>
+PatternError
+{'cmd': '/give', 'arg': 'ak47 5'}
+{'cmd': '/help', 'arg': None}
+None

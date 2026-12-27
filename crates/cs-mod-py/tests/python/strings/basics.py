@@ -1,0 +1,3 @@
+s = "Hello, World"; print(s[0], s[-1], s[1:4], s[::-1], s[::2], s[-5:], s[:5], len(s), s.upper(), s.lower(), s.swapcase(), s.replace("l", "L"), s.replace("l", "L", 1), s.find("o"), s.rfind("o"), s.find("z"), s.index("W"), s.count("l"), "World" in s, "world" not in s)
+print("a,b,,c".split(","), "a b  c".split(), " a b ".split(" "), "a-b-c".split("-", 1), "a-b-c".rsplit("-", 1), "a\nb\r\nc".splitlines(), "x".split("y"), "".split(), "".split(","), ",".join(["a", "b"]), "".join("abc"), "-".join("abc"))
+print("  x ".strip() + "|", "xxaxx".strip("x"), "abc".lstrip("ab"), "abc".rstrip("bc"), "a.b.c".partition("."), "a.b.c".rpartition("."), "abc".partition("z"), "title case here".title(), "hello".capitalize(), "HELLO".casefold())

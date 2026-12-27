@@ -1,0 +1,12 @@
+2 2 (2, 3, 2) 2 (1, 2, 3, 2, 4) (1, 2, 3, 2, 1, 2, 3, 2) 4 True (1,) () 1 ('a', 'b') (1,) True True True [1, 2, 2, 3] 3 [1, 2, 3, 2] (1, 2) (2, 3, 2, 1) 2 (1, 2) True True
+([1],)
+(1,) tuple 5 5
+IndexError tuple index out of range
+ValueError tuple.index(x): x not in tuple
+AttributeError 'tuple' object has no attribute 'append'
+TypeError can only concatenate tuple (not "list") to tuple
+TypeError '<' not supported between instances of 'str' and 'int'
+TypeError unhashable type: 'list'
+'tuple' object does not support item assignment
+'tuple' object doesn't support item deletion
+'tuple' object does not support item assignment ([1, 2],)

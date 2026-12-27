@@ -1,0 +1,11 @@
+1 2 {'a': 1, 'b': 2} False 0 2
+{'b': 2}
+set x
+get x
+5 5
+name False
+no x
+1 2 False
+'S' object has no attribute 'c' and no __dict__ for setting new attributes
+'S' object has no attribute 'c'
+True False ['x'] True True

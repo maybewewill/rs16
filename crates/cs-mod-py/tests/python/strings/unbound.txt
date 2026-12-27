@@ -1,0 +1,6 @@
+['A', 'B'] ['a', 'b']
+['A', 'b', 'c'] a-b
+['a', 'b'] ab
+[5] 3 3 2
+ABC aa
+True True False False

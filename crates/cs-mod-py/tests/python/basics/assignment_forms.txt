@@ -1,0 +1,18 @@
+[1, 2] True
+2 1
+1 2 3
+a b
+1 [2, 3] ['x', 'y'] z 0 [1, 2, 3] 4
+[1, 2]
+{'a': 1, 'b': 2}
+1 [0, 9]
+[1, 2, 3] [1, 2, 3]
+xxxy
+7
+2.0
+ValueError too many values to unpack (expected 2, got 3)
+ValueError not enough values to unpack (expected 2, got 1)
+ValueError not enough values to unpack (expected at least 2, got 1)
+TypeError cannot unpack non-iterable int object
+10 [4, 9] 5
+5

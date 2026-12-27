@@ -1,0 +1,9 @@
+0 F True; 1 T False; '' F True; 'a' T False; [] F True; [0] T False; {} F True; {0: 0} T False; () F True; None F True; 0.0 F True; -1 T False; range(0, 0) F True; set() F True; '0' T False; False F True; 
+True False True True True True False
+x last 2 0 None [] 5
+pos
+five
+eval 1 eval 5 eval 3 False
+eval 0 eval 0 eval 2 0 2
+True False False True True
+big

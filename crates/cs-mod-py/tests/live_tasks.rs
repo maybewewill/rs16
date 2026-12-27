@@ -131,7 +131,10 @@ fn nonsense_is_refused() {
     let wrong = said(&[("wrong", &with_tasks(WRONG))], 0, 0.5);
     let words: Vec<&str> = wrong[0].split(' ').collect();
     assert!(words[0].contains("from_0_to_30_days"), "{words:?}");
-    assert!(words[1].contains("needs_a_function,_not_str"), "{words:?}");
+    assert!(
+        words[1].contains("must_be_a_function,_not_str"),
+        "{words:?}"
+    );
     assert!(words[2].contains("a_player_who_is_in"), "{words:?}");
     assert!(words[3].contains("512_tasks_already"), "{words:?}");
 }

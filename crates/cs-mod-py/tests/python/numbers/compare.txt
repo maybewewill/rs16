@@ -1,0 +1,13 @@
+True False True
+True True False False
+f 1
+f 2
+f 0
+False
+True False False
+True True True True True
+True True False True
+zoo 1 1
+True False True True
+True False False True
+yes 0 0 5

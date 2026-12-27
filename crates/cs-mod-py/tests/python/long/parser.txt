@@ -1,0 +1,15 @@
+1 + 2 * 3 = 7
+(1 + 2) * 3 = 9
+2 ^ 3 ^ 2 = 512
+-x ^ 2 + 1 = -8
+sqrt(16) / max(1, 2, y) = 0.5
+7 % 4 - -1 = 4
+'1 +': ParseError: unexpected 'end' at 3
+'2 * (3 + 4': ParseError: expected ')', found 'end' at 10
+'1 / 0': ZeroDivisionError: division by zero
+'z': NameError: unknown name z
+'foo(1)': KeyError: 'foo'
+'3 $ 4': ParseError: unexpected '$' at 2
+round(10 / 3, 2) = 3.33
+Binary(op='*', left=Name(name='a'), right=Unary(op='-', right=Num(value=2.0)))
+True

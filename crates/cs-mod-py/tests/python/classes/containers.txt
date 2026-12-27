@@ -1,0 +1,34 @@
+get 0
+get -1
+get slice(0, 2, None)
+in 2
+in 9
+3 1 3 [1, 2] True True [1, 2, 3] [1, 2, 3] [3, 2, 1] ((1,), {'k': 2})
+set 0 5
+del 1
+get 0
+set 0 6
+[6, 3] True False 9 6 [6, 3]
+(1, 2) slice(1, 2, None) slice(None, None, 2) (slice(1, 2, None), 3) a Ellipsis (1, 2)
+[0, 10, 20] [0, 10, 20] True False [(0, 'a'), (10, 'b')]
+[2, 1, 0] 6 True 0 none 2 {0: 1, 1: 0} [1, 0] 210
+2 [1, 0]
+1
+0
+TypeError | object of type 'N' has no len()
+TypeError | 'N' object is not subscriptable
+TypeError | 'N' object is not iterable
+TypeError | argument of type 'N' is not a container or iterable
+TypeError | 'N' object is not callable
+TypeError | 'N' object is not an iterator
+TypeError | 'type' object is not iterable
+StopIteration | 
+ValueError | __len__() should return >= 0
+TypeError | 'str' object cannot be interpreted as an integer
+TypeError | iter() returned non-iterator of type 'int'
+TypeError | __str__ returned non-string (type int)
+TypeError | __repr__ returned non-string (type NoneType)
+TypeError | __str__ returned non-string (type int)
+TypeError | __bool__ should return bool, returned int
+TypeError | 'N' object does not support item assignment
+TypeError | 'N' object doesn't support item deletion

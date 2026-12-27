@@ -135,10 +135,10 @@ fn nonsense_is_refused() {
     let wrong = said(&[("wrong", WRONG)], 1, 3.0);
     let words: Vec<&str> = wrong[0].split(' ').collect();
     assert!(words[0].contains("from_0_to_60"), "{words:?}");
-    assert!(words[1].contains("only_the_seconds"), "{words:?}");
+    assert!(words[1].contains("at_most_1_argument"), "{words:?}");
     assert!(words[2].contains("above_0"), "{words:?}");
     assert!(words[3].contains("above_0"), "{words:?}");
-    assert!(words[4].contains("argument_2"), "{words:?}");
+    assert!(words[4].contains("through_must_be_an_entity"), "{words:?}");
 }
 
 const KEEPS: &str = r#"

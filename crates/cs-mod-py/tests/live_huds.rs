@@ -30,7 +30,7 @@ def old(player, args):
 
 @mod.chat_command("/line")
 def line(player, args):
-    player.plain_hud("line", 0.1, 0.1, (255, 0, 0), channel=int(args))
+    player.plain_hud("line", 0.1, 0.1, rgb=(255, 0, 0), channel=int(args))
 
 @mod.chat_command("/again")
 def again(player, args):

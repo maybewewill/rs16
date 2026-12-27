@@ -1,0 +1,6 @@
+True True <class 'int'> <class 'str'> <class 'NoneType'> <class 'list'> builtin_function_or_method function A A type True True 
+hi5 D True True
+hi5 True
+['X', 'Y'] {'flag': 1} X[3] 7 y True True
+making X
+['One', 'second'] True

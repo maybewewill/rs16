@@ -1,0 +1,9 @@
+$8 $6 $6 $2 $10 True $2.5 $2 $2 $25 $-5 $5 $1 inverted 5 5.0 5 $2.6 False False True [$3, $5] $5 True True 1 (2, 1) and >> 1 at $12,345 $   5 $5 $8 4 xxx 0x5
+True $15
+$12 $15
+unsupported operand type(s) for +: 'Money' and 'str'
+can only concatenate str (not "Money") to str
+'<=' not supported between instances of 'Money' and 'Money'
+unsupported operand type(s) for |: 'Money' and 'Money'
+unsupported operand type(s) for *: 'int' and 'Money'
+'Money' object is not subscriptable

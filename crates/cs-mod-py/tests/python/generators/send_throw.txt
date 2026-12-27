@@ -1,0 +1,17 @@
+None 10.0 15.0
+ret 30
+got 1
+caught v
+ready ready after ready
+out 'k'
+finished
+inner got hey
+inner gave i
+1 2 handled 7 8
+o
+can't send non-None value to a just-started generator
+generator already executing
+generator raised StopIteration StopIteration('x')
+generator ignored GeneratorExit
+closed
+0.25

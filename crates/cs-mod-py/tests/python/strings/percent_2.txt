@@ -1,0 +1,14 @@
+a 1     2|3    |00004 +5 3.14    2.500 1.234568e+04 0.0001 ff FF 10 0xff Ab 'a' '\xe9' 100%% 5%
+Al is 5 1 [1, 2]     a|b    |cd     3 a (1, 2) 5   2.2| 1.0  5
+TypeError | %d format: a real number is required, not str
+TypeError | not enough arguments for format string
+TypeError | not all arguments converted during string formatting
+ValueError | unsupported format character 'y' (0x79) at index 1
+KeyError | 'a'
+TypeError | format requires a mapping
+TypeError | must be real number, not str
+ValueError | incomplete format
+TypeError | not all arguments converted during string formatting
+TypeError | %c requires an int or a unicode character, not a string of length 2
+TypeError | %x format: an integer is required, not float
+

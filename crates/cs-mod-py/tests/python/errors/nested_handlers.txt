@@ -1,0 +1,13 @@
+0 rt
+1 ValueError('v')
+2 early
+3 ok
+['key', 'inner0', 'from key', 'outer0', 'inner1', 'outer1', 'inner2', 'outer2', 'body3', 'inner3', 'outer3']
+closing
+gen finally
+closing
+gen finally
+after
+['even', 1, 'even', 3, 'even']
+expected a nonnegative input, got -1.0
+list index out of range

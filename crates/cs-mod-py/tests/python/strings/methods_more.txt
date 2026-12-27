@@ -1,0 +1,16 @@
+hello, world HELLO, WORLD hELLO, wORLD Hello, World Abc def 3 4 8 -1 7 HeLLo, World True True ['Hello', 'World'] ('Hello', ', ', 'World') ('Hello, W', 'o', 'rld') ****Hello, World**** Hello, World..   Hello, World| 000Hello, World -005 dlroW ,olleH World el,W
+x| a a a ['a', 'b', '', 'c'] ['a', 'b', 'c'] ['a', 'b c'] ['a b', 'c'] ['a', 'b', 'c'] ['a\n', 'b'] a,b,c True True True False True True True True True x x a   b 5%
+SS äö ÄÖ True 5 本 True True True o ['e', 'h', 'l', 'l', 'o'] True True 8364 € ABA \n ab x
+y it's tab	here
+ValueError substring not found
+TypeError can only concatenate str (not "int") to str
+TypeError can't multiply sequence by non-int of type 'str'
+IndexError string index out of range
+TypeError sequence item 0: expected str instance, int found
+ValueError empty separator
+AttributeError 'str' object has no attribute 'foo'
+TypeError ord() expected a character, but string of length 2 found
+ValueError chr() arg not in range(0x110000)
+ValueError invalid literal for int() with base 10: 'a'
+TypeError '<' not supported between instances of 'str' and 'int'
+TypeError center expected at least 1 argument, got 0

@@ -1,0 +1,17 @@
+HELLO, WORLD hello, world hELLO, wORLD Hello, World Hello world It'S A Dog'S
+4 8 -1 7 8 -1 3 13
+HeLLo, WorLd HeLlo, World -H-e-llo, World ba
+True True True True True
+a b| a |  a| a c a
+['a', 'b', '', 'c'] ['a', 'b', 'c'] ['a', 'b,c'] ['a,b', 'c'] ['', 'a', '', 'b', ''] [] [''] ['a', 'b', 'c d'] ['a b', 'c', 'd']
+['a', 'b', 'c'] ['a\n', 'b\n'] [] ['a', 'b', 'c']
+('a', '=', 'b=c') ('a=b', '=', 'c') ('abc', '', '') ('', '', 'abc')
+a-b  a, b, c x-y
+***ab**   ab  .abc.. ab... ...ab 00042 -0042 +001 abc
+True True True False True True True False True True True False False True False
+a       b a   b   c x x x
+xyc 1c hipp
+strasse SS ǅ True ας
+H d ell dlroW ,olleH Hlo ol ld  Worl 12
+aaa ababab   True True True
+5a [1, 'a'] None 1.0 a "a'b" 'a"b' 'a\'b"c' '\n\t\\\x00é\u200b'

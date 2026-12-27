@@ -1,0 +1,14 @@
+health: -5 is not allowed
+unknown setting 'nmae', maybe 'name'?
+night must be bool, not int
+{"speed": 2.0, "health": 1000, "name": "Zombie", "skins": ["a", "b"], "night": false}
+['phases: 9 is not allowed'] 9000 3 ['speed', 'health', 'name', 'skins', 'night', 'phases'] Setting how fast
+{
+  "health": 9000,
+  "name": "King",
+  "night": false,
+  "phases": 3,
+  "skins": [],
+  "speed": 1.25
+}
+True 2.0 {'problems': ['phases: 9 is not allowed'], 'name': 'King'}

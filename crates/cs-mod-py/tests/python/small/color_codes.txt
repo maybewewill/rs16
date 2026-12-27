@@ -1,0 +1,2 @@
+'\x04Hi {name}\x03!{none}' '\x04Hi {name}{red}!{none}' 'ab' True
+1 and {b}

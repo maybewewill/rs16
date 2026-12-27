@@ -9,7 +9,7 @@ pub(super) const TOPIC: Topic = Topic {
         Method(
             "set_lights",
             "light_style",
-            &["pattern", "style"],
+            &["pattern", "style?"],
             from_live,
         ),
     ],

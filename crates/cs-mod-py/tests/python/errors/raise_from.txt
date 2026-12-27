@@ -1,0 +1,9 @@
+RuntimeError bad | cause ValueError("invalid literal for int() with base 10: 'x'") | context ValueError("invalid literal for int() with base 10: 'x'") True
+RuntimeError bad | cause None | context ValueError("invalid literal for int() with base 10: 'x'") False
+RuntimeError bad | cause None | context ValueError("invalid literal for int() with base 10: 'x'") True
+ZeroDivisionError division by zero | cause None | context None False
+ValueError ('a', 1) | cause KeyError('k') | context None True
+RuntimeError No active exception to reraise | cause None | context None False
+TypeError exceptions must derive from BaseException | cause None | context None False
+TypeError exception causes must derive from BaseException | cause None | context None False
+ValueError  | cause None | context None False

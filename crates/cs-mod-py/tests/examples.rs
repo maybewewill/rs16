@@ -2,6 +2,8 @@
 
 mod plain;
 
+use std::path::{Path, PathBuf};
+
 use cs_engine::ServerAssets;
 use cs_mod_host::ServerModHost;
 use cs_mod_py::attach_python_runtime;
@@ -175,4 +177,67 @@ fn player_data_counts_points() {
     b.expect(killer, "say /quiet", "chat", "Quiet: on");
     b.expect(killer, "say /points", "chat", "You have 1 points");
     b.finish();
+}
+
+/// The plugins in Python below `dir`: files, and folders with a `mod.toml`.
+fn python_plugins(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.join("mod.toml").is_file() {
+            if path.join("main.py").is_file() {
+                out.push(path);
+            }
+        } else if path.is_dir() {
+            python_plugins(&path, out);
+        } else if path.extension().is_some_and(|e| e == "py") {
+            out.push(path);
+        }
+    }
+}
+
+fn shipped() -> Vec<PathBuf> {
+    let mods = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods");
+    let mut plugins = Vec::new();
+    python_plugins(&mods, &mut plugins);
+    plugins.retain(|f| !f.to_string_lossy().ends_with("_test.py"));
+    plugins
+}
+
+/// None of them asks for something that is not possible, neither while it is loaded nor when the
+/// first players come and go.
+#[test]
+fn every_plugin_that_is_shipped_starts_without_an_error() {
+    let plugins = shipped();
+    assert!(plugins.len() > 25, "{plugins:?}");
+    for plugin in plugins {
+        println!("{}", plugin.display());
+        let mut b = Bench::new(&[plugin.to_str().unwrap()]);
+        b.join("One", 1, false);
+        let two = b.join("Two", 2, false);
+        b.run(3.0);
+        b.leave(two);
+        b.run(0.5);
+        b.finish();
+    }
+}
+
+/// Two want the command /skins and two want /shop: the second one is told, and all of them go on.
+#[test]
+fn all_shipped_plugins_run_on_one_server() {
+    let plugins = shipped();
+    let paths: Vec<_> = plugins.iter().map(|p| p.to_str().unwrap()).collect();
+    let mut b = Bench::new(&paths);
+    b.join("One", 1, false);
+    b.join("Two", 2, false);
+    b.run(3.0);
+    let host = &b.server.game().host;
+    let all = host.list_mods();
+    assert_eq!(all.len(), plugins.len());
+    for m in all {
+        assert_eq!(m.status, cs_mod_host::ModStatus::Active, "{}", m.id);
+    }
+    for fault in host.list_faults() {
+        println!("{}: {}", fault.mod_id, fault.error);
+        assert_eq!(fault.trigger, "init", "{fault:?}");
+    }
 }

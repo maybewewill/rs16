@@ -1,0 +1,13 @@
+call add (1,) {}
+-> 2
+call add (1,) {'b': 5}
+-> 6
+add Adds. 2
+call hi ('a',) {}
+-> A
+call hi ('a',) {}
+-> A
+['A', 'A']
+bob gets ak47 {'admin': True} al gets m4
+4 9 2
+['A'] A

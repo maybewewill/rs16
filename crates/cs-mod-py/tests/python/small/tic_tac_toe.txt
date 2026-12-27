@@ -1,0 +1,7 @@
+X X None O
+draw
+O|X|X
+-+-+-
+X|X|O
+-+-+-
+O|O|X

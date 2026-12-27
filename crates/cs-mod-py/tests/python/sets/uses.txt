@@ -1,0 +1,4 @@
+[3, 1, 2] [1, 2, 3] True
+[3, 1, 2]
+{'a'} True True
+5 True True frozenset set

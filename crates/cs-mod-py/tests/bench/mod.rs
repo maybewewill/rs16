@@ -185,7 +185,7 @@ from cs16 import mod, HookId, HookAction
 
 @mod.info(id="{id}", version="1.0.0",
           permissions=["entities", "timers", "storage", "traces", "cvars", "commands",
-                       "messages", "raw_messages", "sound", "files"])
+                       "messages", "raw_messages", "sound", "vfx", "files"])
 def _meta():
     pass
 

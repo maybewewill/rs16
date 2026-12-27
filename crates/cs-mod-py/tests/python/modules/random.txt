@@ -1,0 +1,22 @@
+0.6394267984578837 4 c 1.2750293183691193 35
+[7, 9, 5, 6, 0, 3, 4, 8, 1, 2] [29, 64, 77, 3, 71] [3, 3, 3, 3, 3, 3] ['a', 'b', 'b', 'a'] 236890980656
+0.8711565613554825 1.8106195211049367 -0.1186757904924753 1.1819814041714602 2.707980387290226 0.435569376151 0
+True
+0.3039190124834461
+0.32383276483316237
+0.6307877176639078
+0.9341508484568806 [1, 1] [1, 2, 2]
+IndexError | Cannot choose from an empty sequence
+ValueError | empty range in randint(5, 1)
+ValueError | Sample larger than population or is negative
+TypeError | Population must be a sequence.  For dicts or sets, use sorted(d).
+ValueError | empty range for randrange()
+ValueError | The number of weights does not match the population
+ValueError | Total of weights must be greater than zero
+TypeError | 'tuple' object does not support item assignment
+TypeError | 'float' object cannot be interpreted as an integer
+ValueError | empty range in randrange(5, 5)
+TypeError | 'set' object is not subscriptable
+TypeError | 'str' object cannot be interpreted as an integer
+TypeError | Random.randint() missing 1 required positional argument: 'b'
+True 5.0 3 3 5 []

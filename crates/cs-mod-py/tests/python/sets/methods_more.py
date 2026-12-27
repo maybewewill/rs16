@@ -1,0 +1,4 @@
+a, b = {1, 2, 3}, {2, 3, 4}; print(sorted(a | b), sorted(a & b), sorted(a - b), sorted(a ^ b), a <= b, {2} < a, a.isdisjoint({9}), a.issuperset({1}), a.issubset(range(5)), sorted(a.union([7], (8,))), sorted(a.intersection([1])), sorted(a.difference([1])), len(a), 2 in a); a.add(5); a.discard(99); a.remove(1); a.update([6]); a |= {7}; a &= {2, 5, 6, 7}; a -= {5}; a ^= {2, 8}; print(sorted(a), set(), {1} == frozenset([1]), sorted({x % 3 for x in range(9)}), sorted(set("hello")), {frozenset([1]): "f"}[frozenset([1])], sum({1, 1, 2}), a.pop() in (6, 7, 8), len(a), type({}).__name__, type({1}).__name__, set([1]) == {1}, {1: 1} == {1}, frozenset("a"), hash(frozenset([1, 2])) == hash(frozenset([2, 1])))
+for f in (lambda: {1}.remove(2), lambda: set().pop(), lambda: {[1]}, lambda: {1} + {2}, lambda: {1}[0], lambda: {1} | [2], lambda: frozenset().add(1), lambda: {1} < 5, lambda: set(5)):
+    try: print(f())
+    except Exception as e: print(type(e).__name__, e)

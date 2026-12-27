@@ -1,0 +1,5 @@
+2 f Doc text. (1,) True False f {'calls': 2} function True False __main__
+3 4 [8, 2, 5]
+2 [5, 3]
+5 True True <lambda>
+[2, 1] {'a': 1}

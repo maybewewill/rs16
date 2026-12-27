@@ -1,0 +1,13 @@
+<b>B</b>
+<i>! oops</i>
+<k></k>
+key 'k'
+<x><y>in</y>
+</x>
+5
+Door
+closed
+['start', 'work', 'stop']
+<deco>f</deco>
+<deco>f</deco>
+generator didn't yield

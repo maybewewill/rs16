@@ -1,0 +1,12 @@
+tick 0
+tick 1
+tick 2
+  tree burnt down
+  player stops burning
+tick 3
+tree Body(place=(5, 5), speed=(0, 0)) 7.071 Health(amount=0.0)
+player Body(place=(2, 4), speed=(1, 2)) 4.472 Health(amount=92.5)
+ghost Body(place=(3, 0), speed=(2, 0)) 3.000 None
+['body', 'burning', 'hp'] True True 2
+Can't instantiate abstract class System without an implementation for abstract method 'update'
+unsupported operand type(s) for +: 'Vector' and 'int'

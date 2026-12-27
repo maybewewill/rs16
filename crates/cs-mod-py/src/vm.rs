@@ -1,28 +1,38 @@
-//! Fuel-metered Python 3 AST evaluator, scoping, closures, classes, and host bridge seam.
+//! The interpreter of one plugin: its variables, memory and fuel, and the calls into it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cs_mod_api::services::{PluginRuntimeKind, SharedPlatformServices};
 use cs_mod_api::{CustomWeaponSpec, HookId, HookPhase, Permissions};
-use cs_mod_host::live::{LiveError, LiveHost, LiveValue, at_load};
+use cs_mod_host::live::{LiveError, LiveHost, LiveValue, Trial, at_load};
 use cs_mod_host::natives::{ActiveEvent, EngineOp, RpcDispatcher, TimerRequest};
 use cs_mod_host::view::View;
 
-use crate::ast::{
-    BinOp, BoolOp, CallArg, CmpOp, Comprehension, Expr, ExprKind, FStringPart, Program, SlicePart,
-    Stmt, StmtKind, Target, UnaryOp,
-};
+use crate::ast::{Program, Stmt, StmtKind};
 use crate::bindings;
-use crate::error::{CallFrame, PyError};
+use crate::builtins::{Args, Native};
+use crate::clock::Instant;
+use crate::code::Globals;
+use crate::compile::compile;
+use crate::error::{CallFrame, PyError, Raised};
+use crate::run::{Frame, Ret};
 use crate::runtime::testing::Loan;
-use crate::stdlib;
 use crate::value::{
-    Heap, HeapObj, NativeObjKind, ObjId, PyClass, PyFunc, PyInstance, PyKey, PyPluginMeta, PyVal,
+    Heap, HeapObj, Inner, Kind, Name, NativeObjKind, ObjId, PyKey, PyPluginMeta, PyVal,
+    collect_val_handles,
 };
 
-pub const MAX_CALL_DEPTH: usize = 64;
+/// The most Python functions that wait for each other, as in CPython.
+pub const MAX_CALL_DEPTH: usize = 1000;
+/// The most functions of the interpreter that wait for a Python function: `sorted` for its key,
+/// `sum` for a generator. They are on the stack of the server, which is not large.
+pub const MAX_NATIVE_DEPTH: usize = 40;
+/// The most calls of the interpreter inside each other, with those that never come to a function in
+/// Python.
+pub(crate) const MAX_NESTED: usize = 100;
 pub const MAX_STR_LEN: usize = 256 * 1024;
 pub const MAX_SEQ_LEN: usize = 65_536;
 /// So much fuel is used between two looks at the clock when a call has a limit of time.
@@ -30,37 +40,16 @@ const FUEL_PART: u64 = 100;
 /// The most steps of the comparisons in one expression.
 const MAX_COMPARED: u64 = 200_000;
 /// How many keys are compared for one fuel where a key is looked for in a set or dict.
-const KEYS_PER_FUEL: u64 = 64;
-/// How many letters of a text are read one by one for one fuel.
-const LETTERS_PER_FUEL: u64 = 64;
-/// How deep comparisons go into lists in lists.
-const MOST_LEVELS: usize = 100;
+pub(crate) const KEYS_PER_FUEL: u64 = 64;
+/// So many bytes are copied for one fuel, once a call copied `FREE_BYTES`.
+const BYTES_PER_FUEL: usize = 4096;
+const FREE_BYTES: usize = 16 << 20;
 
-/// What it costs to find a letter of a text by its number. In a text with nothing but ASCII the
-/// place is known, and only that has to be looked at.
-fn reading(text: &str) -> u64 {
-    let faster = if text.is_ascii() { 64 } else { 1 };
-    text.len() as u64 / (LETTERS_PER_FUEL * faster)
-}
-
-fn letter_at(text: &str, index: i64) -> Option<char> {
-    if text.is_ascii() {
-        let place = normalize_index(index, text.len())?;
-        return Some(char::from(text.as_bytes()[place]));
-    }
-    match usize::try_from(index) {
-        Ok(place) => text.chars().nth(place),
-        Err(_) => text.chars().nth_back(usize::try_from(-(index + 1)).ok()?),
-    }
-}
-
-/// What it costs to look for each of `a` keys among `b` others.
-fn lookups(a: usize, b: usize) -> u64 {
-    (a as u64).saturating_mul(b as u64) / KEYS_PER_FUEL
-}
-
-/// The most tuples inside each other.
+/// So many tuples can be inside each other.
 const DEEPEST_TUPLE: usize = 100;
+
+pub type Res<T = PyVal> = Result<T, PyError>;
+pub type Host<'a, 'b> = Option<&'a mut HostBridge<'b>>;
 
 fn deeper_than(items: &[PyVal], most: usize) -> bool {
     let deeper = |item: &PyVal| match item {
@@ -68,117 +57,6 @@ fn deeper_than(items: &[PyVal], most: usize) -> bool {
         _ => false,
     };
     items.iter().any(deeper)
-}
-
-/// Iteratively computes `(node_count, approx_bytes)` for a slice of [`PyVal`]s (including nested
-/// tuples and string payload bytes), returning `None` immediately if either `max_nodes` or
-/// `max_bytes` would be exceeded.
-pub fn approx_slice_budget(
-    items: &[PyVal],
-    max_nodes: usize,
-    max_bytes: usize,
-) -> Option<(usize, usize)> {
-    let mut nodes = 0usize;
-    let mut bytes = 0usize;
-    let mut stack: Vec<&[PyVal]> = vec![items];
-    while let Some(slice) = stack.pop() {
-        nodes = nodes.checked_add(slice.len())?;
-        if nodes > max_nodes {
-            return None;
-        }
-        for item in slice {
-            let elem_bytes = match item {
-                PyVal::Str(s) => 24usize.saturating_add(s.len()),
-                PyVal::Tuple(inner) => {
-                    stack.push(inner);
-                    24
-                }
-                _ => 24,
-            };
-            bytes = bytes.checked_add(elem_bytes)?;
-            if bytes > max_bytes {
-                return None;
-            }
-        }
-    }
-    Some((nodes, bytes))
-}
-
-/// Iteratively computes `(node_count, approx_bytes)` for a single [`PyVal`], returning `None` if
-/// either `max_nodes` or `max_bytes` would be exceeded.
-pub fn approx_val_budget(
-    val: &PyVal,
-    max_nodes: usize,
-    max_bytes: usize,
-) -> Option<(usize, usize)> {
-    approx_slice_budget(std::slice::from_ref(val), max_nodes, max_bytes)
-}
-
-/// Iteratively computes `(node_count, approx_bytes)` for a slice of [`PyKey`]s (including nested
-/// [`PyKey::Tuple`]s and [`PyKey::Str`] payload bytes), returning `None` immediately if either
-/// `max_nodes` or `max_bytes` would be exceeded.
-pub fn approx_key_slice_budget(
-    keys: &[PyKey],
-    max_nodes: usize,
-    max_bytes: usize,
-) -> Option<(usize, usize)> {
-    let mut nodes = 0usize;
-    let mut bytes = 0usize;
-    let mut stack: Vec<&[PyKey]> = vec![keys];
-    while let Some(slice) = stack.pop() {
-        nodes = nodes.checked_add(slice.len())?;
-        if nodes > max_nodes {
-            return None;
-        }
-        for key in slice {
-            let elem_bytes = match key {
-                PyKey::Str(s) => 24usize.saturating_add(s.len()),
-                PyKey::Tuple(inner) => {
-                    stack.push(inner);
-                    24
-                }
-                _ => 24,
-            };
-            bytes = bytes.checked_add(elem_bytes)?;
-            if bytes > max_bytes {
-                return None;
-            }
-        }
-    }
-    Some((nodes, bytes))
-}
-
-/// Iteratively computes `(node_count, approx_bytes)` for a single [`PyKey`], returning `None` if
-/// either `max_nodes` or `max_bytes` would be exceeded.
-pub fn approx_key_budget(
-    key: &PyKey,
-    max_nodes: usize,
-    max_bytes: usize,
-) -> Option<(usize, usize)> {
-    approx_key_slice_budget(std::slice::from_ref(key), max_nodes, max_bytes)
-}
-
-/// Iteratively computes `(entry_count, approx_bytes)` for a dict's entries without cloning any
-/// keys or values, returning `None` if `max_entries` or `max_bytes` would be exceeded.
-pub fn approx_dict_budget(
-    entries: &[(PyKey, PyVal)],
-    max_entries: usize,
-    max_bytes: usize,
-) -> Option<(usize, usize)> {
-    if entries.len() > max_entries {
-        return None;
-    }
-    let mut bytes = 0usize;
-    for (k, v) in entries {
-        let (_, kb) = approx_key_budget(k, MAX_SEQ_LEN, max_bytes.saturating_sub(bytes))?;
-        bytes = bytes.checked_add(kb)?;
-        let (_, vb) = approx_val_budget(v, MAX_SEQ_LEN, max_bytes.saturating_sub(bytes))?;
-        bytes = bytes.checked_add(vb)?;
-        if bytes > max_bytes {
-            return None;
-        }
-    }
-    Some((entries.len(), bytes))
 }
 
 /// Registered `@mod.hook(...)` callback.
@@ -337,22 +215,31 @@ impl<'a> HostBridge<'a> {
     }
 }
 
-/// Local function call scope frame.
-#[derive(Debug, Clone)]
-pub struct LocalScope {
-    pub env_id: ObjId,
-    pub globals_declared: BTreeSet<String>,
-    pub nonlocals_declared: BTreeSet<String>,
+/// What a Python function that runs, or the server, has of the memory while something it called
+/// runs in its turn. Values in the hands of the interpreter are not on the stack: nothing that was
+/// there when the last safe point was passed goes away, nor what was made since.
+#[derive(Debug, Default)]
+pub struct Level {
+    /// What was made up to here belongs to who called.
+    old: u64,
+    /// The count of objects at the last safe point.
+    mark: u64,
+    /// What was made since.
+    held: Vec<ObjId>,
 }
 
-/// Control flow signal returned internally by statement evaluation.
-#[derive(Debug, Clone)]
-pub enum Flow {
-    None,
-    Return(PyVal),
-    Break,
-    Continue,
+/// A module that is written in Python itself, see `crate::lib_py`.
+#[derive(Debug)]
+pub struct Lib {
+    pub name: &'static str,
+    pub globals: Globals,
+    /// The bytes of its variables when it was loaded, which are not the plugin's.
+    pub own: usize,
 }
+
+/// What `print` wrote without an end of line.
+#[derive(Debug, Default)]
+pub(crate) struct Line(pub String);
 
 /// Self-contained pure-Rust Python 3 VM for a single plugin instance.
 pub struct PyVm {
@@ -360,13 +247,24 @@ pub struct PyVm {
     pub file_name: Arc<str>,
     pub mod_id: String,
     pub heap: Heap,
-    pub tracked_growth_bytes: usize,
-    pub globals_bytes: usize,
-    pub globals: BTreeMap<String, PyVal>,
+    pub globals: Globals,
+    pub(crate) libs: Vec<Lib>,
     pub builtins: BTreeMap<String, PyVal>,
     pub modules: BTreeMap<String, PyVal>,
-    pub scopes: Vec<LocalScope>,
-    pub frames: Vec<CallFrame>,
+    /// The variables and values of all functions that run.
+    pub(crate) stack: Vec<PyVal>,
+    pub frames: Vec<Frame>,
+    /// The next step of the last frame.
+    pub(crate) pc: u32,
+    pub scopes: Vec<Level>,
+    /// How many objects were ever made when the server made its last call.
+    begun: u64,
+    /// The next safe point clears up: see [`Self::check_memory_budget`].
+    pub(crate) starved: Cell<bool>,
+    /// See [`Self::nested`].
+    pub(crate) nested: usize,
+    /// The last [`run`](Self::run) ended at a `yield`.
+    pub(crate) yielded: bool,
     /// Values that a function which stands still has in its hands, see `runtime::testing`.
     pub pinned: Vec<PyVal>,
     pub fuel_remaining: u64,
@@ -374,16 +272,47 @@ pub struct PyVm {
     /// See [`Self::reset_fuel_and_time`].
     fuel_later: u64,
     /// The steps of the comparisons that are not paid for yet, see [`Self::pay_compared`].
-    compared: std::cell::Cell<u64>,
+    compared: Cell<u64>,
     /// A comparison gave up; the expression that asked for it says so.
-    too_far: std::cell::Cell<bool>,
+    too_far: Cell<bool>,
     deadline: Option<Instant>,
+    /// The bytes of texts and tuples that are not in the heap, when they were last counted.
+    outside: usize,
+    /// Those made since.
+    loose: usize,
+    /// The bytes of the long texts and tuples that were copied in this call.
+    copied: usize,
+    /// So much is made between two collections.
+    gc_after: usize,
     pub rng_state: u64,
     /// What stands for players and entities (by their number in a live call) where a value is
     /// shown to a person.
     pub labels: BTreeMap<i64, String>,
-    pub active_exc: Option<PyError>,
+    /// The texts that objects gave of themselves, for who can only read: as `str` and as `repr`.
+    pub(crate) shown: HashMap<(ObjId, bool), String>,
+    /// The same for whether an object is true.
+    pub(crate) truths: HashMap<ObjId, bool>,
+    /// The exception that is being handled.
+    pub active_exc: Option<PyVal>,
     pub pending_logs: Vec<String>,
+    pub(crate) line: Line,
+
+    /// The classes of the interpreter by their [`Kind`].
+    pub(crate) types: Vec<ObjId>,
+    pub(crate) exceptions: BTreeMap<String, ObjId>,
+    /// The classes of the objects of the game, for `type(player)`.
+    pub(crate) game_types: BTreeMap<String, PyVal>,
+    /// The objects of functions of the interpreter, by their address.
+    pub(crate) natives: HashMap<usize, ObjId>,
+    pub(crate) not_implemented: PyVal,
+    pub(crate) ellipsis: PyVal,
+    pub(crate) found: crate::object::Found,
+    /// The random numbers after `random.seed(...)`; without it they are those of the game.
+    pub(crate) twister: Option<crate::modules::Twister>,
+    /// The last `assert a == b` that failed, with both values.
+    pub(crate) failed_assert: String,
+    /// When the plugin was loaded.
+    pub(crate) born: Instant,
 
     // Plugin registrations collected via decorators or imperative calls
     pub meta: PyPluginMeta,
@@ -402,22 +331,36 @@ pub struct PyVm {
     pub callbacks: BTreeMap<i32, PyVal>,
     pub next_cb_id: i32,
     pub init_ops: Vec<EngineOp>,
+    /// The texts of `mod.load_lang_*` at the top of the file, whether they are in the format of
+    /// AMX Mod X, for when the services are there.
+    pub init_texts: Vec<(bool, String)>,
+    /// The fields of `PlayerData` that are True or False, with the name of their store.
+    pub yes_no_fields: BTreeSet<(String, String)>,
+    /// Where declarations are tried out while the file runs for the first time.
+    pub trial: Option<Trial>,
+    /// What the plugin may do, once it is known; see `bindings::may_at_load`.
+    pub permissions: Option<Permissions>,
     pub init_custom_weapons: Vec<CustomWeaponSpec>,
 }
 
 impl PyVm {
-    pub fn new(mod_id: &str, file_name: &str, max_memory_bytes: usize) -> Result<Self, PyError> {
+    pub fn new(mod_id: &str, file_name: &str, max_memory_bytes: usize) -> Res<Self> {
         let mut vm = Self {
             file_name: file_name.into(),
             mod_id: mod_id.to_string(),
             heap: Heap::new(max_memory_bytes),
-            tracked_growth_bytes: 0,
-            globals_bytes: 0,
-            globals: BTreeMap::new(),
+            globals: Globals::default(),
+            libs: Vec::new(),
             builtins: BTreeMap::new(),
             modules: BTreeMap::new(),
-            scopes: Vec::new(),
+            stack: Vec::new(),
             frames: Vec::new(),
+            pc: 0,
+            scopes: Vec::new(),
+            begun: 0,
+            starved: Cell::new(false),
+            nested: 0,
+            yielded: false,
             pinned: Vec::new(),
             fuel_remaining: 500_000,
             fuel_budget: 500_000,
@@ -425,10 +368,27 @@ impl PyVm {
             compared: Default::default(),
             too_far: Default::default(),
             deadline: None,
+            outside: 0,
+            loose: 0,
+            copied: 0,
+            gc_after: 0,
             rng_state: 0x2545_F491_4F6C_DD1D,
             labels: BTreeMap::new(),
+            shown: HashMap::new(),
+            truths: HashMap::new(),
             active_exc: None,
             pending_logs: Vec::new(),
+            line: Line::default(),
+            types: Vec::new(),
+            exceptions: BTreeMap::new(),
+            game_types: BTreeMap::new(),
+            natives: HashMap::new(),
+            not_implemented: PyVal::None,
+            ellipsis: PyVal::None,
+            found: Default::default(),
+            twister: None,
+            failed_assert: String::new(),
+            born: Instant::now(),
             meta: PyPluginMeta::default(),
             hooks: Vec::new(),
             chat_commands: Vec::new(),
@@ -444,37 +404,40 @@ impl PyVm {
             callbacks: BTreeMap::new(),
             next_cb_id: 1,
             init_ops: Vec::new(),
+            init_texts: Vec::new(),
+            yes_no_fields: BTreeSet::new(),
+            trial: None,
+            permissions: None,
             init_custom_weapons: Vec::new(),
         };
-        stdlib::install_builtins_and_stdlib(&mut vm)?;
+        // What the interpreter itself needs is not the plugin's memory.
+        vm.heap.begin_free();
+        vm.make_types()?;
+        vm.make_exceptions()?;
+        crate::builtins::install(&mut vm)?;
         bindings::install_cs16_module(&mut vm)?;
-        vm.globals
-            .insert("__name__".to_string(), PyVal::Str("__main__".to_string()));
-        vm.globals
-            .insert("__file__".to_string(), PyVal::Str(file_name.to_string()));
-        vm.recompute_globals_bytes();
+        vm.heap.end_free();
+        let name = PyVal::text("__main__");
+        vm.globals.insert("__name__".to_string(), name);
+        let file = PyVal::text(file_name);
+        vm.globals.insert("__file__".to_string(), file);
+        vm.globals.insert("__doc__".to_string(), PyVal::None);
+        vm.plan_gc();
         Ok(vm)
     }
 
-    fn recompute_globals_bytes(&mut self) {
-        self.globals_bytes = self.globals.iter().fold(0usize, |acc, (k, v)| {
-            acc.saturating_add(24usize.saturating_add(k.len()))
-                .saturating_add(v.approx_size())
-        });
-    }
+    // Memory
 
     pub fn memory_limit_err(&self) -> PyError {
         PyError::MemoryLimit {
             limit: self.heap.max_bytes(),
-            frames: self.frames.clone(),
+            frames: self.trace(),
         }
     }
 
     pub fn used_memory_bytes(&self) -> usize {
-        self.heap
-            .approx_bytes()
-            .saturating_add(self.tracked_growth_bytes)
-            .saturating_add(self.globals_bytes)
+        let outside = self.outside.saturating_add(self.loose);
+        self.heap.approx_bytes().saturating_add(outside)
     }
 
     pub fn remaining_memory_bytes(&self) -> usize {
@@ -483,82 +446,321 @@ impl PyVm {
             .saturating_sub(self.used_memory_bytes())
     }
 
-    pub fn check_memory_budget(&self, needed_bytes: usize) -> Result<(), PyError> {
-        if self.used_memory_bytes().saturating_add(needed_bytes) > self.heap.max_bytes() {
+    /// Whether there is room for so many bytes more. What nobody needs any more still counts until
+    /// it is cleared away, and that is not possible in the middle of a step. So a step may use as
+    /// much again; the next safe point clears up, and there it is an error if it is still too much.
+    pub fn check_memory_budget(&self, needed_bytes: usize) -> Res<()> {
+        let max = self.heap.max_bytes();
+        let all = self.used_memory_bytes().saturating_add(needed_bytes);
+        if all <= max || self.starved.get() && needed_bytes <= max && all <= 2 * max {
+            return Ok(());
+        }
+        // What is outside of the heap may be gone already.
+        let outside = self.weigh_outside().saturating_add(needed_bytes);
+        let all = self.heap.approx_bytes().saturating_add(outside);
+        if all > max {
+            if needed_bytes > max || all > 2 * max {
+                return Err(self.memory_limit_err());
+            }
+            self.starved.set(true);
+        }
+        Ok(())
+    }
+
+    /// The bytes of the texts and tuples on the stack and in the global variables.
+    fn weigh_outside(&self) -> usize {
+        let one = |v: &PyVal| match v {
+            PyVal::Str(text) => text.len(),
+            PyVal::Tuple(_) => v.approx_size(),
+            _ => 0,
+        };
+        let stack: usize = self.stack.iter().map(one).sum();
+        let more = |lib: &Lib| lib.globals.bytes().saturating_sub(lib.own);
+        let libs: usize = self.libs.iter().map(more).sum();
+        stack + self.globals.bytes() + libs
+    }
+
+    #[cold]
+    fn pay_copy(&mut self, bytes: usize) -> Res<()> {
+        self.copied = self.copied.saturating_add(bytes);
+        match self.copied > FREE_BYTES {
+            true => self.consume_fuel((bytes / BYTES_PER_FUEL) as u64),
+            false => Ok(()),
+        }
+    }
+
+    /// Counts a text or tuple that was made or copied, and pays for the copying.
+    pub(crate) fn made(&mut self, bytes: usize) -> Res<()> {
+        if bytes >= BYTES_PER_FUEL {
+            if bytes > self.heap.max_bytes() {
+                return Err(self.memory_limit_err());
+            }
+            self.pay_copy(bytes)?;
+        }
+        self.loose = self.loose.saturating_add(bytes);
+        if self.used_memory_bytes() > self.heap.max_bytes() {
+            if !self.starved.get() {
+                self.outside = self.weigh_outside() + bytes;
+                self.loose = 0;
+            }
+            self.make_room(0)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_memory_budget`]; if it is too much for now the next step clears up.
+    #[cold]
+    fn make_room(&mut self, needed: usize) -> Res<()> {
+        self.check_memory_budget(needed)?;
+        if self.starved.get() {
+            // Without steps left the loop comes to `slow_step`.
+            self.fuel_later += std::mem::take(&mut self.fuel_remaining);
+        }
+        Ok(())
+    }
+
+    /// Before a step when the steps have run out, or when it is time to clear up.
+    #[cold]
+    pub(crate) fn slow_step(&mut self) -> Res<()> {
+        if self.starved.get() {
+            self.clear_up()?;
+        }
+        self.consume_fuel(1)
+    }
+
+    /// A text as a value; its bytes count.
+    pub(crate) fn new_text(&mut self, text: String) -> Res {
+        if text.len() > MAX_STR_LEN {
+            return Err(self.too_long(text.len()));
+        }
+        self.made(text.len())?;
+        Ok(PyVal::Str(text))
+    }
+
+    pub(crate) fn too_long(&self, bytes: usize) -> PyError {
+        let why = format!("a text of {bytes} bytes is longer than the most, {MAX_STR_LEN}");
+        self.runtime_err("MemoryError", why)
+    }
+
+    /// Copying, comparing and dropping a tuple go through all its levels on the server's stack.
+    pub(crate) fn new_tuple(&mut self, items: Vec<PyVal>) -> Res {
+        self.check_depth(&items)?;
+        let tuple = PyVal::Tuple(items);
+        self.made(tuple.approx_size())?;
+        Ok(tuple)
+    }
+
+    pub(crate) fn check_depth(&self, items: &[PyVal]) -> Res<()> {
+        if deeper_than(items, DEEPEST_TUPLE) {
+            let why = format!("a tuple is nested more than {DEEPEST_TUPLE} deep");
+            return Err(self.value_err(why));
+        }
+        Ok(())
+    }
+
+    /// `added` bytes came to an object that is there already.
+    #[inline]
+    pub(crate) fn grow(&mut self, added: usize) -> Res<()> {
+        self.heap.grow(added);
+        if self.used_memory_bytes() > self.heap.max_bytes() {
+            self.make_room(0)?;
+        }
+        Ok(())
+    }
+
+    pub fn alloc(&mut self, obj: HeapObj) -> Res<ObjId> {
+        let size = obj.approx_size();
+        if size >= BYTES_PER_FUEL {
+            self.pay_copy(size)?;
+        }
+        if self.used_memory_bytes().saturating_add(size) > self.heap.max_bytes() {
+            self.make_room(size)?;
+        }
+        let id = self.heap.put(obj, size);
+        if let Some(level) = self.scopes.last_mut() {
+            level.held.push(id);
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn new_obj(&mut self, obj: HeapObj) -> Res {
+        Ok(PyVal::Handle(self.alloc(obj)?))
+    }
+
+    pub(crate) fn new_list(&mut self, items: Vec<PyVal>) -> Res {
+        self.new_obj(HeapObj::List(items))
+    }
+
+    pub(crate) fn new_dict(&mut self, entries: Vec<(PyKey, PyVal)>) -> Res {
+        self.new_obj(HeapObj::Dict(entries))
+    }
+
+    /// Does something for the interpreter itself, such as loading a module that is written in
+    /// Python: the plugin pays neither fuel nor memory for it.
+    pub(crate) fn unpaid<T>(&mut self, work: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        const FUEL: u64 = 20_000_000;
+        if !self.heap.begin_free() {
+            return work(self);
+        }
+        let fuel = (
+            self.fuel_remaining,
+            self.fuel_later,
+            self.fuel_budget,
+            self.deadline.take(),
+        );
+        (self.fuel_remaining, self.fuel_later, self.fuel_budget) = (FUEL, 0, FUEL);
+        let memory = (self.outside, self.loose);
+        (self.outside, self.loose, self.gc_after) = (0, 0, usize::MAX);
+        let old = self.heap.born();
+        let result = work(self);
+        (
+            self.fuel_remaining,
+            self.fuel_later,
+            self.fuel_budget,
+            self.deadline,
+        ) = fuel;
+        // What it left behind goes at once, so that what stays can be counted.
+        let mut roots = self.roots();
+        roots.extend(
+            self.scopes
+                .iter()
+                .flat_map(|l| &l.held)
+                .map(|id| PyVal::Handle(*id)),
+        );
+        self.heap.gc_collect(&roots, old);
+        self.found.forget();
+        self.heap.end_free();
+        (self.outside, self.loose) = memory;
+        self.plan_gc();
+        result
+    }
+
+    fn plan_gc(&mut self) {
+        let max = self.heap.max_bytes();
+        let left = max.saturating_sub(self.heap.approx_bytes() + self.outside);
+        self.gc_after = (left / 4).max(max / 64);
+    }
+
+    /// Nothing is in the hands of the interpreter here but what is on the stack.
+    #[inline]
+    pub(crate) fn safe_point(&mut self) -> Res<()> {
+        if self.starved.get() {
+            self.clear_up()?;
+        }
+        if self.heap.fresh().saturating_add(self.loose) > self.gc_after {
+            // Texts and tuples outside of the heap go by themselves: often a look is enough.
+            if self.loose > self.gc_after / 2 {
+                self.outside = self.weigh_outside();
+                self.loose = 0;
+                self.consume_fuel(self.stack.len() as u64 / 64)?;
+            }
+            if self.heap.fresh() > self.gc_after / 2 {
+                self.collect()?;
+            }
+        }
+        let born = self.heap.born();
+        if let Some(level) = self.scopes.last_mut() {
+            level.mark = born;
+            level.held.clear();
+        }
+        Ok(())
+    }
+
+    /// The memory is full.
+    #[cold]
+    fn clear_up(&mut self) -> Res<()> {
+        self.collect()?;
+        if self.used_memory_bytes() > self.heap.max_bytes() {
             return Err(self.memory_limit_err());
         }
-        Ok(())
+        self.consume_fuel(self.heap.approx_bytes() as u64 / 1024)
     }
 
-    pub fn account_in_place_growth(&mut self, added_bytes: usize) -> Result<(), PyError> {
-        self.check_memory_budget(added_bytes)?;
-        self.tracked_growth_bytes = self.tracked_growth_bytes.saturating_add(added_bytes);
-        Ok(())
-    }
-
-    pub fn release_in_place_growth(&mut self, freed_bytes: usize) {
-        self.tracked_growth_bytes = self.tracked_growth_bytes.saturating_sub(freed_bytes);
-    }
-
-    /// Pre-checks node count and approximate byte size of an iterable before cloning its items.
-    pub fn check_iterable_budget(
-        &self,
-        val: &PyVal,
-        max_nodes: usize,
-        max_bytes: usize,
-    ) -> Result<(usize, usize), PyError> {
-        match val {
-            PyVal::Tuple(items) => approx_slice_budget(items, max_nodes, max_bytes)
-                .ok_or_else(|| self.memory_limit_err()),
-            PyVal::Str(s) => {
-                let count = s.chars().count();
-                if count > max_nodes {
-                    return Err(self.memory_limit_err());
-                }
-                let bytes = count.saturating_mul(24).saturating_add(s.len());
-                if bytes > max_bytes {
-                    return Err(self.memory_limit_err());
-                }
-                Ok((count, bytes))
-            }
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(items)) => approx_slice_budget(items, max_nodes, max_bytes)
-                    .ok_or_else(|| self.memory_limit_err()),
-                Some(HeapObj::Dict(entries)) => {
-                    let count = entries.len();
-                    if count > max_nodes {
-                        return Err(self.memory_limit_err());
-                    }
-                    let mut nodes = 0usize;
-                    let mut bytes = 0usize;
-                    for (k, _) in entries {
-                        let (kn, kb) = approx_key_budget(
-                            k,
-                            max_nodes.saturating_sub(nodes),
-                            max_bytes.saturating_sub(bytes),
-                        )
-                        .ok_or_else(|| self.memory_limit_err())?;
-                        nodes = nodes.saturating_add(kn);
-                        bytes = bytes.saturating_add(kb);
-                    }
-                    Ok((nodes, bytes))
-                }
-                Some(HeapObj::Set(items)) => approx_key_slice_budget(items, max_nodes, max_bytes)
-                    .ok_or_else(|| self.memory_limit_err()),
-                _ => Ok((0, 0)),
-            },
-            _ => Ok((0, 0)),
+    #[cold]
+    fn collect(&mut self) -> Res<()> {
+        let mut roots = self.roots();
+        let old = self.scopes.last().map_or(0, |l| l.old);
+        if let [.., caller, _] = &self.scopes[..] {
+            roots.extend(caller.held.iter().map(|id| PyVal::Handle(*id)));
         }
+        // What is there from the start costs nothing: what fills the memory paid for the copying.
+        let cost = (self.heap.slots() + roots.len()).saturating_sub(4096) as u64 / 16;
+        self.heap.gc_collect(&roots, old);
+        self.after_gc();
+        self.consume_fuel(cost)
     }
 
-    pub fn alloc(&mut self, obj: HeapObj) -> Result<ObjId, PyError> {
-        let sz = obj.approx_size();
-        self.check_memory_budget(sz)?;
-        self.heap.alloc(obj).map_err(|limit| PyError::MemoryLimit {
-            limit,
-            frames: self.frames.clone(),
-        })
+    /// What a failed call held is garbage, and it may be nearly all there is room for. The server
+    /// may still hold what was there before the call.
+    pub(crate) fn drop_the_rest(&mut self, error: &PyError) {
+        let mut roots = self.roots();
+        if let PyError::Runtime { value, .. } = error {
+            roots.extend(value.0.clone());
+        }
+        self.heap.gc_collect(&roots, self.begun);
+        self.after_gc();
     }
+
+    fn after_gc(&mut self) {
+        self.starved.set(false);
+        // The number of an object that went may be that of another one now.
+        self.found.forget();
+        self.outside = self.weigh_outside();
+        self.loose = 0;
+        self.plan_gc();
+    }
+
+    fn roots(&self) -> Vec<PyVal> {
+        let mut roots = Vec::with_capacity(self.stack.len() + self.globals.values.len() + 256);
+        // A copy of a text would be for nothing.
+        let holds = |v: &&PyVal| match v {
+            PyVal::Handle(_) => !v.is_unbound(),
+            PyVal::Tuple(_) => true,
+            _ => false,
+        };
+        roots.extend(self.stack.iter().filter(holds).cloned());
+        for globals in self.libs.iter().map(|l| &l.globals).chain([&self.globals]) {
+            roots.extend(globals.values.iter().filter(holds).cloned());
+        }
+        roots.extend(self.builtins.values().cloned());
+        roots.extend(self.modules.values().cloned());
+        roots.extend(self.frames.iter().filter_map(Frame::root));
+        roots.extend(self.frames.iter().filter_map(|f| f.outer.clone()));
+        roots.extend(self.active_exc.clone());
+        roots.extend(self.types.iter().map(|id| PyVal::Handle(*id)));
+        roots.extend(self.exceptions.values().map(|id| PyVal::Handle(*id)));
+        roots.extend(self.natives.values().map(|id| PyVal::Handle(*id)));
+        roots.extend(self.game_types.values().cloned());
+        roots.extend([self.not_implemented.clone(), self.ellipsis.clone()]);
+        roots.extend(self.hooks.iter().map(|h| h.func.clone()));
+        roots.extend(self.chat_commands.iter().map(|c| c.func.clone()));
+        roots.extend(self.console_commands.iter().map(|c| c.func.clone()));
+        roots.extend(self.timer_callbacks.values().cloned());
+        roots.extend(self.menu_callbacks.values().cloned());
+        roots.extend(self.rpc_exports.values().map(|(_, f)| f.clone()));
+        roots.extend(self.event_callbacks.values().map(|(_, f)| f.clone()));
+        roots.extend(self.webhook_callbacks.values().cloned());
+        roots.extend(self.callbacks.values().cloned());
+        roots.extend(self.pinned.iter().cloned());
+        roots
+    }
+
+    /// Runs between-call GC if heap has grown significantly.
+    pub fn maybe_gc(&mut self) {
+        self.end_line();
+        let max = self.heap.max_bytes();
+        let fresh = self.heap.fresh().saturating_add(self.loose);
+        let little = fresh < max / 32 && (self.used_memory_bytes() < max / 2 || fresh < max / 128);
+        if little && !self.starved.get() {
+            return;
+        }
+        // In the middle of a call, see `runtime::testing`: the values of that call are pinned.
+        let roots = self.roots();
+        self.heap.gc_collect(&roots, 0);
+        self.after_gc();
+    }
+
+    // Fuel
 
     pub fn next_callback_id(&mut self) -> i32 {
         let id = self.next_cb_id;
@@ -579,6 +781,7 @@ impl PyVm {
         self.fuel_remaining = budget;
         self.fuel_later = 0;
         self.deadline = None;
+        self.copied = 0;
     }
 
     /// The same, and the call also ends when it has taken longer than `time`: a function such as
@@ -593,10 +796,15 @@ impl PyVm {
 
     #[cold]
     fn next_fuel(&mut self, cost: u64) -> bool {
-        if self.deadline.is_none_or(|end| Instant::now() >= end) {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
             return false;
         }
-        let part = self.fuel_later.min(cost.max(FUEL_PART));
+        let part = match (self.starved.get(), self.deadline) {
+            (true, _) => cost - self.fuel_remaining,
+            (false, Some(_)) => cost.max(FUEL_PART),
+            (false, None) => u64::MAX,
+        };
+        let part = self.fuel_later.min(part);
         self.fuel_later -= part;
         self.fuel_remaining += part;
         self.fuel_remaining >= cost
@@ -613,21 +821,26 @@ impl PyVm {
     }
 
     #[inline]
-    pub fn consume_fuel(&mut self, cost: u64) -> Result<(), PyError> {
+    pub fn consume_fuel(&mut self, cost: u64) -> Res<()> {
         if self.fuel_remaining < cost && !self.next_fuel(cost) {
-            self.fuel_remaining = 0;
-            self.fuel_later = 0;
-            return Err(PyError::OutOfFuel {
-                budget: self.fuel_budget,
-                frames: self.frames.clone(),
-            });
+            return Err(self.out_of_fuel());
         }
         self.fuel_remaining -= cost;
         Ok(())
     }
 
+    #[cold]
+    fn out_of_fuel(&mut self) -> PyError {
+        self.fuel_remaining = 0;
+        self.fuel_later = 0;
+        PyError::OutOfFuel {
+            budget: self.fuel_budget,
+            frames: self.trace(),
+        }
+    }
+
     /// Counts steps of a comparison. `false`: it has to give up, for good if the fuel is gone.
-    fn step(&self, steps: u64) -> bool {
+    pub(crate) fn step(&self, steps: u64) -> bool {
         let all = self.compared.get().saturating_add(steps);
         self.compared.set(all);
         if all > MAX_COMPARED.min(self.fuel_left()) {
@@ -636,9 +849,14 @@ impl PyVm {
         !self.too_far.get()
     }
 
+    /// The comparison goes too deep.
+    pub(crate) fn give_up(&self) {
+        self.too_far.set(true);
+    }
+
     /// Pays for what was compared since the last time.
-    pub(crate) fn pay_compared(&mut self) -> Result<(), PyError> {
-        if self.compared.get() == 0 {
+    pub(crate) fn pay_compared(&mut self) -> Res<()> {
+        if self.compared.get() == 0 && !self.too_far.get() {
             return Ok(());
         }
         let steps = self.compared.take();
@@ -651,37 +869,9 @@ impl PyVm {
         Ok(())
     }
 
-    /// Pays for [`lookups`].
-    pub(crate) fn pay_lookups(&mut self, a: usize, b: usize) -> Result<(), PyError> {
-        self.consume_fuel(lookups(a, b))
-    }
-
-    /// The same for one key in a set or dict.
-    pub(crate) fn pay_lookup(&mut self, id: ObjId) -> Result<(), PyError> {
-        let len = match self.heap.get(id) {
-            Some(HeapObj::Set(items)) => items.len(),
-            Some(HeapObj::Dict(entries)) => entries.len(),
-            _ => 0,
-        };
-        self.pay_lookups(1, len)
-    }
-
-    /// The same for the keys of two values, as far as they are sets or dicts.
-    fn pay_lookups_of(&mut self, a: &PyVal, b: &PyVal) -> Result<(), PyError> {
-        let len = |val: &PyVal| match val {
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::Set(items)) => items.len(),
-                Some(HeapObj::Dict(entries)) => entries.len(),
-                _ => 0,
-            },
-            _ => 0,
-        };
-        let (a, b) = (len(a), len(b));
-        self.pay_lookups(a, b)
-    }
-
-    pub fn runtime_err(&self, kind: &str, msg: impl Into<String>) -> PyError {
-        PyError::runtime(kind, msg, self.frames.clone())
+    /// Pays for looking for each of `a` keys among `b` others.
+    pub(crate) fn pay_lookups(&mut self, a: usize, b: usize) -> Res<()> {
+        self.consume_fuel((a as u64).saturating_mul(b as u64) / KEYS_PER_FUEL)
     }
 
     pub fn next_rand_u64(&mut self) -> u64 {
@@ -696,46 +886,85 @@ impl PyVm {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Runs between-call GC if heap has grown significantly.
-    pub fn maybe_gc(&mut self) {
-        if self.heap.live_count() < 1024
-            && self.tracked_growth_bytes < self.heap.max_bytes() / 4
-            && self
-                .heap
-                .approx_bytes()
-                .saturating_add(self.tracked_growth_bytes)
-                < self.heap.max_bytes() / 2
-        {
-            return;
+    // Errors
+
+    /// The functions that run. Those of the modules of Python itself are left out: a plugin's
+    /// author can do nothing about them.
+    pub(crate) fn trace(&self) -> Vec<CallFrame> {
+        const FIRST: usize = 20;
+        const LAST: usize = 60;
+        let len = self.frames.len();
+        let mut all = Vec::with_capacity(len.min(FIRST + LAST + 1));
+        for (at, frame) in self.frames.iter().enumerate() {
+            if len > FIRST + LAST && (FIRST..len - LAST).contains(&at) {
+                if at == FIRST {
+                    all.push(CallFrame::left_out(len - LAST - FIRST));
+                }
+                continue;
+            }
+            if frame.space != 0 && len > 1 {
+                continue;
+            }
+            let pc = if at + 1 == len { self.pc } else { frame.pc };
+            all.push(CallFrame {
+                file: Arc::clone(&frame.code.file),
+                func_name: crate::error::FuncName(Arc::clone(&frame.code.name)),
+                line: frame.code.line_of(pc),
+            });
         }
-        let mut roots =
-            Vec::with_capacity(self.globals.len() + self.builtins.len() + self.modules.len() + 64);
-        roots.extend(self.globals.values().cloned());
-        roots.extend(self.builtins.values().cloned());
-        roots.extend(self.modules.values().cloned());
-        for h in &self.hooks {
-            roots.push(h.func.clone());
+        all
+    }
+
+    pub fn runtime_err(&self, kind: &str, msg: impl Into<String>) -> PyError {
+        PyError::runtime(kind, msg, self.trace())
+    }
+
+    pub(crate) fn type_err(&self, msg: impl Into<String>) -> PyError {
+        self.runtime_err("TypeError", msg)
+    }
+
+    pub(crate) fn value_err(&self, msg: impl Into<String>) -> PyError {
+        self.runtime_err("ValueError", msg)
+    }
+
+    /// An error with an exception object as its argument, as a `KeyError` has.
+    pub(crate) fn err_with(&mut self, kind: &str, args: Vec<PyVal>) -> PyError {
+        let frames = self.trace();
+        match self.new_exception(kind, args, frames) {
+            Ok(value) => self.error_of(&value),
+            Err(error) => error,
         }
-        for c in &self.chat_commands {
-            roots.push(c.func.clone());
+    }
+
+    // Running
+
+    pub(crate) fn space(&self, space: u32) -> &Globals {
+        match space {
+            0 => &self.globals,
+            n => &self.libs[n as usize - 1].globals,
         }
-        for c in &self.console_commands {
-            roots.push(c.func.clone());
+    }
+
+    pub(crate) fn space_mut(&mut self, space: u32) -> &mut Globals {
+        match space {
+            0 => &mut self.globals,
+            n => &mut self.libs[n as usize - 1].globals,
         }
-        roots.extend(self.timer_callbacks.values().cloned());
-        roots.extend(self.menu_callbacks.values().cloned());
-        for (_, f) in self.rpc_exports.values() {
-            roots.push(f.clone());
+    }
+
+    /// Looks up the builtins for the names that the code of this space uses.
+    pub(crate) fn fill_builtins(&mut self, space: u32) {
+        let globals = match space {
+            0 => &mut self.globals,
+            n => &mut self.libs[n as usize - 1].globals,
+        };
+        for at in 0..globals.layout().len() {
+            if globals.builtins[at].is_unbound()
+                && let Some(value) = self.builtins.get(globals.name(at as u32))
+            {
+                globals.builtins[at] = value.clone();
+            }
         }
-        for (_, f) in self.event_callbacks.values() {
-            roots.push(f.clone());
-        }
-        roots.extend(self.webhook_callbacks.values().cloned());
-        roots.extend(self.callbacks.values().cloned());
-        roots.extend(self.pinned.iter().cloned());
-        self.heap.gc_collect(&roots);
-        self.tracked_growth_bytes = 0;
-        self.recompute_globals_bytes();
     }
 
     /// Executes top-level module code.
@@ -744,1320 +973,165 @@ impl PyVm {
         program: &Program,
         fuel_budget: u64,
         host: Option<&mut HostBridge<'_>>,
-    ) -> Result<(), PyError> {
+    ) -> Res<()> {
         self.reset_fuel(fuel_budget);
+        let file = Arc::clone(&self.file_name);
+        self.exec(&file, program, false, host)?;
+        Ok(())
+    }
+
+    fn exec(&mut self, file: &Arc<str>, program: &Program, typed: bool, mut host: Host) -> Res {
         self.frames.clear();
         self.scopes.clear();
-        self.frames.push(CallFrame {
-            file: self.file_name.clone(),
-            func_name: "<module>".to_string(),
-            line: 1,
-        });
-        let res = self.exec_block(&program.body, host);
-        self.frames.pop();
-        match res? {
-            Flow::None => Ok(()),
-            Flow::Return(_) => Err(self.runtime_err("SyntaxError", "'return' outside function")),
-            Flow::Break => Err(self.runtime_err("SyntaxError", "'break' outside loop")),
-            Flow::Continue => {
-                Err(self.runtime_err("SyntaxError", "'continue' not properly in loop"))
-            }
+        self.stack.clear();
+        self.active_exc = None;
+        let code = compile(file, program, &mut self.globals, typed)?;
+        self.fill_builtins(0);
+        if let Some(doc) = &code.doc {
+            self.globals.insert("__doc__".to_string(), PyVal::text(doc));
         }
+        let result = self.run_code(code, 0, None, host.as_deref_mut());
+        self.end_line_to(None);
+        self.trial = None;
+        result.map_err(|error| self.finish(error, host))
+    }
+
+    /// Runs the code of a file or of a class.
+    pub(crate) fn run_code(
+        &mut self,
+        code: Arc<crate::code::Code>,
+        space: u32,
+        names: Option<ObjId>,
+        host: Host,
+    ) -> Res {
+        let start = self.stack.len();
+        let count = code.locals.len();
+        self.stack.resize(start + count, crate::value::UNBOUND);
+        self.push_frame(Frame {
+            code,
+            pc: 0,
+            start: start as u32,
+            base: start as u32,
+            space,
+            names,
+            ret: Ret::Out,
+            outer: None,
+        })?;
+        self.run_nested(host)
     }
 
     /// Runs statements at the end of a program that is loaded already. The value of the last one,
     /// if it is an expression, is the answer, and has the name `_` from then on.
-    pub fn exec_typed(
-        &mut self,
-        file: &str,
-        program: &Program,
-        host: &mut HostBridge<'_>,
-    ) -> Result<PyVal, PyError> {
-        let (last, body) = match program.body.split_last() {
-            Some((
-                Stmt {
-                    line,
-                    kind: StmtKind::Expr(expr),
-                },
-                body,
-            )) => (Some((line, expr)), body),
-            _ => (None, program.body.as_slice()),
-        };
-        self.frames.clear();
-        self.scopes.clear();
-        self.frames.push(CallFrame {
-            file: file.into(),
-            func_name: "<module>".to_string(),
-            line: 1,
-        });
-        let mut result = match self.exec_block(body, Some(&mut *host)) {
-            Ok(Flow::None) => Ok(PyVal::None),
-            Ok(_) => Err(self.runtime_err("SyntaxError", "this stands only in a function or loop")),
-            Err(e) => Err(e),
-        };
-        if let (Ok(value), Some((line, expr))) = (&mut result, last) {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.line = *line;
-            }
-            match self.eval_expr(expr, Some(host)) {
-                Ok(v) => *value = v,
-                Err(e) => result = Err(e),
-            }
+    pub fn exec_typed(&mut self, file: &str, program: &Program, host: &mut HostBridge<'_>) -> Res {
+        let last = matches!(
+            program.body.last(),
+            Some(Stmt {
+                kind: StmtKind::Expr(_),
+                ..
+            })
+        );
+        let value = self.exec(&file.into(), program, true, Some(host))?;
+        if !last || value.is_none() {
+            return Ok(PyVal::None);
         }
-        self.frames.pop();
-        let value = result?;
-        if !matches!(value, PyVal::None) {
-            self.set_var("_", value.clone())?;
+        self.globals.insert("_".to_string(), value.clone());
+        // Who shows it can only read.
+        let before = std::mem::take(&mut self.shown);
+        let done = self.prepare(&value, true, Some(host));
+        if done.is_err() {
+            self.shown = before;
         }
+        done?;
         Ok(value)
     }
 
-    fn current_file(&self) -> Arc<str> {
-        let frame = self.frames.last();
-        Arc::clone(frame.map_or(&self.file_name, |f| &f.file))
-    }
-
-    pub fn exec_block(
-        &mut self,
-        stmts: &[Stmt],
-        mut host: Option<&mut HostBridge<'_>>,
-    ) -> Result<Flow, PyError> {
-        for stmt in stmts {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.line = stmt.line;
-            }
-            self.consume_fuel(1)?;
-            let flow = self.exec_stmt(stmt, host.as_deref_mut())?;
-            if !matches!(flow, Flow::None) {
-                return Ok(flow);
-            }
+    /// Runs the last frame until it ends, for a function of the interpreter or the server.
+    pub(crate) fn run_nested(&mut self, host: Host) -> Res {
+        if self.scopes.len() >= MAX_NATIVE_DEPTH {
+            self.drop_frame();
+            return Err(self.too_deep());
         }
-        Ok(Flow::None)
-    }
-
-    fn exec_stmt(
-        &mut self,
-        stmt: &Stmt,
-        mut host: Option<&mut HostBridge<'_>>,
-    ) -> Result<Flow, PyError> {
-        match &stmt.kind {
-            StmtKind::Pass => Ok(Flow::None),
-            StmtKind::Break => Ok(Flow::Break),
-            StmtKind::Continue => Ok(Flow::Continue),
-            StmtKind::Return(expr) => {
-                let val = match expr {
-                    Some(e) => self.eval_expr(e, host)?,
-                    None => PyVal::None,
-                };
-                Ok(Flow::Return(val))
-            }
-            StmtKind::Expr(e) => {
-                let _ = self.eval_expr(e, host)?;
-                Ok(Flow::None)
-            }
-            StmtKind::Global(names) => {
-                if let Some(scope) = self.scopes.last_mut() {
-                    for n in names {
-                        scope.globals_declared.insert(n.clone());
-                    }
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::Nonlocal(names) => {
-                if let Some(scope) = self.scopes.last_mut() {
-                    for n in names {
-                        scope.nonlocals_declared.insert(n.clone());
-                    }
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::Import(names) => {
-                for (mod_name, alias) in names {
-                    let mod_val = self.load_module(mod_name)?;
-                    let bind = alias
-                        .as_deref()
-                        .unwrap_or_else(|| mod_name.split('.').next().unwrap_or(mod_name));
-                    self.set_var(bind, mod_val)?;
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::FromImport {
-                module,
-                names,
-                star,
-            } => {
-                let mod_val = self.load_module(module)?;
-                let attrs = match mod_val {
-                    PyVal::Handle(id) => match self.heap.get(id) {
-                        Some(HeapObj::Native(NativeObjKind::Module { attrs, .. })) => attrs.clone(),
-                        _ => {
-                            return Err(self.runtime_err(
-                                "ImportError",
-                                format!("'{module}' is not a module"),
-                            ));
-                        }
-                    },
-                    _ => {
-                        return Err(
-                            self.runtime_err("ImportError", format!("'{module}' is not a module"))
-                        );
-                    }
-                };
-                if *star {
-                    for (k, v) in attrs {
-                        if !k.starts_with('_') {
-                            self.set_var(&k, v)?;
-                        }
-                    }
-                } else {
-                    for (name, alias) in names {
-                        let Some(val) = attrs.get(name).cloned() else {
-                            return Err(self.runtime_err(
-                                "ImportError",
-                                format!("cannot import name '{name}' from '{module}'"),
-                            ));
-                        };
-                        let bind = alias.as_deref().unwrap_or(name.as_str());
-                        self.set_var(bind, val)?;
-                    }
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::Assign { targets, value } => {
-                let val = self.eval_expr(value, host.as_deref_mut())?;
-                for t in targets {
-                    self.assign_target(t, val.clone(), host.as_deref_mut())?;
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::AugAssign { target, op, value } => {
-                let rhs = self.eval_expr(value, host.as_deref_mut())?;
-                match target {
-                    Target::Name(name) => {
-                        let lhs = self.get_var(name)?;
-                        let res = self.eval_binop(*op, lhs, rhs, host.as_deref_mut())?;
-                        self.set_var(name, res)?;
-                    }
-                    Target::Attr { value: obj_e, attr } => {
-                        let obj = self.eval_expr(obj_e, host.as_deref_mut())?;
-                        let lhs = self.get_attr(&obj, attr, host.as_deref_mut())?;
-                        let res = self.eval_binop(*op, lhs, rhs, host.as_deref_mut())?;
-                        self.set_attr(&obj, attr, res, host.as_deref_mut())?;
-                    }
-                    Target::Subscript {
-                        value: obj_e,
-                        index: idx_e,
-                    } => {
-                        let obj = self.eval_expr(obj_e, host.as_deref_mut())?;
-                        let idx = self.eval_expr(idx_e, host.as_deref_mut())?;
-                        let lhs = self.get_item(&obj, &idx, host.as_deref_mut())?;
-                        let res = self.eval_binop(*op, lhs, rhs, host.as_deref_mut())?;
-                        self.set_item(&obj, idx, res, host.as_deref_mut())?;
-                    }
-                    _ => {
-                        return Err(self.runtime_err(
-                            "SyntaxError",
-                            "illegal target for augmented assignment",
-                        ));
-                    }
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::Delete(targets) => {
-                for t in targets {
-                    self.delete_target(t, host.as_deref_mut())?;
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::If {
-                test,
-                body,
-                elifs,
-                orelse,
-            } => {
-                let cond = self.eval_expr(test, host.as_deref_mut())?;
-                if self.is_truthy(&cond) {
-                    return self.exec_block(body, host);
-                }
-                for (et, eb) in elifs {
-                    let c = self.eval_expr(et, host.as_deref_mut())?;
-                    if self.is_truthy(&c) {
-                        return self.exec_block(eb, host);
-                    }
-                }
-                if !orelse.is_empty() {
-                    return self.exec_block(orelse, host);
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::While { test, body, orelse } => {
-                let mut broke = false;
-                loop {
-                    self.consume_fuel(1)?;
-                    let cond = self.eval_expr(test, host.as_deref_mut())?;
-                    if !self.is_truthy(&cond) {
-                        break;
-                    }
-                    match self.exec_block(body, host.as_deref_mut())? {
-                        Flow::None | Flow::Continue => {}
-                        Flow::Break => {
-                            broke = true;
-                            break;
-                        }
-                        Flow::Return(v) => return Ok(Flow::Return(v)),
-                    }
-                }
-                if !broke && !orelse.is_empty() {
-                    return self.exec_block(orelse, host);
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::For {
-                target,
-                iter,
-                body,
-                orelse,
-            } => {
-                let iter_val = self.eval_expr(iter, host.as_deref_mut())?;
-                let items = self.to_vec(&iter_val)?;
-                let mut broke = false;
-                for item in items {
-                    self.consume_fuel(1)?;
-                    self.assign_target(target, item, host.as_deref_mut())?;
-                    match self.exec_block(body, host.as_deref_mut())? {
-                        Flow::None | Flow::Continue => {}
-                        Flow::Break => {
-                            broke = true;
-                            break;
-                        }
-                        Flow::Return(v) => return Ok(Flow::Return(v)),
-                    }
-                }
-                if !broke && !orelse.is_empty() {
-                    return self.exec_block(orelse, host);
-                }
-                Ok(Flow::None)
-            }
-            StmtKind::FuncDef {
-                name,
-                params,
-                decorators,
-                body,
-            } => {
-                let mut dec_vals = Vec::with_capacity(decorators.len());
-                for d in decorators {
-                    dec_vals.push(self.eval_expr(d, host.as_deref_mut())?);
-                }
-                let mut defaults = Vec::with_capacity(params.positional.len());
-                for p in &params.positional {
-                    match &p.default {
-                        Some(de) => defaults.push(Some(self.eval_expr(de, host.as_deref_mut())?)),
-                        None => defaults.push(None),
-                    }
-                }
-                let closure = self.scopes.last().map(|s| s.env_id);
-                let func_id = self.alloc(HeapObj::Function(PyFunc {
-                    name: name.clone(),
-                    file: self.current_file(),
-                    params: params.clone(),
-                    defaults,
-                    body: body.clone(),
-                    closure,
-                    line: stmt.line,
-                }))?;
-                let mut val = PyVal::Handle(func_id);
-                // Apply decorators bottom-to-top
-                for dec in dec_vals.into_iter().rev() {
-                    val = self.call_value(dec, vec![val], BTreeMap::new(), host.as_deref_mut())?;
-                }
-                self.set_var(name, val)?;
-                Ok(Flow::None)
-            }
-            StmtKind::ClassDef {
-                name,
-                bases,
-                decorators,
-                body,
-            } => {
-                let mut dec_vals = Vec::with_capacity(decorators.len());
-                for d in decorators {
-                    dec_vals.push(self.eval_expr(d, host.as_deref_mut())?);
-                }
-                let mut base_ids = Vec::new();
-                for b in bases {
-                    let bv = self.eval_expr(b, host.as_deref_mut())?;
-                    if let PyVal::Handle(id) = bv
-                        && matches!(self.heap.get(id), Some(HeapObj::Class(_)))
-                    {
-                        base_ids.push(id);
-                    }
-                }
-                let env_id = self.alloc(HeapObj::EnvScope {
-                    vars: BTreeMap::new(),
-                    parent: self.scopes.last().map(|s| s.env_id),
-                })?;
-                self.scopes.push(LocalScope {
-                    env_id,
-                    globals_declared: BTreeSet::new(),
-                    nonlocals_declared: BTreeSet::new(),
-                });
-                let body_res = self.exec_block(body, host.as_deref_mut());
-                self.scopes.pop();
-                body_res?;
-
-                let cls_bytes = match self.heap.get(env_id) {
-                    Some(HeapObj::EnvScope { vars, .. }) => {
-                        if vars.len() > MAX_SEQ_LEN {
-                            return Err(self.runtime_err("MemoryError", "class body too large"));
-                        }
-                        96usize
-                            .saturating_add(base_ids.len().saturating_mul(8))
-                            .saturating_add(vars.iter().fold(0usize, |acc, (k, v)| {
-                                acc.saturating_add(24usize.saturating_add(k.len()))
-                                    .saturating_add(v.approx_size())
-                            }))
-                    }
-                    _ => 96,
-                };
-                self.check_memory_budget(cls_bytes)?;
-                let attrs = match self.heap.get(env_id) {
-                    Some(HeapObj::EnvScope { vars, .. }) => vars.clone(),
-                    _ => BTreeMap::new(),
-                };
-                let cls_id = self.alloc(HeapObj::Class(PyClass {
-                    name: name.clone(),
-                    bases: base_ids,
-                    attrs,
-                }))?;
-                let mut val = PyVal::Handle(cls_id);
-                for dec in dec_vals.into_iter().rev() {
-                    val = self.call_value(dec, vec![val], BTreeMap::new(), host.as_deref_mut())?;
-                }
-                self.set_var(name, val)?;
-                Ok(Flow::None)
-            }
-            StmtKind::Try {
-                body,
-                handlers,
-                orelse,
-                finalbody,
-            } => {
-                let body_res = self.exec_block(body, host.as_deref_mut());
-                let outcome = match body_res {
-                    Ok(flow) => {
-                        if matches!(flow, Flow::None) && !orelse.is_empty() {
-                            self.exec_block(orelse, host.as_deref_mut())
-                        } else {
-                            Ok(flow)
-                        }
-                    }
-                    Err(err) => {
-                        // NEVER allow catching OutOfFuel or MemoryLimit!
-                        if matches!(err, PyError::OutOfFuel { .. } | PyError::MemoryLimit { .. }) {
-                            return Err(err);
-                        }
-                        let mut handled: Option<Result<Flow, PyError>> = None;
-                        for h in handlers {
-                            let matches_handler = match &h.exc_type {
-                                None => true,
-                                Some(ty_expr) => {
-                                    let ty_val = self.eval_expr(ty_expr, host.as_deref_mut())?;
-                                    self.exception_matches(&err, &ty_val)
-                                }
-                            };
-                            if matches_handler {
-                                let prev_exc = self.active_exc.replace(err.clone());
-                                if let Some(ref var_name) = h.name {
-                                    let exc_id =
-                                        self.alloc(HeapObj::Native(NativeObjKind::ExceptionObj {
-                                            kind: err.exception_kind().to_string(),
-                                            message: err.message_text(),
-                                        }))?;
-                                    self.set_var(var_name, PyVal::Handle(exc_id))?;
-                                }
-                                let h_res = self.exec_block(&h.body, host.as_deref_mut());
-                                self.active_exc = prev_exc;
-                                handled = Some(h_res);
-                                break;
-                            }
-                        }
-                        match handled {
-                            Some(res) => res,
-                            None => Err(err),
-                        }
-                    }
-                };
-
-                if !finalbody.is_empty() {
-                    if let Err(ref e) = outcome
-                        && matches!(e, PyError::OutOfFuel { .. } | PyError::MemoryLimit { .. })
-                    {
-                        return outcome;
-                    }
-                    let fin_res = self.exec_block(finalbody, host)?;
-                    if !matches!(fin_res, Flow::None) {
-                        return Ok(fin_res);
-                    }
-                }
-                outcome
-            }
-            StmtKind::Raise(exc_expr) => match exc_expr {
-                None => {
-                    if let Some(err) = self.active_exc.clone() {
-                        Err(err)
-                    } else {
-                        Err(self.runtime_err("RuntimeError", "No active exception to reraise"))
-                    }
-                }
-                Some(e) => {
-                    let val = self.eval_expr(e, host)?;
-                    match val {
-                        PyVal::Handle(id) => match self.heap.get(id) {
-                            Some(HeapObj::Native(NativeObjKind::ExceptionObj {
-                                kind,
-                                message,
-                            })) => Err(self.runtime_err(kind, message.clone())),
-                            Some(HeapObj::Native(NativeObjKind::ExceptionType(kind))) => {
-                                Err(self.runtime_err(kind, ""))
-                            }
-                            _ => Err(self.runtime_err("RuntimeError", self.val_to_str(&val))),
-                        },
-                        other => Err(self.runtime_err("RuntimeError", self.val_to_str(&other))),
-                    }
-                }
-            },
-            StmtKind::Assert { test, msg } => {
-                if let (
-                    ExprKind::Compare {
-                        left,
-                        ops,
-                        comparators,
-                    },
-                    None,
-                ) = (&test.kind, msg)
-                    && let ([op], [right]) = (&ops[..], &comparators[..])
-                {
-                    return self.assert_compare(left, *op, right, host);
-                }
-                let cond = self.eval_expr(test, host.as_deref_mut())?;
-                if !self.is_truthy(&cond) {
-                    let text = match msg {
-                        Some(m) => {
-                            let mv = self.eval_expr(m, host)?;
-                            self.val_to_str(&mv)
-                        }
-                        None => "assertion failed".to_string(),
-                    };
-                    return Err(self.runtime_err("AssertionError", text));
-                }
-                Ok(Flow::None)
-            }
+        let born = self.heap.born();
+        if self.scopes.is_empty() {
+            self.begun = born;
         }
-    }
-
-    /// `assert a == b` says what both sides were.
-    fn assert_compare(
-        &mut self,
-        left: &Expr,
-        op: CmpOp,
-        right: &Expr,
-        mut host: Option<&mut HostBridge<'_>>,
-    ) -> Result<Flow, PyError> {
-        let left = self.eval_expr(left, host.as_deref_mut())?;
-        let right = self.eval_expr(right, host.as_deref_mut())?;
-        let holds = self.eval_cmp(op, &left, &right, host);
-        self.pay_compared()?;
-        if holds? {
-            return Ok(Flow::None);
-        }
-        let [left, right] = [left, right].map(|v| {
-            let text = self.val_to_repr(&v);
-            match text.char_indices().nth(200) {
-                Some((end, _)) => format!("{}...", &text[..end]),
-                None => text,
-            }
+        let old = self.scopes.last().map_or(born, |l| l.mark);
+        self.scopes.push(Level {
+            old,
+            mark: born,
+            held: Vec::new(),
         });
-        let why = format!("assertion failed: {left} {} {right}", op.sign());
-        Err(self.runtime_err("AssertionError", why))
-    }
-
-    pub fn eval_expr(
-        &mut self,
-        expr: &Expr,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
-        let value = self.eval_kind(expr, host);
-        // Before an error is passed on: a method that did not find what it compared has one.
-        self.pay_compared()?;
-        let value = value?;
-        if let PyVal::Tuple(items) = &value {
-            self.check_depth(items)?;
+        let pc = std::mem::replace(&mut self.pc, 0);
+        let floor = self.frames.len() - 1;
+        let result = self.run(floor, host);
+        self.pc = pc;
+        self.scopes.pop();
+        if let (Ok(value), Some(level)) = (&result, self.scopes.last_mut()) {
+            collect_val_handles(value, &mut level.held);
         }
-        Ok(value)
+        result
     }
 
-    /// Copying, comparing and dropping a tuple go through all its levels on the server's stack.
-    /// Every way to one more level is an expression, or a builtin that makes tuples.
-    pub(crate) fn check_depth(&self, items: &[PyVal]) -> Result<(), PyError> {
-        if deeper_than(items, DEEPEST_TUPLE) {
-            let why = format!("a tuple is nested more than {DEEPEST_TUPLE} deep");
-            return Err(self.runtime_err("ValueError", why));
-        }
-        Ok(())
-    }
-
-    fn eval_kind(
-        &mut self,
-        expr: &Expr,
-        mut host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
-        self.consume_fuel(1)?;
-        match &expr.kind {
-            ExprKind::None => Ok(PyVal::None),
-            ExprKind::Bool(b) => Ok(PyVal::Bool(*b)),
-            ExprKind::Int(n) => Ok(PyVal::Int(*n)),
-            ExprKind::Float(f) => Ok(PyVal::Float(*f)),
-            ExprKind::Str(s) => Ok(PyVal::Str(s.clone())),
-            ExprKind::Name(name) => self.get_var(name),
-            ExprKind::FString(parts) => {
-                let mut out = String::new();
-                for part in parts {
-                    match part {
-                        FStringPart::Literal(s) => out.push_str(s),
-                        FStringPart::Formatted {
-                            expr: sub,
-                            format_spec,
-                            conversion,
-                        } => {
-                            let val = self.eval_expr(sub, host.as_deref_mut())?;
-                            let piece = match conversion {
-                                Some('r') => {
-                                    let r = self.val_to_repr(&val);
-                                    match format_spec {
-                                        Some(spec) => {
-                                            stdlib::format_py_val(self, &PyVal::Str(r), spec)?
-                                        }
-                                        None => r,
-                                    }
-                                }
-                                Some('s') => {
-                                    let s = self.val_to_str(&val);
-                                    match format_spec {
-                                        Some(spec) => {
-                                            stdlib::format_py_val(self, &PyVal::Str(s), spec)?
-                                        }
-                                        None => s,
-                                    }
-                                }
-                                _ => match format_spec {
-                                    Some(spec) => stdlib::format_py_val(self, &val, spec)?,
-                                    None => self.val_to_str(&val),
-                                },
-                            };
-                            if out.len().saturating_add(piece.len()) > MAX_STR_LEN {
-                                return Err(
-                                    self.runtime_err("MemoryError", "string length limit exceeded")
-                                );
-                            }
-                            out.push_str(&piece);
-                        }
-                    }
-                }
-                Ok(PyVal::Str(out))
-            }
-            ExprKind::List(elts) => {
-                let mut items = Vec::with_capacity(elts.len());
-                let mut running_nodes = 0usize;
-                let mut running_bytes = 48usize;
-                self.check_memory_budget(running_bytes)?;
-                for e in elts {
-                    let rem_nodes = MAX_SEQ_LEN.saturating_sub(running_nodes);
-                    let rem_bytes = self.remaining_memory_bytes().saturating_sub(running_bytes);
-                    if let ExprKind::Starred(inner) = &e.kind {
-                        let v = self.eval_expr(inner, host.as_deref_mut())?;
-                        let (add_n, add_b) =
-                            self.check_iterable_budget(&v, rem_nodes, rem_bytes)?;
-                        let extra = self.to_vec(&v)?;
-                        if items.len().saturating_add(extra.len()) > MAX_SEQ_LEN {
-                            return Err(
-                                self.runtime_err("MemoryError", "list length limit exceeded")
-                            );
-                        }
-                        running_nodes = running_nodes.saturating_add(add_n);
-                        running_bytes = running_bytes.saturating_add(add_b);
-                        items.extend(extra);
-                    } else {
-                        let v = self.eval_expr(e, host.as_deref_mut())?;
-                        let (add_n, add_b) = approx_val_budget(&v, rem_nodes, rem_bytes)
-                            .ok_or_else(|| self.memory_limit_err())?;
-                        running_nodes = running_nodes.saturating_add(add_n);
-                        running_bytes = running_bytes.saturating_add(add_b);
-                        items.push(v);
-                    }
-                    if items.len() > MAX_SEQ_LEN {
-                        return Err(self.runtime_err("MemoryError", "list length limit exceeded"));
-                    }
-                }
-                let id = self.alloc(HeapObj::List(items))?;
-                Ok(PyVal::Handle(id))
-            }
-            ExprKind::Tuple(elts) => {
-                let mut items = Vec::with_capacity(elts.len());
-                let mut running_nodes = 0usize;
-                let mut running_bytes = 24usize;
-                self.check_memory_budget(running_bytes)?;
-                for e in elts {
-                    let rem_nodes = MAX_SEQ_LEN.saturating_sub(running_nodes);
-                    let rem_bytes = self.remaining_memory_bytes().saturating_sub(running_bytes);
-                    if let ExprKind::Starred(inner) = &e.kind {
-                        let v = self.eval_expr(inner, host.as_deref_mut())?;
-                        let (add_n, add_b) =
-                            self.check_iterable_budget(&v, rem_nodes, rem_bytes)?;
-                        let extra = self.to_vec(&v)?;
-                        if items.len().saturating_add(extra.len()) > MAX_SEQ_LEN {
-                            return Err(
-                                self.runtime_err("MemoryError", "tuple length limit exceeded")
-                            );
-                        }
-                        running_nodes = running_nodes.saturating_add(add_n);
-                        running_bytes = running_bytes.saturating_add(add_b);
-                        items.extend(extra);
-                    } else {
-                        let v = self.eval_expr(e, host.as_deref_mut())?;
-                        let (add_n, add_b) = approx_val_budget(&v, rem_nodes, rem_bytes)
-                            .ok_or_else(|| self.memory_limit_err())?;
-                        running_nodes = running_nodes.saturating_add(add_n);
-                        running_bytes = running_bytes.saturating_add(add_b);
-                        items.push(v);
-                    }
-                    if items.len() > MAX_SEQ_LEN {
-                        return Err(self.runtime_err("MemoryError", "tuple length limit exceeded"));
-                    }
-                }
-                self.check_memory_budget(running_bytes)?;
-                Ok(PyVal::Tuple(items))
-            }
-            ExprKind::Set(elts) => {
-                let mut keys = Vec::new();
-                let mut running_bytes = 48usize;
-                self.check_memory_budget(running_bytes)?;
-                for e in elts {
-                    let v = self.eval_expr(e, host.as_deref_mut())?;
-                    let (_, kb) = approx_val_budget(&v, MAX_SEQ_LEN, self.heap.max_bytes())
-                        .ok_or_else(|| self.memory_limit_err())?;
-                    let k = PyKey::from_val(&v)
-                        .ok_or_else(|| self.runtime_err("TypeError", "unhashable type in set"))?;
-                    self.pay_lookups(1, keys.len())?;
-                    if !keys.contains(&k) {
-                        if keys.len() >= MAX_SEQ_LEN {
-                            return Err(self.runtime_err("MemoryError", "set size limit exceeded"));
-                        }
-                        let rem_bytes = self.remaining_memory_bytes().saturating_sub(running_bytes);
-                        if kb > rem_bytes {
-                            return Err(self.memory_limit_err());
-                        }
-                        running_bytes = running_bytes.saturating_add(kb);
-                        keys.push(k);
-                    }
-                }
-                let id = self.alloc(HeapObj::Set(keys))?;
-                Ok(PyVal::Handle(id))
-            }
-            ExprKind::Dict(pairs) => {
-                let mut entries: Vec<(PyKey, PyVal)> = Vec::with_capacity(pairs.len());
-                let mut running_bytes = 64usize;
-                self.check_memory_budget(running_bytes)?;
-                for (ke, ve) in pairs {
-                    let kv = self.eval_expr(ke, host.as_deref_mut())?;
-                    let vv = self.eval_expr(ve, host.as_deref_mut())?;
-                    let max_b = self.heap.max_bytes();
-                    let (_, kb) = approx_val_budget(&kv, MAX_SEQ_LEN, max_b)
-                        .ok_or_else(|| self.memory_limit_err())?;
-                    let (_, vb) = approx_val_budget(&vv, MAX_SEQ_LEN, max_b)
-                        .ok_or_else(|| self.memory_limit_err())?;
-                    let k = PyKey::from_val(&kv)
-                        .ok_or_else(|| self.runtime_err("TypeError", "unhashable dict key"))?;
-                    let rem_bytes = self.remaining_memory_bytes().saturating_sub(running_bytes);
-                    self.pay_lookups(1, entries.len())?;
-                    if let Some(pos) = entries.iter().position(|(ek, _)| ek == &k) {
-                        let old_vb = entries[pos].1.approx_size();
-                        if vb > old_vb {
-                            let grow = vb - old_vb;
-                            if grow > rem_bytes {
-                                return Err(self.memory_limit_err());
-                            }
-                            running_bytes = running_bytes.saturating_add(grow);
-                        } else {
-                            running_bytes = running_bytes.saturating_sub(old_vb - vb);
-                        }
-                        entries[pos].1 = vv;
-                    } else {
-                        if entries.len() >= MAX_SEQ_LEN {
-                            return Err(self.runtime_err("MemoryError", "dict size limit exceeded"));
-                        }
-                        let add = kb.saturating_add(vb);
-                        if add > rem_bytes {
-                            return Err(self.memory_limit_err());
-                        }
-                        running_bytes = running_bytes.saturating_add(add);
-                        entries.push((k, vv));
-                    }
-                }
-                let id = self.alloc(HeapObj::Dict(entries))?;
-                Ok(PyVal::Handle(id))
-            }
-            ExprKind::ListComp { elt, generators } => {
-                let mut out = Vec::new();
-                let env_id = self.alloc(HeapObj::EnvScope {
-                    vars: BTreeMap::new(),
-                    parent: self.scopes.last().map(|s| s.env_id),
-                })?;
-                self.scopes.push(LocalScope {
-                    env_id,
-                    globals_declared: BTreeSet::new(),
-                    nonlocals_declared: BTreeSet::new(),
-                });
-                let mut comp_bytes = 48usize;
-                let res =
-                    self.eval_comp_generators(generators, 0, host.as_deref_mut(), &mut |vm, h| {
-                        let v = vm.eval_expr(elt, h)?;
-                        if out.len() >= MAX_SEQ_LEN {
-                            return Err(
-                                vm.runtime_err("MemoryError", "list comprehension too large")
-                            );
-                        }
-                        let rem_bytes = vm.remaining_memory_bytes().saturating_sub(comp_bytes);
-                        let (_, add_b) = approx_val_budget(&v, MAX_SEQ_LEN, rem_bytes)
-                            .ok_or_else(|| vm.memory_limit_err())?;
-                        comp_bytes = comp_bytes.saturating_add(add_b);
-                        out.push(v);
-                        Ok(())
-                    });
-                self.scopes.pop();
-                res?;
-                let id = self.alloc(HeapObj::List(out))?;
-                Ok(PyVal::Handle(id))
-            }
-            ExprKind::SetComp { elt, generators } => {
-                let mut out = Vec::new();
-                let env_id = self.alloc(HeapObj::EnvScope {
-                    vars: BTreeMap::new(),
-                    parent: self.scopes.last().map(|s| s.env_id),
-                })?;
-                self.scopes.push(LocalScope {
-                    env_id,
-                    globals_declared: BTreeSet::new(),
-                    nonlocals_declared: BTreeSet::new(),
-                });
-                let mut comp_bytes = 48usize;
-                let res =
-                    self.eval_comp_generators(generators, 0, host.as_deref_mut(), &mut |vm, h| {
-                        let v = vm.eval_expr(elt, h)?;
-                        let (_, kb) = approx_val_budget(&v, MAX_SEQ_LEN, vm.heap.max_bytes())
-                            .ok_or_else(|| vm.memory_limit_err())?;
-                        let k = PyKey::from_val(&v)
-                            .ok_or_else(|| vm.runtime_err("TypeError", "unhashable type in set"))?;
-                        vm.pay_lookups(1, out.len())?;
-                        if !out.contains(&k) {
-                            if out.len() >= MAX_SEQ_LEN {
-                                return Err(
-                                    vm.runtime_err("MemoryError", "set comprehension too large")
-                                );
-                            }
-                            let rem_bytes = vm.remaining_memory_bytes().saturating_sub(comp_bytes);
-                            if kb > rem_bytes {
-                                return Err(vm.memory_limit_err());
-                            }
-                            comp_bytes = comp_bytes.saturating_add(kb);
-                            out.push(k);
-                        }
-                        Ok(())
-                    });
-                self.scopes.pop();
-                res?;
-                let id = self.alloc(HeapObj::Set(out))?;
-                Ok(PyVal::Handle(id))
-            }
-            ExprKind::DictComp {
-                key,
-                value,
-                generators,
-            } => {
-                let mut out: Vec<(PyKey, PyVal)> = Vec::new();
-                let env_id = self.alloc(HeapObj::EnvScope {
-                    vars: BTreeMap::new(),
-                    parent: self.scopes.last().map(|s| s.env_id),
-                })?;
-                self.scopes.push(LocalScope {
-                    env_id,
-                    globals_declared: BTreeSet::new(),
-                    nonlocals_declared: BTreeSet::new(),
-                });
-                let mut comp_bytes = 64usize;
-                let res = self.eval_comp_generators(
-                    generators,
-                    0,
-                    host.as_deref_mut(),
-                    &mut |vm, mut h| {
-                        let kv = vm.eval_expr(key, h.as_deref_mut())?;
-                        let vv = vm.eval_expr(value, h)?;
-                        let max_b = vm.heap.max_bytes();
-                        let (_, kb) = approx_val_budget(&kv, MAX_SEQ_LEN, max_b)
-                            .ok_or_else(|| vm.memory_limit_err())?;
-                        let (_, vb) = approx_val_budget(&vv, MAX_SEQ_LEN, max_b)
-                            .ok_or_else(|| vm.memory_limit_err())?;
-                        let k = PyKey::from_val(&kv)
-                            .ok_or_else(|| vm.runtime_err("TypeError", "unhashable dict key"))?;
-                        let rem_bytes = vm.remaining_memory_bytes().saturating_sub(comp_bytes);
-                        vm.pay_lookups(1, out.len())?;
-                        if let Some(pos) = out.iter().position(|(ek, _)| ek == &k) {
-                            let old_vb = out[pos].1.approx_size();
-                            if vb > old_vb {
-                                let grow = vb - old_vb;
-                                if grow > rem_bytes {
-                                    return Err(vm.memory_limit_err());
-                                }
-                                comp_bytes = comp_bytes.saturating_add(grow);
-                            } else {
-                                comp_bytes = comp_bytes.saturating_sub(old_vb - vb);
-                            }
-                            out[pos].1 = vv;
-                        } else {
-                            if out.len() >= MAX_SEQ_LEN {
-                                return Err(
-                                    vm.runtime_err("MemoryError", "dict comprehension too large")
-                                );
-                            }
-                            let add = kb.saturating_add(vb);
-                            if add > rem_bytes {
-                                return Err(vm.memory_limit_err());
-                            }
-                            comp_bytes = comp_bytes.saturating_add(add);
-                            out.push((k, vv));
-                        }
-                        Ok(())
-                    },
+    /// What a `with` keeps on the stack: the way out, and what `__enter__` gives.
+    pub(crate) fn enter_with(&mut self, manager: &PyVal, host: Host) -> Res<()> {
+        for name in ["__exit__", "__enter__"] {
+            if self.special(manager, name).is_none() {
+                let of = self.type_name(manager);
+                let why = format!(
+                    "'{of}' object does not support the context manager protocol (missed {name} \
+                     method)"
                 );
-                self.scopes.pop();
-                res?;
-                let id = self.alloc(HeapObj::Dict(out))?;
-                Ok(PyVal::Handle(id))
-            }
-            ExprKind::Unary { op, operand } => {
-                let v = self.eval_expr(operand, host)?;
-                match op {
-                    UnaryOp::Not => Ok(PyVal::Bool(!self.is_truthy(&v))),
-                    UnaryOp::Pos => match v {
-                        PyVal::Int(n) => Ok(PyVal::Int(n)),
-                        PyVal::Bool(b) => Ok(PyVal::Int(i64::from(b))),
-                        PyVal::Float(f) => Ok(PyVal::Float(f)),
-                        _ => Err(self.runtime_err("TypeError", "bad operand type for unary +")),
-                    },
-                    UnaryOp::Neg => match v {
-                        PyVal::Int(n) => Ok(PyVal::Int(n.wrapping_neg())),
-                        PyVal::Bool(b) => Ok(PyVal::Int(-i64::from(b))),
-                        PyVal::Float(f) => Ok(PyVal::Float(-f)),
-                        _ => Err(self.runtime_err("TypeError", "bad operand type for unary -")),
-                    },
-                    UnaryOp::BitNot => match v.as_int() {
-                        Some(n) => Ok(PyVal::Int(!n)),
-                        None => Err(self.runtime_err("TypeError", "bad operand type for unary ~")),
-                    },
-                }
-            }
-            ExprKind::Binary { left, op, right } => {
-                let lv = self.eval_expr(left, host.as_deref_mut())?;
-                let rv = self.eval_expr(right, host.as_deref_mut())?;
-                self.eval_binop(*op, lv, rv, host)
-            }
-            ExprKind::BoolOp { op, values } => {
-                let mut last = PyVal::None;
-                for v_expr in values {
-                    let v = self.eval_expr(v_expr, host.as_deref_mut())?;
-                    let truth = self.is_truthy(&v);
-                    match op {
-                        BoolOp::And if !truth => return Ok(v),
-                        BoolOp::Or if truth => return Ok(v),
-                        _ => last = v,
-                    }
-                }
-                Ok(last)
-            }
-            ExprKind::Compare {
-                left,
-                ops,
-                comparators,
-            } => {
-                let mut cur = self.eval_expr(left, host.as_deref_mut())?;
-                for (op, rhs_expr) in ops.iter().zip(comparators.iter()) {
-                    let rhs = self.eval_expr(rhs_expr, host.as_deref_mut())?;
-                    let holds = self.eval_cmp(*op, &cur, &rhs, host.as_deref_mut());
-                    self.pay_compared()?;
-                    if !holds? {
-                        return Ok(PyVal::Bool(false));
-                    }
-                    cur = rhs;
-                }
-                Ok(PyVal::Bool(true))
-            }
-            ExprKind::IfExp { test, body, orelse } => {
-                let c = self.eval_expr(test, host.as_deref_mut())?;
-                if self.is_truthy(&c) {
-                    self.eval_expr(body, host)
-                } else {
-                    self.eval_expr(orelse, host)
-                }
-            }
-            ExprKind::Lambda { params, body } => {
-                let mut defaults = Vec::with_capacity(params.positional.len());
-                for p in &params.positional {
-                    match &p.default {
-                        Some(de) => defaults.push(Some(self.eval_expr(de, host.as_deref_mut())?)),
-                        None => defaults.push(None),
-                    }
-                }
-                let closure = self.scopes.last().map(|s| s.env_id);
-                let ret_stmt = Stmt {
-                    line: expr.line,
-                    kind: StmtKind::Return(Some((**body).clone())),
-                };
-                let id = self.alloc(HeapObj::Function(PyFunc {
-                    name: "<lambda>".to_string(),
-                    file: self.current_file(),
-                    params: params.clone(),
-                    defaults,
-                    body: vec![ret_stmt],
-                    closure,
-                    line: expr.line,
-                }))?;
-                Ok(PyVal::Handle(id))
-            }
-            ExprKind::Call { func, args } => {
-                let callee = self.eval_expr(func, host.as_deref_mut())?;
-                let mut pos_args = Vec::new();
-                let mut kw_args = BTreeMap::new();
-                for arg in args {
-                    match arg {
-                        CallArg::Positional(e) => {
-                            pos_args.push(self.eval_expr(e, host.as_deref_mut())?);
-                        }
-                        CallArg::Starred(e) => {
-                            let v = self.eval_expr(e, host.as_deref_mut())?;
-                            self.check_iterable_budget(
-                                &v,
-                                MAX_SEQ_LEN.saturating_sub(pos_args.len()),
-                                self.remaining_memory_bytes(),
-                            )?;
-                            pos_args.extend(self.to_vec(&v)?);
-                        }
-                        CallArg::Keyword(k, e) => {
-                            let v = self.eval_expr(e, host.as_deref_mut())?;
-                            kw_args.insert(k.clone(), v);
-                        }
-                        CallArg::KwStarred(e) => {
-                            let v = self.eval_expr(e, host.as_deref_mut())?;
-                            match v {
-                                PyVal::Handle(id) => {
-                                    match self.heap.get(id) {
-                                        Some(HeapObj::Dict(d)) => {
-                                            approx_dict_budget(
-                                                d,
-                                                MAX_SEQ_LEN.saturating_sub(kw_args.len()),
-                                                self.remaining_memory_bytes(),
-                                            )
-                                            .ok_or_else(|| self.memory_limit_err())?;
-                                        }
-                                        _ => {
-                                            return Err(self.runtime_err(
-                                                "TypeError",
-                                                "** argument must be a mapping",
-                                            ));
-                                        }
-                                    }
-                                    let entries = match self.heap.get(id) {
-                                        Some(HeapObj::Dict(d)) => d.clone(),
-                                        _ => Vec::new(),
-                                    };
-                                    for (k, val) in entries {
-                                        if let PyKey::Str(ks) = k {
-                                            kw_args.insert(ks, val);
-                                        } else {
-                                            return Err(self.runtime_err(
-                                                "TypeError",
-                                                "keywords must be strings",
-                                            ));
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    return Err(self.runtime_err(
-                                        "TypeError",
-                                        "** argument must be a mapping",
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                self.call_value(callee, pos_args, kw_args, host)
-            }
-            ExprKind::Attribute { value, attr } => {
-                let obj = self.eval_expr(value, host.as_deref_mut())?;
-                self.get_attr(&obj, attr, host)
-            }
-            ExprKind::Subscript { value, slice } => {
-                let obj = self.eval_expr(value, host.as_deref_mut())?;
-                match slice.as_ref() {
-                    SlicePart::Index(idx_expr) => {
-                        let idx = self.eval_expr(idx_expr, host.as_deref_mut())?;
-                        self.get_item(&obj, &idx, host)
-                    }
-                    SlicePart::Slice { lower, upper, step } => {
-                        let lo = match lower {
-                            Some(e) => Some(self.eval_expr(e, host.as_deref_mut())?),
-                            None => None,
-                        };
-                        let hi = match upper {
-                            Some(e) => Some(self.eval_expr(e, host.as_deref_mut())?),
-                            None => None,
-                        };
-                        let st = match step {
-                            Some(e) => Some(self.eval_expr(e, host.as_deref_mut())?),
-                            None => None,
-                        };
-                        self.eval_slice(&obj, lo, hi, st)
-                    }
-                }
-            }
-            ExprKind::Named { target, value } => {
-                let v = self.eval_expr(value, host)?;
-                self.set_var(target, v.clone())?;
-                Ok(v)
-            }
-            ExprKind::Starred(inner) => self.eval_expr(inner, host),
-        }
-    }
-
-    fn eval_comp_generators<F>(
-        &mut self,
-        gens: &[Comprehension],
-        idx: usize,
-        mut host: Option<&mut HostBridge<'_>>,
-        emit: &mut F,
-    ) -> Result<(), PyError>
-    where
-        F: FnMut(&mut PyVm, Option<&mut HostBridge<'_>>) -> Result<(), PyError>,
-    {
-        let Some(comp) = gens.get(idx) else {
-            return emit(self, host);
-        };
-        let iter_val = self.eval_expr(&comp.iter, host.as_deref_mut())?;
-        let items = self.to_vec(&iter_val)?;
-        for item in items {
-            self.consume_fuel(1)?;
-            self.assign_target(&comp.target, item, host.as_deref_mut())?;
-            let mut keep = true;
-            for cond_expr in &comp.ifs {
-                let cv = self.eval_expr(cond_expr, host.as_deref_mut())?;
-                if !self.is_truthy(&cv) {
-                    keep = false;
-                    break;
-                }
-            }
-            if keep {
-                self.eval_comp_generators(gens, idx + 1, host.as_deref_mut(), emit)?;
+                return Err(self.type_err(why));
             }
         }
+        let class = self.class_of(manager);
+        let exit = self.special(manager, "__exit__").unwrap_or(PyVal::None);
+        let exit = self.bound(exit, manager, class, None)?;
+        self.stack.push(exit);
+        let value = self.call_special(manager, "__enter__", Vec::new(), host)?;
+        self.stack.push(value.unwrap_or(PyVal::None));
         Ok(())
     }
 
+    /// Calls a function for the interpreter itself.
+    pub(crate) fn call(&mut self, callee: &PyVal, args: Args, host: Host) -> Res {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.pc = self.pc;
+        }
+        self.invoke(callee, args, host)
+    }
+
+    pub(crate) fn call1(&mut self, callee: &PyVal, arg: PyVal, host: Host) -> Res {
+        self.call(callee, Args::of(vec![arg]), host)
+    }
+
+    /// Calls a function of the plugin for the server.
     pub fn call_value(
         &mut self,
         callee: PyVal,
         args: Vec<PyVal>,
         kwargs: BTreeMap<String, PyVal>,
         host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
+    ) -> Res {
         self.consume_fuel(2)?;
-        if self.frames.len() >= MAX_CALL_DEPTH {
-            return Err(self.runtime_err("RecursionError", "maximum recursion depth exceeded"));
-        }
-        let PyVal::Handle(id) = callee else {
-            return Err(self.runtime_err(
-                "TypeError",
-                format!("'{}' object is not callable", self.type_name(&callee)),
-            ));
-        };
-        let obj = self
-            .heap
-            .get(id)
-            .cloned()
-            .ok_or_else(|| self.runtime_err("RuntimeError", "dangling object handle"))?;
-
-        match obj {
-            HeapObj::Function(func) => self.call_py_func(func, args, kwargs, host),
-            HeapObj::BoundMethod { receiver, func } => {
-                let mut full_args = Vec::with_capacity(args.len() + 1);
-                full_args.push(receiver);
-                full_args.extend(args);
-                self.call_value(func, full_args, kwargs, host)
-            }
-            HeapObj::NativeFn(name) => stdlib::call_native_fn(self, &name, args, kwargs, host),
-            HeapObj::BoundNativeMethod { receiver, method } => {
-                stdlib::call_bound_native_method(self, receiver, &method, args, kwargs, host)
-            }
-            HeapObj::Class(cls) => {
-                let inst_id = self.alloc(HeapObj::Instance(PyInstance {
-                    class_id: id,
-                    attrs: BTreeMap::new(),
-                }))?;
-                let inst_val = PyVal::Handle(inst_id);
-                if let Some(init_fn) = self.lookup_class_attr(id, "__init__") {
-                    let mut init_args = Vec::with_capacity(args.len() + 1);
-                    init_args.push(inst_val.clone());
-                    init_args.extend(args);
-                    let _ = self.call_value(init_fn, init_args, kwargs, host)?;
-                } else if !args.is_empty() || !kwargs.is_empty() {
-                    return Err(
-                        self.runtime_err("TypeError", format!("{}() takes no arguments", cls.name))
-                    );
-                }
-                Ok(inst_val)
-            }
-            HeapObj::Instance(inst) => {
-                if let Some(call_fn) = self.lookup_class_attr(inst.class_id, "__call__") {
-                    let mut full_args = Vec::with_capacity(args.len() + 1);
-                    full_args.push(PyVal::Handle(id));
-                    full_args.extend(args);
-                    self.call_value(call_fn, full_args, kwargs, host)
-                } else {
-                    Err(self.runtime_err("TypeError", "instance object is not callable"))
-                }
-            }
-            HeapObj::Native(NativeObjKind::Decorator(dec)) => {
-                bindings::apply_decorator(self, dec, args, host)
-            }
-            HeapObj::Native(NativeObjKind::ExceptionType(kind)) => {
-                let msg = args.first().map(|v| self.val_to_str(v)).unwrap_or_default();
-                let eid = self.alloc(HeapObj::Native(NativeObjKind::ExceptionObj {
-                    kind,
-                    message: msg,
-                }))?;
-                Ok(PyVal::Handle(eid))
-            }
-            _ => Err(self.runtime_err(
-                "TypeError",
-                format!(
-                    "'{}' object is not callable",
-                    self.type_name(&PyVal::Handle(id))
-                ),
-            )),
-        }
-    }
-
-    pub fn call_py_func(
-        &mut self,
-        func: PyFunc,
-        args: Vec<PyVal>,
-        mut kwargs: BTreeMap<String, PyVal>,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
-        let mut local_vars = BTreeMap::new();
-        let pos_count = func.params.positional.len();
-        let mut extra_pos = Vec::new();
-
-        for (i, val) in args.into_iter().enumerate() {
-            if i < pos_count {
-                local_vars.insert(func.params.positional[i].name.clone(), val);
-            } else if func.params.vararg.is_some() {
-                extra_pos.push(val);
-            } else {
-                return Err(self.runtime_err(
-                    "TypeError",
-                    format!(
-                        "{}() takes at most {} positional arguments",
-                        func.name, pos_count
-                    ),
-                ));
-            }
-        }
-
-        for (i, param) in func.params.positional.iter().enumerate() {
-            if let Some(kw_val) = kwargs.remove(&param.name) {
-                if local_vars.contains_key(&param.name) {
-                    return Err(self.runtime_err(
-                        "TypeError",
-                        format!(
-                            "{}() got multiple values for argument '{}'",
-                            func.name, param.name
-                        ),
-                    ));
-                }
-                local_vars.insert(param.name.clone(), kw_val);
-            } else if !local_vars.contains_key(&param.name) {
-                if let Some(ref def_val) = func.defaults[i] {
-                    local_vars.insert(param.name.clone(), def_val.clone());
-                } else {
-                    return Err(self.runtime_err(
-                        "TypeError",
-                        format!(
-                            "{}() missing required positional argument: '{}'",
-                            func.name, param.name
-                        ),
-                    ));
-                }
-            }
-        }
-
-        if let Some(ref vararg_name) = func.params.vararg {
-            local_vars.insert(vararg_name.clone(), PyVal::Tuple(extra_pos));
-        }
-
-        if let Some(ref kwarg_name) = func.params.kwarg {
-            let entries: Vec<(PyKey, PyVal)> = kwargs
-                .into_iter()
-                .map(|(k, v)| (PyKey::Str(k), v))
-                .collect();
-            let d_id = self.alloc(HeapObj::Dict(entries))?;
-            local_vars.insert(kwarg_name.clone(), PyVal::Handle(d_id));
-        } else if let Some((unexpected, _)) = kwargs.into_iter().next() {
-            return Err(self.runtime_err(
-                "TypeError",
-                format!(
-                    "{}() got an unexpected keyword argument '{}'",
-                    func.name, unexpected
-                ),
-            ));
-        }
-
-        let env_id = self.alloc(HeapObj::EnvScope {
-            vars: local_vars,
-            parent: func.closure,
-        })?;
-        self.scopes.push(LocalScope {
-            env_id,
-            globals_declared: BTreeSet::new(),
-            nonlocals_declared: BTreeSet::new(),
+        let named = kwargs
+            .into_iter()
+            .map(|(k, v)| (Name::from(k), v))
+            .collect();
+        let args = Args { pos: args, named };
+        let mut host = host;
+        let first = self.frames.is_empty() && self.scopes.is_empty();
+        let result = self.call(&callee, args, host.as_deref_mut());
+        // The server does not go through a generator: nothing in its function runs, as in Python.
+        let result = result.and_then(|value| match self.heap.of(&value) {
+            Some(HeapObj::Generator(_)) => Ok(PyVal::None),
+            _ => self.lowered(value, host.as_deref_mut()),
         });
-        self.frames.push(CallFrame {
-            file: Arc::clone(&func.file),
-            func_name: func.name.clone(),
-            line: func.line,
-        });
-
-        let res = self.exec_block(&func.body, host);
-
-        self.frames.pop();
-        self.scopes.pop();
-
-        match res? {
-            Flow::Return(v) => Ok(v),
-            Flow::None => Ok(PyVal::None),
-            Flow::Break => Err(self.runtime_err("SyntaxError", "'break' outside loop")),
-            Flow::Continue => {
-                Err(self.runtime_err("SyntaxError", "'continue' not properly in loop"))
-            }
+        if first {
+            self.end_line_to(host.as_deref_mut());
+            return result.map_err(|error| self.finish(error, host));
         }
+        result
     }
 
     /// Calls a Python callback passing at most as many positional args as it accepts (when it
@@ -2067,2076 +1141,260 @@ impl PyVm {
         cb: PyVal,
         args: Vec<PyVal>,
         host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
-        let object = |val: &PyVal| match val {
-            PyVal::Handle(id) => self.heap.get(*id),
-            _ => None,
-        };
-        let taken = |func: Option<&HeapObj>| match func {
-            Some(HeapObj::Function(f)) if f.params.vararg.is_none() => {
-                Some(f.params.positional.len())
-            }
-            _ => None,
-        };
-        let most = match object(&cb) {
-            // `self` is there already.
-            Some(HeapObj::BoundMethod { func, .. }) => {
-                taken(object(func)).map(|n| n.saturating_sub(1))
-            }
-            func => taken(func),
-        };
-        let trimmed = args.into_iter().take(most.unwrap_or(usize::MAX)).collect();
+    ) -> Res {
+        let most = self.takes(&cb, 0).unwrap_or(usize::MAX);
+        let trimmed = args.into_iter().take(most).collect();
         self.call_value(cb, trimmed, BTreeMap::new(), host)
     }
 
-    pub fn load_module(&self, name: &str) -> Result<PyVal, PyError> {
-        self.modules.get(name).cloned().ok_or_else(|| {
-            self.runtime_err("ModuleNotFoundError", format!("No module named '{name}'"))
-        })
-    }
-
-    pub fn get_var(&self, name: &str) -> Result<PyVal, PyError> {
-        if let Some(scope) = self.scopes.last()
-            && !scope.globals_declared.contains(name)
-        {
-            let mut cur = Some(scope.env_id);
-            while let Some(eid) = cur {
-                if let Some(HeapObj::EnvScope { vars, parent }) = self.heap.get(eid) {
-                    if let Some(v) = vars.get(name) {
-                        return Ok(v.clone());
-                    }
-                    cur = *parent;
-                } else {
-                    break;
-                }
-            }
-        }
-        if let Some(v) = self.globals.get(name) {
-            return Ok(v.clone());
-        }
-        if let Some(v) = self.builtins.get(name) {
-            return Ok(v.clone());
-        }
-        Err(self.runtime_err("NameError", format!("name '{name}' is not defined")))
-    }
-
-    pub fn set_var(&mut self, name: &str, val: PyVal) -> Result<(), PyError> {
-        let max_bytes = self.heap.max_bytes();
-        let (_, new_val_bytes) = approx_val_budget(&val, MAX_SEQ_LEN, max_bytes)
-            .ok_or_else(|| self.memory_limit_err())?;
-        let new_entry_bytes = 24usize
-            .saturating_add(name.len())
-            .saturating_add(new_val_bytes);
-        if let Some(scope) = self.scopes.last().cloned() {
-            if scope.globals_declared.contains(name) {
-                let old_entry_bytes = self.globals.get(name).map_or(0, |v| {
-                    24usize
-                        .saturating_add(name.len())
-                        .saturating_add(v.approx_size())
-                });
-                if old_entry_bytes == 0 && self.globals.len() >= MAX_SEQ_LEN {
-                    return Err(self.runtime_err("MemoryError", "globals size limit exceeded"));
-                }
-                if new_entry_bytes >= old_entry_bytes {
-                    let grow = new_entry_bytes - old_entry_bytes;
-                    self.check_memory_budget(grow)?;
-                    self.globals_bytes = self.globals_bytes.saturating_add(grow);
-                } else {
-                    self.globals_bytes = self
-                        .globals_bytes
-                        .saturating_sub(old_entry_bytes - new_entry_bytes);
-                }
-                self.globals.insert(name.to_string(), val);
-                return Ok(());
-            }
-            if scope.nonlocals_declared.contains(name) {
-                // Walk parent closure scopes to update existing binding
-                let mut cur = match self.heap.get(scope.env_id) {
-                    Some(HeapObj::EnvScope { parent, .. }) => *parent,
-                    _ => None,
-                };
-                let mut target_eid: Option<(ObjId, usize)> = None;
-                while let Some(eid) = cur {
-                    match self.heap.get(eid) {
-                        Some(HeapObj::EnvScope { vars, parent }) => {
-                            if let Some(old_v) = vars.get(name) {
-                                let old_b = 24usize
-                                    .saturating_add(name.len())
-                                    .saturating_add(old_v.approx_size());
-                                target_eid = Some((eid, old_b));
-                                break;
-                            }
-                            cur = *parent;
-                        }
-                        _ => break,
-                    }
-                }
-                if let Some((eid, old_entry_bytes)) = target_eid {
-                    if new_entry_bytes >= old_entry_bytes {
-                        self.account_in_place_growth(new_entry_bytes - old_entry_bytes)?;
-                    } else {
-                        self.release_in_place_growth(old_entry_bytes - new_entry_bytes);
-                    }
-                    if let Some(HeapObj::EnvScope { vars, .. }) = self.heap.get_mut(eid) {
-                        vars.insert(name.to_string(), val);
-                    }
-                    return Ok(());
-                }
-            }
-            let local_info = match self.heap.get(scope.env_id) {
-                Some(HeapObj::EnvScope { vars, .. }) => {
-                    let old_b = vars.get(name).map_or(0, |v| {
-                        24usize
-                            .saturating_add(name.len())
-                            .saturating_add(v.approx_size())
-                    });
-                    Some((vars.len(), old_b))
-                }
-                _ => None,
-            };
-            if let Some((len, old_entry_bytes)) = local_info {
-                if old_entry_bytes == 0 && len >= MAX_SEQ_LEN {
-                    return Err(self.runtime_err("MemoryError", "local scope size limit exceeded"));
-                }
-                if new_entry_bytes >= old_entry_bytes {
-                    self.account_in_place_growth(new_entry_bytes - old_entry_bytes)?;
-                } else {
-                    self.release_in_place_growth(old_entry_bytes - new_entry_bytes);
-                }
-                if let Some(HeapObj::EnvScope { vars, .. }) = self.heap.get_mut(scope.env_id) {
-                    vars.insert(name.to_string(), val);
-                }
-                return Ok(());
-            }
-        }
-        let old_entry_bytes = self.globals.get(name).map_or(0, |v| {
-            24usize
-                .saturating_add(name.len())
-                .saturating_add(v.approx_size())
-        });
-        if old_entry_bytes == 0 && self.globals.len() >= MAX_SEQ_LEN {
-            return Err(self.runtime_err("MemoryError", "globals size limit exceeded"));
-        }
-        if new_entry_bytes >= old_entry_bytes {
-            let grow = new_entry_bytes - old_entry_bytes;
-            self.check_memory_budget(grow)?;
-            self.globals_bytes = self.globals_bytes.saturating_add(grow);
-        } else {
-            self.globals_bytes = self
-                .globals_bytes
-                .saturating_sub(old_entry_bytes - new_entry_bytes);
-        }
-        self.globals.insert(name.to_string(), val);
-        Ok(())
-    }
-
-    fn assign_target(
-        &mut self,
-        target: &Target,
-        val: PyVal,
-        mut host: Option<&mut HostBridge<'_>>,
-    ) -> Result<(), PyError> {
-        match target {
-            Target::Name(name) => self.set_var(name, val),
-            Target::Attr { value, attr } => {
-                let obj = self.eval_expr(value, host.as_deref_mut())?;
-                self.set_attr(&obj, attr, val, host)
-            }
-            Target::Subscript { value, index } => {
-                let obj = self.eval_expr(value, host.as_deref_mut())?;
-                let idx = self.eval_expr(index, host.as_deref_mut())?;
-                self.set_item(&obj, idx, val, host)
-            }
-            Target::Tuple(targets) => {
-                let items = self.to_vec(&val)?;
-                if let Some(star_pos) = targets.iter().position(|t| matches!(t, Target::Starred(_)))
-                {
-                    let min_len = targets.len() - 1;
-                    if items.len() < min_len {
-                        return Err(self.runtime_err(
-                            "ValueError",
-                            format!("not enough values to unpack (expected at least {min_len})"),
-                        ));
-                    }
-                    let tail_count = targets.len() - 1 - star_pos;
-                    let star_end = items.len() - tail_count;
-                    for (t, v) in targets[..star_pos].iter().zip(items[..star_pos].iter()) {
-                        self.assign_target(t, v.clone(), host.as_deref_mut())?;
-                    }
-                    if let Target::Starred(inner) = &targets[star_pos] {
-                        let (_, star_bytes) = approx_slice_budget(
-                            &items[star_pos..star_end],
-                            MAX_SEQ_LEN,
-                            self.remaining_memory_bytes(),
-                        )
-                        .ok_or_else(|| self.memory_limit_err())?;
-                        self.check_memory_budget(48usize.saturating_add(star_bytes))?;
-                        let list_id =
-                            self.alloc(HeapObj::List(items[star_pos..star_end].to_vec()))?;
-                        self.assign_target(inner, PyVal::Handle(list_id), host.as_deref_mut())?;
-                    }
-                    for (t, v) in targets[star_pos + 1..].iter().zip(items[star_end..].iter()) {
-                        self.assign_target(t, v.clone(), host.as_deref_mut())?;
-                    }
-                } else {
-                    if items.len() != targets.len() {
-                        return Err(self.runtime_err(
-                            "ValueError",
-                            format!(
-                                "cannot unpack {} values into {} targets",
-                                items.len(),
-                                targets.len()
-                            ),
-                        ));
-                    }
-                    for (t, v) in targets.iter().zip(items) {
-                        self.assign_target(t, v, host.as_deref_mut())?;
-                    }
-                }
-                Ok(())
-            }
-            Target::Starred(inner) => self.assign_target(inner, val, host),
-        }
-    }
-
-    fn delete_target(
-        &mut self,
-        target: &Target,
-        mut host: Option<&mut HostBridge<'_>>,
-    ) -> Result<(), PyError> {
-        match target {
-            Target::Name(name) => {
-                if let Some(scope) = self.scopes.last().cloned()
-                    && !scope.globals_declared.contains(name)
-                    && let Some(HeapObj::EnvScope { vars, .. }) = self.heap.get_mut(scope.env_id)
-                    && let Some(old_v) = vars.remove(name)
-                {
-                    let freed = 24usize
-                        .saturating_add(name.len())
-                        .saturating_add(old_v.approx_size());
-                    self.release_in_place_growth(freed);
-                    return Ok(());
-                }
-                let Some(old_v) = self.globals.remove(name) else {
-                    return Err(
-                        self.runtime_err("NameError", format!("name '{name}' is not defined"))
-                    );
-                };
-                let freed = 24usize
-                    .saturating_add(name.len())
-                    .saturating_add(old_v.approx_size());
-                self.globals_bytes = self.globals_bytes.saturating_sub(freed);
-                Ok(())
-            }
-            Target::Subscript { value, index } => {
-                let obj = self.eval_expr(value, host.as_deref_mut())?;
-                let idx = self.eval_expr(index, host.as_deref_mut())?;
-                self.del_item(&obj, &idx, host)
-            }
-            Target::Attr { value, attr } => {
-                let obj = self.eval_expr(value, host)?;
-                if let PyVal::Handle(id) = obj
-                    && let Some(HeapObj::Instance(inst)) = self.heap.get_mut(id)
-                {
-                    if let Some(old_v) = inst.attrs.remove(attr) {
-                        let freed = 24usize
-                            .saturating_add(attr.len())
-                            .saturating_add(old_v.approx_size());
-                        self.release_in_place_growth(freed);
-                    }
-                    return Ok(());
-                }
-                Err(self.runtime_err(
-                    "AttributeError",
-                    format!("cannot delete attribute '{attr}'"),
-                ))
-            }
-            _ => Err(self.runtime_err("SyntaxError", "cannot delete expression")),
-        }
-    }
-
-    pub fn lookup_class_attr(&self, class_id: ObjId, attr: &str) -> Option<PyVal> {
-        let Some(HeapObj::Class(cls)) = self.heap.get(class_id) else {
+    /// How many arguments a function takes by their place; `None` is any number.
+    fn takes(&self, func: &PyVal, deep: usize) -> Option<usize> {
+        if deep > 8 {
             return None;
-        };
-        if let Some(v) = cls.attrs.get(attr) {
-            return Some(v.clone());
         }
-        let bases = cls.bases.clone();
-        for b in bases {
-            if let Some(v) = self.lookup_class_attr(b, attr) {
-                return Some(v);
-            }
-        }
-        None
-    }
-
-    pub fn get_attr(
-        &mut self,
-        obj: &PyVal,
-        attr: &str,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
-        match obj {
-            PyVal::Str(_) => {
-                let id = self.alloc(HeapObj::BoundNativeMethod {
-                    receiver: obj.clone(),
-                    method: format!("str.{attr}"),
-                })?;
-                Ok(PyVal::Handle(id))
-            }
-            PyVal::Tuple(_) => {
-                if matches!(attr, "count" | "index") {
-                    let id = self.alloc(HeapObj::BoundNativeMethod {
-                        receiver: obj.clone(),
-                        method: format!("tuple.{attr}"),
-                    })?;
-                    Ok(PyVal::Handle(id))
-                } else {
-                    Err(self.runtime_err(
-                        "AttributeError",
-                        format!("'tuple' object has no attribute '{attr}'"),
-                    ))
-                }
-            }
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(_)) => {
-                    if matches!(
-                        attr,
-                        "append"
-                            | "extend"
-                            | "insert"
-                            | "pop"
-                            | "remove"
-                            | "clear"
-                            | "index"
-                            | "count"
-                            | "sort"
-                            | "reverse"
-                            | "copy"
-                    ) {
-                        let mid = self.alloc(HeapObj::BoundNativeMethod {
-                            receiver: obj.clone(),
-                            method: format!("list.{attr}"),
-                        })?;
-                        Ok(PyVal::Handle(mid))
-                    } else {
-                        Err(self.runtime_err(
-                            "AttributeError",
-                            format!("'list' object has no attribute '{attr}'"),
-                        ))
-                    }
-                }
-                Some(HeapObj::Dict(_)) => {
-                    if matches!(
-                        attr,
-                        "get"
-                            | "keys"
-                            | "values"
-                            | "items"
-                            | "pop"
-                            | "setdefault"
-                            | "update"
-                            | "clear"
-                            | "copy"
-                    ) {
-                        let mid = self.alloc(HeapObj::BoundNativeMethod {
-                            receiver: obj.clone(),
-                            method: format!("dict.{attr}"),
-                        })?;
-                        Ok(PyVal::Handle(mid))
-                    } else {
-                        Err(self.runtime_err(
-                            "AttributeError",
-                            format!("'dict' object has no attribute '{attr}'"),
-                        ))
-                    }
-                }
-                Some(HeapObj::Set(_)) => {
-                    if matches!(
-                        attr,
-                        "add"
-                            | "remove"
-                            | "discard"
-                            | "pop"
-                            | "clear"
-                            | "copy"
-                            | "union"
-                            | "intersection"
-                            | "difference"
-                            | "issubset"
-                            | "issuperset"
-                            | "update"
-                    ) {
-                        let mid = self.alloc(HeapObj::BoundNativeMethod {
-                            receiver: obj.clone(),
-                            method: format!("set.{attr}"),
-                        })?;
-                        Ok(PyVal::Handle(mid))
-                    } else {
-                        Err(self.runtime_err(
-                            "AttributeError",
-                            format!("'set' object has no attribute '{attr}'"),
-                        ))
-                    }
-                }
-                Some(HeapObj::Class(_)) => self.lookup_class_attr(*id, attr).ok_or_else(|| {
-                    self.runtime_err("AttributeError", format!("class has no attribute '{attr}'"))
-                }),
-                Some(HeapObj::Instance(inst)) => {
-                    if let Some(v) = inst.attrs.get(attr) {
-                        return Ok(v.clone());
-                    }
-                    let class_id = inst.class_id;
-                    if let Some(cls_attr) = self.lookup_class_attr(class_id, attr) {
-                        if let PyVal::Handle(fid) = &cls_attr
-                            && matches!(self.heap.get(*fid), Some(HeapObj::Function(_)))
-                        {
-                            let bm = self.alloc(HeapObj::BoundMethod {
-                                receiver: obj.clone(),
-                                func: cls_attr,
-                            })?;
-                            return Ok(PyVal::Handle(bm));
-                        }
-                        return Ok(cls_attr);
-                    }
-                    Err(self.runtime_err(
-                        "AttributeError",
-                        format!("object has no attribute '{attr}'"),
-                    ))
-                }
-                Some(HeapObj::Native(native)) => {
-                    let native_clone = native.clone();
-                    bindings::get_native_attr(self, *id, native_clone, attr, host)
-                }
-                _ => Err(self.runtime_err(
-                    "AttributeError",
-                    format!("'{}' object has no attribute '{attr}'", self.type_name(obj)),
-                )),
+        let without_self = |func: &PyVal| self.takes(func, deep + 1).map(|n| n.saturating_sub(1));
+        match self.heap.of(func)? {
+            HeapObj::Function(f) => match f.params.vararg {
+                Some(_) => None,
+                None => Some(f.params.positional.len()),
             },
-            _ => Err(self.runtime_err(
-                "AttributeError",
-                format!("'{}' object has no attribute '{attr}'", self.type_name(obj)),
-            )),
-        }
-    }
-
-    pub fn set_attr(
-        &mut self,
-        obj: &PyVal,
-        attr: &str,
-        val: PyVal,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<(), PyError> {
-        let PyVal::Handle(id) = obj else {
-            return Err(self.runtime_err(
-                "AttributeError",
-                format!("'{}' object has no attribute '{attr}'", self.type_name(obj)),
-            ));
-        };
-        let is_native = matches!(self.heap.get(*id), Some(HeapObj::Native(_)));
-        if is_native {
-            return bindings::set_native_attr(self, *id, attr, val, host);
-        }
-        let max_bytes = self.heap.max_bytes();
-        let (_, new_val_bytes) = approx_val_budget(&val, MAX_SEQ_LEN, max_bytes)
-            .ok_or_else(|| self.memory_limit_err())?;
-        let new_entry_bytes = 24usize
-            .saturating_add(attr.len())
-            .saturating_add(new_val_bytes);
-        let attr_info = match self.heap.get(*id) {
-            Some(HeapObj::Instance(inst)) => Some((
-                inst.attrs.len(),
-                inst.attrs.get(attr).map_or(0, |v| {
-                    24usize
-                        .saturating_add(attr.len())
-                        .saturating_add(v.approx_size())
-                }),
-            )),
-            Some(HeapObj::Class(cls)) => Some((
-                cls.attrs.len(),
-                cls.attrs.get(attr).map_or(0, |v| {
-                    24usize
-                        .saturating_add(attr.len())
-                        .saturating_add(v.approx_size())
-                }),
-            )),
-            _ => None,
-        };
-        if let Some((len, old_entry_bytes)) = attr_info {
-            if old_entry_bytes == 0 && len >= MAX_SEQ_LEN {
-                return Err(self.runtime_err("MemoryError", "attribute map size limit exceeded"));
-            }
-            if new_entry_bytes >= old_entry_bytes {
-                self.account_in_place_growth(new_entry_bytes - old_entry_bytes)?;
-            } else {
-                self.release_in_place_growth(old_entry_bytes - new_entry_bytes);
-            }
-        }
-        match self.heap.get_mut(*id) {
-            Some(HeapObj::Instance(inst)) => {
-                inst.attrs.insert(attr.to_string(), val);
-                Ok(())
-            }
-            Some(HeapObj::Class(cls)) => {
-                cls.attrs.insert(attr.to_string(), val);
-                Ok(())
-            }
-            _ => Err(self.runtime_err("AttributeError", format!("cannot set attribute '{attr}'"))),
-        }
-    }
-
-    pub fn get_item(
-        &mut self,
-        obj: &PyVal,
-        idx: &PyVal,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
-        if let PyVal::Handle(id) = obj {
-            self.pay_lookup(*id)?;
-        }
-        match obj {
-            PyVal::Str(s) => {
-                let i = idx.as_int().ok_or_else(|| {
-                    self.runtime_err("TypeError", "string indices must be integers")
-                })?;
-                self.consume_fuel(reading(s))?;
-                let letter = letter_at(s, i)
-                    .ok_or_else(|| self.runtime_err("IndexError", "string index out of range"))?;
-                Ok(PyVal::Str(letter.to_string()))
-            }
-            PyVal::Tuple(items) => {
-                let i = idx.as_int().ok_or_else(|| {
-                    self.runtime_err("TypeError", "tuple indices must be integers")
-                })?;
-                let pos = normalize_index(i, items.len())
-                    .ok_or_else(|| self.runtime_err("IndexError", "tuple index out of range"))?;
-                Ok(items[pos].clone())
-            }
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::Native(NativeObjKind::Match(found))) => {
-                    crate::regexp::item(self, found, idx)
-                }
-                Some(HeapObj::List(items)) => {
-                    let i = idx.as_int().ok_or_else(|| {
-                        self.runtime_err("TypeError", "list indices must be integers")
-                    })?;
-                    let pos = normalize_index(i, items.len())
-                        .ok_or_else(|| self.runtime_err("IndexError", "list index out of range"))?;
-                    Ok(items[pos].clone())
-                }
-                Some(HeapObj::Dict(entries)) => {
-                    let k = PyKey::from_val(idx)
-                        .ok_or_else(|| self.runtime_err("TypeError", "unhashable dict key"))?;
-                    entries
-                        .iter()
-                        .find(|(ek, _)| ek == &k)
-                        .map(|(_, v)| v.clone())
-                        .ok_or_else(|| {
-                            self.runtime_err(
-                                "KeyError",
-                                format!("key not found: {}", self.val_to_repr(idx)),
-                            )
-                        })
-                }
-                Some(HeapObj::Native(NativeObjKind::Storage)) => {
-                    let key = idx
-                        .as_str()
-                        .ok_or_else(|| self.runtime_err("TypeError", "storage keys must be str"))?;
-                    let Some(h) = host else {
-                        return Err(
-                            self.runtime_err("RuntimeError", "storage unavailable outside call")
-                        );
-                    };
-                    h.storage_get(key).map(PyVal::Str).ok_or_else(|| {
-                        self.runtime_err("KeyError", format!("storage key '{key}' not found"))
-                    })
-                }
-                Some(HeapObj::Native(NativeObjKind::Made { class, key })) => {
-                    let made = (*class, key.clone());
-                    crate::live::get_item(self, made, idx)
-                }
-                _ => Err(self.runtime_err(
-                    "TypeError",
-                    format!("'{}' object is not subscriptable", self.type_name(obj)),
-                )),
-            },
-            _ => Err(self.runtime_err(
-                "TypeError",
-                format!("'{}' object is not subscriptable", self.type_name(obj)),
-            )),
-        }
-    }
-
-    pub fn set_item(
-        &mut self,
-        obj: &PyVal,
-        idx: PyVal,
-        val: PyVal,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<(), PyError> {
-        let PyVal::Handle(id) = obj else {
-            return Err(self.runtime_err(
-                "TypeError",
-                format!(
-                    "'{}' object does not support item assignment",
-                    self.type_name(obj)
-                ),
-            ));
-        };
-        if matches!(
-            self.heap.get(*id),
-            Some(HeapObj::Native(NativeObjKind::Storage))
-        ) {
-            let key = idx
-                .as_str()
-                .ok_or_else(|| self.runtime_err("TypeError", "storage keys must be str"))?
-                .to_string();
-            let v_str = self.val_to_str(&val);
-            let Some(h) = host else {
-                return Err(self.runtime_err("RuntimeError", "storage unavailable outside call"));
-            };
-            if !h.has_perm(cs_mod_api::Permission::Storage) {
-                return Err(self.runtime_err("PermissionError", "storage permission required"));
-            }
-            h.storage_set(key, v_str);
-            return Ok(());
-        }
-        let idx_int = idx.as_int();
-        let obj_type = self.type_name(obj);
-        let max_bytes = self.heap.max_bytes();
-        let (_, new_val_bytes) = approx_val_budget(&val, MAX_SEQ_LEN, max_bytes)
-            .ok_or_else(|| self.memory_limit_err())?;
-        let is_dict = matches!(self.heap.get(*id), Some(HeapObj::Dict(_)));
-        let (idx_key, key_bytes) = if is_dict {
-            self.pay_lookup(*id)?;
-            let (_, kb) = approx_val_budget(&idx, MAX_SEQ_LEN, max_bytes)
-                .ok_or_else(|| self.memory_limit_err())?;
-            let k = PyKey::from_val(&idx);
-            let exact_kb = match &k {
-                Some(pk) => {
-                    approx_key_budget(pk, MAX_SEQ_LEN, max_bytes)
-                        .ok_or_else(|| self.memory_limit_err())?
-                        .1
-                }
-                None => kb,
-            };
-            (k, exact_kb)
-        } else {
-            (None, 24)
-        };
-        let delta_grow: isize = match self.heap.get(*id) {
-            Some(HeapObj::List(items)) => {
-                let len = items.len();
-                let i = idx_int.ok_or_else(|| {
-                    self.runtime_err("TypeError", "list indices must be integers")
-                })?;
-                let pos = normalize_index(i, len).ok_or_else(|| {
-                    self.runtime_err("IndexError", "list assignment index out of range")
-                })?;
-                let old_bytes =
-                    approx_val_budget(&items[pos], MAX_SEQ_LEN, max_bytes).map_or(0, |(_, b)| b);
-                if new_val_bytes >= old_bytes {
-                    (new_val_bytes - old_bytes) as isize
-                } else {
-                    -((old_bytes - new_val_bytes) as isize)
-                }
-            }
-            Some(HeapObj::Dict(entries)) => {
-                let k = idx_key
-                    .as_ref()
-                    .ok_or_else(|| self.runtime_err("TypeError", "unhashable dict key"))?;
-                if let Some((_, existing)) = entries.iter().find(|(ek, _)| ek == k) {
-                    let old_bytes =
-                        approx_val_budget(existing, MAX_SEQ_LEN, max_bytes).map_or(0, |(_, b)| b);
-                    if new_val_bytes >= old_bytes {
-                        (new_val_bytes - old_bytes) as isize
-                    } else {
-                        -((old_bytes - new_val_bytes) as isize)
-                    }
-                } else {
-                    if entries.len() >= MAX_SEQ_LEN {
-                        return Err(self.runtime_err("MemoryError", "dict size limit exceeded"));
-                    }
-                    key_bytes.saturating_add(new_val_bytes) as isize
-                }
-            }
-            _ => 0,
-        };
-        if delta_grow > 0 {
-            self.account_in_place_growth(delta_grow as usize)?;
-        } else if delta_grow < 0 {
-            self.release_in_place_growth((-delta_grow) as usize);
-        }
-        let frames = &self.frames;
-        match self.heap.get_mut(*id) {
-            Some(HeapObj::List(items)) => {
-                let len = items.len();
-                let i = idx_int.ok_or_else(|| {
-                    PyError::runtime("TypeError", "list indices must be integers", frames.clone())
-                })?;
-                let pos = normalize_index(i, len).ok_or_else(|| {
-                    PyError::runtime(
-                        "IndexError",
-                        "list assignment index out of range",
-                        frames.clone(),
-                    )
-                })?;
-                items[pos] = val;
-                Ok(())
-            }
-            Some(HeapObj::Dict(entries)) => {
-                let k = idx_key.ok_or_else(|| {
-                    PyError::runtime("TypeError", "unhashable dict key", frames.clone())
-                })?;
-                if let Some(pos) = entries.iter().position(|(ek, _)| ek == &k) {
-                    entries[pos].1 = val;
-                } else {
-                    entries.push((k, val));
-                }
-                Ok(())
-            }
-            _ => Err(PyError::runtime(
-                "TypeError",
-                format!("'{obj_type}' object does not support item assignment"),
-                frames.clone(),
-            )),
-        }
-    }
-
-    fn del_item(
-        &mut self,
-        obj: &PyVal,
-        idx: &PyVal,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<(), PyError> {
-        let PyVal::Handle(id) = obj else {
-            return Err(self.runtime_err("TypeError", "object does not support item deletion"));
-        };
-        if matches!(
-            self.heap.get(*id),
-            Some(HeapObj::Native(NativeObjKind::Storage))
-        ) {
-            let key = idx
-                .as_str()
-                .ok_or_else(|| self.runtime_err("TypeError", "storage keys must be str"))?
-                .to_string();
-            let Some(h) = host else {
-                return Err(self.runtime_err("RuntimeError", "storage unavailable outside call"));
-            };
-            if !h.has_perm(cs_mod_api::Permission::Storage) {
-                return Err(self.runtime_err("PermissionError", "storage permission required"));
-            }
-            h.storage_delete(key);
-            return Ok(());
-        }
-        let idx_int = idx.as_int();
-        let idx_key = if matches!(self.heap.get(*id), Some(HeapObj::Dict(_))) {
-            self.pay_lookup(*id)?;
-            PyKey::from_val(idx)
-        } else {
-            None
-        };
-        let frames = &self.frames;
-        let freed_bytes = match self.heap.get_mut(*id) {
-            Some(HeapObj::List(items)) => {
-                let len = items.len();
-                let i = idx_int.ok_or_else(|| {
-                    PyError::runtime("TypeError", "list indices must be integers", frames.clone())
-                })?;
-                let pos = normalize_index(i, len).ok_or_else(|| {
-                    PyError::runtime("IndexError", "list index out of range", frames.clone())
-                })?;
-                items.remove(pos).approx_size()
-            }
-            Some(HeapObj::Dict(entries)) => {
-                let k = idx_key.ok_or_else(|| {
-                    PyError::runtime("TypeError", "unhashable dict key", frames.clone())
-                })?;
-                if let Some(pos) = entries.iter().position(|(ek, _)| ek == &k) {
-                    let (rk, rv) = entries.remove(pos);
-                    rk.approx_size().saturating_add(rv.approx_size())
-                } else {
-                    return Err(PyError::runtime(
-                        "KeyError",
-                        "key not found",
-                        frames.clone(),
-                    ));
-                }
-            }
-            _ => {
-                return Err(PyError::runtime(
-                    "TypeError",
-                    "object does not support item deletion",
-                    frames.clone(),
-                ));
-            }
-        };
-        self.release_in_place_growth(freed_bytes);
-        Ok(())
-    }
-
-    fn eval_slice(
-        &mut self,
-        obj: &PyVal,
-        lower: Option<PyVal>,
-        upper: Option<PyVal>,
-        step: Option<PyVal>,
-    ) -> Result<PyVal, PyError> {
-        let parse_opt_int = |v: Option<PyVal>| -> Result<Option<i64>, PyError> {
-            match v {
-                None | Some(PyVal::None) => Ok(None),
-                Some(x) => x.as_int().map(Some).ok_or_else(|| {
-                    self.runtime_err("TypeError", "slice indices must be integers or None")
-                }),
-            }
-        };
-        let lo = parse_opt_int(lower)?;
-        let hi = parse_opt_int(upper)?;
-        let st = parse_opt_int(step)?.unwrap_or(1);
-        if st == 0 {
-            return Err(self.runtime_err("ValueError", "slice step cannot be zero"));
-        }
-
-        match obj {
-            PyVal::Str(s) => {
-                self.consume_fuel(reading(s))?;
-                let out = if s.is_ascii() {
-                    let picked = compute_slice_indices(s.len(), lo, hi, st);
-                    self.consume_fuel(picked.len() as u64 / LETTERS_PER_FUEL)?;
-                    let letters = s.as_bytes();
-                    picked.into_iter().map(|i| letters[i] as char).collect()
-                } else {
-                    let letters: Vec<char> = s.chars().collect();
-                    let picked = compute_slice_indices(letters.len(), lo, hi, st);
-                    picked.into_iter().map(|i| letters[i]).collect()
-                };
-                Ok(PyVal::Str(out))
-            }
-            PyVal::Tuple(items) => {
-                let indices = compute_slice_indices(items.len(), lo, hi, st);
-                let rem = self.remaining_memory_bytes();
-                let mut bytes = 24usize;
-                for &i in &indices {
-                    let (_, eb) =
-                        approx_val_budget(&items[i], MAX_SEQ_LEN, rem.saturating_sub(bytes))
-                            .ok_or_else(|| self.memory_limit_err())?;
-                    bytes = bytes.saturating_add(eb);
-                }
-                self.check_memory_budget(bytes)?;
-                Ok(PyVal::Tuple(
-                    indices.into_iter().map(|i| items[i].clone()).collect(),
-                ))
-            }
-            PyVal::Handle(id) => {
-                let indices = match self.heap.get(*id) {
-                    Some(HeapObj::List(items)) => {
-                        let idxs = compute_slice_indices(items.len(), lo, hi, st);
-                        let rem = self.remaining_memory_bytes();
-                        let mut bytes = 48usize;
-                        for &i in &idxs {
-                            let (_, eb) = approx_val_budget(
-                                &items[i],
-                                MAX_SEQ_LEN,
-                                rem.saturating_sub(bytes),
-                            )
-                            .ok_or_else(|| self.memory_limit_err())?;
-                            bytes = bytes.saturating_add(eb);
-                        }
-                        self.check_memory_budget(bytes)?;
-                        idxs
-                    }
-                    _ => return Err(self.runtime_err("TypeError", "object is not sliceable")),
-                };
-                let out: Vec<PyVal> = match self.heap.get(*id) {
-                    Some(HeapObj::List(items)) => {
-                        indices.into_iter().map(|i| items[i].clone()).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                let new_id = self.alloc(HeapObj::List(out))?;
-                Ok(PyVal::Handle(new_id))
-            }
-            _ => Err(self.runtime_err("TypeError", "object is not sliceable")),
-        }
-    }
-
-    pub fn eval_binop(
-        &mut self,
-        op: BinOp,
-        left: PyVal,
-        right: PyVal,
-        _host: Option<&mut HostBridge<'_>>,
-    ) -> Result<PyVal, PyError> {
-        match op {
-            BinOp::Add => match (left, right) {
-                (PyVal::Int(a), PyVal::Int(b)) => Ok(PyVal::Int(a.wrapping_add(b))),
-                (PyVal::Bool(a), PyVal::Int(b)) => Ok(PyVal::Int(i64::from(a).wrapping_add(b))),
-                (PyVal::Int(a), PyVal::Bool(b)) => Ok(PyVal::Int(a.wrapping_add(i64::from(b)))),
-                (PyVal::Bool(a), PyVal::Bool(b)) => Ok(PyVal::Int(i64::from(a) + i64::from(b))),
-                (PyVal::Float(a), b) if b.as_float().is_some() => {
-                    Ok(PyVal::Float(a + b.as_float().unwrap()))
-                }
-                (a, PyVal::Float(b)) if a.as_float().is_some() => {
-                    Ok(PyVal::Float(a.as_float().unwrap() + b))
-                }
-                (PyVal::Str(a), PyVal::Str(b)) => {
-                    if a.len().saturating_add(b.len()) > MAX_STR_LEN {
-                        return Err(self.runtime_err("MemoryError", "string length limit exceeded"));
-                    }
-                    Ok(PyVal::Str(format!("{a}{b}")))
-                }
-                (PyVal::Tuple(mut a), PyVal::Tuple(b)) => {
-                    if a.len().saturating_add(b.len()) > MAX_SEQ_LEN {
-                        return Err(self.runtime_err("MemoryError", "tuple length limit exceeded"));
-                    }
-                    let rem_bytes = self.remaining_memory_bytes();
-                    let (na, ba) = approx_slice_budget(&a, MAX_SEQ_LEN, rem_bytes)
-                        .ok_or_else(|| self.memory_limit_err())?;
-                    let (nb, bb) = approx_slice_budget(
-                        &b,
-                        MAX_SEQ_LEN.saturating_sub(na),
-                        rem_bytes.saturating_sub(ba),
-                    )
-                    .ok_or_else(|| self.memory_limit_err())?;
-                    if na.saturating_add(nb) > MAX_SEQ_LEN {
-                        return Err(self.runtime_err("MemoryError", "tuple size limit exceeded"));
-                    }
-                    self.check_memory_budget(24usize.saturating_add(ba).saturating_add(bb))?;
-                    a.extend(b);
-                    Ok(PyVal::Tuple(a))
-                }
-                (PyVal::Handle(aid), PyVal::Handle(bid)) => {
-                    // Pre-check combined length and byte size BEFORE cloning either list.
-                    let (len_a, len_b, needed_bytes) =
-                        match (self.heap.get(aid), self.heap.get(bid)) {
-                            (Some(HeapObj::List(a)), Some(HeapObj::List(b))) => {
-                                if a.len().saturating_add(b.len()) > MAX_SEQ_LEN {
-                                    return Err(self
-                                        .runtime_err("MemoryError", "list length limit exceeded"));
-                                }
-                                let rem = self.remaining_memory_bytes();
-                                let (na, ba) = approx_slice_budget(a, MAX_SEQ_LEN, rem)
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                let (_, bb) = approx_slice_budget(
-                                    b,
-                                    MAX_SEQ_LEN.saturating_sub(na),
-                                    rem.saturating_sub(ba),
-                                )
-                                .ok_or_else(|| self.memory_limit_err())?;
-                                (
-                                    a.len(),
-                                    b.len(),
-                                    48usize.saturating_add(ba).saturating_add(bb),
-                                )
-                            }
-                            _ => {
-                                return Err(self
-                                    .runtime_err("TypeError", "unsupported operand types for +"));
-                            }
-                        };
-                    self.check_memory_budget(needed_bytes)?;
-                    let mut combined = Vec::with_capacity(len_a + len_b);
-                    if let Some(HeapObj::List(a)) = self.heap.get(aid) {
-                        combined.extend(a.iter().cloned());
-                    }
-                    if let Some(HeapObj::List(b)) = self.heap.get(bid) {
-                        combined.extend(b.iter().cloned());
-                    }
-                    let nid = self.alloc(HeapObj::List(combined))?;
-                    Ok(PyVal::Handle(nid))
-                }
-                _ => Err(self.runtime_err("TypeError", "unsupported operand types for +")),
-            },
-            BinOp::Sub => match (&left, &right) {
-                (PyVal::Handle(aid), PyVal::Handle(bid)) => {
-                    self.pay_lookups_of(&left, &right)?;
-                    let fuel_cost = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                        (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                            let rem = self.remaining_memory_bytes();
-                            let mut bytes = 48usize;
-                            let mut count = 0usize;
-                            for k in a {
-                                if !b.contains(k) {
-                                    count += 1;
-                                    if count > MAX_SEQ_LEN {
-                                        return Err(self.runtime_err(
-                                            "MemoryError",
-                                            "set size limit exceeded",
-                                        ));
-                                    }
-                                    let (_, kb) = approx_key_budget(
-                                        k,
-                                        MAX_SEQ_LEN,
-                                        rem.saturating_sub(bytes),
-                                    )
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                    bytes = bytes.saturating_add(kb);
-                                }
-                            }
-                            self.check_memory_budget(bytes)?;
-                            (a.len().saturating_add(b.len())).min(1000) as u64
-                        }
-                        _ => {
-                            return Err(
-                                self.runtime_err("TypeError", "unsupported operand types for -")
-                            );
-                        }
-                    };
-                    self.consume_fuel(fuel_cost)?;
-                    let diff: Vec<PyKey> = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                        (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                            a.iter().filter(|k| !b.contains(k)).cloned().collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    let nid = self.alloc(HeapObj::Set(diff))?;
-                    Ok(PyVal::Handle(nid))
-                }
-                _ => {
-                    self.numeric_binop(left, right, |a, b| Ok(a.wrapping_sub(b)), |a, b| Ok(a - b))
-                }
-            },
-            BinOp::Mul => match (left, right) {
-                (PyVal::Str(s), n_val) | (n_val, PyVal::Str(s)) if n_val.as_int().is_some() => {
-                    let n = n_val.as_int().unwrap().max(0) as usize;
-                    if s.len().saturating_mul(n) > MAX_STR_LEN {
-                        return Err(
-                            self.runtime_err("MemoryError", "string repetition exceeds limit")
-                        );
-                    }
-                    self.consume_fuel((n as u64).min(1000))?;
-                    Ok(PyVal::Str(s.repeat(n)))
-                }
-                (PyVal::Tuple(items), n_val) | (n_val, PyVal::Tuple(items))
-                    if n_val.as_int().is_some() =>
+            HeapObj::BoundMethod { func, receiver } => match self.heap.of(receiver) {
+                // `functools.partial` is kept as its `__call__`.
+                Some(HeapObj::Instance(obj))
+                    if obj.attrs.get("func").is_some()
+                        && matches!(obj.attrs.get("args"), Some(PyVal::Tuple(_)))
+                        && let Some(call) = self.class_attr(obj.class_id, "__call__")
+                        && self.is_same(&call, func) =>
                 {
-                    let n = n_val.as_int().unwrap().max(0) as usize;
-                    if items.len().saturating_mul(n) > MAX_SEQ_LEN {
-                        return Err(
-                            self.runtime_err("MemoryError", "tuple repetition exceeds limit")
-                        );
-                    }
-                    if n > 0 && !items.is_empty() {
-                        let rem = self.remaining_memory_bytes();
-                        let (per_nodes, per_bytes) = approx_slice_budget(&items, MAX_SEQ_LEN, rem)
-                            .ok_or_else(|| self.memory_limit_err())?;
-                        if per_nodes.saturating_mul(n) > MAX_SEQ_LEN {
-                            return Err(
-                                self.runtime_err("MemoryError", "tuple repetition exceeds limit")
-                            );
-                        }
-                        let total_bytes = 24usize.saturating_add(per_bytes.saturating_mul(n));
-                        self.check_memory_budget(total_bytes)?;
-                    }
-                    self.consume_fuel((n as u64).min(1000))?;
-                    let mut out = Vec::with_capacity(items.len() * n);
-                    for _ in 0..n {
-                        out.extend(items.iter().cloned());
-                    }
-                    Ok(PyVal::Tuple(out))
+                    self.takes(receiver, deep + 1)
                 }
-                (PyVal::Handle(lid), n_val) | (n_val, PyVal::Handle(lid))
-                    if n_val.as_int().is_some() =>
+                _ => without_self(func),
+            },
+            HeapObj::Builtin(native) => native.most(),
+            HeapObj::BoundBuiltin { native, .. } => native.most().map(|n| n.saturating_sub(1)),
+            HeapObj::Class(class) if !class.native => {
+                let PyVal::Handle(id) = func else {
+                    return None;
+                };
+                without_self(&self.class_attr(*id, "__init__")?)
+            }
+            HeapObj::Instance(obj) => {
+                // `functools.partial` has some of them already.
+                if let (Some(inner), Some(PyVal::Tuple(given))) =
+                    (obj.attrs.get("func"), obj.attrs.get("args"))
                 {
-                    let n = n_val.as_int().unwrap().max(0) as usize;
-                    // Pre-check length and byte size BEFORE cloning the source list or elements.
-                    let item_len = match self.heap.get(lid) {
-                        Some(HeapObj::List(items)) => {
-                            if items.len().saturating_mul(n) > MAX_SEQ_LEN {
-                                return Err(self
-                                    .runtime_err("MemoryError", "list repetition exceeds limit"));
-                            }
-                            if n > 0 && !items.is_empty() {
-                                let rem = self.remaining_memory_bytes();
-                                let (per_nodes, per_bytes) =
-                                    approx_slice_budget(items, MAX_SEQ_LEN, rem)
-                                        .ok_or_else(|| self.memory_limit_err())?;
-                                if per_nodes.saturating_mul(n) > MAX_SEQ_LEN {
-                                    return Err(self.runtime_err(
-                                        "MemoryError",
-                                        "list repetition exceeds limit",
-                                    ));
-                                }
-                                let total_bytes =
-                                    48usize.saturating_add(per_bytes.saturating_mul(n));
-                                self.check_memory_budget(total_bytes)?;
-                            }
-                            items.len()
-                        }
-                        _ => {
-                            return Err(
-                                self.runtime_err("TypeError", "unsupported operand types for *")
-                            );
-                        }
-                    };
-                    self.consume_fuel((n as u64).min(1000))?;
-                    let mut out = Vec::with_capacity(item_len * n);
-                    if n > 0
-                        && item_len > 0
-                        && let Some(HeapObj::List(items)) = self.heap.get(lid)
-                    {
-                        for _ in 0..n {
-                            out.extend(items.iter().cloned());
-                        }
-                    }
-                    let nid = self.alloc(HeapObj::List(out))?;
-                    Ok(PyVal::Handle(nid))
-                }
-                (l, r) => self.numeric_binop(l, r, |a, b| Ok(a.wrapping_mul(b)), |a, b| Ok(a * b)),
-            },
-            BinOp::Div => {
-                let (Some(a), Some(b)) = (left.as_float(), right.as_float()) else {
-                    return Err(self.runtime_err("TypeError", "unsupported operand types for /"));
-                };
-                if b == 0.0 {
-                    return Err(self.runtime_err("ZeroDivisionError", "division by zero"));
-                }
-                Ok(PyVal::Float(a / b))
-            }
-            BinOp::FloorDiv => match (left, right) {
-                (a, b) if a.as_int().is_some() && b.as_int().is_some() => {
-                    let ai = a.as_int().unwrap();
-                    let bi = b.as_int().unwrap();
-                    if bi == 0 {
-                        return Err(self.runtime_err(
-                            "ZeroDivisionError",
-                            "integer division or modulo by zero",
-                        ));
-                    }
-                    let (Some(q), Some(r)) = (ai.checked_div_euclid(bi), ai.checked_rem(bi)) else {
-                        return Err(
-                            self.runtime_err("OverflowError", "integer floor division overflow")
-                        );
-                    };
-                    let adjusted = if bi < 0 && r != 0 {
-                        q.checked_sub(1).ok_or_else(|| {
-                            self.runtime_err("OverflowError", "integer floor division overflow")
-                        })?
-                    } else {
-                        q
-                    };
-                    Ok(PyVal::Int(adjusted))
-                }
-                (a, b) if a.as_float().is_some() && b.as_float().is_some() => {
-                    let af = a.as_float().unwrap();
-                    let bf = b.as_float().unwrap();
-                    if bf == 0.0 {
-                        return Err(
-                            self.runtime_err("ZeroDivisionError", "float floor division by zero")
-                        );
-                    }
-                    Ok(PyVal::Float((af / bf).floor()))
-                }
-                _ => Err(self.runtime_err("TypeError", "unsupported operand types for //")),
-            },
-            BinOp::Mod => {
-                if let PyVal::Str(fmt) = &left {
-                    return stdlib::printf_percent_format(self, fmt, &right);
-                }
-                match (left, right) {
-                    (a, b) if a.as_int().is_some() && b.as_int().is_some() => {
-                        let ai = a.as_int().unwrap();
-                        let bi = b.as_int().unwrap();
-                        if bi == 0 {
-                            return Err(
-                                self.runtime_err("ZeroDivisionError", "integer modulo by zero")
-                            );
-                        }
-                        // Python modulo has sign of divisor; guard i64::MIN % -1 overflow.
-                        let Some(r) = ai.checked_rem(bi) else {
-                            return Err(
-                                self.runtime_err("OverflowError", "integer modulo overflow")
-                            );
-                        };
-                        let py_mod = if r != 0 && (r < 0) != (bi < 0) {
-                            r + bi
-                        } else {
-                            r
-                        };
-                        Ok(PyVal::Int(py_mod))
-                    }
-                    (a, b) if a.as_float().is_some() && b.as_float().is_some() => {
-                        let af = a.as_float().unwrap();
-                        let bf = b.as_float().unwrap();
-                        if bf == 0.0 {
-                            return Err(
-                                self.runtime_err("ZeroDivisionError", "float modulo by zero")
-                            );
-                        }
-                        let r = af % bf;
-                        let py_mod = if r != 0.0 && (r < 0.0) != (bf < 0.0) {
-                            r + bf
-                        } else {
-                            r
-                        };
-                        Ok(PyVal::Float(py_mod))
-                    }
-                    _ => Err(self.runtime_err("TypeError", "unsupported operand types for %")),
-                }
-            }
-            BinOp::Pow => match (left, right) {
-                (a, b) if a.as_int().is_some() && b.as_int().is_some() => {
-                    let ai = a.as_int().unwrap();
-                    let bi = b.as_int().unwrap();
-                    if (0..=63).contains(&bi)
-                        && let Some(p) = ai.checked_pow(bi as u32)
-                    {
-                        return Ok(PyVal::Int(p));
-                    }
-                    Ok(PyVal::Float((ai as f64).powf(bi as f64)))
-                }
-                (a, b) if a.as_float().is_some() && b.as_float().is_some() => Ok(PyVal::Float(
-                    a.as_float().unwrap().powf(b.as_float().unwrap()),
-                )),
-                _ => Err(self.runtime_err("TypeError", "unsupported operand types for **")),
-            },
-            BinOp::LShift => {
-                let (Some(a), Some(b)) = (left.as_int(), right.as_int()) else {
-                    return Err(self.runtime_err("TypeError", "unsupported operand types for <<"));
-                };
-                if b < 0 {
-                    return Err(self.runtime_err("ValueError", "negative shift count"));
-                }
-                Ok(PyVal::Int(if b >= 64 {
-                    0
-                } else {
-                    a.wrapping_shl(b as u32)
-                }))
-            }
-            BinOp::RShift => {
-                let (Some(a), Some(b)) = (left.as_int(), right.as_int()) else {
-                    return Err(self.runtime_err("TypeError", "unsupported operand types for >>"));
-                };
-                if b < 0 {
-                    return Err(self.runtime_err("ValueError", "negative shift count"));
-                }
-                Ok(PyVal::Int(if b >= 64 {
-                    if a < 0 { -1 } else { 0 }
-                } else {
-                    a.wrapping_shr(b as u32)
-                }))
-            }
-            BinOp::BitOr => match (&left, &right) {
-                (PyVal::Handle(aid), PyVal::Handle(bid)) => {
-                    self.pay_lookups_of(&left, &right)?;
-                    let op_kind = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                        (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                            let rem = self.remaining_memory_bytes();
-                            let mut bytes = 48usize;
-                            let mut count = 0usize;
-                            for k in a {
-                                count += 1;
-                                if count > MAX_SEQ_LEN {
-                                    return Err(
-                                        self.runtime_err("MemoryError", "set size limit exceeded")
-                                    );
-                                }
-                                let (_, kb) =
-                                    approx_key_budget(k, MAX_SEQ_LEN, rem.saturating_sub(bytes))
-                                        .ok_or_else(|| self.memory_limit_err())?;
-                                bytes = bytes.saturating_add(kb);
-                            }
-                            for k in b {
-                                if !a.contains(k) {
-                                    count += 1;
-                                    if count > MAX_SEQ_LEN {
-                                        return Err(self.runtime_err(
-                                            "MemoryError",
-                                            "set size limit exceeded",
-                                        ));
-                                    }
-                                    let (_, kb) = approx_key_budget(
-                                        k,
-                                        MAX_SEQ_LEN,
-                                        rem.saturating_sub(bytes),
-                                    )
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                    bytes = bytes.saturating_add(kb);
-                                }
-                            }
-                            self.check_memory_budget(bytes)?;
-                            (true, (a.len().saturating_add(b.len())).min(1000) as u64)
-                        }
-                        (Some(HeapObj::Dict(a)), Some(HeapObj::Dict(b))) => {
-                            let rem = self.remaining_memory_bytes();
-                            let mut bytes = 64usize;
-                            let mut count = 0usize;
-                            for (k, v) in a {
-                                count += 1;
-                                if count > MAX_SEQ_LEN {
-                                    return Err(
-                                        self.runtime_err("MemoryError", "dict size limit exceeded")
-                                    );
-                                }
-                                let eff_v =
-                                    b.iter().find(|(bk, _)| bk == k).map_or(v, |(_, bv)| bv);
-                                let (_, kb) =
-                                    approx_key_budget(k, MAX_SEQ_LEN, rem.saturating_sub(bytes))
-                                        .ok_or_else(|| self.memory_limit_err())?;
-                                bytes = bytes.saturating_add(kb);
-                                let (_, vb) = approx_val_budget(
-                                    eff_v,
-                                    MAX_SEQ_LEN,
-                                    rem.saturating_sub(bytes),
-                                )
-                                .ok_or_else(|| self.memory_limit_err())?;
-                                bytes = bytes.saturating_add(vb);
-                            }
-                            for (k, v) in b {
-                                if !a.iter().any(|(ak, _)| ak == k) {
-                                    count += 1;
-                                    if count > MAX_SEQ_LEN {
-                                        return Err(self.runtime_err(
-                                            "MemoryError",
-                                            "dict size limit exceeded",
-                                        ));
-                                    }
-                                    let (_, kb) = approx_key_budget(
-                                        k,
-                                        MAX_SEQ_LEN,
-                                        rem.saturating_sub(bytes),
-                                    )
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                    bytes = bytes.saturating_add(kb);
-                                    let (_, vb) = approx_val_budget(
-                                        v,
-                                        MAX_SEQ_LEN,
-                                        rem.saturating_sub(bytes),
-                                    )
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                    bytes = bytes.saturating_add(vb);
-                                }
-                            }
-                            self.check_memory_budget(bytes)?;
-                            (false, (a.len().saturating_add(b.len())).min(1000) as u64)
-                        }
-                        _ => {
-                            return Err(
-                                self.runtime_err("TypeError", "unsupported operand types for |")
-                            );
-                        }
-                    };
-                    self.consume_fuel(op_kind.1)?;
-                    if op_kind.0 {
-                        let out = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                            (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                                let mut merged = a.clone();
-                                for k in b {
-                                    if !merged.contains(k) {
-                                        merged.push(k.clone());
-                                    }
-                                }
-                                merged
-                            }
-                            _ => Vec::new(),
-                        };
-                        let nid = self.alloc(HeapObj::Set(out))?;
-                        Ok(PyVal::Handle(nid))
-                    } else {
-                        let out = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                            (Some(HeapObj::Dict(a)), Some(HeapObj::Dict(b))) => {
-                                let mut merged = a.clone();
-                                for (k, v) in b {
-                                    if let Some(pos) = merged.iter().position(|(ek, _)| ek == k) {
-                                        merged[pos].1 = v.clone();
-                                    } else {
-                                        merged.push((k.clone(), v.clone()));
-                                    }
-                                }
-                                merged
-                            }
-                            _ => Vec::new(),
-                        };
-                        let nid = self.alloc(HeapObj::Dict(out))?;
-                        Ok(PyVal::Handle(nid))
-                    }
-                }
-                _ => match (left.as_int(), right.as_int()) {
-                    (Some(a), Some(b)) => Ok(PyVal::Int(a | b)),
-                    _ => Err(self.runtime_err("TypeError", "unsupported operand types for |")),
-                },
-            },
-            BinOp::BitAnd => match (&left, &right) {
-                (PyVal::Handle(aid), PyVal::Handle(bid)) => {
-                    self.pay_lookups_of(&left, &right)?;
-                    let fuel_cost = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                        (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                            let rem = self.remaining_memory_bytes();
-                            let mut bytes = 48usize;
-                            let mut count = 0usize;
-                            for k in a {
-                                if b.contains(k) {
-                                    count += 1;
-                                    if count > MAX_SEQ_LEN {
-                                        return Err(self.runtime_err(
-                                            "MemoryError",
-                                            "set size limit exceeded",
-                                        ));
-                                    }
-                                    let (_, kb) = approx_key_budget(
-                                        k,
-                                        MAX_SEQ_LEN,
-                                        rem.saturating_sub(bytes),
-                                    )
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                    bytes = bytes.saturating_add(kb);
-                                }
-                            }
-                            self.check_memory_budget(bytes)?;
-                            (a.len().saturating_add(b.len())).min(1000) as u64
-                        }
-                        _ => {
-                            return Err(
-                                self.runtime_err("TypeError", "unsupported operand types for &")
-                            );
-                        }
-                    };
-                    self.consume_fuel(fuel_cost)?;
-                    let inter: Vec<PyKey> = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                        (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                            a.iter().filter(|k| b.contains(k)).cloned().collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    let nid = self.alloc(HeapObj::Set(inter))?;
-                    Ok(PyVal::Handle(nid))
-                }
-                _ => match (left.as_int(), right.as_int()) {
-                    (Some(a), Some(b)) => Ok(PyVal::Int(a & b)),
-                    _ => Err(self.runtime_err("TypeError", "unsupported operand types for &")),
-                },
-            },
-            BinOp::BitXor => match (&left, &right) {
-                (PyVal::Handle(aid), PyVal::Handle(bid)) => {
-                    self.pay_lookups_of(&left, &right)?;
-                    let fuel_cost = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                        (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                            let rem = self.remaining_memory_bytes();
-                            let mut bytes = 48usize;
-                            let mut count = 0usize;
-                            for k in a {
-                                if !b.contains(k) {
-                                    count += 1;
-                                    if count > MAX_SEQ_LEN {
-                                        return Err(self.runtime_err(
-                                            "MemoryError",
-                                            "set size limit exceeded",
-                                        ));
-                                    }
-                                    let (_, kb) = approx_key_budget(
-                                        k,
-                                        MAX_SEQ_LEN,
-                                        rem.saturating_sub(bytes),
-                                    )
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                    bytes = bytes.saturating_add(kb);
-                                }
-                            }
-                            for k in b {
-                                if !a.contains(k) {
-                                    count += 1;
-                                    if count > MAX_SEQ_LEN {
-                                        return Err(self.runtime_err(
-                                            "MemoryError",
-                                            "set size limit exceeded",
-                                        ));
-                                    }
-                                    let (_, kb) = approx_key_budget(
-                                        k,
-                                        MAX_SEQ_LEN,
-                                        rem.saturating_sub(bytes),
-                                    )
-                                    .ok_or_else(|| self.memory_limit_err())?;
-                                    bytes = bytes.saturating_add(kb);
-                                }
-                            }
-                            self.check_memory_budget(bytes)?;
-                            (a.len().saturating_add(b.len())).min(1000) as u64
-                        }
-                        _ => {
-                            return Err(
-                                self.runtime_err("TypeError", "unsupported operand types for ^")
-                            );
-                        }
-                    };
-                    self.consume_fuel(fuel_cost)?;
-                    let out: Vec<PyKey> = match (self.heap.get(*aid), self.heap.get(*bid)) {
-                        (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                            let mut res: Vec<PyKey> =
-                                a.iter().filter(|k| !b.contains(k)).cloned().collect();
-                            res.extend(b.iter().filter(|k| !a.contains(k)).cloned());
-                            res
-                        }
-                        _ => Vec::new(),
-                    };
-                    let nid = self.alloc(HeapObj::Set(out))?;
-                    Ok(PyVal::Handle(nid))
-                }
-                _ => match (left.as_int(), right.as_int()) {
-                    (Some(a), Some(b)) => Ok(PyVal::Int(a ^ b)),
-                    _ => Err(self.runtime_err("TypeError", "unsupported operand types for ^")),
-                },
-            },
-        }
-    }
-
-    fn numeric_binop(
-        &self,
-        left: PyVal,
-        right: PyVal,
-        int_op: impl FnOnce(i64, i64) -> Result<i64, PyError>,
-        float_op: impl FnOnce(f64, f64) -> Result<f64, PyError>,
-    ) -> Result<PyVal, PyError> {
-        if let (Some(a), Some(b)) = (left.as_int(), right.as_int()) {
-            return int_op(a, b).map(PyVal::Int);
-        }
-        if let (Some(a), Some(b)) = (left.as_float(), right.as_float()) {
-            return float_op(a, b).map(PyVal::Float);
-        }
-        Err(self.runtime_err("TypeError", "unsupported operand types for arithmetic"))
-    }
-
-    pub fn eval_cmp(
-        &self,
-        op: CmpOp,
-        left: &PyVal,
-        right: &PyVal,
-        host: Option<&mut HostBridge<'_>>,
-    ) -> Result<bool, PyError> {
-        match op {
-            CmpOp::Eq => Ok(self.vals_equal(left, right)),
-            CmpOp::NotEq => Ok(!self.vals_equal(left, right)),
-            CmpOp::Is => Ok(self.vals_identical(left, right)),
-            CmpOp::IsNot => Ok(!self.vals_identical(left, right)),
-            CmpOp::In => self.val_contains(right, left, host.as_deref()),
-            CmpOp::NotIn => Ok(!self.val_contains(right, left, host.as_deref())?),
-            CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE => {
-                let ord = self.val_cmp(left, right)?;
-                Ok(match op {
-                    CmpOp::Lt => ord == std::cmp::Ordering::Less,
-                    CmpOp::LtE => ord != std::cmp::Ordering::Greater,
-                    CmpOp::Gt => ord == std::cmp::Ordering::Greater,
-                    CmpOp::GtE => ord != std::cmp::Ordering::Less,
-                    _ => unreachable!(),
-                })
-            }
-        }
-    }
-
-    pub fn vals_identical(&self, a: &PyVal, b: &PyVal) -> bool {
-        match (a, b) {
-            (PyVal::None, PyVal::None) => true,
-            (PyVal::Bool(x), PyVal::Bool(y)) => x == y,
-            (PyVal::Handle(x), PyVal::Handle(y)) => x == y,
-            _ => false,
-        }
-    }
-
-    pub fn vals_equal(&self, a: &PyVal, b: &PyVal) -> bool {
-        self.equal_at(a, b, 0)
-    }
-
-    /// The place of the first value that is equal to `x`.
-    pub(crate) fn place_of(&self, items: &[PyVal], x: &PyVal) -> Option<usize> {
-        items.iter().position(|item| self.vals_equal(item, x))
-    }
-
-    fn equal_at(&self, a: &PyVal, b: &PyVal, deep: usize) -> bool {
-        // Two lists that contain themselves would be compared until the stack is gone, and
-        // lists that hold the same list twice on each level for years. What gives up counts
-        // as unequal, which also ends all that led to it.
-        if deep > MOST_LEVELS {
-            self.too_far.set(true);
-        }
-        if !self.step(1) {
-            return false;
-        }
-        let same = |u: &PyVal, v: &PyVal| self.equal_at(u, v, deep + 1);
-        match (a, b) {
-            (PyVal::None, PyVal::None) => true,
-            (PyVal::Str(x), PyVal::Str(y)) => {
-                x.len() == y.len() && self.step(x.len() as u64 / KEYS_PER_FUEL) && x == y
-            }
-            (x, y) if x.as_int().is_some() && y.as_int().is_some() => x.as_int() == y.as_int(),
-            (x, y) if x.as_float().is_some() && y.as_float().is_some() => {
-                x.as_float() == y.as_float()
-            }
-            (PyVal::Tuple(x), PyVal::Tuple(y)) => {
-                x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| same(u, v))
-            }
-            (PyVal::Handle(x), PyVal::Handle(y)) => {
-                if x == y {
-                    return true;
-                }
-                match (self.heap.get(*x), self.heap.get(*y)) {
-                    (Some(HeapObj::List(a)), Some(HeapObj::List(b))) => {
-                        a.len() == b.len() && a.iter().zip(b.iter()).all(|(u, v)| same(u, v))
-                    }
-                    (Some(HeapObj::Dict(a)), Some(HeapObj::Dict(b))) => {
-                        a.len() == b.len()
-                            && self.step(lookups(a.len(), b.len()))
-                            && a.iter().all(|(k, v)| {
-                                b.iter()
-                                    .find(|(bk, _)| bk == k)
-                                    .is_some_and(|(_, bv)| same(v, bv))
+                    let most = self.takes(inner, deep + 1)?;
+                    // What it has by name cannot come by its place too, nor what is behind it.
+                    let named = match obj.attrs.get("keywords").map(|k| self.heap.of(k)) {
+                        Some(Some(HeapObj::Dict(entries))) => {
+                            self.place_names(inner).iter().position(|name| {
+                                entries
+                                    .iter()
+                                    .any(|(key, _)| key.to_val().as_str() == Some(&**name))
                             })
-                    }
-                    (Some(HeapObj::Set(a)), Some(HeapObj::Set(b))) => {
-                        a.len() == b.len()
-                            && self.step(lookups(a.len(), b.len()))
-                            && a.iter().all(|k| b.contains(k))
-                    }
-                    (
-                        Some(HeapObj::Native(NativeObjKind::Player(sa))),
-                        Some(HeapObj::Native(NativeObjKind::Player(sb))),
-                    ) => sa == sb,
-                    (
-                        Some(HeapObj::Native(NativeObjKind::Entity(ea))),
-                        Some(HeapObj::Native(NativeObjKind::Entity(eb))),
-                    ) => ea == eb,
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    /// The order of two values, or the error; [`Self::pay_compared`] comes before either is used.
-    pub fn val_cmp(&self, a: &PyVal, b: &PyVal) -> Result<std::cmp::Ordering, PyError> {
-        self.cmp_at(a, b, 0)
-    }
-
-    fn cmp_at(&self, a: &PyVal, b: &PyVal, deep: usize) -> Result<std::cmp::Ordering, PyError> {
-        if deep > MOST_LEVELS {
-            self.too_far.set(true);
-        }
-        if !self.step(1) {
-            return Err(self.runtime_err("ValueError", "too much to compare"));
-        }
-        if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
-            return Ok(x.cmp(&y));
-        }
-        if let (Some(x), Some(y)) = (a.as_float(), b.as_float()) {
-            return x
-                .partial_cmp(&y)
-                .ok_or_else(|| self.runtime_err("ValueError", "cannot compare NaN"));
-        }
-        match (a, b) {
-            (PyVal::Str(x), PyVal::Str(y)) => {
-                self.step(x.len().min(y.len()) as u64 / KEYS_PER_FUEL);
-                Ok(x.cmp(y))
-            }
-            (PyVal::Tuple(x), PyVal::Tuple(y)) => {
-                for (u, v) in x.iter().zip(y.iter()) {
-                    let ord = self.cmp_at(u, v, deep + 1)?;
-                    if ord != std::cmp::Ordering::Equal {
-                        return Ok(ord);
-                    }
-                }
-                Ok(x.len().cmp(&y.len()))
-            }
-            (PyVal::Handle(x), PyVal::Handle(y)) => match (self.heap.get(*x), self.heap.get(*y)) {
-                (Some(HeapObj::List(xs)), Some(HeapObj::List(ys))) => {
-                    for (u, v) in xs.iter().zip(ys.iter()) {
-                        let ord = self.cmp_at(u, v, deep + 1)?;
-                        if ord != std::cmp::Ordering::Equal {
-                            return Ok(ord);
                         }
-                    }
-                    Ok(xs.len().cmp(&ys.len()))
-                }
-                _ => Err(self.runtime_err(
-                    "TypeError",
-                    format!(
-                        "ordering not supported between '{}' and '{}'",
-                        self.type_name(a),
-                        self.type_name(b)
-                    ),
-                )),
-            },
-            _ => Err(self.runtime_err(
-                "TypeError",
-                format!(
-                    "ordering not supported between '{}' and '{}'",
-                    self.type_name(a),
-                    self.type_name(b)
-                ),
-            )),
-        }
-    }
-
-    pub fn val_contains(
-        &self,
-        container: &PyVal,
-        needle: &PyVal,
-        host: Option<&HostBridge<'_>>,
-    ) -> Result<bool, PyError> {
-        match container {
-            PyVal::Str(s) => {
-                let sub = needle.as_str().ok_or_else(|| {
-                    self.runtime_err("TypeError", "'in <string>' requires string as left operand")
-                })?;
-                self.step(s.len() as u64 / KEYS_PER_FUEL);
-                Ok(s.contains(sub))
-            }
-            PyVal::Tuple(items) => Ok(self.place_of(items, needle).is_some()),
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(items)) => Ok(self.place_of(items, needle).is_some()),
-                Some(HeapObj::Dict(entries)) => {
-                    let Some(k) = PyKey::from_val(needle) else {
-                        return Ok(false);
+                        _ => None,
                     };
-                    self.step(entries.len() as u64 / KEYS_PER_FUEL);
-                    Ok(entries.iter().any(|(ek, _)| ek == &k))
+                    let most = named.map_or(most, |at| most.min(at));
+                    return Some(most.saturating_sub(given.len()));
                 }
-                Some(HeapObj::Set(items)) => {
-                    let Some(k) = PyKey::from_val(needle) else {
-                        return Ok(false);
-                    };
-                    self.step(items.len() as u64 / KEYS_PER_FUEL);
-                    Ok(items.contains(&k))
-                }
-                Some(HeapObj::Native(NativeObjKind::Storage)) => {
-                    let Some(key) = needle.as_str() else {
-                        return Ok(false);
-                    };
-                    Ok(host.is_some_and(|h| h.storage_get(key).is_some()))
-                }
-                _ => Err(self.runtime_err(
-                    "TypeError",
-                    format!(
-                        "argument of type '{}' is not iterable",
-                        self.type_name(container)
-                    ),
-                )),
-            },
-            _ => Err(self.runtime_err(
-                "TypeError",
-                format!(
-                    "argument of type '{}' is not iterable",
-                    self.type_name(container)
-                ),
-            )),
-        }
-    }
-
-    pub fn is_truthy(&self, val: &PyVal) -> bool {
-        match val {
-            PyVal::None => false,
-            PyVal::Bool(b) => *b,
-            PyVal::Int(n) => *n != 0,
-            PyVal::Float(f) => *f != 0.0,
-            PyVal::Str(s) => !s.is_empty(),
-            PyVal::Tuple(items) => !items.is_empty(),
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(items)) => !items.is_empty(),
-                Some(HeapObj::Dict(entries)) => !entries.is_empty(),
-                Some(HeapObj::Set(items)) => !items.is_empty(),
-                _ => true,
-            },
-        }
-    }
-
-    pub fn to_vec(&self, val: &PyVal) -> Result<Vec<PyVal>, PyError> {
-        self.check_iterable_budget(val, MAX_SEQ_LEN, self.heap.max_bytes())?;
-        match val {
-            PyVal::Str(s) => Ok(s.chars().map(|c| PyVal::Str(c.to_string())).collect()),
-            PyVal::Tuple(items) => Ok(items.clone()),
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(items)) => Ok(items.clone()),
-                Some(HeapObj::Dict(entries)) => {
-                    Ok(entries.iter().map(|(k, _)| k.to_val()).collect())
-                }
-                Some(HeapObj::Set(items)) => Ok(items.iter().map(PyKey::to_val).collect()),
-                _ => Err(self.runtime_err(
-                    "TypeError",
-                    format!("'{}' object is not iterable", self.type_name(val)),
-                )),
-            },
-            _ => Err(self.runtime_err(
-                "TypeError",
-                format!("'{}' object is not iterable", self.type_name(val)),
-            )),
-        }
-    }
-
-    pub fn type_name(&self, val: &PyVal) -> String {
-        match val {
-            PyVal::None => "NoneType".to_string(),
-            PyVal::Bool(_) => "bool".to_string(),
-            PyVal::Int(_) => "int".to_string(),
-            PyVal::Float(_) => "float".to_string(),
-            PyVal::Str(_) => "str".to_string(),
-            PyVal::Tuple(_) => "tuple".to_string(),
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(_)) => "list".to_string(),
-                Some(HeapObj::Dict(_)) => "dict".to_string(),
-                Some(HeapObj::Set(_)) => "set".to_string(),
-                Some(
-                    HeapObj::Function(_)
-                    | HeapObj::BoundMethod { .. }
-                    | HeapObj::NativeFn(_)
-                    | HeapObj::BoundNativeMethod { .. },
-                ) => "function".to_string(),
-                Some(HeapObj::Class(_)) => "type".to_string(),
-                Some(HeapObj::Instance(inst)) => match self.heap.get(inst.class_id) {
-                    Some(HeapObj::Class(c)) => c.name.clone(),
-                    _ => "object".to_string(),
-                },
-                Some(HeapObj::Native(n)) => match n {
-                    NativeObjKind::Mod => "Mod".to_string(),
-                    NativeObjKind::Vfx => "Vfx".to_string(),
-                    NativeObjKind::Storage => "Storage".to_string(),
-                    NativeObjKind::Leaderboard => "Leaderboard".to_string(),
-                    NativeObjKind::Player(_) => "Player".to_string(),
-                    NativeObjKind::Entity(_) => "Entity".to_string(),
-                    NativeObjKind::Event(_) => "Event".to_string(),
-                    NativeObjKind::Menu(_) => "Menu".to_string(),
-                    NativeObjKind::CustomWeapon(_) => "CustomWeapon".to_string(),
-                    NativeObjKind::Cvar { .. } => "Cvar".to_string(),
-                    NativeObjKind::Pattern(_) => "re.Pattern".to_string(),
-                    NativeObjKind::Match(_) => "re.Match".to_string(),
-                    NativeObjKind::Round => "Round".to_string(),
-                    NativeObjKind::Weapon { .. } => "Weapon".to_string(),
-                    NativeObjKind::Module { name, .. } => format!("module '{name}'"),
-                    NativeObjKind::Decorator(_) => "decorator".to_string(),
-                    NativeObjKind::Made { class, .. } => class.to_string(),
-                    NativeObjKind::ExceptionType(_) => "type".to_string(),
-                    NativeObjKind::ExceptionObj { kind, .. } => kind.clone(),
-                },
-                _ => "object".to_string(),
-            },
-        }
-    }
-
-    pub fn val_to_str(&self, val: &PyVal) -> String {
-        let mut out = String::new();
-        self.write_val_bounded(val, false, 0, &mut out);
-        out
-    }
-
-    pub fn val_to_repr(&self, val: &PyVal) -> String {
-        let mut out = String::new();
-        self.write_val_bounded(val, true, 0, &mut out);
-        out
-    }
-
-    fn write_val_bounded(&self, val: &PyVal, repr: bool, depth: usize, out: &mut String) {
-        const MAX_DISPLAY_DEPTH: usize = 32;
-        if out.len() >= MAX_STR_LEN {
-            return;
-        }
-        if depth > MAX_DISPLAY_DEPTH {
-            out.push_str("...");
-            return;
-        }
-        match val {
-            PyVal::None => out.push_str("None"),
-            PyVal::Bool(true) => out.push_str("True"),
-            PyVal::Bool(false) => out.push_str("False"),
-            PyVal::Int(n) => out.push_str(&n.to_string()),
-            PyVal::Float(f) => {
-                let s = format!("{f}");
-                out.push_str(&s);
-                if !s.contains('.') && !s.contains('e') && !s.contains('E') && f.is_finite() {
-                    out.push_str(".0");
-                }
+                without_self(&self.class_attr(obj.class_id, "__call__")?)
             }
-            PyVal::Str(s) => {
-                if !repr {
-                    let rem = MAX_STR_LEN.saturating_sub(out.len());
-                    if s.len() <= rem {
-                        out.push_str(s);
-                    } else {
-                        for ch in s.chars() {
-                            if out.len().saturating_add(ch.len_utf8()) > MAX_STR_LEN {
-                                break;
-                            }
-                            out.push(ch);
-                        }
-                    }
-                } else {
-                    out.push('\'');
-                    for ch in s.chars() {
-                        if out.len() + 2 >= MAX_STR_LEN {
-                            break;
-                        }
-                        match ch {
-                            '\'' => out.push_str("\\'"),
-                            '\\' => out.push_str("\\\\"),
-                            '\n' => out.push_str("\\n"),
-                            '\r' => out.push_str("\\r"),
-                            '\t' => out.push_str("\\t"),
-                            c => out.push(c),
-                        }
-                    }
-                    out.push('\'');
-                }
+            _ => None,
+        }
+    }
+
+    /// The names of the parameters that a call fills by their places.
+    fn place_names(&self, func: &PyVal) -> &[Name] {
+        match self.heap.of(func) {
+            Some(HeapObj::Function(f)) => &f.params.positional,
+            Some(HeapObj::BoundMethod { func, .. }) => {
+                self.place_names(func).get(1..).unwrap_or(&[])
             }
-            PyVal::Tuple(items) => {
-                out.push('(');
-                for (idx, item) in items.iter().enumerate() {
-                    if out.len() >= MAX_STR_LEN {
-                        break;
-                    }
-                    if idx > 0 {
-                        out.push_str(", ");
-                    }
-                    self.write_val_bounded(item, true, depth + 1, out);
+            _ => &[],
+        }
+    }
+
+    /// The value as the functions of the game understand it: they know numbers, texts, lists,
+    /// dicts and objects of the game, and ask nobody.
+    pub(crate) fn lowered(&mut self, value: PyVal, mut host: Host) -> Res {
+        let PyVal::Handle(id) = value else {
+            return Ok(value);
+        };
+        match self.heap.get(id) {
+            Some(HeapObj::Instance(obj)) => {
+                if let Inner::Value(inner) = &obj.inner {
+                    return Ok(inner.clone());
                 }
-                if items.len() == 1 {
-                    out.push(',');
+                if self.class_attr(obj.class_id, "__call__").is_some() {
+                    return self.get_attr(&value, "__call__", host);
                 }
-                out.push(')');
+                self.prepare(&value, false, host.as_deref_mut())?;
+                let truth = self.truth(&value, host)?;
+                self.truths.insert(id, truth);
+                Ok(value)
             }
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::List(items)) => {
-                    out.push('[');
-                    for (idx, item) in items.iter().enumerate() {
-                        if out.len() >= MAX_STR_LEN {
-                            break;
-                        }
-                        if idx > 0 {
-                            out.push_str(", ");
-                        }
-                        self.write_val_bounded(item, true, depth + 1, out);
+            Some(
+                HeapObj::Iter(_)
+                | HeapObj::Generator(_)
+                | HeapObj::Range { .. }
+                | HeapObj::View { .. }
+                | HeapObj::Deque { .. }
+                | HeapObj::FrozenSet(_)
+                | HeapObj::Bytes(_),
+            ) => {
+                let items = self.collect_items(&value, host)?;
+                self.new_list(items)
+            }
+            Some(HeapObj::List(items)) => {
+                // Members of an enum in a list, and objects in it that have a text of their own.
+                if items.iter().any(|v| matches!(v, PyVal::Handle(_))) {
+                    let items = items.clone();
+                    let mut plain = Vec::with_capacity(items.len());
+                    let mut other = false;
+                    for item in items {
+                        self.consume_fuel(1)?;
+                        let has_value = matches!(self.heap.of(&item),
+                            Some(HeapObj::Instance(obj)) if matches!(obj.inner, Inner::Value(_)));
+                        other |= has_value;
+                        plain.push(match has_value {
+                            true => self.lowered(item, host.as_deref_mut())?,
+                            false => item,
+                        });
                     }
-                    out.push(']');
-                }
-                Some(HeapObj::Dict(entries)) => {
-                    out.push('{');
-                    for (idx, (k, v)) in entries.iter().enumerate() {
-                        if out.len() >= MAX_STR_LEN {
-                            break;
-                        }
-                        if idx > 0 {
-                            out.push_str(", ");
-                        }
-                        self.write_val_bounded(&k.to_val(), true, depth + 1, out);
-                        out.push_str(": ");
-                        self.write_val_bounded(v, true, depth + 1, out);
+                    if other {
+                        return self.new_list(plain);
                     }
-                    out.push('}');
+                    self.prepare(&value, false, host)?;
                 }
-                Some(HeapObj::Set(items)) => {
-                    if items.is_empty() {
-                        out.push_str("set()");
-                    } else {
-                        out.push('{');
-                        for (idx, k) in items.iter().enumerate() {
-                            if out.len() >= MAX_STR_LEN {
-                                break;
-                            }
-                            if idx > 0 {
-                                out.push_str(", ");
-                            }
-                            self.write_val_bounded(&k.to_val(), true, depth + 1, out);
-                        }
-                        out.push('}');
-                    }
-                }
-                Some(HeapObj::Native(NativeObjKind::Player(slot))) => {
-                    match self.labels.get(&(i64::from(*slot) + 1)) {
-                        Some(label) => out.push_str(label),
-                        None => out.push_str(&format!("<Player slot={slot}>")),
-                    }
-                }
-                Some(HeapObj::Native(NativeObjKind::Entity(idx))) => match self.labels.get(idx) {
-                    Some(label) => out.push_str(label),
-                    None => out.push_str(&format!("<Entity index={}>", idx & 0xffff)),
-                },
-                Some(HeapObj::Native(NativeObjKind::ExceptionObj { message, .. })) => {
-                    out.push_str(message);
-                }
-                _ => {
-                    out.push_str(&format!("<{}>", self.type_name(val)));
-                }
+                Ok(value)
+            }
+            Some(HeapObj::Dict(_)) => {
+                self.prepare(&value, false, host)?;
+                Ok(value)
+            }
+            _ => Ok(value),
+        }
+    }
+
+    /// Calls a function of the game.
+    pub(crate) fn call_game(
+        &mut self,
+        receiver: Option<PyVal>,
+        name: &str,
+        args: Args,
+        mut host: Host,
+    ) -> Res {
+        self.consume_fuel(1)?;
+        let mut pos = Vec::with_capacity(args.pos.len());
+        for value in args.pos {
+            self.no_generator(&value)?;
+            pos.push(self.lowered(value, host.as_deref_mut())?);
+        }
+        let mut named = BTreeMap::new();
+        for (name, value) in args.named {
+            self.no_generator(&value)?;
+            named.insert(name.to_string(), self.lowered(value, host.as_deref_mut())?);
+        }
+        let result = match receiver {
+            Some(receiver) => bindings::call_native_method(self, receiver, name, pos, named, host),
+            None => match name.split_once('.') {
+                Some(("cs16", name)) => bindings::call_cs16_fn(self, name, pos, named, host),
+                Some(("re", name)) => crate::regexp::call_function(self, name, pos, named, host),
+                _ => Err(self.type_err(format!("unknown function '{name}'"))),
             },
+        };
+        self.shown.clear();
+        self.truths.clear();
+        result
+    }
+
+    /// The server would call it, get a generator, and nothing would run.
+    fn no_generator(&self, value: &PyVal) -> Res<()> {
+        let func = match self.heap.of(value) {
+            Some(HeapObj::BoundMethod { func, .. }) => func,
+            _ => value,
+        };
+        match self.heap.of(func) {
+            Some(HeapObj::Function(f)) if f.code.generator => {
+                let why = format!(
+                    "`{}` has a `yield`, so the server cannot call it: nothing in it would run. \
+                     For what comes later use `mod.after(seconds, function)` or a `Scheduler`",
+                    f.name
+                );
+                Err(self.type_err(why))
+            }
+            _ => Ok(()),
         }
     }
 
-    fn exception_matches(&self, err: &PyError, ty_val: &PyVal) -> bool {
-        let err_kind = err.exception_kind();
-        match ty_val {
-            PyVal::Tuple(items) => items.iter().any(|t| self.exception_matches(err, t)),
-            PyVal::Handle(id) => match self.heap.get(*id) {
-                Some(HeapObj::Native(NativeObjKind::ExceptionType(target))) => {
-                    exception_is_subclass(err_kind, target)
-                }
-                Some(HeapObj::Class(c)) => exception_is_subclass(err_kind, &c.name),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-}
+    // Texts for the log
 
-fn exception_is_subclass(kind: &str, base: &str) -> bool {
-    if kind == base || base == "BaseException" || base == "Exception" {
-        return true;
+    pub(crate) fn say(&mut self, line: String, host: Host) {
+        const MOST: usize = 128;
+        let logs = match host {
+            Some(host) => &mut host.logs,
+            None => &mut self.pending_logs,
+        };
+        if logs.len() < MOST {
+            logs.push(line);
+        }
     }
-    match base {
-        "LookupError" => matches!(kind, "KeyError" | "IndexError"),
-        "ArithmeticError" => matches!(kind, "ZeroDivisionError" | "OverflowError"),
-        "OSError" => matches!(kind, "PermissionError" | "FileNotFoundError"),
-        _ => false,
-    }
-}
 
-pub fn normalize_index(idx: i64, len: usize) -> Option<usize> {
-    let i = if idx < 0 {
-        (len as i64).checked_add(idx)?
-    } else {
-        idx
-    };
-    if i >= 0 && (i as usize) < len {
-        Some(i as usize)
-    } else {
-        None
+    fn end_line_to(&mut self, host: Host) {
+        if !self.line.0.is_empty() {
+            let line = std::mem::take(&mut self.line.0);
+            self.say(line, host);
+        }
     }
-}
 
-fn compute_slice_indices(
-    len: usize,
-    lower: Option<i64>,
-    upper: Option<i64>,
-    step: i64,
-) -> Vec<usize> {
-    let n = len as i64;
-    let mut out = Vec::new();
-    if step > 0 {
-        let mut start = lower.unwrap_or(0);
-        if start < 0 {
-            start += n;
+    fn end_line(&mut self) {
+        self.end_line_to(None);
+    }
+
+    pub(crate) fn kind_id(&self, kind: Kind) -> ObjId {
+        self.types[kind as usize]
+    }
+
+    /// The object of a function of the interpreter.
+    pub(crate) fn native_fn(&mut self, native: &'static Native) -> Res {
+        let at = crate::scope::address(native);
+        if let Some(id) = self.natives.get(&at) {
+            return Ok(PyVal::Handle(*id));
         }
-        start = start.clamp(0, n);
-        let mut stop = upper.unwrap_or(n);
-        if stop < 0 {
-            stop += n;
-        }
-        stop = stop.clamp(0, n);
-        let mut i = start;
-        while i < stop {
-            out.push(i as usize);
-            i = i.saturating_add(step);
-        }
-    } else {
-        let mut start = lower.unwrap_or(n - 1);
-        if start < 0 {
-            start += n;
-        }
-        start = start.clamp(-1, n - 1);
-        let mut stop = upper.unwrap_or(-1);
-        if upper.is_some() && stop < 0 {
-            stop += n;
-        }
-        stop = stop.clamp(-1, n - 1);
-        let mut i = start;
-        while i > stop {
-            out.push(i as usize);
-            i += step;
+        let id = self.alloc(HeapObj::Builtin(native))?;
+        self.natives.insert(at, id);
+        Ok(PyVal::Handle(id))
+    }
+
+    /// The exception object of an error, which is made when somebody catches it.
+    pub(crate) fn exception_of(&mut self, error: PyError) -> Res {
+        match error {
+            PyError::Runtime {
+                value: Raised(Some(value)),
+                ..
+            } => Ok(value),
+            PyError::Runtime {
+                kind,
+                message,
+                frames,
+                ..
+            } => {
+                let args = match message.is_empty() {
+                    true => Vec::new(),
+                    false => vec![PyVal::Str(message)],
+                };
+                self.new_exception(&kind, args, frames)
+            }
+            other => Err(other),
         }
     }
-    out
+
+    /// Whether the value is an object of the game of this kind.
+    pub(crate) fn game(&self, value: &PyVal) -> Option<&NativeObjKind> {
+        match self.heap.of(value) {
+            Some(HeapObj::Native(kind)) => Some(kind),
+            _ => None,
+        }
+    }
 }

@@ -1,0 +1,8 @@
+call inner (1, 2) {}
+[3, 3] inner
+call doc () {}
+None Some text. doc True
+2
+['add', 'say'] HI {'level': 2} 2
+<t>
+5 5

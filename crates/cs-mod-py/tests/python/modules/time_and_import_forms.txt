@@ -1,0 +1,7 @@
+4.0 3.142 2 Counter({'a': 2}) [1] Sized math
+True True True True
+1971 1 1 0 4 1971-01-01 00:00 8
+3
+ImportError
+No module named 'numpy_not_here' numpy_not_here
+None

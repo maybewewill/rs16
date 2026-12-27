@@ -1,0 +1,11 @@
+1 2 3 none
+StopIteration None ()
+0 2 [4] None a 2 (0, 'a') (1, 2) 5 7 k 9
+'list' object is not an iterator
+'int' object is not an iterator
+next expected at least 1 argument, got 0
+'function' object is not an iterator
+next expected at most 2 arguments, got 3
+'int' object is not iterable
+iter(v, w): v must be callable
+None 4 1 -

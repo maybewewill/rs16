@@ -4,25 +4,25 @@ use super::*;
 
 pub(super) const TOPIC: Topic = Topic {
     module: &[
-        Method("places", "place_list", &["name", "kind"], places),
+        Method("places", "place_list", &["name?", "kind?"], places),
         Method("place", "place_get", &["id"], one_place),
         Method(
             "places_near",
             "place_near",
-            &["point", "count", "radius", "name", "kind"],
+            &["point", "count?", "radius?", "name?", "kind?"],
             places,
         ),
         Method("place_in_view", "place_in_view", &["player"], one_place),
         Method(
             "add_place",
             "place_add",
-            &["kind", "name", "at", "to", "yaw", "what"],
+            &["kind", "name", "at", "to?", "yaw?", "what?"],
             from_live,
         ),
         Method(
             "change_place",
             "place_change",
-            &["id", "kind", "name", "at", "to", "yaw", "what"],
+            &["id", "kind", "name", "at", "to?", "yaw?", "what?"],
             from_live,
         ),
         Method("note_place", "place_note", &["id", "note"], from_live),

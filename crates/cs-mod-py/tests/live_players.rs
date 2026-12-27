@@ -62,7 +62,7 @@ fn a_player_tells_what_it_is() {
         "True True False True True False \
          False False True 1.0 True \
          True True False 0.5 320.0 \
-         (3,(10.0,20.0,30.0),5,40) \
+         (3,(10,20,30),5,40) \
          True 0 False False 0 90 True \
          True True True 3 2.5 1 \
          True False True \
@@ -87,14 +87,15 @@ def look():
     eyes = [a.origin[i] + a.entity.view_ofs[i] for i in range(3)]
     b.set_origin((eyes[0] + ahead[0] * 100, eyes[1] + ahead[1] * 100, eyes[2] + ahead[2] * 100))
     hit, group, far = a.aiming_at()
-    note(f"{hit.index} {group >= 0} {60 < far < 100}")
-    note(str(a.aiming_at(10)[0] is None or a.aiming_at(10)[0].index == 0))
+    # A player is a Player, and nothing is None.
+    note(f"{hit == b} {isinstance(hit, Player)} {group >= 0} {60 < far < 100}")
+    note(str(a.aiming_at(distance=10)[0]))
 "#;
 
 #[test]
 fn a_player_aims_at_somebody() {
     let seen = said(&[("aim", AIM)], 2, 1.5);
-    assert_eq!(seen[0], "2 True True True");
+    assert_eq!(seen[0], "True True True True None");
 }
 
 const POOR: &str = r#"

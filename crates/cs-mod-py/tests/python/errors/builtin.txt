@@ -1,0 +1,21 @@
+ValueError | invalid literal for int() with base 10: 'x' | Exception
+KeyError | 'k' | LookupError
+IndexError | list index out of range | LookupError
+NameError | name 'nope' is not defined | Exception
+AttributeError | 'str' object has no attribute 'x' | Exception
+ZeroDivisionError | division by zero | ArithmeticError
+OverflowError | (34, 'Result too large') | ArithmeticError
+StopIteration |  | Exception
+NameError | name 'assert_it' is not defined | Exception
+LookupError | unknown encoding: nope-16 | Exception
+AssertionError | not equal | Exception
+AssertionError |  | Exception
+RecursionError maximum recursion depth exceeded
+['ZeroDivisionError', 'ArithmeticError', 'Exception', 'BaseException', 'object'] ['ModuleNotFoundError', 'ImportError', 'Exception', 'BaseException', 'object'] ['UnicodeDecodeError', 'UnicodeError', 'ValueError', 'Exception', 'BaseException', 'object']
+ModuleNotFoundError No module named 'nothing_here' nothing_here
+NotImplementedError('later')
+5 StopIteration(5)
+KeyError('a') 'a' ('a',)
+Exception() Exception('a') Exception('a', 1) ('a', 1)  'a' ('a', 'b')
+False True True
+[Errno 2] No such FileNotFoundError(2, 'No such') x True True OSError

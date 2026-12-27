@@ -30,6 +30,11 @@ pub fn rust_plugin(name: &str) -> Vec<u8> {
 /// The module `name` in the folder `dir`, built with a profile of its own `Cargo.toml`.
 pub fn module(dir: &Path, name: &str, profile: &str) -> Vec<u8> {
     let target = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    // The versions of the game's own list: one that was withdrawn since would be refused without.
+    let list = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    if !dir.join("Cargo.lock").exists() {
+        std::fs::copy(list, dir.join("Cargo.lock")).expect("the list of versions");
+    }
     let mut cargo = Command::new(env!("CARGO"));
     cargo.args(["build", "--lib", "--offline", "--jobs", "2", "--target"]);
     cargo.args(["wasm32-unknown-unknown", "--profile", profile]);

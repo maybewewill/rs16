@@ -1,0 +1,10 @@
+2 [1] []
+Emp(name='A', id=3) A:3 A True {'name': 'B', 'id': 4} ('name', 'id') True An employee.
+{'a': 1} {'a': 1, 'b': 'x'} dict
+True False
+{'a': [(1,)]} x typing.List[int] typing.Dict[str, int] int | None int | str typing.Tuple[int, ...] typing.Callable[[int], str] typing.Any typing.Literal['a', 1] typing.Set[str] typing.Iterable[int] ~T typing.Final int | None <class 'int'> typing.List
+6 UserId
+5 typing.List[float] typing.Tuple[int, int] list[int] dict[str, list[int]] tuple[int, ...] int | None int | str type[int] 
+1 a
+[1]
+5 5

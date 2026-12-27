@@ -8,18 +8,37 @@
 //! `LangCatalog`, `AdminRegistry`, `LeaderboardStore`, `RpcBus`, and non-blocking webhooks).
 
 #![forbid(unsafe_code)]
+// In a closure the lint does not see that `host` is used again: without it `host` would be gone.
+#![allow(clippy::needless_option_as_deref)]
 
 pub mod ast;
+mod bigint;
 pub mod bindings;
+mod builtins;
+mod clock;
+mod code;
+mod compile;
 pub mod error;
+mod events;
+mod exc;
+mod format;
+mod iter;
 pub mod json_codec;
 pub mod lexer;
 mod live;
+mod methods;
+mod modules;
+mod number;
+mod object;
+mod ops;
 pub mod parser;
 mod regexp;
 pub mod reload;
+mod run;
 pub mod runtime;
-pub mod stdlib;
+mod scope;
+mod signature;
+mod text;
 pub mod value;
 pub mod vm;
 

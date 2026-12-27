@@ -4,29 +4,30 @@ use super::*;
 
 pub(super) const TOPIC: Topic = Topic {
     module: &[
+        Method("create_entity", "ent_create", &["classname"], from_live),
         Method(
             "entities_in_sphere",
             "ents_in_sphere",
-            &["origin", "radius", "classname"],
+            &["origin", "radius", "classname?"],
             from_live,
         ),
         Method("set_entities", "ents_set", &["fields", "rows"], from_live),
         Method(
             "trace_line",
             "trace_line",
-            &["start", "end", "ignore", "skip"],
+            &["start", "end", "ignore?", "skip?"],
             trace_result,
         ),
         Method(
             "trace_hull",
             "trace_hull",
-            &["start", "end", "hull", "ignore", "skip"],
+            &["start", "end", "hull", "ignore?", "skip?"],
             trace_result,
         ),
         Method(
             "trace_lines",
             "trace_lines",
-            &["lines", "ignore", "skip"],
+            &["lines", "ignore?", "skip?"],
             trace_results,
         ),
         Method("contents_at", "contents_at", &["places"], from_live),

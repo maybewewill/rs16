@@ -1,0 +1,26 @@
+s = {3, 1, 2}
+s.add(5); s.add(1); s.discard(9); print(len(s), sorted(s), 1 in s, 9 in s)
+s.remove(5); print(sorted(s | {7}), sorted(s & {1, 2, 9}), sorted(s - {1}), sorted(s ^ {1, 8}))
+print(sorted(s.union([4], (6,))), sorted(s.intersection([1])), sorted(s.difference([1])), sorted(s.symmetric_difference([1, 10])))
+print({1, 2} <= {1, 2, 3}, {1} < {1}, {1, 2}.issubset([1, 2, 3]), {1, 2}.issuperset([1]), {1}.isdisjoint({2}), {1, 2} == {2, 1})
+s |= {10}; s &= {10, 1}; s -= {1}; s ^= {11}; print(sorted(s))
+s.update([1, 2], "a"); print(len(s)); s.clear(); print(s, set(), len(set("hello")), frozenset(), frozenset({1}))
+f = frozenset([1, 2]); print({f: "x"}[frozenset([2, 1])], f | {3} == {1, 2, 3}, type(f | {3}).__name__, type({3} | f).__name__, hash(f) == hash(frozenset([2, 1])))
+print({1}, {"a"}, {(1, 2)}, {1.0, 1, True}, bool(set()), {None})
+print([1, 2, 1, 3], sorted(set([1, 2, 1, 3])), list(dict.fromkeys([3, 1, 3, 2])))
+s = {5}; print(s.pop(), s)
+def t(f):
+    try:
+        print(f())
+    except Exception as e:
+        print(type(e).__name__, "|", e)
+t(lambda: set().pop())
+t(lambda: {1}.remove(5))
+t(lambda: {1} | [2])
+t(lambda: {1} + {2})
+t(lambda: {1}[0])
+t(lambda: {[1]})
+t(lambda: frozenset([1]).add(2))
+t(lambda: set(5))
+t(lambda: {1} < [1])
+t(lambda: {1}.union(5))

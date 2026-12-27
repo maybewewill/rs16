@@ -1,0 +1,11 @@
+a-b!
+
+None | True | 1.0 | [1, 'a']
+no newline ... joined
+0, 1, 2, 3, 4
+a b c
+tab	and\slash quote"s it's
+several
+lines
+abc
+raw\n b'bytes\x00' Aé😀

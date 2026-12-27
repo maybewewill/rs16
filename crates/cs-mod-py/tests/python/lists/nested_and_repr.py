@@ -1,0 +1,1 @@
+l = [1, "a", None, True, 1.5, (1,), {"k": [1]}, {2}, "it's"]; print(l); print(str(l) == repr(l), len(l)); a = [1]; a.append(a); print(a); d = {"a": 1}; d["self"] = d; print(d); print([[[]]], [()], [[], {}, set()], ((),), (1,), ([1],), {"a": {"b": {}}})

@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use cs_mod_api::services::{RpcEventSubscriber, RpcExportEntry};
+use cs_mod_api::services::{LangCatalog, RpcEventSubscriber, RpcExportEntry};
 use cs_mod_api::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookAction, HookId,
-    HookPhase, HttpPostJsonSpec, HudMessageSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
-    Permission, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec,
-    ShowMotdSpec, StandSpot, TeamKind, VfxOp,
+    HookPhase, HttpPostJsonSpec, HudMessageSpec, LeaderboardEntry, MenuCreateSpec, MenuDisplaySpec,
+    MenuItemSpec, Permission, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec,
+    ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp,
 };
 use cs_mod_host::live::{LiveValue, is_entity_field};
 use cs_mod_host::natives::{
@@ -19,6 +19,8 @@ use cs_mod_host::webhook::{WEBHOOK_MAX_REQUEST_BYTES, is_host_allowed, parse_web
 use crate::error::PyError;
 use crate::json_codec::json_dumps;
 use crate::live;
+use crate::runtime::load_texts;
+use crate::signature::{self, Args, Table, clamp32};
 use crate::value::{
     HeapObj, NativeObjKind, ObjId, PyDecoratorKind, PyEventObj, PyKey, PyMenuObj, PyPluginMeta,
     PyVal,
@@ -132,8 +134,8 @@ pub fn install_cs16_module(vm: &mut PyVm) -> Result<(), PyError> {
             ("AK47", PyVal::Int(28)),
             ("KNIFE", PyVal::Int(29)),
             ("P90", PyVal::Int(30)),
-            ("SHIELD", PyVal::Int(99)),
-            ("SHIELDGUN", PyVal::Int(99)),
+            ("SHIELD", PyVal::Int(SHIELD)),
+            ("SHIELDGUN", PyVal::Int(SHIELD)),
         ],
     )?;
 
@@ -213,7 +215,7 @@ pub fn install_cs16_module(vm: &mut PyVm) -> Result<(), PyError> {
     cs16_attrs.insert("RenderFx".to_string(), render_fx_mod);
     cs16_attrs.insert("RenderMode".to_string(), render_mode_mod);
 
-    for class in live::classes() {
+    for class in live::classes().chain(TYPES.iter().copied()) {
         let make = vm.alloc(HeapObj::NativeFn(format!("cs16.new.{class}")))?;
         cs16_attrs.insert(class.to_string(), PyVal::Handle(make));
     }
@@ -226,6 +228,39 @@ pub fn install_cs16_module(vm: &mut PyVm) -> Result<(), PyError> {
         .insert("cs16".to_string(), PyVal::Handle(cs16_id));
     Ok(())
 }
+
+/// Names of the stub that a plugin imports only to write them as types: `def show(cvar: Cvar)`. The
+/// objects come from functions, so nobody can make one.
+const TYPES: &[&str] = &[
+    "ArmouryInfo",
+    "BoxWeapon",
+    "CallTime",
+    "Cvar",
+    "Entity",
+    "Event",
+    "Fields",
+    "HostageInfo",
+    "Hud",
+    "ItemInfo",
+    "Leaderboard",
+    "Mod",
+    "Moment",
+    "OpenMenu",
+    "Place",
+    "Plugin",
+    "PluginInfo",
+    "Rgb",
+    "Rgba",
+    "Round",
+    "Stats",
+    "Storage",
+    "Task",
+    "Test",
+    "Trace",
+    "Vault",
+    "Vec3",
+    "Vfx",
+];
 
 fn make_namespace(
     vm: &mut PyVm,
@@ -255,17 +290,15 @@ pub fn call_cs16_fn(
     }
     match name {
         "Player" => {
-            let slot_val = args
-                .first()
-                .or_else(|| kwargs.get("slot"))
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| vm.runtime_err("TypeError", "Player(slot) expects integer slot"))?;
-            let slot = u8::try_from(slot_val)
-                .map_err(|_| vm.runtime_err("ValueError", "player slot out of range"))?;
+            let args = signature::bind(vm, name, signature::PLAYER_NEW, args, kwargs)?;
+            let slot = args.slot(vm, "slot")?;
             let id = vm.alloc(HeapObj::Native(NativeObjKind::Player(slot)))?;
             Ok(PyVal::Handle(id))
         }
-        "Menu" => make_menu_obj(vm, args, kwargs),
+        "Menu" => {
+            let args = signature::bind(vm, name, signature::MENU_NEW, args, kwargs)?;
+            make_menu_obj(vm, args)
+        }
         "CustomWeapon" => make_custom_weapon_obj(vm, args, kwargs),
         // `Weapon.custom(...)`: made and registered at once; the object takes the functions.
         "weapon_custom" => {
@@ -279,68 +312,52 @@ pub fn call_cs16_fn(
     }
 }
 
-fn make_menu_obj(
-    vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
-) -> Result<PyVal, PyError> {
-    let title = args
-        .first()
-        .or_else(|| kwargs.get("title"))
-        .map(|v| vm.val_to_str(v))
-        .unwrap_or_default();
-    let callback = args
-        .get(1)
-        .or_else(|| kwargs.get("callback"))
-        .cloned()
-        .filter(|v| !matches!(v, PyVal::None));
-    let per_page = kwargs
-        .get("per_page")
-        .and_then(PyVal::as_int)
-        .map(|n| n.clamp(0, 7) as u8)
-        .unwrap_or(7);
-    let allow_exit = kwargs
-        .get("allow_exit")
-        .map(|v| vm.is_truthy(v))
-        .unwrap_or(true);
-    let back_label = kwargs.get("back_label").map(|v| vm.val_to_str(v));
-    let next_label = kwargs.get("next_label").map(|v| vm.val_to_str(v));
-    let exit_label = kwargs.get("exit_label").map(|v| vm.val_to_str(v));
-    let number_color = kwargs
-        .get("number_color")
-        .map(|v| vm.val_to_str(v))
-        .unwrap_or_else(|| "\\r".to_string());
+/// How many items a page of a menu can have.
+const MENU_PER_PAGE: i64 = 7;
 
-    let mut items = Vec::new();
-    if let Some(items_val) = kwargs.get("items") {
-        for it in vm.to_vec(items_val)? {
-            match it {
-                PyVal::Str(label) => {
-                    items.push(MenuItemSpec::selectable(label.clone(), label, true))
-                }
-                PyVal::Tuple(t) if t.len() >= 2 => {
-                    let label = vm.val_to_str(&t[0]);
-                    let info = vm.val_to_str(&t[1]);
-                    let enabled = t.get(2).map(|v| vm.is_truthy(v)).unwrap_or(true);
-                    items.push(MenuItemSpec::selectable(label, info, enabled));
-                }
-                _ => {}
-            }
+/// One of the `items=` of a menu: a text, or `(text, info)`, or `(text, info, enabled)`.
+fn menu_item(vm: &PyVm, item: &PyVal) -> Result<MenuItemSpec, PyError> {
+    let wrong = || {
+        let wanted = "a text, (text, info) or (text, info, enabled)";
+        signature::not(vm, "Menu(): an item", wanted, item)
+    };
+    let parts = match item {
+        PyVal::Str(label) => {
+            return Ok(MenuItemSpec::selectable(label.clone(), label.clone(), true));
         }
-    }
+        PyVal::Tuple(parts) => parts.clone(),
+        other => vm.to_vec(other).map_err(|_| wrong())?,
+    };
+    let (label, info, enabled) = match parts.as_slice() {
+        [label, info] => (label, info, true),
+        [label, info, enabled] => (label, info, vm.is_truthy(enabled)),
+        _ => return Err(wrong()),
+    };
+    let (label, info) = (vm.val_to_str(label), vm.val_to_str(info));
+    Ok(MenuItemSpec::selectable(label, info, enabled))
+}
 
-    let id = vm.alloc(HeapObj::Native(NativeObjKind::Menu(PyMenuObj {
-        title,
-        items,
-        callback,
-        per_page,
-        allow_exit,
-        back_label,
-        next_label,
-        exit_label,
-        number_color,
+fn make_menu_obj(vm: &mut PyVm, args: Args<'_>) -> Result<PyVal, PyError> {
+    let label = |name: &str| args.get(name).map(|v| vm.val_to_str(v));
+    let items = args.get("items").map(|items| vm.to_vec(items));
+    let items = items.transpose()?.unwrap_or_default();
+    let items = items.iter().map(|item| menu_item(vm, item));
+    let menu = PyMenuObj {
+        title: args.text(vm, "title")?,
+        items: items.collect::<Result<_, _>>()?,
+        callback: args.function(vm, "callback")?,
+        per_page: args
+            .int_or(vm, "per_page", MENU_PER_PAGE)?
+            .clamp(0, MENU_PER_PAGE) as u8,
+        allow_exit: args.flag(vm, "allow_exit", true),
+        back_label: label("back_label"),
+        next_label: label("next_label"),
+        exit_label: label("exit_label"),
+        number_color: args.text_or(vm, "number_color", "\\r"),
         created_id: None,
-    })))?;
+        shown: Vec::new(),
+    };
+    let id = vm.alloc(HeapObj::Native(NativeObjKind::Menu(menu)))?;
     Ok(PyVal::Handle(id))
 }
 
@@ -351,19 +368,13 @@ fn make_custom_weapon_obj(
 ) -> Result<PyVal, PyError> {
     const OF: &str = "CustomWeapon";
     let mut spec = CustomWeaponSpec::default();
-    let positional = ["id", "base", "name"];
-    if args.len() > positional.len() {
-        let why = format!("{OF}() takes id, base and name, the others by their names");
-        return Err(vm.runtime_err("TypeError", why));
-    }
-    let first = positional.iter().zip(&args).map(|(k, v)| (*k, v));
-    let others = kwargs.iter().map(|(k, v)| (k.as_str(), v));
-    for (key, value) in first.chain(others) {
-        if matches!(value, PyVal::None) {
+    let args = signature::bind(vm, OF, signature::CUSTOM_WEAPON_NEW, args, kwargs)?;
+    for (key, value) in args.into_values() {
+        let Some(value) = value.filter(|v| !matches!(v, PyVal::None)) else {
             continue;
-        }
-        if !spec.set(key, &vm.val_to_str(value)) {
-            let value = vm.val_to_str(value);
+        };
+        if !spec.set(key, &vm.val_to_str(&value)) {
+            let value = vm.val_to_str(&value);
             let why = format!("{OF}: `{key}` cannot be `{value}`");
             return Err(vm.runtime_err("ValueError", why));
         }
@@ -395,13 +406,12 @@ fn register_weapon(
     spec: CustomWeaponSpec,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<(), PyError> {
-    if let Some(h) = host {
-        if !(h.has_perm(Permission::Weapons) || h.has_perm(Permission::Entities)) {
-            return Err(vm.runtime_err("PermissionError", "weapons permission required"));
-        }
-        h.ask(EngineOp::RegisterCustomWeapon(spec));
-    } else {
-        vm.init_custom_weapons.push(spec);
+    if may_later(vm, host.as_deref(), Permission::Entities).is_err() {
+        may_later(vm, host.as_deref(), Permission::Weapons)?;
+    }
+    match host {
+        Some(h) => h.ask(EngineOp::RegisterCustomWeapon(spec)),
+        None => vm.init_custom_weapons.push(spec),
     }
     Ok(())
 }
@@ -564,57 +574,17 @@ fn merge_meta(dst: &mut PyPluginMeta, patch: PyPluginMeta) {
     }
 }
 
-/// The methods of the objects a plugin works with. Every other name is an `AttributeError` where
-/// it is read: a method object is true, so `if not player.is_bto:` would never run and never say
-/// why. A test compares the lists with the `call_*_method` functions.
-#[rustfmt::skip]
-mod methods {
-    pub const MOD: &[&str] = &[
-        "info", "hook", "chat_command", "console_command", "timer", "export_fn", "on_event",
-        "subscribe_event", "players", "all_players", "player", "entity", "entities",
-        "create_entity", "precache_model", "precache_generic", "remove_entity", "menu", "chat_all", "say_all", "print_all",
-        "center_print", "hud", "dhud", "screen_fade", "screen_shake", "tr", "load_lang_toml",
-        "load_lang_amxx", "cvar", "cvar_float", "cvar_int", "set_cvar", "set_timer", "after",
-        "repeat", "cancel_timer", "register_custom_weapon", "call_fn", "emit_event",
-        "http_post_json", "precache_sound", "register_sound", "emit_sound", "change_level",
-        "server_exec", "trace_fraction", "stand_spot", "walk_area", "log",
-    ];
-    pub const VFX: &[&str] = &[
-        "shockwave_ring", "laser_beam", "follow_trail", "kill_beam", "aura_light", "sparks",
-        "implosion", "teleport_splash", "lava_splash", "explosion", "blood_stream", "world_decal",
-    ];
-    pub const STORAGE: &[&str] = &[
-        "get", "set", "delete", "remove", "pop", "keys", "items",
-    ];
-    pub const LEADERBOARD: &[&str] = &[
-        "upsert", "rank", "top", "count", "remove",
-    ];
-    pub const MENU: &[&str] = &[
-        "add_item", "add_blank", "add_text", "set_labels", "show", "display", "destroy",
-    ];
-    pub const PLAYER: &[&str] = &[
-        "tr", "has_flag", "has_weapon", "weapon_clip", "bpammo_of", "get_bpammo", "set_health",
-        "set_max_health", "set_armor", "set_money", "add_money", "reset_score", "set_score",
-        "set_team", "give_item", "give_custom_weapon", "strip_weapons", "set_weapon_clip",
-        "set_bpammo", "set_defuser", "set_nvg", "drop_slot", "slap", "slay", "respawn", "damage",
-        "set_godmode", "set_noclip", "set_maxspeed", "set_gravity", "set_footsteps",
-        "set_rendering", "set_model", "reset_model", "set_angles", "set_origin", "set_velocity",
-        "chat", "say", "print", "console", "center_print", "hud", "dhud", "show_motd",
-        "screen_fade", "screen_shake", "plain_hud", "bar_time", "show_menu", "emit_sound", "kick",
-        "set_lang",
-    ];
-    pub const ENTITY: &[&str] = &["remove"];
-}
-
-/// The method `attr` of a native object, if there is one.
+/// The method `attr` of a native object, if there is one. Every other name is an `AttributeError`
+/// where it is read: a method object is true, so `if not player.is_bto:` would never run and never
+/// say why.
 fn native_method(
     vm: &mut PyVm,
     obj_id: ObjId,
     kind: &str,
-    known: &[&str],
+    known: Table,
     attr: &str,
 ) -> Result<PyVal, PyError> {
-    if !known.contains(&attr) && !live::is_method(kind, attr) {
+    if signature::params_in(known, attr).is_none() && !live::is_method(kind, attr) {
         return Err(vm.runtime_err(
             "AttributeError",
             format!("'{kind}' has no attribute '{attr}'"),
@@ -680,7 +650,7 @@ pub fn get_native_attr(
                     .map(|h| h.snapshot.map_name.clone())
                     .unwrap_or_default(),
             )),
-            _ => native_method(vm, obj_id, "mod", methods::MOD, attr),
+            _ => native_method(vm, obj_id, "mod", signature::MOD, attr),
         },
         NativeObjKind::Made { class, key } => {
             if !live::has_method(class, attr) {
@@ -692,10 +662,10 @@ pub fn get_native_attr(
             })?;
             Ok(PyVal::Handle(id))
         }
-        NativeObjKind::Vfx => native_method(vm, obj_id, "vfx", methods::VFX, attr),
-        NativeObjKind::Storage => native_method(vm, obj_id, "storage", methods::STORAGE, attr),
+        NativeObjKind::Vfx => native_method(vm, obj_id, "vfx", signature::VFX, attr),
+        NativeObjKind::Storage => native_method(vm, obj_id, "storage", signature::STORAGE, attr),
         NativeObjKind::Leaderboard => {
-            native_method(vm, obj_id, "leaderboard", methods::LEADERBOARD, attr)
+            native_method(vm, obj_id, "leaderboard", signature::LEADERBOARD, attr)
         }
         NativeObjKind::Player(slot) => player_field(vm, obj_id, slot, attr, host),
         NativeObjKind::Entity(handle) => get_entity_attr(vm, obj_id, handle, attr, host),
@@ -730,7 +700,7 @@ pub fn get_native_attr(
             "id" => Ok(m
                 .created_id
                 .map_or(PyVal::None, |i| PyVal::Int(i64::from(i)))),
-            _ => native_method(vm, obj_id, "menu", methods::MENU, attr),
+            _ => native_method(vm, obj_id, "menu", signature::MENU, attr),
         },
         NativeObjKind::CustomWeapon(spec) => match attr {
             "on_shot" | "on_hit" => live::custom::get_attr(vm, obj_id, attr),
@@ -881,7 +851,7 @@ fn get_player_attr(
         {
             Ok(PyVal::Int(buttons.into()))
         }
-        _ => native_method(vm, player_id, "player", methods::PLAYER, attr),
+        _ => native_method(vm, player_id, "player", signature::PLAYER, attr),
     }
 }
 
@@ -925,7 +895,7 @@ fn get_entity_attr(
             let value = live::call(vm, host, "ent_get", &args)?;
             live::from_live(vm, value)
         }
-        _ => native_method(vm, ent_id, "entity", methods::ENTITY, attr),
+        _ => native_method(vm, ent_id, "entity", signature::ENTITY, attr),
     }
 }
 
@@ -941,73 +911,8 @@ pub fn set_native_attr(
         _ => return Err(vm.runtime_err("AttributeError", "not a native object")),
     };
     match kind_clone {
-        NativeObjKind::Event(_) => {
-            let str_val = vm.val_to_str(&val);
-            let float_val = val.as_float();
-            let int_val = val.as_int();
-            let bool_val = vm.is_truthy(&val);
-            // An entity by its handle, whose low half is the index; or the index itself.
-            let index_val = match &val {
-                PyVal::Handle(id) => match vm.heap.get(*id) {
-                    Some(HeapObj::Native(NativeObjKind::Entity(handle))) => Some(handle & 0xffff),
-                    _ => None,
-                },
-                other => other.as_int(),
-            };
-            if let Some(HeapObj::Native(NativeObjKind::Event(ev))) = vm.heap.get_mut(obj_id) {
-                ev.fields.insert(attr.to_string(), val);
-                match attr {
-                    "damage" => {
-                        if let Some(f) = float_val {
-                            ev.mutated_damage = Some(f as f32);
-                        }
-                    }
-                    "hitgroup" => {
-                        if let Some(i) = int_val {
-                            ev.mutated_hitgroup = Some(i as i32);
-                        }
-                    }
-                    "message" => {
-                        ev.mutated_message = Some(str_val);
-                    }
-                    "price" => {
-                        if let Some(i) = int_val {
-                            ev.mutated_price = Some(i as i32);
-                        }
-                    }
-                    "should_collide" => {
-                        ev.mutated_should_collide = Some(bool_val);
-                    }
-                    "fov" => {
-                        if let Some(f) = float_val {
-                            ev.fields
-                                .insert("__mutated_fov".to_string(), PyVal::Float(f));
-                        }
-                    }
-                    "viewmodel" => {
-                        if let Some(i) = int_val {
-                            ev.fields
-                                .insert("__mutated_viewmodel".to_string(), PyVal::Int(i));
-                        }
-                    }
-                    "spot" => {
-                        if let Some(i) = index_val {
-                            ev.fields
-                                .insert("__mutated_spot".to_string(), PyVal::Int(i));
-                        }
-                    }
-                    "included" => {
-                        ev.fields
-                            .insert("__mutated_included".to_string(), PyVal::Bool(bool_val));
-                    }
-                    "has_data" => {
-                        ev.fields
-                            .insert("__mutated_has_data".to_string(), PyVal::Bool(bool_val));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
+        NativeObjKind::Event(ev) => {
+            crate::events::set_field(vm, obj_id, (ev.hook, ev.phase), attr, val)
         }
         NativeObjKind::Menu(_) => {
             let s = vm.val_to_str(&val);
@@ -1044,7 +949,10 @@ pub fn set_native_attr(
                         LiveValue::Entity(i64::from(slot) + 1),
                         live::to_live(vm, &val)?,
                     ];
-                    live::call(vm, host, a.set, &args).map(drop)
+                    match live::call(vm, host, a.set, &args) {
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(live::by_name(e, "player.", 1, &[attr])),
+                    }
                 }
                 None => set_player_attr(vm, slot, attr, val, host),
             }
@@ -1068,192 +976,136 @@ fn set_player_attr(
     val: PyVal,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<(), PyError> {
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "cannot mutate player outside active hook"));
-    };
-    let ent_idx = u16::from(slot) + 1;
+    let h = active(vm, host)?;
+    let index = u16::from(slot) + 1;
+    let float = |vm: &PyVm| signature::number(vm, attr, &val).map(|x| x as f32);
+    let int = |vm: &PyVm| signature::whole32(vm, attr, &val);
     match attr {
         "health" => {
             require_perm(vm, h, Permission::Entities)?;
-            let hp = val
-                .as_float()
-                .ok_or_else(|| vm.runtime_err("TypeError", "health must be numeric"))?;
-            h.ask(EngineOp::SetPlayerHealth {
-                slot,
-                health: hp as f32,
-            });
+            let health = float(vm)?;
+            h.ask(EngineOp::SetPlayerHealth { slot, health });
         }
         "max_health" => {
             require_perm(vm, h, Permission::Entities)?;
-            let hp = val
-                .as_float()
-                .ok_or_else(|| vm.runtime_err("TypeError", "max_health must be numeric"))?;
-            h.ask(EngineOp::SetPlayerMaxHealth {
-                slot,
-                max_health: hp as f32,
-            });
+            let max_health = float(vm)?;
+            h.ask(EngineOp::SetPlayerMaxHealth { slot, max_health });
         }
         "armor" => {
             require_perm(vm, h, Permission::Entities)?;
-            let a = val
-                .as_int()
-                .ok_or_else(|| vm.runtime_err("TypeError", "armor must be int"))?;
-            h.ask(EngineOp::SetPlayerArmor {
-                slot,
-                armor: a.max(0) as i32,
-                kind: if a > 0 {
-                    ArmorKind::VestHelm
-                } else {
-                    ArmorKind::None
-                },
-            });
+            let armor = int(vm)?.max(0);
+            let kind = match armor {
+                0 => ArmorKind::None,
+                _ => ArmorKind::VestHelm,
+            };
+            h.ask(EngineOp::SetPlayerArmor { slot, armor, kind });
         }
         "money" => {
             require_perm(vm, h, Permission::Entities)?;
-            let m = val
-                .as_int()
-                .ok_or_else(|| vm.runtime_err("TypeError", "money must be int"))?;
             h.ask(EngineOp::SetPlayerMoney {
                 slot,
-                amount: m.max(0) as i32,
+                amount: int(vm)?.max(0),
                 flash: true,
             });
         }
         "frags" => {
             require_perm(vm, h, Permission::Entities)?;
-            let frags = val
-                .as_int()
-                .ok_or_else(|| vm.runtime_err("TypeError", "frags must be int"))?
-                as i32;
-            let deaths = h.snapshot.client(slot).map_or(0, |c| c.deaths);
             h.ask(EngineOp::SetPlayerScore {
                 slot,
-                frags,
-                deaths,
+                frags: int(vm)?,
+                deaths: h.snapshot.client(slot).map_or(0, |c| c.deaths),
             });
         }
         "deaths" => {
             require_perm(vm, h, Permission::Entities)?;
-            let deaths = val
-                .as_int()
-                .ok_or_else(|| vm.runtime_err("TypeError", "deaths must be int"))?
-                as i32;
-            let frags = h.snapshot.client(slot).map_or(0, |c| c.frags);
             h.ask(EngineOp::SetPlayerScore {
                 slot,
-                frags,
-                deaths,
+                frags: h.snapshot.client(slot).map_or(0, |c| c.frags),
+                deaths: int(vm)?,
             });
         }
         "score" => {
             require_perm(vm, h, Permission::Entities)?;
             let pair = vm.to_vec(&val)?;
-            if pair.len() != 2 {
+            let [frags, deaths] = pair.as_slice() else {
                 return Err(vm.runtime_err("ValueError", "score expects (frags, deaths)"));
-            }
-            let frags = pair[0].as_int().unwrap_or(0) as i32;
-            let deaths = pair[1].as_int().unwrap_or(0) as i32;
+            };
             h.ask(EngineOp::SetPlayerScore {
                 slot,
-                frags,
-                deaths,
+                frags: signature::whole32(vm, "score: frags", frags)?,
+                deaths: signature::whole32(vm, "score: deaths", deaths)?,
             });
         }
         "team" => {
             require_perm(vm, h, Permission::Entities)?;
-            let t = val.as_int().unwrap_or(0) as i32;
             h.ask(EngineOp::SetPlayerTeam {
                 slot,
-                team: TeamKind::from_i32(t),
+                team: team_of(vm, "team", &val)?,
                 model_class: None,
             });
         }
         "origin" => {
             require_perm(vm, h, Permission::Entities)?;
-            let vec3 = extract_vec3(vm, &val)?;
-            h.ask(EngineOp::SetOrigin {
-                index: ent_idx,
-                origin: vec3,
-            });
+            let origin = signature::place(vm, attr, &val)?;
+            h.ask(EngineOp::SetOrigin { index, origin });
         }
         "velocity" => {
             require_perm(vm, h, Permission::Entities)?;
-            let vec3 = extract_vec3(vm, &val)?;
-            h.ask(EngineOp::SetVelocity {
-                index: ent_idx,
-                velocity: vec3,
-            });
+            let velocity = signature::place(vm, attr, &val)?;
+            h.ask(EngineOp::SetVelocity { index, velocity });
         }
         "gravity" => {
             require_perm(vm, h, Permission::Entities)?;
-            let g = val
-                .as_float()
-                .ok_or_else(|| vm.runtime_err("TypeError", "gravity must be numeric"))?;
-            h.ask(EngineOp::SetPlayerGravity {
-                slot,
-                gravity: g as f32,
-            });
+            let gravity = float(vm)?;
+            h.ask(EngineOp::SetPlayerGravity { slot, gravity });
         }
         "maxspeed" => {
             require_perm(vm, h, Permission::Entities)?;
-            let sp = val
-                .as_float()
-                .ok_or_else(|| vm.runtime_err("TypeError", "maxspeed must be numeric"))?;
-            h.ask(EngineOp::SetPlayerMaxspeed {
-                slot,
-                maxspeed: sp as f32,
-            });
+            let maxspeed = float(vm)?;
+            h.ask(EngineOp::SetPlayerMaxspeed { slot, maxspeed });
         }
         "godmode" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetPlayerGodmode {
-                slot,
-                enabled: vm.is_truthy(&val),
-            });
+            let enabled = vm.is_truthy(&val);
+            h.ask(EngineOp::SetPlayerGodmode { slot, enabled });
         }
         "noclip" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetPlayerNoclip {
-                slot,
-                enabled: vm.is_truthy(&val),
-            });
+            let enabled = vm.is_truthy(&val);
+            h.ask(EngineOp::SetPlayerNoclip { slot, enabled });
         }
         "footsteps" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetPlayerFootsteps {
-                slot,
-                silent: !vm.is_truthy(&val),
-            });
+            let silent = !vm.is_truthy(&val);
+            h.ask(EngineOp::SetPlayerFootsteps { slot, silent });
         }
         "has_defuser" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetUserDefuser {
-                slot,
-                has: vm.is_truthy(&val),
-            });
+            let has = vm.is_truthy(&val);
+            h.ask(EngineOp::SetUserDefuser { slot, has });
         }
         "has_nvg" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetUserNvg {
-                slot,
-                has: vm.is_truthy(&val),
-            });
+            let has = vm.is_truthy(&val);
+            h.ask(EngineOp::SetUserNvg { slot, has });
         }
         "model" => {
             require_perm(vm, h, Permission::Entities)?;
             if matches!(val, PyVal::None) {
                 h.ask(EngineOp::ResetPlayerModel { slot });
             } else {
-                h.ask(EngineOp::SetPlayerModel {
-                    slot,
-                    model: vm.val_to_str(&val),
-                });
+                let model = vm.val_to_str(&val);
+                ask_first(vm, h, "player_model_known", &[model.as_str().into()])?;
+                h.ask(EngineOp::SetPlayerModel { slot, model });
             }
         }
         "lang" => {
             let code = vm.val_to_str(&val);
-            let mut svc = h.services.lock();
-            let _ = svc.lang.set_player_lang(slot, None, &code);
+            let taken = h.services.lock().lang.set_player_lang(slot, None, &code);
+            if taken.is_none() {
+                let why = format!("lang is the code of a language, such as \"de\", not '{code}'");
+                return Err(vm.runtime_err("ValueError", why));
+            }
         }
         _ => {
             return Err(vm.runtime_err(
@@ -1272,10 +1124,7 @@ fn set_entity_attr(
     val: PyVal,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<(), PyError> {
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "cannot mutate entity outside active hook"));
-    };
-    require_perm(vm, h, Permission::Entities)?;
+    let h = server(vm, host, Permission::Entities)?;
     let index = index_of(handle);
     if entity_of(h, handle).is_none() {
         return Err(vm.runtime_err(
@@ -1285,35 +1134,24 @@ fn set_entity_attr(
     }
     match attr {
         "health" => {
-            let hp = val
-                .as_float()
-                .ok_or_else(|| vm.runtime_err("TypeError", "health must be numeric"))?;
-            h.ask(EngineOp::SetHealth {
-                index,
-                health: hp as f32,
-            });
+            let health = signature::number(vm, attr, &val)? as f32;
+            h.ask(EngineOp::SetHealth { index, health });
         }
         "origin" => {
-            h.ask(EngineOp::SetOrigin {
-                index,
-                origin: extract_vec3(vm, &val)?,
-            });
+            let origin = signature::place(vm, attr, &val)?;
+            h.ask(EngineOp::SetOrigin { index, origin });
         }
         "velocity" => {
-            h.ask(EngineOp::SetVelocity {
-                index,
-                velocity: extract_vec3(vm, &val)?,
-            });
+            let velocity = signature::place(vm, attr, &val)?;
+            h.ask(EngineOp::SetVelocity { index, velocity });
         }
         "flags" => {
-            let fl = val.as_int().unwrap_or(0) as u32;
-            h.ask(EngineOp::SetFlags { index, flags: fl });
+            let flags = signature::whole(vm, attr, &val)? as u32;
+            h.ask(EngineOp::SetFlags { index, flags });
         }
         "angles" => {
-            h.ask(EngineOp::SetAngles {
-                index,
-                angles: extract_vec3(vm, &val)?,
-            });
+            let angles = signature::place(vm, attr, &val)?;
+            h.ask(EngineOp::SetAngles { index, angles });
         }
         _ if is_entity_field(attr) => {
             let name = LiveValue::Text(attr.to_string());
@@ -1330,190 +1168,388 @@ fn set_entity_attr(
     Ok(())
 }
 
+/// What a method belongs to.
+fn native_of(vm: &PyVm, receiver: &PyVal) -> Option<NativeObjKind> {
+    let PyVal::Handle(id) = receiver else {
+        return None;
+    };
+    match vm.heap.get(*id) {
+        Some(HeapObj::Native(kind)) => Some(kind.clone()),
+        _ => None,
+    }
+}
+
+/// A method of a native object: `kind.name`. The arguments are given to the parameters here, so
+/// that no function sees one that it does not have.
 pub fn call_native_method(
     vm: &mut PyVm,
     receiver: PyVal,
     method: &str,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    mut args: Vec<PyVal>,
+    mut kwargs: BTreeMap<String, PyVal>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    if let Some(m) = method.strip_prefix("made.") {
-        return live::run_made(vm, &receiver, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("mod.") {
-        if let Some(method) = live::method(live::On::Mod, m) {
-            return live::run(vm, method, None, args, kwargs, host);
+    let expected = |vm: &PyVm, what: &str| vm.runtime_err("TypeError", format!("expected {what}"));
+    let (kind, m) = method.split_once('.').unwrap_or(("", method));
+    match kind {
+        "made" => live::run_made(vm, &receiver, m, args, kwargs, host),
+        "mod" => {
+            if let Some(method) = live::method(live::On::Mod, m) {
+                return live::run(vm, method, None, args, kwargs, host);
+            }
+            if let Some((params, function)) = live::custom(m) {
+                let args = signature::bind(vm, m, params, args, kwargs)?;
+                return function(vm, args, host);
+            }
+            // Also without a `CustomWeapon` around what belongs into one.
+            let is_spec = args.first().is_some_and(|spec| spec_of(vm, spec).is_some());
+            if m == "register_custom_weapon" && !is_spec && !kwargs.contains_key("spec") {
+                let kwargs = std::mem::take(&mut kwargs);
+                args = vec![make_custom_weapon_obj(vm, args, kwargs)?];
+            }
+            let args = signature::bind_in(vm, signature::MOD, m, args, kwargs)?;
+            call_mod_method(vm, m, args, host)
         }
-        if let Some(method) = live::custom(m) {
-            return method(vm, args, kwargs, host);
+        "cvar" => {
+            let Some(NativeObjKind::Cvar { name, .. }) = native_of(vm, &receiver) else {
+                return Err(expected(vm, "a Cvar"));
+            };
+            let args = signature::bind_in(vm, live::cvars::METHODS, m, args, kwargs)?;
+            live::cvars::call_method(vm, name, m, args, host)
         }
-        return call_mod_method(vm, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("cvar.") {
-        let name = match receiver {
-            PyVal::Handle(id) => match vm.heap.get(id) {
-                Some(HeapObj::Native(NativeObjKind::Cvar { name, .. })) => name.clone(),
-                _ => return Err(vm.runtime_err("TypeError", "expected Cvar")),
-            },
-            _ => return Err(vm.runtime_err("TypeError", "expected Cvar")),
-        };
-        return live::cvars::call_method(vm, name, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("custom.") {
-        let Some(spec) = spec_of(vm, &receiver) else {
-            return Err(vm.runtime_err("TypeError", "expected CustomWeapon"));
-        };
-        return live::custom::call_method(vm, spec.id_name, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("re.") {
-        let found = match receiver {
-            PyVal::Handle(id) => match vm.heap.get(id) {
-                Some(HeapObj::Native(kind)) => Some(kind.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
-        return match (found, m.split_once('.')) {
+        "custom" => {
+            let Some(spec) = spec_of(vm, &receiver) else {
+                return Err(expected(vm, "a CustomWeapon"));
+            };
+            let args = signature::bind_in(vm, live::custom::METHODS, m, args, kwargs)?;
+            live::custom::call_method(vm, spec.id_name, m, args, host)
+        }
+        "re" => match (native_of(vm, &receiver), m.split_once('.')) {
             (Some(NativeObjKind::Pattern(p)), Some((_, name))) => {
                 crate::regexp::call_pattern(vm, p, name, args, kwargs, host)
             }
             (Some(NativeObjKind::Match(found)), Some((_, name))) => {
                 crate::regexp::call_match(vm, found, name, args, kwargs)
             }
-            _ => Err(vm.runtime_err("TypeError", "expected a pattern or a match")),
-        };
-    }
-    if let Some(m) = method.strip_prefix("vfx.") {
-        return call_vfx_method(vm, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("storage.") {
-        return call_storage_method(vm, m, args, host);
-    }
-    if let Some(m) = method.strip_prefix("leaderboard.") {
-        return call_leaderboard_method(vm, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("player.") {
-        let slot = match receiver {
-            PyVal::Handle(id) => match vm.heap.get(id) {
-                Some(HeapObj::Native(NativeObjKind::Player(s))) => *s,
-                _ => return Err(vm.runtime_err("TypeError", "expected Player")),
-            },
-            _ => return Err(vm.runtime_err("TypeError", "expected Player")),
-        };
-        if let Some(method) = live::method(live::On::Player, m) {
-            let player = LiveValue::Entity(i64::from(slot) + 1);
-            return live::run(vm, method, Some(player), args, kwargs, host);
+            _ => Err(expected(vm, "a pattern or a match")),
+        },
+        "vfx" => {
+            let args = signature::bind_in(vm, signature::VFX, m, args, kwargs)?;
+            call_vfx_method(vm, m, args, host)
         }
-        return call_player_method(vm, slot, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("menu.") {
-        let PyVal::Handle(menu_obj_id) = receiver else {
-            return Err(vm.runtime_err("TypeError", "expected Menu"));
-        };
-        return call_menu_method(vm, menu_obj_id, m, args, kwargs, host);
-    }
-    if let Some(m) = method.strip_prefix("entity.") {
-        let handle = match receiver {
-            PyVal::Handle(id) => match vm.heap.get(id) {
-                Some(HeapObj::Native(NativeObjKind::Entity(i))) => *i,
-                _ => return Err(vm.runtime_err("TypeError", "expected Entity")),
-            },
-            _ => return Err(vm.runtime_err("TypeError", "expected Entity")),
-        };
-        let ent = LiveValue::Entity(handle);
-        if m == "remove" {
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
+        "storage" => {
+            let args = signature::bind_in(vm, signature::STORAGE, m, args, kwargs)?;
+            call_storage_method(vm, m, args, host)
+        }
+        "leaderboard" => {
+            let args = signature::bind_in(vm, signature::LEADERBOARD, m, args, kwargs)?;
+            call_leaderboard_method(vm, m, args, host)
+        }
+        "player" => {
+            let Some(NativeObjKind::Player(slot)) = native_of(vm, &receiver) else {
+                return Err(expected(vm, "a Player"));
             };
-            require_perm(vm, h, Permission::Entities)?;
+            if let Some(method) = live::method(live::On::Player, m) {
+                let player = LiveValue::Entity(i64::from(slot) + 1);
+                return live::run(vm, method, Some(player), args, kwargs, host);
+            }
+            let args = signature::bind_in(vm, signature::PLAYER, m, args, kwargs)?;
+            call_player_method(vm, slot, m, args, host)
+        }
+        "menu" => {
+            let PyVal::Handle(menu) = receiver else {
+                return Err(expected(vm, "a Menu"));
+            };
+            let args = signature::bind_in(vm, signature::MENU, m, args, kwargs)?;
+            call_menu_method(vm, menu, m, args, host)
+        }
+        "entity" => {
+            let Some(NativeObjKind::Entity(handle)) = native_of(vm, &receiver) else {
+                return Err(expected(vm, "an Entity"));
+            };
+            let entity = LiveValue::Entity(handle);
+            if let Some(method) = live::method(live::On::Entity, m) {
+                return live::run(vm, method, Some(entity), args, kwargs, host);
+            }
+            signature::bind_in(vm, signature::ENTITY, m, args, kwargs)?;
+            let h = server(vm, host, Permission::Entities)?;
             if entity_of(h, handle).is_none() {
                 return Ok(PyVal::None);
             }
             if h.live.is_some() {
-                live::call(vm, Some(h), "ent_remove", &[ent])?;
+                live::call(vm, Some(h), "ent_remove", &[entity])?;
             } else {
                 let index = index_of(handle);
                 h.ask(EngineOp::RemoveEntity { index });
             }
-            return Ok(PyVal::None);
+            Ok(PyVal::None)
         }
-        if let Some(method) = live::method(live::On::Entity, m) {
-            return live::run(vm, method, Some(ent), args, kwargs, host);
+        _ => Err(vm.runtime_err(
+            "AttributeError",
+            format!("unknown native method '{method}'"),
+        )),
+    }
+}
+
+/// Takes a dictionary, at the top of the file for when the plugin starts. How many texts it has.
+fn load_lang(vm: &mut PyVm, host: Option<&mut HostBridge<'_>>, amxx: bool, text: String) -> usize {
+    match host {
+        Some(h) => load_texts(&mut h.services.lock().lang, amxx, &text),
+        None => {
+            let found = load_texts(&mut LangCatalog::new(), amxx, &text);
+            vm.init_texts.push((amxx, text));
+            found
         }
     }
-    Err(vm.runtime_err(
-        "AttributeError",
-        format!("unknown native method '{method}'"),
-    ))
+}
+
+/// The number of the shield in `WeaponId`; it is no weapon that lies in a slot.
+const SHIELD: i64 = 99;
+
+/// The server, for what needs it and the permission for it.
+fn server<'h, 'b>(
+    vm: &PyVm,
+    host: Option<&'h mut HostBridge<'b>>,
+    needs: Permission,
+) -> Result<&'h mut HostBridge<'b>, PyError> {
+    let h = active(vm, host)?;
+    require_perm(vm, h, needs)?;
+    Ok(h)
+}
+
+/// The server, which is not there yet while a plugin is loaded.
+fn active<'h, 'b>(
+    vm: &PyVm,
+    host: Option<&'h mut HostBridge<'b>>,
+) -> Result<&'h mut HostBridge<'b>, PyError> {
+    host.ok_or_else(|| {
+        let why = "no active host context: this works only in what the server calls, as hooks, \
+                   commands and timers, not while the plugin is loaded";
+        vm.runtime_err("RuntimeError", why)
+    })
+}
+
+/// While the plugin is loaded there is no server that says no later: what needs a permission that
+/// the plugin does not have is an error in its line. Nothing is said while only the manifest is
+/// read, when nobody knows yet what the plugin may do.
+pub(crate) fn may_at_load(vm: &PyVm, needs: Permission) -> Result<(), PyError> {
+    match vm.permissions {
+        Some(all) if !all.contains(needs) => Err(missing_perm(vm, needs)),
+        _ => Ok(()),
+    }
+}
+
+/// As [`require_perm`], but what a plugin asks for while it is loaded needs no permission: files
+/// for the players, weapons of its own and timers.
+fn may_later(vm: &PyVm, host: Option<&HostBridge<'_>>, needs: Permission) -> Result<(), PyError> {
+    host.map_or(Ok(()), |h| require_perm(vm, h, needs))
+}
+
+/// As [`require_perm`] with the server and [`may_at_load`] without it.
+pub(crate) fn may(
+    vm: &PyVm,
+    host: Option<&HostBridge<'_>>,
+    needs: Permission,
+) -> Result<(), PyError> {
+    match host {
+        Some(h) => require_perm(vm, h, needs),
+        None => may_at_load(vm, needs),
+    }
+}
+
+/// Asks the server whether it can do what is asked for later. Without a game there is nobody to
+/// ask.
+fn ask_first(
+    vm: &mut PyVm,
+    h: &mut HostBridge<'_>,
+    question: &str,
+    args: &[LiveValue],
+) -> Result<(), PyError> {
+    match h.live.is_some() {
+        true => live::call(vm, Some(h), question, args).map(drop),
+        false => Ok(()),
+    }
+}
+
+/// A value that other plugins and tables get as JSON; a text is taken as it is.
+fn json_of(vm: &PyVm, value: Option<&PyVal>, usual: &str) -> Result<String, PyError> {
+    match value {
+        None => Ok(usual.to_string()),
+        Some(PyVal::Str(text)) => Ok(text.clone()),
+        Some(other) => {
+            json_dumps(&vm.heap, other, None, false).map_err(|e| vm.runtime_err("TypeError", e))
+        }
+    }
+}
+
+/// The names of a command decorator: texts, or lists of them.
+fn command_names(vm: &PyVm, function: &str, args: &Args<'_>) -> Result<Vec<String>, PyError> {
+    let mut names = Vec::new();
+    let more = match function {
+        "chat_command" => args.get("commands"),
+        _ => None,
+    };
+    for value in args.rest.iter().chain(more) {
+        match value {
+            PyVal::Str(name) => names.push(name.clone()),
+            list => names.extend(vm.to_vec(list)?.iter().map(|name| vm.val_to_str(name))),
+        }
+    }
+    if names.iter().any(|name| name.trim().is_empty()) || names.is_empty() {
+        let why = format!("{function}() requires at least one command, and none may be empty");
+        return Err(vm.runtime_err("ValueError", why));
+    }
+    Ok(names)
+}
+
+/// The `description=` and `flags=` of a command decorator.
+fn command_about(vm: &PyVm, args: &Args<'_>) -> Result<(String, u32), PyError> {
+    let flags = args.int_or(vm, "flags", 0)?;
+    let flags = u32::try_from(flags)
+        .map_err(|_| vm.runtime_err("ValueError", "flags takes ADMIN_* numbers"))?;
+    Ok((args.text_or(vm, "description", ""), flags))
+}
+
+fn decorator(vm: &mut PyVm, kind: PyDecoratorKind) -> Result<PyVal, PyError> {
+    let id = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(kind)))?;
+    Ok(PyVal::Handle(id))
+}
+
+/// The permissions of `mod.info`, each of them one that there is.
+fn permission_names(vm: &PyVm, value: &PyVal) -> Result<Vec<String>, PyError> {
+    let given = match value {
+        PyVal::Str(one) => vec![PyVal::Str(one.clone())],
+        list => vm.to_vec(list)?,
+    };
+    let mut names = Vec::with_capacity(given.len());
+    for name in given {
+        let name = vm.val_to_str(&name);
+        if !crate::runtime::is_permission(&name) {
+            let all: Vec<_> = Permission::ALL_VARIANTS
+                .iter()
+                .map(|p| p.as_str())
+                .collect();
+            let why = format!(
+                "info(): there is no permission '{name}'; there are {} and http:<host>",
+                all.join(", ")
+            );
+            return Err(vm.runtime_err("ValueError", why));
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// The phase of `mod.hook`: a hook that the server never calls would be dead code.
+fn hook_phase(vm: &PyVm, hook: HookId, args: &Args<'_>) -> Result<HookPhase, PyError> {
+    let phase = match (args.get("phase"), args.get("post")) {
+        (Some(phase), _) => parse_hook_phase(vm, phase)?,
+        (None, Some(post)) if vm.is_truthy(post) => HookPhase::Post,
+        (None, Some(_)) => HookPhase::Pre,
+        (None, None) => default_phase_for_hook(hook),
+    };
+    if hook.is_called(phase) {
+        return Ok(phase);
+    }
+    let name = hook.as_name();
+    let there = [(HookPhase::Pre, "pre"), (HookPhase::Post, "post")];
+    let there = there.into_iter().find(|(phase, _)| hook.is_called(*phase));
+    let why = match there {
+        Some((_, there)) => format!("the hook '{name}' has only the phase \"{there}\""),
+        None => format!("the server never calls the hook '{name}'"),
+    };
+    Err(vm.runtime_err("ValueError", why))
+}
+
+/// Loads a file with the map: later the players cannot get it any more.
+fn precache(
+    vm: &mut PyVm,
+    op: EngineOp,
+    question: &str,
+    file: String,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError> {
+    match host {
+        Some(h) if h.live.is_some() => {
+            live::call(vm, Some(h), question, &[LiveValue::Text(file)])?;
+        }
+        Some(h) => h.ask(op),
+        None => vm.init_ops.push(op),
+    }
+    Ok(PyVal::None)
+}
+
+/// Starts a timer of this plugin; the number it is stopped with.
+fn start_timer(
+    vm: &mut PyVm,
+    args: &Args<'_>,
+    repeat: bool,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError> {
+    let delay = args.float(vm, "delay_sec")?;
+    let arg = clamp32(args.int_or(vm, "arg", 0)?);
+    let Some(callback) = args.function(vm, "callback")? else {
+        return Err(vm.runtime_err("TypeError", "the callback of a timer must be a function"));
+    };
+    let local_id = vm.alloc_timer_id();
+    let cb_id = vm.next_callback_id();
+    let delay_ms = (delay.max(0.001) * 1000.0).round() as u32;
+    vm.timer_callbacks.insert(cb_id, callback);
+    vm.timer_id_to_cb.insert(local_id, cb_id);
+    match host {
+        Some(h) => h.timers.push(TimerRequest {
+            local_id,
+            delay_ms,
+            repeat,
+            cb_id,
+            arg,
+        }),
+        None => vm.startup_timers.push(RegisteredStartupTimer {
+            local_id,
+            delay_ms,
+            repeat,
+            cb_id,
+            arg,
+        }),
+    }
+    Ok(PyVal::Int(i64::from(local_id)))
 }
 
 fn call_mod_method(
     vm: &mut PyVm,
     method: &str,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     mut host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
     match method {
         // --- Decorators ---
         "info" => {
-            let mut patch = PyPluginMeta::default();
-            if let Some(v) = kwargs.get("id").or_else(|| args.first()) {
-                patch.id = Some(vm.val_to_str(v));
-            }
-            if let Some(v) = kwargs.get("name").or_else(|| args.get(1)) {
-                patch.name = Some(vm.val_to_str(v));
-            }
-            if let Some(v) = kwargs.get("version").or_else(|| args.get(2)) {
-                patch.version = Some(vm.val_to_str(v));
-            }
-            if let Some(v) = kwargs.get("author") {
-                patch.author = Some(vm.val_to_str(v));
-            }
-            if let Some(v) = kwargs.get("description") {
-                patch.description = Some(vm.val_to_str(v));
-            }
-            if let Some(v) = kwargs.get("permissions") {
-                let mut perms = Vec::new();
-                for item in vm.to_vec(v)? {
-                    perms.push(vm.val_to_str(&item));
-                }
-                patch.permissions = perms;
-            }
-            if let Some(v) = kwargs.get("fuel_per_frame").and_then(PyVal::as_int) {
-                patch.fuel_per_frame = Some(v.max(1_000) as u64);
-            }
+            let text = |name: &str| args.get(name).map(|v| vm.val_to_str(v));
+            let permissions = args.get("permissions");
+            let permissions = permissions.map(|v| permission_names(vm, v)).transpose()?;
+            let fuel = match args.get("fuel_per_frame") {
+                Some(_) => Some(args.int(vm, "fuel_per_frame")?.max(1_000) as u64),
+                None => None,
+            };
+            let patch = PyPluginMeta {
+                id: text("id"),
+                name: text("name"),
+                version: text("version"),
+                author: text("author"),
+                description: text("description"),
+                permissions: permissions.unwrap_or_default(),
+                fuel_per_frame: fuel,
+            };
             // Apply immediately so standalone `mod.info(...)` works, AND return identity decorator!
             merge_meta(&mut vm.meta, patch.clone());
-            let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
-                PyDecoratorKind::Info(patch),
-            )))?;
-            Ok(PyVal::Handle(did))
+            decorator(vm, PyDecoratorKind::Info(patch))
         }
         "hook" => {
-            let raw_hook = args.first().or_else(|| kwargs.get("hook")).ok_or_else(|| {
-                vm.runtime_err("TypeError", "mod.hook() requires a hook name or HookId")
-            })?;
-            let hook = parse_hook_id(vm, raw_hook)?;
-            let phase = if let Some(p) = kwargs.get("phase").or_else(|| args.get(1)) {
-                parse_hook_phase(vm, p)?
-            } else if let Some(post) = kwargs.get("post") {
-                if vm.is_truthy(post) {
-                    HookPhase::Post
-                } else {
-                    HookPhase::Pre
-                }
-            } else {
-                default_phase_for_hook(hook)
-            };
-            let priority = kwargs
-                .get("priority")
-                .or_else(|| args.get(2))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0) as i32;
-            let only = match kwargs.get("only") {
-                None | Some(PyVal::None) => Vec::new(),
+            let hook = parse_hook_id(vm, args.given("hook").unwrap_or(&PyVal::None))?;
+            let phase = hook_phase(vm, hook, &args)?;
+            let priority = clamp32(args.int_or(vm, "priority", 0)?);
+            let only = match args.get("only") {
+                None => Vec::new(),
                 Some(_) if hook != HookId::LogEvent && only_call(hook).is_none() => {
                     let why = "`only` is for hooks about messages, entities and log lines";
                     return Err(vm.runtime_err("TypeError", why));
@@ -1524,170 +1560,87 @@ fn call_mod_method(
                     names.iter().map(|name| vm.val_to_str(name)).collect()
                 }
             };
-            let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
-                PyDecoratorKind::Hook {
-                    hook,
-                    phase,
-                    priority,
-                    only,
-                },
-            )))?;
-            Ok(PyVal::Handle(did))
+            check_only(vm, hook, &only)?;
+            let hook = PyDecoratorKind::Hook {
+                hook,
+                phase,
+                priority,
+                only,
+            };
+            decorator(vm, hook)
         }
         "chat_command" => {
-            let mut commands = Vec::new();
-            for a in &args {
-                match a {
-                    PyVal::Str(s) => commands.push(s.clone()),
-                    _ => {
-                        for item in vm.to_vec(a)? {
-                            commands.push(vm.val_to_str(&item));
-                        }
-                    }
-                }
-            }
-            if let Some(c) = kwargs.get("commands") {
-                for item in vm.to_vec(c)? {
-                    commands.push(vm.val_to_str(&item));
-                }
-            }
-            if commands.is_empty() {
-                return Err(
-                    vm.runtime_err("ValueError", "chat_command() requires at least one command")
-                );
-            }
-            let suppress = kwargs
-                .get("suppress")
-                .or_else(|| kwargs.get("silent"))
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            let (description, flags) = command_about(vm, &kwargs)?;
-            let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
-                PyDecoratorKind::ChatCommand {
-                    commands,
-                    suppress,
-                    description,
-                    flags,
-                },
-            )))?;
-            Ok(PyVal::Handle(did))
+            let (description, flags) = command_about(vm, &args)?;
+            let command = PyDecoratorKind::ChatCommand {
+                commands: command_names(vm, method, &args)?,
+                suppress: args.flag(vm, "suppress", true),
+                description,
+                flags,
+            };
+            decorator(vm, command)
         }
         "console_command" => {
-            let mut commands = Vec::new();
-            for a in &args {
-                match a {
-                    PyVal::Str(s) => commands.push(s.clone()),
-                    _ => {
-                        for item in vm.to_vec(a)? {
-                            commands.push(vm.val_to_str(&item));
-                        }
-                    }
-                }
-            }
-            if commands.is_empty() {
-                return Err(vm.runtime_err(
-                    "ValueError",
-                    "console_command() requires at least one command",
-                ));
-            }
-            let (description, flags) = command_about(vm, &kwargs)?;
-            let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
-                PyDecoratorKind::ConsoleCommand {
-                    commands,
-                    description,
-                    flags,
-                },
-            )))?;
-            Ok(PyVal::Handle(did))
+            let (description, flags) = command_about(vm, &args)?;
+            let command = PyDecoratorKind::ConsoleCommand {
+                commands: command_names(vm, method, &args)?,
+                description,
+                flags,
+            };
+            decorator(vm, command)
         }
         "timer" => {
-            let interval = args
-                .first()
-                .or_else(|| kwargs.get("interval"))
-                .or_else(|| kwargs.get("delay"))
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "mod.timer() expects interval seconds")
-                })?;
-            let repeat = args
-                .get(1)
-                .or_else(|| kwargs.get("repeat"))
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            let arg = args
-                .get(2)
-                .or_else(|| kwargs.get("arg"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0) as i32;
-            let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(
-                PyDecoratorKind::Timer {
-                    interval_sec: interval,
-                    repeat,
-                    arg,
-                },
-            )))?;
-            Ok(PyVal::Handle(did))
+            may_later(vm, host.as_deref(), Permission::Timers)?;
+            let timer = PyDecoratorKind::Timer {
+                interval_sec: args.float(vm, "interval")?,
+                repeat: args.flag(vm, "repeat", true),
+                arg: clamp32(args.int_or(vm, "arg", 0)?),
+            };
+            decorator(vm, timer)
         }
         "export_fn" => {
-            let fn_name = args
-                .first()
-                .or_else(|| kwargs.get("name"))
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "export_fn() requires function name"))?;
-            let dec = PyDecoratorKind::ExportFn { name: fn_name };
-            if let Some(cb) = args.get(1).or_else(|| kwargs.get("callback")).cloned() {
-                return apply_decorator(vm, dec, vec![cb], host);
+            may(vm, host.as_deref(), Permission::Rpc)?;
+            let name = args.text(vm, "name")?;
+            let export = PyDecoratorKind::ExportFn { name };
+            match args.function(vm, "callback")? {
+                Some(callback) => apply_decorator(vm, export, vec![callback], host),
+                None => decorator(vm, export),
             }
-            let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(dec)))?;
-            Ok(PyVal::Handle(did))
         }
         "on_event" | "subscribe_event" => {
-            let ev_name = args
-                .first()
-                .or_else(|| kwargs.get("name"))
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "on_event() requires event name"))?;
-            let dec = PyDecoratorKind::OnEvent {
-                event_name: ev_name,
-            };
-            if let Some(cb) = args.get(1).or_else(|| kwargs.get("callback")).cloned() {
-                return apply_decorator(vm, dec, vec![cb], host);
+            may(vm, host.as_deref(), Permission::Rpc)?;
+            let event_name = args.text(vm, "event_name")?;
+            let event = PyDecoratorKind::OnEvent { event_name };
+            match args.function(vm, "callback")? {
+                Some(callback) => apply_decorator(vm, event, vec![callback], host),
+                None => decorator(vm, event),
             }
-            let did = vm.alloc(HeapObj::Native(NativeObjKind::Decorator(dec)))?;
-            Ok(PyVal::Handle(did))
         }
 
         // --- Runtime Queries & Actions ---
         "players" | "all_players" => {
             let only_active = method == "players";
-            let alive_only = kwargs.get("alive_only").is_some_and(|v| vm.is_truthy(v));
-            let team_filter = kwargs.get("team").and_then(PyVal::as_int);
-            let slots: Vec<u8> = match host.as_deref() {
-                Some(h) => h
-                    .snapshot
-                    .clients
-                    .iter()
-                    .filter(|c| !only_active || c.active)
-                    .filter(|c| !alive_only || c.alive)
-                    .filter(|c| team_filter.is_none_or(|t| i64::from(c.team) == t))
-                    .map(|c| c.slot)
-                    .collect(),
-                None => Vec::new(),
-            };
+            let alive_only = args.flag(vm, "alive_only", false);
+            let team = args.get("team").map(|t| team_of(vm, "team", t));
+            let team = team.transpose()?.map(|t| t as u8);
+            let clients = host.as_deref().map(|h| &h.snapshot.clients);
+            let slots: Vec<u8> = clients
+                .into_iter()
+                .flatten()
+                .filter(|c| !only_active || c.active)
+                .filter(|c| !alive_only || c.alive)
+                .filter(|c| team.is_none_or(|t| c.team == t))
+                .map(|c| c.slot)
+                .collect();
             let mut out = Vec::with_capacity(slots.len());
-            for s in slots {
-                let id = vm.alloc(HeapObj::Native(NativeObjKind::Player(s)))?;
+            for slot in slots {
+                let id = vm.alloc(HeapObj::Native(NativeObjKind::Player(slot)))?;
                 out.push(PyVal::Handle(id));
             }
             let lid = vm.alloc(HeapObj::List(out))?;
             Ok(PyVal::Handle(lid))
         }
         "player" => {
-            let slot_n = args
-                .first()
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| vm.runtime_err("TypeError", "mod.player(slot) expects int"))?;
-            let Ok(slot) = u8::try_from(slot_n) else {
+            let Ok(slot) = u8::try_from(args.int(vm, "slot")?) else {
                 return Ok(PyVal::None);
             };
             let exists = host
@@ -1700,14 +1653,10 @@ fn call_mod_method(
             Ok(PyVal::Handle(id))
         }
         "entity" => {
-            let idx_n = args
-                .first()
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| vm.runtime_err("TypeError", "mod.entity(index) expects int"))?;
-            let Ok(idx) = u16::try_from(idx_n) else {
+            let Ok(index) = u16::try_from(args.int(vm, "index")?) else {
                 return Ok(PyVal::None);
             };
-            let ent = host.as_deref().and_then(|h| h.snapshot.entity(idx));
+            let ent = host.as_deref().and_then(|h| h.snapshot.entity(index));
             let Some(handle) = ent.map(EntitySnap::handle) else {
                 return Ok(PyVal::None);
             };
@@ -1715,21 +1664,14 @@ fn call_mod_method(
             Ok(PyVal::Handle(id))
         }
         "entities" => {
-            let cls_filter = args
-                .first()
-                .or_else(|| kwargs.get("classname"))
-                .and_then(PyVal::as_str)
-                .map(str::to_string);
-            let handles: Vec<i64> = match host.as_deref() {
-                Some(h) => h
-                    .snapshot
-                    .entities
-                    .values()
-                    .filter(|e| cls_filter.as_deref().is_none_or(|c| e.classname == c))
-                    .map(EntitySnap::handle)
-                    .collect(),
-                None => Vec::new(),
-            };
+            let class = args.get("classname").map(|v| vm.val_to_str(v));
+            let entities = host.as_deref().map(|h| h.snapshot.entities.values());
+            let handles: Vec<i64> = entities
+                .into_iter()
+                .flatten()
+                .filter(|e| class.as_deref().is_none_or(|c| e.classname == c))
+                .map(EntitySnap::handle)
+                .collect();
             let mut out = Vec::with_capacity(handles.len());
             for handle in handles {
                 let id = vm.alloc(HeapObj::Native(NativeObjKind::Entity(handle)))?;
@@ -1738,152 +1680,85 @@ fn call_mod_method(
             let lid = vm.alloc(HeapObj::List(out))?;
             Ok(PyVal::Handle(lid))
         }
-        "create_entity" => {
-            let cls = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "create_entity(classname) requires classname")
-            })?;
-            let made = live::call(vm, host, "ent_create", &[LiveValue::Text(cls)])?;
-            live::from_live(vm, made)
-        }
         "precache_model" | "precache_generic" => {
-            let name = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", format!("{method}(file) requires str"))
-            })?;
+            let file = args.text(vm, "file")?;
             let op = EngineOp::PrecacheFile(match method {
-                "precache_model" => PluginFile::Model(name),
-                _ => PluginFile::Generic(name),
+                "precache_model" => PluginFile::Model(file.clone()),
+                _ => PluginFile::Generic(file.clone()),
             });
-            match host {
-                Some(h) => {
-                    require_perm(vm, h, Permission::Entities)?;
-                    h.ask(op);
-                }
-                None => vm.init_ops.push(op),
-            }
-            Ok(PyVal::None)
+            let question = match method {
+                "precache_model" => "model_load",
+                _ => "file_load",
+            };
+            may_later(vm, host.as_deref(), Permission::Entities)?;
+            precache(vm, op, question, file, host)
         }
         "remove_entity" => {
-            let idx = args
-                .first()
-                .and_then(PyVal::as_int)
-                .and_then(|n| u16::try_from(n).ok())
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "remove_entity(index) expects entity index")
-                })?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::RemoveEntity { index: idx });
+            let index = args.entity(vm, "index")?;
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::RemoveEntity { index });
             Ok(PyVal::None)
         }
-        "menu" => make_menu_obj(vm, args, kwargs),
+        "menu" => make_menu_obj(vm, args),
         "chat_all" | "say_all" => {
-            let text = args.first().map(|v| vm.val_to_str(v)).unwrap_or_default();
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
+            let text = args.text(vm, "text")?;
+            let h = server(vm, host, Permission::Messages)?;
             h.ask(EngineOp::SayText { slot: None, text });
             Ok(PyVal::None)
         }
         "print_all" => {
-            let text = args.first().map(|v| vm.val_to_str(v)).unwrap_or_default();
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
+            let text = args.text(vm, "text")?;
+            let h = server(vm, host, Permission::Messages)?;
             h.ask(EngineOp::PrintAll { text });
             Ok(PyVal::None)
         }
         "center_print" => {
-            let text = args.first().map(|v| vm.val_to_str(v)).unwrap_or_default();
-            let slot = args
-                .get(1)
-                .or_else(|| kwargs.get("slot"))
-                .and_then(|v| extract_opt_slot(vm, v));
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
+            let text = args.text(vm, "text")?;
+            let slot = args.slot_or_none(vm, "slot")?;
+            let h = server(vm, host, Permission::Messages)?;
             h.ask(EngineOp::CenterPrint { slot, text });
             Ok(PyVal::None)
         }
         "hud" => {
-            let slot = kwargs.get("slot").and_then(|v| extract_opt_slot(vm, v));
-            emit_hud_message(vm, slot, &args, &kwargs, host)
+            let slot = args.slot_or_none(vm, "slot")?;
+            emit_hud_message(vm, slot, &args, host)
         }
         "dhud" => {
-            let slot = kwargs.get("slot").and_then(|v| extract_opt_slot(vm, v));
-            emit_dhud_message(vm, slot, &args, &kwargs, host)
+            let slot = args.slot_or_none(vm, "slot")?;
+            emit_dhud_message(vm, slot, &args, host)
         }
         "screen_fade" => {
-            let slot = kwargs.get("slot").and_then(|v| extract_opt_slot(vm, v));
-            emit_screen_fade(vm, slot, &args, &kwargs, host)
+            let slot = args.slot_or_none(vm, "slot")?;
+            emit_screen_fade(vm, slot, &args, host)
         }
         "screen_shake" => {
-            let slot = kwargs.get("slot").and_then(|v| extract_opt_slot(vm, v));
-            emit_screen_shake(vm, slot, &args, &kwargs, host)
+            let slot = args.slot_or_none(vm, "slot")?;
+            emit_screen_shake(vm, slot, &args, host)
         }
         "tr" => {
-            let key = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "mod.tr(key, ...) requires key"))?;
-            let slot = kwargs.get("slot").and_then(|v| extract_opt_slot(vm, v));
-            let pos_args = if args.len() > 1 { &args[1..] } else { &[] };
-            let mut kw_clean = kwargs;
-            kw_clean.remove("slot");
-            translate_for_slot(vm, slot, &key, pos_args, &kw_clean, host.as_deref())
+            let slot = args.slot_or_none(vm, "slot")?;
+            translate_for_slot(vm, slot, &args, host.as_deref())
         }
         "load_lang_toml" => {
-            let src = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "load_lang_toml(src) requires str"))?;
-            let Some(h) = host else {
-                return Ok(PyVal::Int(0));
-            };
-            let n = h.services.lock().lang.load_toml_str(&src);
-            Ok(PyVal::Int(n as i64))
+            let text = args.text(vm, "src")?;
+            Ok(PyVal::Int(load_lang(vm, host, false, text) as i64))
         }
         "load_lang_amxx" => {
-            let src = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "load_lang_amxx(src) requires str"))?;
-            let Some(h) = host else {
-                return Ok(PyVal::Int(0));
-            };
-            let n = h.services.lock().lang.load_amxx_txt_str(&src);
-            Ok(PyVal::Int(n as i64))
+            let text = args.text(vm, "src")?;
+            Ok(PyVal::Int(load_lang(vm, host, true, text) as i64))
         }
         "cvar" => {
-            let name = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "mod.cvar(name) requires name"))?;
-            let default = args
-                .get(1)
-                .or_else(|| kwargs.get("default"))
-                .map(|v| vm.val_to_str(v))
-                .unwrap_or_default();
-            let val = host
-                .as_deref()
-                .and_then(|h| h.snapshot.cvar(&name).cloned())
-                .unwrap_or(default);
-            Ok(PyVal::Str(val))
+            let name = args.text(vm, "name")?;
+            let value = host.as_deref().and_then(|h| h.snapshot.cvar(&name));
+            let value = value.cloned();
+            Ok(PyVal::Str(value.unwrap_or_else(|| {
+                args.get("default")
+                    .map_or_else(String::new, |v| live::cvars::text_of(vm, v))
+            })))
         }
         "cvar_float" => {
-            let name = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "mod.cvar_float(name) requires name"))?;
-            let default = args
-                .get(1)
-                .or_else(|| kwargs.get("default"))
-                .and_then(PyVal::as_float)
-                .unwrap_or(0.0);
+            let name = args.text(vm, "name")?;
+            let default = args.float_or(vm, "default", 0.0)?;
             let val = host
                 .as_deref()
                 .and_then(|h| h.snapshot.cvar(&name))
@@ -1892,15 +1767,8 @@ fn call_mod_method(
             Ok(PyVal::Float(val))
         }
         "cvar_int" => {
-            let name = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "mod.cvar_int(name) requires name"))?;
-            let default = args
-                .get(1)
-                .or_else(|| kwargs.get("default"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0);
+            let name = args.text(vm, "name")?;
+            let default = args.int_or(vm, "default", 0)?;
             let val = host
                 .as_deref()
                 .and_then(|h| h.snapshot.cvar(&name))
@@ -1909,181 +1777,80 @@ fn call_mod_method(
             Ok(PyVal::Int(val))
         }
         "set_cvar" => {
-            let name = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "set_cvar(name, value) requires 2 args")
-            })?;
-            let value = args.get(1).map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "set_cvar(name, value) requires 2 args")
-            })?;
-            let Some(h) = host else {
-                vm.init_ops.push(EngineOp::SetCvar { name, value });
-                return Ok(PyVal::None);
-            };
-            require_perm(vm, h, Permission::Cvars)?;
-            h.ask(EngineOp::SetCvar { name, value });
+            let name = args.text(vm, "name")?;
+            let value = live::cvars::text_of(vm, args.given("value").unwrap_or(&PyVal::None));
+            may(vm, host.as_deref(), Permission::Cvars)?;
+            let op = EngineOp::SetCvar { name, value };
+            match host {
+                Some(h) => h.ask(op),
+                None => vm.init_ops.push(op),
+            }
             Ok(PyVal::None)
         }
-        "set_timer" | "after" | "repeat" => {
-            let delay = args
-                .first()
-                .or_else(|| kwargs.get("delay"))
-                .or_else(|| kwargs.get("interval"))
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_timer(delay, callback) expects float")
-                })?;
-            let cb = args
-                .get(1)
-                .or_else(|| kwargs.get("callback"))
-                .cloned()
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_timer() requires callback"))?;
-            let (repeat, arg_pos) = match method {
-                "after" => (false, 2usize),
-                "repeat" => (true, 2usize),
-                _ => (
-                    args.get(2)
-                        .or_else(|| kwargs.get("repeat"))
-                        .is_some_and(|v| vm.is_truthy(v)),
-                    3usize,
-                ),
-            };
-            let arg = args
-                .get(arg_pos)
-                .or_else(|| kwargs.get("arg"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0) as i32;
-            let local_id = vm.alloc_timer_id();
-            let cb_id = vm.next_callback_id();
-            let delay_ms = (delay.max(0.001) * 1000.0).round() as u32;
-            vm.timer_callbacks.insert(cb_id, cb);
-            vm.timer_id_to_cb.insert(local_id, cb_id);
-            if let Some(h) = host {
-                require_perm(vm, h, Permission::Timers)?;
-                h.timers.push(TimerRequest {
-                    local_id,
-                    delay_ms,
-                    repeat,
-                    cb_id,
-                    arg,
-                });
-            } else {
-                vm.startup_timers.push(RegisteredStartupTimer {
-                    local_id,
-                    delay_ms,
-                    repeat,
-                    cb_id,
-                    arg,
-                });
-            }
-            Ok(PyVal::Int(i64::from(local_id)))
+        "set_timer" => {
+            may_later(vm, host.as_deref(), Permission::Timers)?;
+            let repeat = args.flag(vm, "repeat", false);
+            start_timer(vm, &args, repeat, host)
+        }
+        "after" | "repeat" => {
+            may_later(vm, host.as_deref(), Permission::Timers)?;
+            start_timer(vm, &args, method == "repeat", host)
         }
         "cancel_timer" => {
-            let tid = args
-                .first()
-                .and_then(PyVal::as_int)
-                .filter(|&n| n > 0)
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "cancel_timer(id) expects positive int")
-                })?;
-            if let Some(cb_id) = vm.timer_id_to_cb.remove(&tid) {
+            let id = args.int(vm, "timer_id")?;
+            let id = u32::try_from(id).ok().filter(|id| *id > 0).ok_or_else(|| {
+                let why = "cancel_timer(): timer_id must be a number that set_timer gave";
+                vm.runtime_err("ValueError", why)
+            })?;
+            if let Some(cb_id) = vm.timer_id_to_cb.remove(&id) {
                 vm.timer_callbacks.remove(&cb_id);
-                vm.startup_timers.retain(|t| t.local_id != tid);
+                vm.startup_timers.retain(|t| t.local_id != id);
                 if let Some(h) = host.as_deref_mut() {
-                    h.timers.retain(|t| t.local_id != tid);
+                    h.timers.retain(|t| t.local_id != id);
                 }
             }
             if let Some(h) = host {
                 require_perm(vm, h, Permission::Timers)?;
-                h.cancel_timers.push(tid);
+                h.cancel_timers.push(id);
             }
             Ok(PyVal::None)
         }
         "register_custom_weapon" => {
-            let given = args.first().and_then(|v| spec_of(vm, v));
-            let spec = match given {
+            let spec = match args.given("spec").and_then(|v| spec_of(vm, v)) {
                 Some(spec) => spec,
                 None => {
-                    let made = make_custom_weapon_obj(vm, args, kwargs)?;
-                    spec_of(vm, &made)
-                        .ok_or_else(|| vm.runtime_err("TypeError", "invalid CustomWeapon spec"))?
+                    let given = args.given("spec").unwrap_or(&PyVal::None);
+                    let what = "register_custom_weapon(): spec";
+                    return Err(signature::not(vm, what, "a CustomWeapon", given));
                 }
             };
             register_weapon(vm, spec, host)?;
             Ok(PyVal::None)
         }
         "call_fn" => {
-            let fn_name = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "call_fn(name, *args) requires name"))?;
-            let Some(h) = host else {
-                return Err(
-                    vm.runtime_err("RuntimeError", "call_fn unavailable outside active call")
-                );
-            };
-            live::call_fn(vm, &fn_name, &args[1..], h)
+            let name = args.text(vm, "name")?;
+            let h = server(vm, host, Permission::Rpc)?;
+            live::call_fn(vm, &name, &args.rest, h)
         }
         "emit_event" => {
-            let ev_name = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "emit_event(name, payload) requires name")
-            })?;
-            let payload_val = args
-                .get(1)
-                .or_else(|| kwargs.get("payload"))
-                .cloned()
-                .unwrap_or(PyVal::Str(String::new()));
-            let payload_json = match &payload_val {
-                PyVal::Str(s) => s.clone(),
-                other => json_dumps(&vm.heap, other, None, false)
-                    .unwrap_or_else(|_| vm.val_to_str(other)),
-            };
-            let Some(h) = host else {
-                return Err(
-                    vm.runtime_err("RuntimeError", "emit_event unavailable outside active call")
-                );
-            };
-            require_perm(vm, h, Permission::Rpc)?;
+            let event_name = args.text(vm, "event_name")?;
+            let payload_json = json_of(vm, args.get("payload"), "")?;
+            let h = server(vm, host, Permission::Rpc)?;
             h.ask(EngineOp::RpcEmitEvent(RpcEmitEventSpec {
-                event_name: ev_name,
+                event_name,
                 payload_json: payload_json.clone(),
                 args: vec![RpcValue::Str(payload_json)],
             }));
             Ok(PyVal::None)
         }
         "http_post_json" => {
-            let url = args
-                .first()
-                .or_else(|| kwargs.get("url"))
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "http_post_json(url, body) requires url")
-                })?;
-            let body_val = args
-                .get(1)
-                .or_else(|| kwargs.get("body"))
-                .cloned()
-                .unwrap_or(PyVal::Str("{}".to_string()));
-            let body = match &body_val {
-                PyVal::Str(s) => s.clone(),
-                other => json_dumps(&vm.heap, other, None, false)
-                    .map_err(|e| vm.runtime_err("TypeError", e))?,
-            };
+            let url = args.text(vm, "url")?;
+            let body = json_of(vm, args.get("body"), "{}")?;
             if body.len() > WEBHOOK_MAX_REQUEST_BYTES {
                 return Err(vm.runtime_err("ValueError", "webhook JSON body exceeds 64 KiB cap"));
             }
-            let callback = args
-                .get(2)
-                .or_else(|| kwargs.get("callback"))
-                .cloned()
-                .filter(|v| !matches!(v, PyVal::None));
-            let Some(h) = host.as_deref_mut() else {
-                return Err(vm.runtime_err(
-                    "RuntimeError",
-                    "http_post_json unavailable outside active call",
-                ));
-            };
-            require_perm(vm, h, Permission::Http)?;
+            let callback = args.function(vm, "callback")?;
+            let h = server(vm, host, Permission::Http)?;
             let parsed = parse_webhook_url(&url).map_err(|e| vm.runtime_err("ValueError", e))?;
             if !is_host_allowed(h.http_hosts, &parsed.host, parsed.port) {
                 return Err(vm.runtime_err(
@@ -2091,113 +1858,60 @@ fn call_mod_method(
                     format!("host '{}' is not in http:<host> allowlist", parsed.host),
                 ));
             }
-            let cb_id = if let Some(cb) = callback {
+            let callback_id = callback.map_or(0, |callback| {
                 let id = vm.next_callback_id();
-                vm.webhook_callbacks.insert(id, cb);
+                vm.webhook_callbacks.insert(id, callback);
                 id
-            } else {
-                0
-            };
+            });
             h.ask(EngineOp::HttpPostJson(HttpPostJsonSpec {
                 url,
                 body,
-                callback_id: cb_id,
+                callback_id,
             }));
             Ok(PyVal::Bool(true))
         }
         "precache_sound" | "register_sound" => {
-            let sample = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "precache_sound(sample) requires str")
-            })?;
-            if let Some(h) = host {
-                require_perm(vm, h, Permission::Sound)?;
-                h.ask(EngineOp::PrecacheSound { sample });
-            } else {
-                vm.init_ops.push(EngineOp::PrecacheSound { sample });
-            }
-            Ok(PyVal::None)
+            let sample = args.text(vm, "sample")?;
+            let op = EngineOp::PrecacheSound {
+                sample: sample.clone(),
+            };
+            may_later(vm, host.as_deref(), Permission::Sound)?;
+            precache(vm, op, "sound_load", sample, host)
         }
         "emit_sound" => {
-            let ent_index = args
-                .first()
-                .and_then(|v| match v {
-                    PyVal::Handle(id) => match vm.heap.get(*id) {
-                        Some(HeapObj::Native(NativeObjKind::Player(s))) => Some(u16::from(*s) + 1),
-                        Some(HeapObj::Native(NativeObjKind::Entity(e))) => Some(index_of(*e)),
-                        _ => None,
-                    },
-                    _ => v.as_int().and_then(|n| u16::try_from(n).ok()),
-                })
-                .ok_or_else(|| vm.runtime_err("TypeError", "emit_sound() expects entity/player"))?;
-            let sample = args
-                .get(1)
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "emit_sound() expects sample path"))?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Sound)?;
-            h.ask(emit_sound(ent_index, sample, args.get(2..), &kwargs));
-            Ok(PyVal::None)
+            let ent_index = args.entity(vm, "ent_index")?;
+            let h = server(vm, host, Permission::Sound)?;
+            emit_sound(vm, ent_index, &args, h)
         }
         "change_level" => {
-            let map = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "change_level(map) requires map name")
-            })?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Commands)?;
+            let map = args.text(vm, "map_name")?;
+            let h = server(vm, host, Permission::Commands)?;
             h.ask(EngineOp::ChangeLevel { map });
             Ok(PyVal::None)
         }
         "server_exec" => {
-            let line = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "server_exec(line) requires str"))?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Commands)?;
+            let line = args.text(vm, "line")?;
+            let h = server(vm, host, Permission::Commands)?;
             h.ask(EngineOp::ServerExec { line });
             Ok(PyVal::None)
         }
         "trace_fraction" => {
-            let start = args.first().ok_or_else(|| {
-                vm.runtime_err("TypeError", "trace_fraction(start, end) requires 2 points")
-            })?;
-            let end = args.get(1).ok_or_else(|| {
-                vm.runtime_err("TypeError", "trace_fraction(start, end) requires 2 points")
-            })?;
-            let p0 = extract_vec3(vm, start)?;
-            let p1 = extract_vec3(vm, end)?;
+            let start = args.place(vm, "start")?;
+            let end = args.place(vm, "end")?;
             let Some(h) = host else {
                 return Ok(PyVal::Float(1.0));
             };
             require_perm(vm, h, Permission::Traces)?;
-            let frac = if let Some(ref coll) = h.snapshot.collision {
-                coll.trace_world(
-                    glam::Vec3::from_array(p0),
-                    glam::Vec3::from_array(p1),
-                    cs_pm::collision::Hull::Point,
-                )
-                .fraction
-            } else {
-                1.0
-            };
-            Ok(PyVal::Float(f64::from(frac)))
+            let fraction = h.snapshot.collision.as_ref().map_or(1.0, |coll| {
+                let (start, end) = (start.into(), end.into());
+                let hull = cs_pm::collision::Hull::Point;
+                coll.trace_world(start, end, hull).fraction
+            });
+            Ok(PyVal::Float(f64::from(fraction)))
         }
         "stand_spot" => {
-            let point = args.first().ok_or_else(|| {
-                vm.runtime_err("TypeError", "stand_spot(point, max_drop) requires a point")
-            })?;
-            let point = extract_vec3(vm, point)?;
-            let max_drop = args
-                .get(1)
-                .or_else(|| kwargs.get("max_drop"))
-                .and_then(PyVal::as_float)
-                .unwrap_or(64.0) as f32;
+            let point = args.place(vm, "point")?;
+            let max_drop = args.float_or(vm, "max_drop", 64.0)? as f32;
             let Some(h) = host else {
                 return Ok(py_vec3(point));
             };
@@ -2209,27 +1923,12 @@ fn call_mod_method(
             })
         }
         "walk_area" => {
-            let corner = |i: usize| {
-                args.get(i).ok_or_else(|| {
-                    vm.runtime_err("TypeError", "walk_area(mins, maxs, max_distance)")
-                })
-            };
-            let mins = extract_vec3(vm, corner(0)?)?;
-            let maxs = extract_vec3(vm, corner(1)?)?;
-            let max_distance = args
-                .get(2)
-                .or_else(|| kwargs.get("max_distance"))
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| vm.runtime_err("TypeError", "walk_area needs max_distance"))?
-                as f32;
-            let spacing = args.get(3).or_else(|| kwargs.get("spacing"));
-            let spacing = spacing.map_or(Some(0.0), PyVal::as_float);
-            let spacing =
-                spacing.ok_or_else(|| vm.runtime_err("TypeError", "spacing has to be a number"))?;
+            let (mins, maxs) = (args.place(vm, "mins")?, args.place(vm, "maxs")?);
+            let max_distance = args.float(vm, "max_distance")? as f32;
+            let spacing = args.float_or(vm, "spacing", 0.0)? as f32;
             let spots = match host {
                 Some(h) => {
                     require_perm(vm, h, Permission::Traces)?;
-                    let spacing = spacing as f32;
                     h.snapshot
                         .walk_area_apart(mins, maxs, max_distance, spacing)
                 }
@@ -2254,17 +1953,13 @@ fn call_mod_method(
             Ok(PyVal::Handle(list))
         }
         "log" => {
-            let msg = args
-                .iter()
-                .map(|v| vm.val_to_str(v))
-                .collect::<Vec<_>>()
-                .join(" ");
-            if let Some(h) = host {
-                if h.logs.len() < 128 {
-                    h.logs.push(msg);
-                }
-            } else if vm.pending_logs.len() < 128 {
-                vm.pending_logs.push(msg);
+            let texts: Vec<_> = args.rest.iter().map(|v| vm.val_to_str(v)).collect();
+            let logs = match host {
+                Some(h) => &mut h.logs,
+                None => &mut vm.pending_logs,
+            };
+            if logs.len() < 128 {
+                logs.push(texts.join(" "));
             }
             Ok(PyVal::None)
         }
@@ -2278,404 +1973,127 @@ fn call_mod_method(
 fn call_vfx_method(
     vm: &mut PyVm,
     method: &str,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "vfx cannot be emitted outside active hook"));
+    let h = server(vm, host, Permission::Vfx)?;
+    let slot = args.slot_or_none(vm, "slot")?;
+    let mut send = |op| {
+        h.ask(EngineOp::EmitVfx(op));
+        Ok(PyVal::None)
     };
-    require_perm(vm, h, Permission::Vfx)?;
-    let slot = kwargs.get("slot").and_then(|v| extract_opt_slot(vm, v));
-
-    let op = match method {
-        "shockwave_ring" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| {
-                        vm.runtime_err("TypeError", "shockwave_ring() requires origin")
-                    })?,
-            )?;
-            let radius = args
-                .get(1)
-                .or_else(|| kwargs.get("radius"))
-                .and_then(PyVal::as_float)
-                .unwrap_or(200.0) as f32;
-            let rgba = args
-                .get(2)
-                .or_else(|| kwargs.get("rgba"))
-                .or_else(|| kwargs.get("color"))
-                .map(|v| extract_rgba(vm, v))
-                .transpose()?
-                .unwrap_or([0, 200, 255, 255]);
-            let life = args
-                .get(3)
-                .or_else(|| kwargs.get("life"))
-                .or_else(|| kwargs.get("life_decisec"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(10)
-                .clamp(1, 255) as u8;
-            let width = args
-                .get(4)
-                .or_else(|| kwargs.get("width"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(16)
-                .clamp(1, 255) as u8;
-            VfxOp::ShockwaveRing {
-                origin,
-                radius,
-                rgba,
-                life_decisec: life,
-                width,
-                slot,
-            }
-        }
-        "laser_beam" => {
-            let start = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("start"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "laser_beam() requires start"))?,
-            )?;
-            let end = extract_vec3(
-                vm,
-                args.get(1)
-                    .or_else(|| kwargs.get("end"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "laser_beam() requires end"))?,
-            )?;
-            let rgba = args
-                .get(2)
-                .or_else(|| kwargs.get("rgba"))
-                .or_else(|| kwargs.get("color"))
-                .map(|v| extract_rgba(vm, v))
-                .transpose()?
-                .unwrap_or([255, 0, 0, 255]);
-            let life = args
-                .get(3)
-                .or_else(|| kwargs.get("life"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(10)
-                .clamp(1, 255) as u8;
-            let width = args
-                .get(4)
-                .or_else(|| kwargs.get("width"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(10)
-                .clamp(1, 255) as u8;
-            let noise = args
-                .get(5)
-                .or_else(|| kwargs.get("noise"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
-            VfxOp::LaserBeam {
-                start,
-                end,
-                rgba,
-                life_decisec: life,
-                width,
-                noise,
-                slot,
-            }
-        }
-        "follow_trail" => {
-            let ent_index = extract_ent_index(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("ent_index"))
-                    .ok_or_else(|| {
-                        vm.runtime_err("TypeError", "follow_trail() requires ent_index")
-                    })?,
-            )?;
-            let rgba = args
-                .get(1)
-                .or_else(|| kwargs.get("rgba"))
-                .or_else(|| kwargs.get("color"))
-                .map(|v| extract_rgba(vm, v))
-                .transpose()?
-                .unwrap_or([0, 255, 0, 255]);
-            let life = args
-                .get(2)
-                .or_else(|| kwargs.get("life"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(15)
-                .clamp(1, 255) as u8;
-            let width = args
-                .get(3)
-                .or_else(|| kwargs.get("width"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(6)
-                .clamp(1, 255) as u8;
-            VfxOp::FollowTrail {
-                ent_index,
-                rgba,
-                life_decisec: life,
-                width,
-                slot,
-            }
-        }
-        "kill_beam" => {
-            let ent_index = extract_ent_index(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("ent_index"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "kill_beam() requires ent_index"))?,
-            )?;
-            VfxOp::KillBeam { ent_index, slot }
-        }
-        "aura_light" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "aura_light() requires origin"))?,
-            )?;
-            let radius = args
-                .get(1)
-                .or_else(|| kwargs.get("radius"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(20)
-                .clamp(1, 255) as u8;
-            let rgb = args
-                .get(2)
-                .or_else(|| kwargs.get("rgb"))
-                .or_else(|| kwargs.get("color"))
-                .map(|v| extract_rgb(vm, v))
-                .transpose()?
-                .unwrap_or([255, 215, 0]);
-            let life = args
-                .get(3)
-                .or_else(|| kwargs.get("life"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(10)
-                .clamp(1, 255) as u8;
-            let decay = args
-                .get(4)
-                .or_else(|| kwargs.get("decay"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(15)
-                .clamp(0, 255) as u8;
-            VfxOp::AuraLight {
-                origin,
-                radius,
-                rgb,
-                life_decisec: life,
-                decay,
-                slot,
-            }
-        }
-        "sparks" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "sparks() requires origin"))?,
-            )?;
-            VfxOp::Sparks { origin, slot }
-        }
-        "implosion" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "implosion() requires origin"))?,
-            )?;
-            let radius = args
-                .get(1)
-                .or_else(|| kwargs.get("radius"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(100)
-                .clamp(1, 255) as u8;
-            let count = args
-                .get(2)
-                .or_else(|| kwargs.get("count"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(20)
-                .clamp(1, 255) as u8;
-            let life = args
-                .get(3)
-                .or_else(|| kwargs.get("life"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(10)
-                .clamp(1, 255) as u8;
-            VfxOp::Implosion {
-                origin,
-                radius,
-                count,
-                life_decisec: life,
-                slot,
-            }
-        }
-        "teleport_splash" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| {
-                        vm.runtime_err("TypeError", "teleport_splash() requires origin")
-                    })?,
-            )?;
-            VfxOp::TeleportSplash { origin, slot }
-        }
-        "lava_splash" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "lava_splash() requires origin"))?,
-            )?;
-            VfxOp::LavaSplash { origin, slot }
-        }
-        "explosion" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "explosion() requires origin"))?,
-            )?;
-            let scale = args
-                .get(1)
-                .or_else(|| kwargs.get("scale"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(30)
-                .clamp(1, 255) as u8;
-            let flags = args
-                .get(2)
-                .or_else(|| kwargs.get("flags"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
-            VfxOp::Explosion {
-                origin,
-                scale,
-                flags,
-                slot,
-            }
-        }
-        "blood_stream" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "blood_stream() requires origin"))?,
-            )?;
-            let dir = extract_vec3(
-                vm,
-                args.get(1)
-                    .or_else(|| kwargs.get("direction"))
-                    .or_else(|| kwargs.get("dir"))
-                    .ok_or_else(|| {
-                        vm.runtime_err("TypeError", "blood_stream() requires direction")
-                    })?,
-            )?;
-            let color = args
-                .get(2)
-                .or_else(|| kwargs.get("color"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(70)
-                .clamp(0, 255) as u8;
-            let speed = args
-                .get(3)
-                .or_else(|| kwargs.get("speed"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(120)
-                .clamp(0, 255) as u8;
-            VfxOp::BloodStream {
-                origin,
-                dir,
-                color,
-                speed,
-                slot,
-            }
-        }
-        "world_decal" => {
-            let origin = extract_vec3(
-                vm,
-                args.first()
-                    .or_else(|| kwargs.get("origin"))
-                    .ok_or_else(|| vm.runtime_err("TypeError", "world_decal() requires origin"))?,
-            )?;
-            let decal_name = args
-                .get(1)
-                .or_else(|| kwargs.get("decal_name"))
-                .or_else(|| kwargs.get("name"))
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "world_decal() requires decal_name"))?;
-            VfxOp::WorldDecal {
-                origin,
-                decal_name,
-                slot,
-            }
-        }
-        _ => {
-            return Err(vm.runtime_err(
-                "AttributeError",
-                format!("'Vfx' has no attribute '{method}'"),
-            ));
-        }
-    };
-    h.ask(EngineOp::EmitVfx(op));
-    Ok(PyVal::None)
+    match method {
+        "shockwave_ring" => send(VfxOp::ShockwaveRing {
+            origin: args.place(vm, "origin")?,
+            radius: args.float_or(vm, "radius", 200.0)? as f32,
+            rgba: args.rgba_or(vm, "rgba", [0, 200, 255, 255])?,
+            life_decisec: args.byte_or(vm, "life", 10, 1)?,
+            width: args.byte_or(vm, "width", 16, 1)?,
+            slot,
+        }),
+        "laser_beam" => send(VfxOp::LaserBeam {
+            start: args.place(vm, "start")?,
+            end: args.place(vm, "end")?,
+            rgba: args.rgba_or(vm, "rgba", [255, 0, 0, 255])?,
+            life_decisec: args.byte_or(vm, "life", 10, 1)?,
+            width: args.byte_or(vm, "width", 10, 1)?,
+            noise: args.byte_or(vm, "noise", 0, 0)?,
+            slot,
+        }),
+        "follow_trail" => send(VfxOp::FollowTrail {
+            ent_index: args.entity(vm, "ent_index")?,
+            rgba: args.rgba_or(vm, "rgba", [0, 255, 0, 255])?,
+            life_decisec: args.byte_or(vm, "life", 15, 1)?,
+            width: args.byte_or(vm, "width", 6, 1)?,
+            slot,
+        }),
+        "kill_beam" => send(VfxOp::KillBeam {
+            ent_index: args.entity(vm, "ent_index")?,
+            slot,
+        }),
+        "aura_light" => send(VfxOp::AuraLight {
+            origin: args.place(vm, "origin")?,
+            radius: args.byte_or(vm, "radius", 20, 1)?,
+            rgb: args.rgb_or(vm, "rgb", [255, 215, 0])?,
+            life_decisec: args.byte_or(vm, "life", 10, 1)?,
+            decay: args.byte_or(vm, "decay", 15, 0)?,
+            slot,
+        }),
+        "sparks" => send(VfxOp::Sparks {
+            origin: args.place(vm, "origin")?,
+            slot,
+        }),
+        "implosion" => send(VfxOp::Implosion {
+            origin: args.place(vm, "origin")?,
+            radius: args.byte_or(vm, "radius", 100, 1)?,
+            count: args.byte_or(vm, "count", 20, 1)?,
+            life_decisec: args.byte_or(vm, "life", 10, 1)?,
+            slot,
+        }),
+        "teleport_splash" => send(VfxOp::TeleportSplash {
+            origin: args.place(vm, "origin")?,
+            slot,
+        }),
+        "lava_splash" => send(VfxOp::LavaSplash {
+            origin: args.place(vm, "origin")?,
+            slot,
+        }),
+        "explosion" => send(VfxOp::Explosion {
+            origin: args.place(vm, "origin")?,
+            scale: args.byte_or(vm, "scale", 30, 1)?,
+            flags: args.byte_or(vm, "flags", 0, 0)?,
+            slot,
+        }),
+        "blood_stream" => send(VfxOp::BloodStream {
+            origin: args.place(vm, "origin")?,
+            dir: args.place(vm, "direction")?,
+            color: args.byte_or(vm, "color", 70, 0)?,
+            speed: args.byte_or(vm, "speed", 120, 0)?,
+            slot,
+        }),
+        "world_decal" => send(VfxOp::WorldDecal {
+            origin: args.place(vm, "origin")?,
+            decal_name: args.text(vm, "decal_name")?,
+            slot,
+        }),
+        _ => Err(vm.runtime_err(
+            "AttributeError",
+            format!("'Vfx' has no attribute '{method}'"),
+        )),
+    }
 }
 
 fn call_storage_method(
     vm: &mut PyVm,
     method: &str,
-    args: Vec<PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let Some(h) = host else {
-        return Err(vm.runtime_err(
-            "RuntimeError",
-            "mod.storage unavailable outside active call",
-        ));
-    };
-    require_perm(vm, h, Permission::Storage)?;
+    let h = server(vm, host, Permission::Storage)?;
     match method {
         "get" => {
-            let key = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "storage.get(key) requires key"))?;
-            let default = args.get(1).cloned().unwrap_or(PyVal::None);
-            Ok(h.storage_get(&key).map_or(default, PyVal::Str))
+            let value = h.storage_get(&args.text(vm, "key")?).map(PyVal::Str);
+            let default = args.given("default").cloned();
+            Ok(value.or(default).unwrap_or(PyVal::None))
         }
         "set" => {
-            let key = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "storage.set(key, val) requires 2 args")
-            })?;
-            let val = args.get(1).map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "storage.set(key, val) requires 2 args")
-            })?;
-            h.storage_set(key, val);
+            let value = args.given("value").unwrap_or(&PyVal::None);
+            h.storage_set(args.text(vm, "key")?, vm.val_to_str(value));
             Ok(PyVal::None)
         }
         "delete" | "remove" | "pop" => {
-            let key = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "storage.delete(key) requires key"))?;
-            let existed = h.storage_delete(key);
+            let existed = h.storage_delete(args.text(vm, "key")?);
             Ok(PyVal::Bool(existed))
         }
         "keys" => {
-            let keys: Vec<PyVal> = h
-                .storage_snapshot_map()
-                .into_keys()
-                .map(PyVal::Str)
-                .collect();
-            let id = vm.alloc(HeapObj::List(keys))?;
+            let keys = h.storage_snapshot_map().into_keys();
+            let id = vm.alloc(HeapObj::List(keys.map(PyVal::Str).collect()))?;
             Ok(PyVal::Handle(id))
         }
         "items" => {
-            let pairs: Vec<PyVal> = h
-                .storage_snapshot_map()
-                .into_iter()
-                .map(|(k, v)| PyVal::Tuple(vec![PyVal::Str(k), PyVal::Str(v)]))
-                .collect();
-            let id = vm.alloc(HeapObj::List(pairs))?;
+            let pairs = h.storage_snapshot_map().into_iter();
+            let pairs = pairs.map(|(k, v)| PyVal::Tuple(vec![PyVal::Str(k), PyVal::Str(v)]));
+            let id = vm.alloc(HeapObj::List(pairs.collect()))?;
             Ok(PyVal::Handle(id))
         }
         _ => Err(vm.runtime_err(
@@ -2685,142 +2103,70 @@ fn call_storage_method(
     }
 }
 
+/// One line of a leaderboard as a dict; `total` is how many there are.
+fn leaderboard_row(
+    vm: &mut PyVm,
+    entry: LeaderboardEntry,
+    total: Option<usize>,
+) -> Result<PyVal, PyError> {
+    let mut row = vec![("rank", PyVal::Int(entry.rank as i64))];
+    row.extend(total.map(|total| ("total", PyVal::Int(total as i64))));
+    row.extend([
+        ("key", PyVal::Str(entry.key)),
+        ("score", PyVal::Float(entry.score)),
+        ("payload", PyVal::Str(entry.payload_json)),
+    ]);
+    let row = row.into_iter().map(|(k, v)| (PyKey::Str(k.to_string()), v));
+    let id = vm.alloc(HeapObj::Dict(row.collect()))?;
+    Ok(PyVal::Handle(id))
+}
+
 fn call_leaderboard_method(
     vm: &mut PyVm,
     method: &str,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let Some(h) = host else {
-        return Err(vm.runtime_err(
-            "RuntimeError",
-            "mod.leaderboard unavailable outside active call",
-        ));
-    };
-    require_perm(vm, h, Permission::Storage)?;
+    let h = server(vm, host, Permission::Storage)?;
+    let table = args.text(vm, "table")?;
     match method {
         "upsert" => {
-            let table = args
-                .first()
-                .or_else(|| kwargs.get("table"))
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "leaderboard.upsert() requires table")
-                })?;
-            let key = args
-                .get(1)
-                .or_else(|| kwargs.get("key"))
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "leaderboard.upsert() requires key"))?;
-            let score = args
-                .get(2)
-                .or_else(|| kwargs.get("score"))
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "leaderboard.upsert() requires score")
-                })?;
-            let payload_val = args
-                .get(3)
-                .or_else(|| kwargs.get("payload"))
-                .cloned()
-                .unwrap_or(PyVal::Str(String::new()));
-            let payload_json = match &payload_val {
-                PyVal::Str(s) => s.clone(),
-                other => json_dumps(&vm.heap, other, None, false)
-                    .unwrap_or_else(|_| vm.val_to_str(other)),
-            };
-            let kept = h
-                .services
-                .lock()
-                .leaderboards
-                .upsert(&table, key, score, payload_json);
-            if !kept {
+            let key = args.text(vm, "key")?;
+            let score = args.float(vm, "score")?;
+            let payload = json_of(vm, args.get("payload"), "")?;
+            let mut services = h.services.lock();
+            if !services.leaderboards.upsert(&table, key, score, payload) {
                 return Err(vm.runtime_err("ValueError", "leaderboard.upsert(): they are full"));
             }
             Ok(PyVal::None)
         }
         "rank" => {
-            let table = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "leaderboard.rank(table, key) requires 2 args")
-            })?;
-            let key = args.get(1).map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "leaderboard.rank(table, key) requires 2 args")
-            })?;
+            let key = args.text(vm, "key")?;
             let found = h.services.lock().leaderboards.rank(&table, &key);
-            let Some((entry, total)) = found else {
-                return Ok(PyVal::None);
-            };
-            let dict = vm.alloc(HeapObj::Dict(vec![
-                (
-                    PyKey::Str("rank".to_string()),
-                    PyVal::Int(entry.rank as i64),
-                ),
-                (PyKey::Str("total".to_string()), PyVal::Int(total as i64)),
-                (PyKey::Str("key".to_string()), PyVal::Str(entry.key)),
-                (PyKey::Str("score".to_string()), PyVal::Float(entry.score)),
-                (
-                    PyKey::Str("payload".to_string()),
-                    PyVal::Str(entry.payload_json),
-                ),
-            ]))?;
-            Ok(PyVal::Handle(dict))
+            match found {
+                Some((entry, total)) => leaderboard_row(vm, entry, Some(total)),
+                None => Ok(PyVal::None),
+            }
         }
         "top" => {
-            let table = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "leaderboard.top(table, ...) requires table")
-            })?;
-            let offset = args
-                .get(1)
-                .or_else(|| kwargs.get("offset"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .max(0) as usize;
-            let limit = args
-                .get(2)
-                .or_else(|| kwargs.get("limit"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(15)
-                .clamp(1, 200) as usize;
+            let offset = args.int_or(vm, "offset", 0)?.max(0) as usize;
+            let limit = args.int_or(vm, "limit", 15)?.clamp(1, 200) as usize;
             let rows = h.services.lock().leaderboards.top(&table, offset, limit);
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                let d = vm.alloc(HeapObj::Dict(vec![
-                    (PyKey::Str("rank".to_string()), PyVal::Int(row.rank as i64)),
-                    (PyKey::Str("key".to_string()), PyVal::Str(row.key)),
-                    (PyKey::Str("score".to_string()), PyVal::Float(row.score)),
-                    (
-                        PyKey::Str("payload".to_string()),
-                        PyVal::Str(row.payload_json),
-                    ),
-                ]))?;
-                out.push(PyVal::Handle(d));
+                out.push(leaderboard_row(vm, row, None)?);
             }
-            let lid = vm.alloc(HeapObj::List(out))?;
-            Ok(PyVal::Handle(lid))
+            let id = vm.alloc(HeapObj::List(out))?;
+            Ok(PyVal::Handle(id))
         }
         "count" => {
-            let table = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err("TypeError", "leaderboard.count(table) requires table")
-            })?;
-            let c = h.services.lock().leaderboards.count(&table);
-            Ok(PyVal::Int(c as i64))
+            let count = h.services.lock().leaderboards.count(&table);
+            Ok(PyVal::Int(count as i64))
         }
         "remove" => {
-            let table = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err(
-                    "TypeError",
-                    "leaderboard.remove(table, key) requires 2 args",
-                )
-            })?;
-            let key = args.get(1).map(|v| vm.val_to_str(v)).ok_or_else(|| {
-                vm.runtime_err(
-                    "TypeError",
-                    "leaderboard.remove(table, key) requires 2 args",
-                )
-            })?;
-            let ok = h.services.lock().leaderboards.remove(&table, &key);
-            Ok(PyVal::Bool(ok))
+            let key = args.text(vm, "key")?;
+            let existed = h.services.lock().leaderboards.remove(&table, &key);
+            Ok(PyVal::Bool(existed))
         }
         _ => Err(vm.runtime_err(
             "AttributeError",
@@ -2829,96 +2175,69 @@ fn call_leaderboard_method(
     }
 }
 
+/// The menu behind an object of `Menu`.
+fn menu_of(vm: &mut PyVm, menu: ObjId) -> Result<&mut PyMenuObj, PyError> {
+    let missing = vm.runtime_err("TypeError", "expected a Menu");
+    match vm.heap.get_mut(menu) {
+        Some(HeapObj::Native(NativeObjKind::Menu(m))) => Ok(m),
+        _ => Err(missing),
+    }
+}
+
+/// `page` and `time` of the methods that show a menu.
+fn page_and_time(vm: &PyVm, args: &Args<'_>) -> Result<(u16, i8), PyError> {
+    let page = args.int_or(vm, "page", 0)?.clamp(0, u16::MAX.into()) as u16;
+    let time = args.int_or(vm, "time", -1)?.clamp(-1, 127) as i8;
+    Ok((page, time))
+}
+
 fn call_menu_method(
     vm: &mut PyVm,
-    menu_obj_id: ObjId,
+    menu: ObjId,
     method: &str,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
     match method {
         "add_item" => {
-            let label = args
-                .first()
-                .or_else(|| kwargs.get("label"))
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "menu.add_item() requires label"))?;
-            let info = args
-                .get(1)
-                .or_else(|| kwargs.get("info"))
-                .map(|v| vm.val_to_str(v))
-                .unwrap_or_else(|| label.clone());
-            let enabled = args
-                .get(2)
-                .or_else(|| kwargs.get("enabled"))
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            if let Some(HeapObj::Native(NativeObjKind::Menu(m))) = vm.heap.get_mut(menu_obj_id) {
-                m.items.push(MenuItemSpec::selectable(label, info, enabled));
-            }
-            Ok(PyVal::Handle(menu_obj_id))
+            let label = args.text(vm, "label")?;
+            let info = args.text_or(vm, "info", &label);
+            let item = MenuItemSpec::selectable(label, info, args.flag(vm, "enabled", true));
+            menu_of(vm, menu)?.items.push(item);
+            Ok(PyVal::Handle(menu))
         }
         "add_blank" => {
-            if let Some(HeapObj::Native(NativeObjKind::Menu(m))) = vm.heap.get_mut(menu_obj_id) {
-                m.items.push(MenuItemSpec::blank());
-            }
-            Ok(PyVal::Handle(menu_obj_id))
+            menu_of(vm, menu)?.items.push(MenuItemSpec::blank());
+            Ok(PyVal::Handle(menu))
         }
         "add_text" => {
-            let label = args.first().map(|v| vm.val_to_str(v)).unwrap_or_default();
-            if let Some(HeapObj::Native(NativeObjKind::Menu(m))) = vm.heap.get_mut(menu_obj_id) {
-                m.items.push(MenuItemSpec::text(label));
-            }
-            Ok(PyVal::Handle(menu_obj_id))
+            let label = args.text(vm, "label")?;
+            menu_of(vm, menu)?.items.push(MenuItemSpec::text(label));
+            Ok(PyVal::Handle(menu))
         }
         "set_labels" => {
-            let back = kwargs.get("back").map(|v| vm.val_to_str(v));
-            let next = kwargs.get("next").map(|v| vm.val_to_str(v));
-            let exit = kwargs.get("exit").map(|v| vm.val_to_str(v));
-            if let Some(HeapObj::Native(NativeObjKind::Menu(m))) = vm.heap.get_mut(menu_obj_id) {
-                if back.is_some() {
-                    m.back_label = back;
-                }
-                if next.is_some() {
-                    m.next_label = next;
-                }
-                if exit.is_some() {
-                    m.exit_label = exit;
-                }
-            }
-            Ok(PyVal::Handle(menu_obj_id))
+            let label = |name: &str| args.get(name).map(|v| vm.val_to_str(v));
+            let (back, next, exit) = (label("back"), label("next"), label("exit"));
+            let m = menu_of(vm, menu)?;
+            m.back_label = back.or(m.back_label.take());
+            m.next_label = next.or(m.next_label.take());
+            m.exit_label = exit.or(m.exit_label.take());
+            Ok(PyVal::Handle(menu))
         }
         "show" | "display" => {
-            let target_val = args
-                .first()
-                .or_else(|| kwargs.get("player"))
-                .or_else(|| kwargs.get("slot"))
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "menu.show(player) requires player or slot")
-                })?;
-            let slot = extract_slot(vm, target_val)?;
-            let page = args
-                .get(1)
-                .or_else(|| kwargs.get("page"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .max(0) as u16;
-            let time_sec = args
-                .get(2)
-                .or_else(|| kwargs.get("time"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(-1)
-                .clamp(-1, 127) as i8;
-            show_menu_to_slot(vm, menu_obj_id, slot, page, time_sec, host)
+            let slot = args.slot(vm, "player")?;
+            let page_and_time = page_and_time(vm, &args)?;
+            show_menu_to_slot(vm, menu, slot, page_and_time, host)
         }
         "destroy" => {
-            let existing = match vm.heap.get(menu_obj_id) {
-                Some(HeapObj::Native(NativeObjKind::Menu(m))) => m.created_id,
-                _ => None,
-            };
-            if let (Some(mid), Some(h)) = (existing, host) {
-                h.services.lock().menus.destroy_menu(mid);
+            let m = menu_of(vm, menu)?;
+            m.created_id = None;
+            let shown = std::mem::take(&mut m.shown);
+            if let Some(h) = host {
+                let menus = &mut h.services.lock().menus;
+                shown.into_iter().for_each(|id| {
+                    menus.destroy_menu(id);
+                });
             }
             Ok(PyVal::None)
         }
@@ -2929,33 +2248,34 @@ fn call_menu_method(
     }
 }
 
+/// Makes a server menu of a `Menu` and shows it. The server takes it away again when the player does
+/// not look at it any more; the functions of those that are gone go here.
 fn show_menu_to_slot(
     vm: &mut PyVm,
-    menu_obj_id: ObjId,
+    menu: ObjId,
     slot: u8,
-    page: u16,
-    time_sec: i8,
+    (page, time_sec): (u16, i8),
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "cannot display menu outside active hook"));
-    };
-    require_perm(vm, h, Permission::Menus)?;
-    let m = match vm.heap.get(menu_obj_id) {
-        Some(HeapObj::Native(NativeObjKind::Menu(m))) => m.clone(),
-        _ => return Err(vm.runtime_err("TypeError", "expected Menu object")),
-    };
-    let cb_id = if let Some(cb) = m.callback {
+    let h = server(vm, host, Permission::Menus)?;
+    {
+        let menus = &h.services.lock().menus;
+        vm.menu_callbacks
+            .retain(|id, _| menus.has_callback(&h.mod_id, *id));
+        menu_of(vm, menu)?
+            .shown
+            .retain(|id| menus.menu(*id).is_some());
+    }
+    let m = menu_of(vm, menu)?.clone();
+    let callback_id = m.callback.map_or(0, |callback| {
         let id = vm.next_callback_id();
-        vm.menu_callbacks.insert(id, cb);
+        vm.menu_callbacks.insert(id, callback);
         id
-    } else {
-        0
-    };
+    });
     let spec = MenuCreateSpec {
         title: m.title,
         items: m.items,
-        callback_id: cb_id,
+        callback_id,
         callback_name: String::new(),
         back_label: m.back_label,
         next_label: m.next_label,
@@ -2965,13 +2285,15 @@ fn show_menu_to_slot(
         number_color: m.number_color,
     };
     let menu_id = {
-        let mut svc = h.services.lock();
-        svc.menus
-            .create_menu(h.mod_id.clone(), h.runtime_kind, 0, spec)
+        let mut services = h.services.lock();
+        let owner = (h.mod_id.clone(), h.runtime_kind);
+        let menu_id = services.menus.create_menu(owner.0, owner.1, 0, spec);
+        services.menus.show_once(menu_id);
+        menu_id
     };
-    if let Some(HeapObj::Native(NativeObjKind::Menu(mm))) = vm.heap.get_mut(menu_obj_id) {
-        mm.created_id = Some(menu_id);
-    }
+    let m = menu_of(vm, menu)?;
+    m.created_id = Some(menu_id);
+    m.shown.push(menu_id);
     h.ask(EngineOp::MenuDisplay(MenuDisplaySpec {
         slot,
         menu_id,
@@ -2981,190 +2303,139 @@ fn show_menu_to_slot(
     Ok(PyVal::Int(i64::from(menu_id)))
 }
 
+/// A team as a number of `Team`, "t", "ct", "spec" or a longer name.
+pub(crate) fn team_of(vm: &PyVm, what: &str, value: &PyVal) -> Result<TeamKind, PyError> {
+    const TEAMS: &str = "\"t\", \"ct\", \"spec\" or a number of Team, 0 to 3";
+    let team = match value {
+        PyVal::Int(number @ 0..=3) => Some(TeamKind::from_i32(*number as i32)),
+        PyVal::Int(_) => None,
+        PyVal::Str(name) => TeamKind::parse(name),
+        other => return Err(signature::not(vm, what, TEAMS, other)),
+    };
+    team.ok_or_else(|| {
+        let why = format!("{what} is {TEAMS}, not {}", vm.val_to_repr(value));
+        vm.runtime_err("ValueError", why)
+    })
+}
+
+/// The number of a weapon that a player can carry, 0 for the one in the hands.
+fn weapon_number(vm: &PyVm, args: &Args<'_>) -> Result<u8, PyError> {
+    let number = args.int_or(vm, "weapon_id", 0)?;
+    u8::try_from(number)
+        .ok()
+        .filter(|n| *n <= 30)
+        .ok_or_else(|| {
+            let why = format!(
+                "weapon_id is a number of WeaponId, 1 to 30, or 0 for the weapon in the hands, \
+                 not {number}"
+            );
+            vm.runtime_err("ValueError", why)
+        })
+}
+
 fn call_player_method(
     vm: &mut PyVm,
     slot: u8,
     method: &str,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let ent_idx = u16::from(slot) + 1;
+    let index = u16::from(slot) + 1;
     match method {
-        "tr" => {
-            let key = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "player.tr(key, ...) requires key"))?;
-            let pos = if args.len() > 1 { &args[1..] } else { &[] };
-            translate_for_slot(vm, Some(slot), &key, pos, &kwargs, host.as_deref())
-        }
+        "tr" => translate_for_slot(vm, Some(slot), &args, host.as_deref()),
         "has_flag" => {
-            let flag_str = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "player.has_flag(flag) requires str"))?;
+            let wanted = args.text(vm, "flag")?;
             let Some(h) = host else {
                 return Ok(PyVal::Bool(false));
             };
-            let snap_flags =
-                AdminFlags::from_bits(h.snapshot.client(slot).map_or(0, |c| c.admin_flags));
-            let svc_flags = h.services.lock().admins.player_flags(slot);
-            let combined = AdminFlags::from_bits(snap_flags.bits() | svc_flags.bits());
-            let ok = !flag_str.is_empty() && flag_str.chars().all(|ch| combined.has_char(ch));
-            Ok(PyVal::Bool(ok))
+            let seen = h.snapshot.client(slot).map_or(0, |c| c.admin_flags);
+            let given = h.services.lock().admins.player_flags(slot).bits();
+            let has = AdminFlags::from_bits(seen | given);
+            let all = !wanted.is_empty() && wanted.chars().all(|flag| has.has_char(flag));
+            Ok(PyVal::Bool(all))
         }
         "has_weapon" => {
-            let wid = args
-                .first()
-                .and_then(PyVal::as_int)
-                .and_then(|n| u8::try_from(n).ok())
-                .ok_or_else(|| vm.runtime_err("TypeError", "has_weapon(weapon_id) expects int"))?;
-            let has = host
-                .as_deref()
-                .and_then(|h| h.snapshot.client(slot))
-                .is_some_and(|c| {
-                    c.active_weapon == wid
-                        || c.weapon_clips.contains_key(&wid)
-                        || c.weapon_bpammo.get(&wid).copied().unwrap_or(0) > 0
-                });
-            Ok(PyVal::Bool(has))
+            let id = args.int(vm, "weapon_id")?;
+            if id == SHIELD {
+                let player = [LiveValue::Entity(index.into())];
+                let has = live::call(vm, host, "player_has_shield", &player)?;
+                return live::yes_no(vm, has);
+            }
+            let client = host.as_deref().and_then(|h| h.snapshot.client(slot));
+            let has = u8::try_from(id).ok().filter(|id| *id > 0).zip(client);
+            Ok(PyVal::Bool(has.is_some_and(|(id, c)| {
+                c.active_weapon == id
+                    || c.weapon_clips.contains_key(&id)
+                    || c.weapon_bpammo.get(&id).copied().unwrap_or(0) > 0
+            })))
         }
         "weapon_clip" => {
-            let wid = args.first().and_then(PyVal::as_int).unwrap_or(0);
-            let clip = host
-                .as_deref()
-                .and_then(|h| h.snapshot.client(slot))
-                .map_or(-1, |c| {
-                    if wid <= 0 {
-                        c.clip
-                    } else {
-                        u8::try_from(wid)
-                            .ok()
-                            .and_then(|w| c.weapon_clips.get(&w).copied())
-                            .unwrap_or(-1)
-                    }
-                });
-            Ok(PyVal::Int(i64::from(clip)))
+            let id = args.int_or(vm, "weapon_id", 0)?;
+            let client = host.as_deref().and_then(|h| h.snapshot.client(slot));
+            let clip = client.and_then(|c| match u8::try_from(id) {
+                Ok(0) => Some(c.clip),
+                Ok(id) => c.weapon_clips.get(&id).copied(),
+                Err(_) => None,
+            });
+            Ok(PyVal::Int(clip.unwrap_or(-1).into()))
         }
         "bpammo_of" | "get_bpammo" => {
-            let wid = args.first().and_then(PyVal::as_int).unwrap_or(0);
-            let ammo = host
-                .as_deref()
-                .and_then(|h| h.snapshot.client(slot))
-                .map_or(0, |c| {
-                    if wid <= 0 {
-                        c.bpammo
-                    } else {
-                        u8::try_from(wid)
-                            .ok()
-                            .and_then(|w| c.weapon_bpammo.get(&w).copied())
-                            .unwrap_or(0)
-                    }
-                });
-            Ok(PyVal::Int(i64::from(ammo)))
+            let id = args.int_or(vm, "weapon_id", 0)?;
+            let client = host.as_deref().and_then(|h| h.snapshot.client(slot));
+            let ammo = client.and_then(|c| match u8::try_from(id) {
+                Ok(0) => Some(c.bpammo),
+                Ok(id) => c.weapon_bpammo.get(&id).copied(),
+                Err(_) => None,
+            });
+            Ok(PyVal::Int(ammo.unwrap_or(0).into()))
         }
         "set_health" => {
-            let hp = args
-                .first()
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_health(hp) expects float"))?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetPlayerHealth {
-                slot,
-                health: hp as f32,
-            });
+            let health = args.float(vm, "hp")? as f32;
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::SetPlayerHealth { slot, health });
             Ok(PyVal::None)
         }
         "set_max_health" => {
-            let hp = args
-                .first()
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_max_health(hp) expects float"))?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetPlayerMaxHealth {
-                slot,
-                max_health: hp as f32,
-            });
+            let max_health = args.float(vm, "hp")? as f32;
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::SetPlayerMaxHealth { slot, max_health });
             Ok(PyVal::None)
         }
         "set_armor" => {
-            let armor = args
-                .first()
-                .or_else(|| kwargs.get("armor"))
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_armor(amount, kind) expects int")
-                })?;
-            let kind_n = args
-                .get(1)
-                .or_else(|| kwargs.get("kind"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(if armor > 0 { 2 } else { 0 });
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
+            let armor = clamp32(args.int(vm, "amount")?.max(0));
+            let kind = match args.int_or(vm, "kind", if armor > 0 { 2 } else { 0 })? {
+                kind @ 0..=2 => ArmorKind::from_i32(kind as i32),
+                kind => {
+                    let why = format!(
+                        "set_armor(): kind is Armor.NONE, Armor.KEVLAR or Armor.VESTHELM, not {kind}"
+                    );
+                    return Err(vm.runtime_err("ValueError", why));
+                }
             };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetPlayerArmor {
-                slot,
-                armor: armor.max(0) as i32,
-                kind: ArmorKind::from_i32(kind_n as i32),
-            });
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::SetPlayerArmor { slot, armor, kind });
             Ok(PyVal::None)
         }
         "set_money" => {
-            let amount = args
-                .first()
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_money(amount) expects int"))?;
-            let flash = args
-                .get(1)
-                .or_else(|| kwargs.get("flash"))
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let amount = clamp32(args.int(vm, "amount")?.max(0));
+            let flash = args.flag(vm, "flash", true);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerMoney {
                 slot,
-                amount: amount.max(0) as i32,
+                amount,
                 flash,
             });
             Ok(PyVal::None)
         }
         "add_money" => {
-            let delta = args
-                .first()
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| vm.runtime_err("TypeError", "add_money(delta) expects int"))?;
-            let flash = args
-                .get(1)
-                .or_else(|| kwargs.get("flash"))
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::AddPlayerMoney {
-                slot,
-                delta: delta as i32,
-                flash,
-            });
+            let delta = clamp32(args.int(vm, "delta")?);
+            let flash = args.flag(vm, "flash", true);
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::AddPlayerMoney { slot, delta, flash });
             Ok(PyVal::None)
         }
         "reset_score" => {
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerScore {
                 slot,
                 frags: 0,
@@ -3173,74 +2444,45 @@ fn call_player_method(
             Ok(PyVal::None)
         }
         "set_score" => {
-            let frags = args
-                .first()
-                .or_else(|| kwargs.get("frags"))
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_score(frags, deaths) expects ints")
-                })?;
-            let deaths = args
-                .get(1)
-                .or_else(|| kwargs.get("deaths"))
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_score(frags, deaths) expects ints")
-                })?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let frags = clamp32(args.int(vm, "frags")?);
+            let deaths = clamp32(args.int(vm, "deaths")?);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerScore {
                 slot,
-                frags: frags as i32,
-                deaths: deaths as i32,
+                frags,
+                deaths,
             });
             Ok(PyVal::None)
         }
         "set_team" => {
-            let team = args
-                .first()
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_team(team) expects Team int"))?;
-            let model_class = args
-                .get(1)
-                .or_else(|| kwargs.get("model_class"))
-                .and_then(PyVal::as_int)
-                .map(|n| n.clamp(0, 255) as u8);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
+            let team = args.given("team").unwrap_or(&PyVal::None);
+            let team = team_of(vm, "set_team(): team", team)?;
+            let model_class = match args.get("model_class") {
+                Some(_) => Some(args.int(vm, "model_class")?.clamp(0, 255) as u8),
+                None => None,
             };
-            require_perm(vm, h, Permission::Entities)?;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerTeam {
                 slot,
-                team: TeamKind::from_i32(team as i32),
+                team,
                 model_class,
             });
             Ok(PyVal::None)
         }
         "give_item" => {
-            let item = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "give_item(name) requires str"))?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let item = args.text(vm, "item_name")?;
+            let h = server(vm, host, Permission::Entities)?;
+            ask_first(vm, h, "item_known", &[item.as_str().into()])?;
             h.ask(EngineOp::GiveItem { slot, item });
             Ok(PyVal::None)
         }
         "give_custom_weapon" => {
-            let id_name = args
-                .first()
-                .map(|v| spec_of(vm, v).map_or_else(|| vm.val_to_str(v), |s| s.id_name))
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "give_custom_weapon(id_name) requires str")
-                })?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
+            let own = args.given("id_name").and_then(|v| spec_of(vm, v));
+            let id_name = match own {
+                Some(spec) => spec.id_name,
+                None => args.text(vm, "id_name")?,
             };
+            let h = active(vm, host)?;
             if !(h.has_perm(Permission::Weapons) || h.has_perm(Permission::Entities)) {
                 return Err(vm.runtime_err("PermissionError", "weapons permission required"));
             }
@@ -3248,108 +2490,59 @@ fn call_player_method(
             Ok(PyVal::None)
         }
         "strip_weapons" => {
-            let keep_knife = args
-                .first()
-                .or_else(|| kwargs.get("keep_knife"))
-                .is_some_and(|v| vm.is_truthy(v));
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let keep_knife = args.flag(vm, "keep_knife", false);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::StripUserWeapons { slot });
             if keep_knife {
-                h.ask(EngineOp::GiveItem {
-                    slot,
-                    item: "weapon_knife".to_string(),
-                });
+                let item = "weapon_knife".to_string();
+                h.ask(EngineOp::GiveItem { slot, item });
             }
             Ok(PyVal::None)
         }
         "set_weapon_clip" => {
-            let wid = args
-                .first()
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
-            let clip = args.get(1).and_then(PyVal::as_int).unwrap_or(0).max(0) as i32;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let weapon_id = weapon_number(vm, &args)?;
+            let clip = clamp32(args.int(vm, "clip")?.max(0));
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetWeaponClip {
                 slot,
-                weapon_id: wid,
+                weapon_id,
                 clip,
             });
             Ok(PyVal::None)
         }
         "set_bpammo" => {
-            let wid = args
-                .first()
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
-            let amount = args.get(1).and_then(PyVal::as_int).unwrap_or(0).max(0) as i32;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let weapon_id = weapon_number(vm, &args)?;
+            let amount = clamp32(args.int(vm, "amount")?.max(0));
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetUserBpAmmo {
                 slot,
-                weapon_id: wid,
+                weapon_id,
                 amount,
             });
             Ok(PyVal::None)
         }
         "set_defuser" => {
-            let has = args.first().map(|v| vm.is_truthy(v)).unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let has = args.flag(vm, "has", true);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetUserDefuser { slot, has });
             Ok(PyVal::None)
         }
         "set_nvg" => {
-            let has = args.first().map(|v| vm.is_truthy(v)).unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let has = args.flag(vm, "has", true);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetUserNvg { slot, has });
             Ok(PyVal::None)
         }
         "drop_slot" => {
-            let inv_slot = args
-                .first()
-                .and_then(PyVal::as_int)
-                .ok_or_else(|| vm.runtime_err("TypeError", "drop_slot(slot_num) expects int"))?
-                .clamp(0, 255) as u8;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let inv_slot = args.int(vm, "inv_slot")?.clamp(0, 255) as u8;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::DropSlot { slot, inv_slot });
             Ok(PyVal::None)
         }
         "slap" => {
-            let power = args
-                .first()
-                .or_else(|| kwargs.get("damage"))
-                .or_else(|| kwargs.get("power"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .max(0) as i32;
-            let random_dir = args
-                .get(1)
-                .or_else(|| kwargs.get("random_dir"))
-                .or_else(|| kwargs.get("random_vel"))
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let power = clamp32(args.int_or(vm, "damage", 0)?.max(0));
+            let random_dir = args.flag(vm, "random_dir", true);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SlapPlayer {
                 slot,
                 power,
@@ -3358,14 +2551,8 @@ fn call_player_method(
             Ok(PyVal::None)
         }
         "slay" => {
-            let preserve_frags = args
-                .first()
-                .or_else(|| kwargs.get("preserve_frags"))
-                .is_some_and(|v| vm.is_truthy(v));
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let preserve_frags = args.flag(vm, "preserve_frags", false);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SlayPlayer {
                 slot,
                 preserve_frags,
@@ -3373,391 +2560,176 @@ fn call_player_method(
             Ok(PyVal::None)
         }
         "respawn" => {
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::RespawnPlayer { slot });
             Ok(PyVal::None)
         }
         "damage" => {
-            let amount = args
-                .first()
-                .or_else(|| kwargs.get("damage"))
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| {
-                    vm.runtime_err("TypeError", "player.damage(amount) expects float")
-                })?;
-            let attacker = args
-                .get(1)
-                .or_else(|| kwargs.get("attacker"))
-                .and_then(|v| extract_opt_slot(vm, v));
-            let bits = args
-                .get(2)
-                .or_else(|| kwargs.get("bits"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0) as u32;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let damage = args.float(vm, "amount")?.max(0.0) as f32;
+            let attacker = args.slot_or_none(vm, "attacker")?;
+            let bits = args.int_or(vm, "bits", 0)? as u32;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::DamagePlayer {
                 victim: slot,
                 attacker,
-                damage: amount.max(0.0) as f32,
+                damage,
                 bits,
             });
             Ok(PyVal::None)
         }
         "set_godmode" => {
-            let enabled = args.first().map(|v| vm.is_truthy(v)).unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let enabled = args.flag(vm, "enabled", true);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerGodmode { slot, enabled });
             Ok(PyVal::None)
         }
         "set_noclip" => {
-            let enabled = args.first().map(|v| vm.is_truthy(v)).unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let enabled = args.flag(vm, "enabled", true);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerNoclip { slot, enabled });
             Ok(PyVal::None)
         }
         "set_maxspeed" => {
-            let maxspeed =
-                args.first().and_then(PyVal::as_float).ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_maxspeed(speed) expects float")
-                })? as f32;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let maxspeed = args.float(vm, "speed")? as f32;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerMaxspeed { slot, maxspeed });
             Ok(PyVal::None)
         }
         "set_gravity" => {
-            let gravity = args
-                .first()
-                .and_then(PyVal::as_float)
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_gravity(g) expects float"))?
-                as f32;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let gravity = args.float(vm, "gravity")? as f32;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerGravity { slot, gravity });
             Ok(PyVal::None)
         }
         "set_footsteps" => {
-            let silent = args
-                .first()
-                .or_else(|| kwargs.get("silent"))
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let silent = args.flag(vm, "silent", true);
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::SetPlayerFootsteps { slot, silent });
             Ok(PyVal::None)
         }
         "set_rendering" => {
-            // Supports both (fx, rgb=(r,g,b), mode=0, amount=255) AND (fx, r, g, b, mode, amount)
-            let fx = args
-                .first()
-                .or_else(|| kwargs.get("fx"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
-            let (rgb, mode, amount) = if args.len() >= 6 {
-                let r = args[1].as_int().unwrap_or(255).clamp(0, 255) as u8;
-                let g = args[2].as_int().unwrap_or(255).clamp(0, 255) as u8;
-                let b = args[3].as_int().unwrap_or(255).clamp(0, 255) as u8;
-                let mode = args[4].as_int().unwrap_or(0).clamp(0, 255) as u8;
-                let amt = args[5].as_int().unwrap_or(255).clamp(0, 255) as u8;
-                ([r, g, b], mode, amt)
-            } else {
-                let rgb = if let Some(c) = args
-                    .get(1)
-                    .or_else(|| kwargs.get("rgb"))
-                    .or_else(|| kwargs.get("color"))
-                {
-                    extract_rgb(vm, c)?
-                } else {
-                    let r = kwargs
-                        .get("r")
-                        .and_then(PyVal::as_int)
-                        .unwrap_or(255)
-                        .clamp(0, 255) as u8;
-                    let g = kwargs
-                        .get("g")
-                        .and_then(PyVal::as_int)
-                        .unwrap_or(255)
-                        .clamp(0, 255) as u8;
-                    let b = kwargs
-                        .get("b")
-                        .and_then(PyVal::as_int)
-                        .unwrap_or(255)
-                        .clamp(0, 255) as u8;
-                    [r, g, b]
-                };
-                let mode = args
-                    .get(2)
-                    .or_else(|| kwargs.get("mode"))
-                    .and_then(PyVal::as_int)
-                    .unwrap_or(0)
-                    .clamp(0, 255) as u8;
-                let amount = args
-                    .get(3)
-                    .or_else(|| kwargs.get("amount"))
-                    .and_then(PyVal::as_int)
-                    .unwrap_or(255)
-                    .clamp(0, 255) as u8;
-                (rgb, mode, amount)
-            };
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetPlayerRendering {
+            let op = EngineOp::SetPlayerRendering {
                 slot,
-                fx,
-                rgb,
-                mode,
-                amount,
-            });
+                fx: args.byte_or(vm, "fx", 0, 0)?,
+                rgb: args.rgb_or(vm, "rgb", [255; 3])?,
+                mode: args.byte_or(vm, "mode", 0, 0)?,
+                amount: args.byte_or(vm, "amount", 255, 0)?,
+            };
+            server(vm, host, Permission::Entities)?.ask(op);
             Ok(PyVal::None)
         }
         "set_model" => {
-            let model = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_model(name) requires str"))?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let model = args.text(vm, "model")?;
+            let h = server(vm, host, Permission::Entities)?;
+            ask_first(vm, h, "player_model_known", &[model.as_str().into()])?;
             h.ask(EngineOp::SetPlayerModel { slot, model });
             Ok(PyVal::None)
         }
         "reset_model" => {
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
+            let h = server(vm, host, Permission::Entities)?;
             h.ask(EngineOp::ResetPlayerModel { slot });
             Ok(PyVal::None)
         }
         "set_angles" => {
-            let angles = extract_vec3(
-                vm,
-                args.first().ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_angles(angles) requires 3-tuple")
-                })?,
-            )?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetAngles {
-                index: ent_idx,
-                angles,
-            });
+            let angles = args.place(vm, "angles")?;
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::SetAngles { index, angles });
             Ok(PyVal::None)
         }
         "set_origin" => {
-            let origin = extract_vec3(
-                vm,
-                args.first().ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_origin(origin) requires 3-tuple")
-                })?,
-            )?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetOrigin {
-                index: ent_idx,
-                origin,
-            });
+            let origin = args.place(vm, "origin")?;
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::SetOrigin { index, origin });
             Ok(PyVal::None)
         }
         "set_velocity" => {
-            let velocity = extract_vec3(
-                vm,
-                args.first().ok_or_else(|| {
-                    vm.runtime_err("TypeError", "set_velocity(vel) requires 3-tuple")
-                })?,
-            )?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ask(EngineOp::SetVelocity {
-                index: ent_idx,
-                velocity,
-            });
+            let velocity = args.place(vm, "velocity")?;
+            let h = server(vm, host, Permission::Entities)?;
+            h.ask(EngineOp::SetVelocity { index, velocity });
             Ok(PyVal::None)
         }
         "chat" | "say" => {
-            let text = args.first().map(|v| vm.val_to_str(v)).unwrap_or_default();
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
-            h.ask(EngineOp::SayText {
-                slot: Some(slot),
-                text,
-            });
+            let text = args.text(vm, "text")?;
+            let h = server(vm, host, Permission::Messages)?;
+            let slot = Some(slot);
+            h.ask(EngineOp::SayText { slot, text });
             Ok(PyVal::None)
         }
         "print" | "console" => {
-            let text = args.first().map(|v| vm.val_to_str(v)).unwrap_or_default();
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
+            let text = args.text(vm, "text")?;
+            let h = server(vm, host, Permission::Messages)?;
             h.ask(EngineOp::PrintClient { slot, text });
             Ok(PyVal::None)
         }
         "center_print" => {
-            let text = args.first().map(|v| vm.val_to_str(v)).unwrap_or_default();
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
-            h.ask(EngineOp::CenterPrint {
-                slot: Some(slot),
-                text,
-            });
+            let text = args.text(vm, "text")?;
+            let h = server(vm, host, Permission::Messages)?;
+            let slot = Some(slot);
+            h.ask(EngineOp::CenterPrint { slot, text });
             Ok(PyVal::None)
         }
-        "hud" => emit_hud_message(vm, Some(slot), &args, &kwargs, host),
-        "dhud" => emit_dhud_message(vm, Some(slot), &args, &kwargs, host),
+        "hud" => emit_hud_message(vm, Some(slot), &args, host),
+        "dhud" => emit_dhud_message(vm, Some(slot), &args, host),
         "show_motd" => {
-            let title = args
-                .first()
-                .or_else(|| kwargs.get("title"))
-                .map(|v| vm.val_to_str(v))
-                .unwrap_or_default();
-            let body = args
-                .get(1)
-                .or_else(|| kwargs.get("body"))
-                .or_else(|| kwargs.get("html"))
-                .map(|v| vm.val_to_str(v))
-                .unwrap_or_default();
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
+            let (title, body) = (args.text(vm, "title")?, args.text(vm, "body")?);
+            let h = server(vm, host, Permission::Messages)?;
             h.ask(EngineOp::ShowMotd(ShowMotdSpec { slot, title, body }));
             Ok(PyVal::None)
         }
-        "screen_fade" => emit_screen_fade(vm, Some(slot), &args, &kwargs, host),
-        "screen_shake" => emit_screen_shake(vm, Some(slot), &args, &kwargs, host),
+        "screen_fade" => emit_screen_fade(vm, Some(slot), &args, host),
+        "screen_shake" => emit_screen_shake(vm, Some(slot), &args, host),
         "plain_hud" => {
-            let arg = |i: usize, name: &str| args.get(i).or_else(|| kwargs.get(name));
-            let text = arg(0, "text").map(|v| vm.val_to_str(v)).unwrap_or_default();
-            let at = |i, name, or: f64| arg(i, name).and_then(PyVal::as_float).unwrap_or(or) as f32;
-            let (x, y) = (at(1, "x", -1.0), at(2, "y", 0.02));
-            let rgb = kwargs
-                .get("rgb")
-                .map(|v| extract_rgb(vm, v))
-                .transpose()?
-                .unwrap_or([255, 176, 0]);
-            let channel = kwargs.get("channel").and_then(PyVal::as_int).unwrap_or(4);
+            let channel = args.int_or(vm, "channel", 4)?;
             if !(1..=4).contains(&channel) {
                 return Err(vm.runtime_err("ValueError", "channel must be 1 to 4"));
             }
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
-            h.ask(EngineOp::PlainHud(PlainHudSpec {
+            let spec = PlainHudSpec {
                 slot,
                 channel: channel as u8,
-                x,
-                y,
-                rgb,
-                text,
-            }));
+                x: args.float_or(vm, "x", -1.0)? as f32,
+                y: args.float_or(vm, "y", 0.02)? as f32,
+                rgb: args.rgb_or(vm, "rgb", [255, 176, 0])?,
+                text: args.text(vm, "text")?,
+            };
+            let h = server(vm, host, Permission::Messages)?;
+            h.ask(EngineOp::PlainHud(spec));
             Ok(PyVal::None)
         }
         "bar_time" => {
-            let seconds = args
-                .first()
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .clamp(0, i64::from(u16::MAX)) as u16;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Messages)?;
+            let seconds = args.int(vm, "seconds")?.clamp(0, u16::MAX.into()) as u16;
+            let h = server(vm, host, Permission::Messages)?;
             h.ask(EngineOp::BarTime(BarTimeSpec { slot, seconds }));
             Ok(PyVal::None)
         }
         "show_menu" => {
-            let Some(PyVal::Handle(menu_id)) = args.first() else {
-                return Err(vm.runtime_err("TypeError", "show_menu(menu) expects Menu"));
+            let menu = match args.given("menu") {
+                Some(PyVal::Handle(id)) => *id,
+                other => {
+                    let given = other.unwrap_or(&PyVal::None);
+                    return Err(signature::not(vm, "show_menu(): menu", "a Menu", given));
+                }
             };
-            let page = args
-                .get(1)
-                .or_else(|| kwargs.get("page"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(0)
-                .max(0) as u16;
-            let time_sec = args
-                .get(2)
-                .or_else(|| kwargs.get("time"))
-                .and_then(PyVal::as_int)
-                .unwrap_or(-1)
-                .clamp(-1, 127) as i8;
-            show_menu_to_slot(vm, *menu_id, slot, page, time_sec, host)
+            let page_and_time = page_and_time(vm, &args)?;
+            show_menu_to_slot(vm, menu, slot, page_and_time, host)
         }
         "emit_sound" => {
-            let sample = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "emit_sound(sample) requires str"))?;
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Sound)?;
-            h.ask(emit_sound(ent_idx, sample, args.get(1..), &kwargs));
-            Ok(PyVal::None)
+            let h = server(vm, host, Permission::Sound)?;
+            emit_sound(vm, index, &args, h)
         }
         "kick" => {
-            let reason = args
-                .first()
-                .or_else(|| kwargs.get("reason"))
-                .map(|v| vm.val_to_str(v))
-                .unwrap_or_default();
-            let Some(h) = host else {
-                return Err(vm.runtime_err("RuntimeError", "no active host context"));
-            };
-            require_perm(vm, h, Permission::Commands)?;
+            let reason = args.text_or(vm, "reason", "");
+            let h = server(vm, host, Permission::Commands)?;
             h.ask(EngineOp::Kick { slot, reason });
             Ok(PyVal::None)
         }
         "set_lang" => {
-            let code = args
-                .first()
-                .map(|v| vm.val_to_str(v))
-                .ok_or_else(|| vm.runtime_err("TypeError", "set_lang(code) requires str"))?;
+            let code = args.text(vm, "code")?;
             let Some(h) = host else {
                 return Ok(PyVal::Bool(false));
             };
-            let ok = h
-                .services
-                .lock()
-                .lang
-                .set_player_lang(slot, None, &code)
-                .is_some();
-            Ok(PyVal::Bool(ok))
+            let mut services = h.services.lock();
+            let taken = services.lang.set_player_lang(slot, None, &code);
+            Ok(PyVal::Bool(taken.is_some()))
         }
         _ => Err(vm.runtime_err(
             "AttributeError",
@@ -3769,267 +2741,112 @@ fn call_player_method(
 fn translate_for_slot(
     vm: &PyVm,
     slot: Option<u8>,
-    key: &str,
-    pos_args: &[PyVal],
-    kwargs: &BTreeMap<String, PyVal>,
+    args: &Args<'_>,
     host: Option<&HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
+    let key = args.text(vm, "key")?;
     let Some(h) = host else {
-        return Ok(PyVal::Str(key.to_string()));
+        return Ok(PyVal::Str(key));
     };
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(pos_args.len() + kwargs.len());
-    for (idx, v) in pos_args.iter().enumerate() {
-        pairs.push((idx.to_string(), vm.val_to_str(v)));
-    }
-    for (k, v) in kwargs {
-        pairs.push((k.clone(), vm.val_to_str(v)));
-    }
-    let borrowed: Vec<(&str, &str)> = pairs
+    let places = args.rest.iter().enumerate();
+    let places = places.map(|(at, value)| (at.to_string(), vm.val_to_str(value)));
+    let named = args.named.iter();
+    let named = named.map(|(name, value)| (name.clone(), vm.val_to_str(value)));
+    let given: Vec<(String, String)> = places.chain(named).collect();
+    let given: Vec<_> = given
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let svc = h.services.lock();
-    Ok(PyVal::Str(svc.lang.tr(slot, key, &borrowed)))
+    let services = h.services.lock();
+    Ok(PyVal::Str(services.lang.tr(slot, &key, &given)))
+}
+
+/// A time in seconds, never below 0.
+fn seconds_or(vm: &PyVm, args: &Args<'_>, name: &str, usual: f64) -> Result<f32, PyError> {
+    Ok(args.float_or(vm, name, usual)?.max(0.0) as f32)
 }
 
 fn emit_hud_message(
     vm: &PyVm,
     slot: Option<u8>,
-    args: &[PyVal],
-    kwargs: &BTreeMap<String, PyVal>,
+    args: &Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let text = args
-        .first()
-        .or_else(|| kwargs.get("text"))
-        .map(|v| vm.val_to_str(v))
-        .unwrap_or_default();
-    let x = args
-        .get(1)
-        .or_else(|| kwargs.get("x"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(-1.0) as f32;
-    let y = args
-        .get(2)
-        .or_else(|| kwargs.get("y"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.35) as f32;
-    let channel = kwargs
-        .get("channel")
-        .and_then(PyVal::as_int)
-        .unwrap_or(1)
-        .clamp(0, 4) as u8;
-    let rgba1 = kwargs
-        .get("rgba")
-        .or_else(|| kwargs.get("rgba1"))
-        .or_else(|| kwargs.get("color"))
-        .map(|v| extract_rgba(vm, v))
-        .transpose()?
-        .unwrap_or([255, 255, 255, 255]);
-    let rgba2 = kwargs
-        .get("rgba2")
-        .map(|v| extract_rgba(vm, v))
-        .transpose()?
-        .unwrap_or(rgba1);
-    let effect = kwargs
-        .get("effect")
-        .and_then(PyVal::as_int)
-        .unwrap_or(0)
-        .clamp(0, 255) as u8;
-    let fadein = kwargs
-        .get("fadein")
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.1)
-        .max(0.0) as f32;
-    let hold = kwargs
-        .get("hold")
-        .and_then(PyVal::as_float)
-        .unwrap_or(2.0)
-        .max(0.0) as f32;
-    let fadeout = kwargs
-        .get("fadeout")
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.2)
-        .max(0.0) as f32;
-    let fxtime = kwargs
-        .get("fxtime")
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.0)
-        .max(0.0) as f32;
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "no active host context"));
-    };
-    require_perm(vm, h, Permission::Messages)?;
-    h.ask(EngineOp::HudMessage(HudMessageSpec {
+    let rgba1 = args.rgba_or(vm, "rgba", [255; 4])?;
+    let spec = HudMessageSpec {
         slot,
-        channel,
-        x,
-        y,
+        channel: args.int_or(vm, "channel", 1)?.clamp(0, 4) as u8,
+        x: args.float_or(vm, "x", -1.0)? as f32,
+        y: args.float_or(vm, "y", 0.35)? as f32,
         rgba1,
-        rgba2,
-        effect,
-        fadein,
-        hold,
-        fadeout,
-        fxtime,
-        text,
-    }));
+        rgba2: args.rgba_or(vm, "rgba2", rgba1)?,
+        effect: args.byte_or(vm, "effect", 0, 0)?,
+        fadein: seconds_or(vm, args, "fadein", 0.1)?,
+        hold: seconds_or(vm, args, "hold", 2.0)?,
+        fadeout: seconds_or(vm, args, "fadeout", 0.2)?,
+        fxtime: seconds_or(vm, args, "fxtime", 0.0)?,
+        text: args.text(vm, "text")?,
+    };
+    let h = server(vm, host, Permission::Messages)?;
+    h.ask(EngineOp::HudMessage(spec));
     Ok(PyVal::None)
 }
 
 fn emit_dhud_message(
     vm: &PyVm,
     slot: Option<u8>,
-    args: &[PyVal],
-    kwargs: &BTreeMap<String, PyVal>,
+    args: &Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let text = args
-        .first()
-        .or_else(|| kwargs.get("text"))
-        .map(|v| vm.val_to_str(v))
-        .unwrap_or_default();
-    let x = args
-        .get(1)
-        .or_else(|| kwargs.get("x"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(-1.0) as f32;
-    let y = args
-        .get(2)
-        .or_else(|| kwargs.get("y"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.25) as f32;
-    let rgb = kwargs
-        .get("rgb")
-        .or_else(|| kwargs.get("color"))
-        .map(|v| extract_rgb(vm, v))
-        .transpose()?
-        .unwrap_or([255, 255, 255]);
-    let effect = kwargs
-        .get("effect")
-        .and_then(PyVal::as_int)
-        .unwrap_or(0)
-        .clamp(0, 255) as u8;
-    let fadein = kwargs
-        .get("fadein")
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.1)
-        .max(0.0) as f32;
-    let hold = kwargs
-        .get("hold")
-        .and_then(PyVal::as_float)
-        .unwrap_or(2.0)
-        .max(0.0) as f32;
-    let fadeout = kwargs
-        .get("fadeout")
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.2)
-        .max(0.0) as f32;
-    let fxtime = kwargs
-        .get("fxtime")
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.0)
-        .max(0.0) as f32;
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "no active host context"));
-    };
-    require_perm(vm, h, Permission::Messages)?;
-    h.ask(EngineOp::DhudMessage(DhudMessageSpec {
+    let spec = DhudMessageSpec {
         slot,
-        x,
-        y,
-        rgb,
-        effect,
-        fadein,
-        hold,
-        fadeout,
-        fxtime,
-        text,
-    }));
+        x: args.float_or(vm, "x", -1.0)? as f32,
+        y: args.float_or(vm, "y", 0.25)? as f32,
+        rgb: args.rgb_or(vm, "rgb", [255; 3])?,
+        effect: args.byte_or(vm, "effect", 0, 0)?,
+        fadein: seconds_or(vm, args, "fadein", 0.1)?,
+        hold: seconds_or(vm, args, "hold", 2.0)?,
+        fadeout: seconds_or(vm, args, "fadeout", 0.2)?,
+        fxtime: seconds_or(vm, args, "fxtime", 0.0)?,
+        text: args.text(vm, "text")?,
+    };
+    let h = server(vm, host, Permission::Messages)?;
+    h.ask(EngineOp::DhudMessage(spec));
     Ok(PyVal::None)
 }
 
 fn emit_screen_fade(
     vm: &PyVm,
     slot: Option<u8>,
-    args: &[PyVal],
-    kwargs: &BTreeMap<String, PyVal>,
+    args: &Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let duration_sec = args
-        .first()
-        .or_else(|| kwargs.get("duration"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.5)
-        .max(0.0) as f32;
-    let hold_sec = args
-        .get(1)
-        .or_else(|| kwargs.get("hold"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(0.1)
-        .max(0.0) as f32;
-    let flags = args
-        .get(2)
-        .or_else(|| kwargs.get("flags"))
-        .and_then(PyVal::as_int)
-        .unwrap_or(0)
-        .clamp(0, i64::from(u16::MAX)) as u16;
-    let rgba = args
-        .get(3)
-        .or_else(|| kwargs.get("rgba"))
-        .or_else(|| kwargs.get("color"))
-        .map(|v| extract_rgba(vm, v))
-        .transpose()?
-        .unwrap_or([0, 0, 0, 128]);
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "no active host context"));
-    };
-    require_perm(vm, h, Permission::Messages)?;
-    h.ask(EngineOp::ScreenFade(ScreenFadeSpec {
+    let spec = ScreenFadeSpec {
         slot,
-        duration_sec,
-        hold_sec,
-        flags,
-        rgba,
-    }));
+        duration_sec: seconds_or(vm, args, "duration", 0.5)?,
+        hold_sec: seconds_or(vm, args, "hold", 0.1)?,
+        flags: args.int_or(vm, "flags", 0)?.clamp(0, u16::MAX.into()) as u16,
+        rgba: args.rgba_or(vm, "rgba", [0, 0, 0, 128])?,
+    };
+    let h = server(vm, host, Permission::Messages)?;
+    h.ask(EngineOp::ScreenFade(spec));
     Ok(PyVal::None)
 }
 
 fn emit_screen_shake(
     vm: &PyVm,
     slot: Option<u8>,
-    args: &[PyVal],
-    kwargs: &BTreeMap<String, PyVal>,
+    args: &Args<'_>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let amplitude = args
-        .first()
-        .or_else(|| kwargs.get("amplitude"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(4.0)
-        .max(0.0) as f32;
-    let duration_sec = args
-        .get(1)
-        .or_else(|| kwargs.get("duration"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(1.0)
-        .max(0.0) as f32;
-    let frequency = args
-        .get(2)
-        .or_else(|| kwargs.get("frequency"))
-        .and_then(PyVal::as_float)
-        .unwrap_or(2.0)
-        .max(0.0) as f32;
-    let Some(h) = host else {
-        return Err(vm.runtime_err("RuntimeError", "no active host context"));
-    };
-    require_perm(vm, h, Permission::Messages)?;
-    h.ask(EngineOp::ScreenShake(ScreenShakeSpec {
+    let spec = ScreenShakeSpec {
         slot,
-        amplitude,
-        duration_sec,
-        frequency,
-    }));
+        amplitude: seconds_or(vm, args, "amplitude", 4.0)?,
+        duration_sec: seconds_or(vm, args, "duration", 1.0)?,
+        frequency: seconds_or(vm, args, "frequency", 32.0)?,
+    };
+    let h = server(vm, host, Permission::Messages)?;
+    h.ask(EngineOp::ScreenShake(spec));
     Ok(PyVal::None)
 }
 
@@ -4061,6 +2878,12 @@ pub fn build_hook_event(
             Some(e) => PyVal::Handle(vm.alloc(HeapObj::Native(NativeObjKind::Entity(e)))?),
             None => PyVal::None,
         })
+    };
+
+    // What the game decides is not known in pre, unless a plugin before this one said it.
+    let known_after = |value: i32| match phase {
+        HookPhase::Pre => ev.new_i32.map_or(PyVal::None, |x| PyVal::Bool(x != 0)),
+        HookPhase::Post => PyVal::Bool(value != 0),
     };
 
     match hook {
@@ -4233,7 +3056,11 @@ pub fn build_hook_event(
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
             fields.insert("team".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
-            fields.insert("spot".to_string(), PyVal::None);
+            let spot = match ev.new_i32 {
+                Some(index) => make_entity(vm, index)?,
+                None => PyVal::None,
+            };
+            fields.insert("spot".to_string(), spot);
         }
         HookId::RoundEndCheck => {}
         HookId::EntityUse => {
@@ -4409,10 +3236,12 @@ pub fn build_hook_event(
                 "weapon_id".to_string(),
                 PyVal::Int(i64::from(ev.i32_args[1])),
             );
-            fields.insert(
-                "ent_index".to_string(),
-                PyVal::Int(i64::from(ev.i32_args[2])),
-            );
+            // In pre there is no grenade yet.
+            let thrown = match ev.i32_args[2] {
+                index @ 1.. => PyVal::Int(index.into()),
+                _ => PyVal::None,
+            };
+            fields.insert("ent_index".to_string(), thrown);
         }
         HookId::ClientCommand => {
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
@@ -4459,11 +3288,15 @@ pub fn build_hook_event(
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
             fields.insert("send_weapons".to_string(), PyVal::Bool(ev.i32_args[1] != 0));
-            fields.insert(
-                "viewmodel".to_string(),
-                PyVal::Int(i64::from(ev.i32_args[2])),
-            );
-            fields.insert("fov".to_string(), PyVal::Float(f64::from(ev.f32_args[0])));
+            // Before the game worked them out there is only what a plugin wrote.
+            let (viewmodel, fov) = match phase {
+                HookPhase::Pre => (ev.new_i32, ev.new_f32),
+                HookPhase::Post => (Some(ev.i32_args[2]), Some(ev.f32_args[0])),
+            };
+            let viewmodel = viewmodel.map_or(PyVal::None, |x| PyVal::Int(x.into()));
+            fields.insert("viewmodel".to_string(), viewmodel);
+            let fov = fov.map_or(PyVal::None, |x| PyVal::Float(x.into()));
+            fields.insert("fov".to_string(), fov);
             fields.insert("fields".to_string(), crate::live::fields(vm)?);
         }
         HookId::GetWeaponData => {
@@ -4473,7 +3306,7 @@ pub fn build_hook_event(
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
             fields.insert("send_weapons".to_string(), PyVal::Bool(ev.i32_args[1] != 0));
-            fields.insert("has_data".to_string(), PyVal::Bool(ev.i32_args[2] != 0));
+            fields.insert("has_data".to_string(), known_after(ev.i32_args[2]));
         }
         HookId::AddToFullPack => {
             if let Ok(s) = u8::try_from(ev.i32_args[0]) {
@@ -4496,7 +3329,7 @@ pub fn build_hook_event(
             );
             fields.insert("in_pvs".to_string(), PyVal::Bool(ev.i32_args[3] != 0));
             fields.insert("is_self".to_string(), PyVal::Bool(ev.i32_args[4] != 0));
-            fields.insert("included".to_string(), PyVal::Bool(ev.i32_args[5] != 0));
+            fields.insert("included".to_string(), known_after(ev.i32_args[5]));
             fields.insert("classname".to_string(), PyVal::Str(ev.str_args[0].clone()));
             fields.insert("fields".to_string(), crate::live::fields(vm)?);
         }
@@ -4527,11 +3360,9 @@ pub fn build_hook_event(
         phase,
         fields,
         single_player_slot,
-        mutated_damage: None,
-        mutated_hitgroup: None,
-        mutated_message: None,
-        mutated_price: None,
-        mutated_should_collide: None,
+        new_int: None,
+        new_float: None,
+        new_text: None,
     })))
 }
 
@@ -4540,39 +3371,39 @@ pub(crate) fn require_perm(
     host: &HostBridge<'_>,
     perm: Permission,
 ) -> Result<(), PyError> {
-    if host.has_perm(perm) {
-        Ok(())
-    } else {
-        Err(vm.runtime_err(
-            "PermissionError",
-            format!("missing required permission '{}'", perm.as_str()),
-        ))
+    match host.has_perm(perm) {
+        true => Ok(()),
+        false => Err(missing_perm(vm, perm)),
     }
 }
 
-/// The sound of `emit_sound(..., channel=0, volume=1.0, attenuation=0.8, pitch=100)`; `rest` are the
-/// arguments after the name of the sound.
+fn missing_perm(vm: &PyVm, perm: Permission) -> PyError {
+    let why = format!("missing required permission '{}'", perm.as_str());
+    vm.runtime_err("PermissionError", why)
+}
+
+/// `emit_sound(..., channel=0, volume=1.0, attenuation=0.8, pitch=100)` of an entity.
 fn emit_sound(
+    vm: &mut PyVm,
     ent_index: u16,
-    sample: String,
-    rest: Option<&[PyVal]>,
-    kwargs: &BTreeMap<String, PyVal>,
-) -> EngineOp {
-    let number = |at: usize, name: &str, usual: f64, least: f64, most: f64| {
-        let given = rest
-            .and_then(|rest| rest.get(at))
-            .or_else(|| kwargs.get(name));
-        let given = given.and_then(PyVal::as_float).filter(|x| x.is_finite());
-        given.unwrap_or(usual).clamp(least, most)
+    args: &Args<'_>,
+    h: &mut HostBridge<'_>,
+) -> Result<PyVal, PyError> {
+    let number = |name: &str, usual: f64, least: f64, most: f64| {
+        Ok(args.float_or(vm, name, usual)?.clamp(least, most))
     };
-    EngineOp::EmitSound {
+    let op = EngineOp::EmitSound {
         ent_index,
-        sample,
-        channel: number(0, "channel", 0.0, 0.0, 255.0) as u8,
-        volume: number(1, "volume", 1.0, 0.0, 1.0) as f32,
-        attenuation: number(2, "attenuation", SOUND_ATTENUATION.into(), 0.0, 4.0) as f32,
-        pitch: number(3, "pitch", SOUND_PITCH.into(), 1.0, 255.0) as u8,
-    }
+        sample: args.text(vm, "sample")?,
+        channel: number("channel", 0.0, 0.0, 255.0)? as u8,
+        volume: number("volume", 1.0, 0.0, 1.0)? as f32,
+        attenuation: number("attenuation", SOUND_ATTENUATION.into(), 0.0, 4.0)? as f32,
+        pitch: number("pitch", SOUND_PITCH.into(), 1.0, 255.0)? as u8,
+    };
+    let sample = args.text(vm, "sample")?;
+    ask_first(vm, h, "sound_known", &[LiveValue::Text(sample)])?;
+    h.ask(op);
+    Ok(PyVal::None)
 }
 
 /// The call that says which names a hook is for, with its first arguments.
@@ -4589,6 +3420,25 @@ fn only_call(hook: HookId) -> Option<(&'static str, Vec<LiveValue>)> {
         | HookId::Touch => Some(("class_only", vec![hook.as_name().into()])),
         _ => None,
     }
+}
+
+/// The names of `only=` for hooks about entities are those of classes: a path would never be one.
+fn check_only(vm: &PyVm, hook: HookId, only: &[String]) -> Result<(), PyError> {
+    if !matches!(only_call(hook), Some(("class_only", _))) {
+        return Ok(());
+    }
+    let Some(path) = only.iter().find(|name| name.contains(['/', '.', '*'])) else {
+        return Ok(());
+    };
+    let hint = match hook {
+        HookId::EntitySound => "; compare a sound with ev.sample in the function",
+        _ => "",
+    };
+    let why = format!(
+        "`only` of the hook '{}' takes classes of entities, such as \"player\", not '{path}'{hint}",
+        hook.as_name()
+    );
+    Err(vm.runtime_err("ValueError", why))
 }
 
 fn parse_hook_id(vm: &PyVm, val: &PyVal) -> Result<HookId, PyError> {
@@ -4608,7 +3458,10 @@ fn parse_hook_phase(vm: &PyVm, val: &PyVal) -> Result<HookPhase, PyError> {
         PyVal::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
             "pre" => Ok(HookPhase::Pre),
             "post" => Ok(HookPhase::Post),
-            _ => Err(vm.runtime_err("ValueError", format!("invalid hook phase '{s}'"))),
+            _ => Err(vm.runtime_err(
+                "ValueError",
+                format!("the phase of a hook is \"pre\" or \"post\", not `{s}`"),
+            )),
         },
         _ => Err(vm.runtime_err("TypeError", "phase must be 'pre', 'post', or HookPhase")),
     }
@@ -4636,111 +3489,8 @@ fn default_phase_for_hook(hook: HookId) -> HookPhase {
     }
 }
 
-fn extract_slot(vm: &PyVm, val: &PyVal) -> Result<u8, PyError> {
-    match val {
-        PyVal::Handle(id) => match vm.heap.get(*id) {
-            Some(HeapObj::Native(NativeObjKind::Player(s))) => Ok(*s),
-            _ => Err(vm.runtime_err("TypeError", "expected Player or slot int")),
-        },
-        _ => val
-            .as_int()
-            .and_then(|n| u8::try_from(n).ok())
-            .ok_or_else(|| vm.runtime_err("TypeError", "expected Player or slot int")),
-    }
-}
-
-fn extract_opt_slot(vm: &PyVm, val: &PyVal) -> Option<u8> {
-    if matches!(val, PyVal::None) {
-        return None;
-    }
-    extract_slot(vm, val).ok()
-}
-
-fn extract_ent_index(vm: &PyVm, val: &PyVal) -> Result<u16, PyError> {
-    match val {
-        PyVal::Handle(id) => match vm.heap.get(*id) {
-            Some(HeapObj::Native(NativeObjKind::Player(s))) => Ok(u16::from(*s) + 1),
-            Some(HeapObj::Native(NativeObjKind::Entity(e))) => Ok(index_of(*e)),
-            _ => Err(vm.runtime_err("TypeError", "expected entity index, Entity, or Player")),
-        },
-        _ => val
-            .as_int()
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| vm.runtime_err("TypeError", "expected entity index")),
-    }
-}
-
 pub(crate) fn py_vec3(v: [f32; 3]) -> PyVal {
     PyVal::Tuple(v.iter().map(|&c| PyVal::Float(f64::from(c))).collect())
-}
-
-fn extract_vec3(vm: &PyVm, val: &PyVal) -> Result<[f32; 3], PyError> {
-    let items = vm.to_vec(val)?;
-    if items.len() != 3 {
-        return Err(vm.runtime_err("ValueError", "expected 3D vector (x, y, z)"));
-    }
-    let x = items[0]
-        .as_float()
-        .ok_or_else(|| vm.runtime_err("TypeError", "vector component must be numeric"))?
-        as f32;
-    let y = items[1]
-        .as_float()
-        .ok_or_else(|| vm.runtime_err("TypeError", "vector component must be numeric"))?
-        as f32;
-    let z = items[2]
-        .as_float()
-        .ok_or_else(|| vm.runtime_err("TypeError", "vector component must be numeric"))?
-        as f32;
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        return Err(vm.runtime_err("ValueError", "vector components must be finite"));
-    }
-    Ok([x, y, z])
-}
-
-fn extract_rgb(vm: &PyVm, val: &PyVal) -> Result<[u8; 3], PyError> {
-    if let Some(packed) = val.as_int() {
-        let u = packed as u32;
-        return Ok([
-            ((u >> 16) & 0xFF) as u8,
-            ((u >> 8) & 0xFF) as u8,
-            (u & 0xFF) as u8,
-        ]);
-    }
-    let items = vm.to_vec(val)?;
-    if items.len() < 3 {
-        return Err(vm.runtime_err("ValueError", "expected (r, g, b) tuple"));
-    }
-    Ok([
-        items[0].as_int().unwrap_or(255).clamp(0, 255) as u8,
-        items[1].as_int().unwrap_or(255).clamp(0, 255) as u8,
-        items[2].as_int().unwrap_or(255).clamp(0, 255) as u8,
-    ])
-}
-
-fn extract_rgba(vm: &PyVm, val: &PyVal) -> Result<[u8; 4], PyError> {
-    if let Some(packed) = val.as_int() {
-        let u = packed as u32;
-        return Ok([
-            ((u >> 24) & 0xFF) as u8,
-            ((u >> 16) & 0xFF) as u8,
-            ((u >> 8) & 0xFF) as u8,
-            (u & 0xFF) as u8,
-        ]);
-    }
-    let items = vm.to_vec(val)?;
-    if items.len() < 3 {
-        return Err(vm.runtime_err("ValueError", "expected (r, g, b[, a]) tuple"));
-    }
-    Ok([
-        items[0].as_int().unwrap_or(255).clamp(0, 255) as u8,
-        items[1].as_int().unwrap_or(255).clamp(0, 255) as u8,
-        items[2].as_int().unwrap_or(255).clamp(0, 255) as u8,
-        items
-            .get(3)
-            .and_then(PyVal::as_int)
-            .unwrap_or(255)
-            .clamp(0, 255) as u8,
-    ])
 }
 
 pub(crate) fn py_of_rpc(value: RpcValue) -> PyVal {
@@ -4752,26 +3502,14 @@ pub(crate) fn py_of_rpc(value: RpcValue) -> PyVal {
     }
 }
 
-/// The `description=` and `flags=` of a command decorator.
-fn command_about(vm: &PyVm, kwargs: &BTreeMap<String, PyVal>) -> Result<(String, u32), PyError> {
-    let description = kwargs.get("description");
-    let description = description.map_or_else(String::new, |v| vm.val_to_str(v));
-    let flags = match kwargs.get("flags") {
-        None | Some(PyVal::None) => 0,
-        Some(value) => value
-            .as_int()
-            .and_then(|x| u32::try_from(x).ok())
-            .ok_or_else(|| vm.runtime_err("TypeError", "flags takes ADMIN_* numbers"))?,
-    };
-    Ok((description, flags))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::methods;
+    use std::collections::BTreeSet;
+
+    use crate::signature::{LEADERBOARD, MENU, MOD, PLAYER, STORAGE, VFX};
 
     /// The names `call_<kind>_method` answers to, read from this file.
-    fn answered(kind: &str) -> Vec<&'static str> {
+    fn answered(kind: &str) -> BTreeSet<&'static str> {
         let source = include_str!("bindings.rs");
         let head = format!("\nfn call_{kind}_method(");
         let from = source.find(&head).expect("the function");
@@ -4788,13 +3526,14 @@ mod tests {
     #[test]
     fn every_method_can_be_read_and_every_name_be_called() {
         for (kind, known) in [
-            ("mod", methods::MOD),
-            ("vfx", methods::VFX),
-            ("storage", methods::STORAGE),
-            ("leaderboard", methods::LEADERBOARD),
-            ("menu", methods::MENU),
-            ("player", methods::PLAYER),
+            ("mod", MOD),
+            ("vfx", VFX),
+            ("storage", STORAGE),
+            ("leaderboard", LEADERBOARD),
+            ("menu", MENU),
+            ("player", PLAYER),
         ] {
+            let known: BTreeSet<_> = known.iter().map(|(name, _)| *name).collect();
             assert_eq!(answered(kind), known, "{kind}");
         }
     }

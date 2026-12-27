@@ -6,33 +6,31 @@ use super::*;
 pub(super) const TOPIC: Topic = Topic {
     classes: &[Class {
         name: "Hud",
+        params: &[
+            "name",
+            "x?",
+            "y?",
+            "color?",
+            "priority?",
+            "effect?",
+            "fade_in?",
+            "fade_out?",
+        ],
         new: Some(new),
         methods: &[
-            Method("show", "hud_show", &["player", "text", "seconds"], yes_no),
-            Method("clear", "hud_clear", &["player"], from_live),
+            Method("show", "hud_show", &["player", "text", "seconds?"], yes_no),
+            Method("clear", "hud_clear", &["player?"], from_live),
         ],
         ..Class::EMPTY
     }],
     ..Topic::EMPTY
 };
 
-const PARAMS: &[(&str, Option<&str>)] = &[
-    ("name", None),
-    ("x", None),
-    ("y", None),
-    ("color", None),
-    ("priority", None),
-    ("effect", None),
-    ("fade_in", None),
-    ("fade_out", None),
-];
-
 /// `Hud("name", x=, y=, ...)`: all of it goes with each call.
 fn new(
     vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
+    args: Args<'_>,
     _: Option<&mut HostBridge<'_>>,
 ) -> Result<LiveValue, PyError> {
-    fields(vm, "Hud", PARAMS, args, kwargs).map(LiveValue::List)
+    fields(vm, args, &[]).map(LiveValue::List)
 }

@@ -1,0 +1,26 @@
+in a
+in b
+a
+out b None None
+out a None None
+in e
+out e ValueError eaten
+in o
+in i
+out i ZeroDivisionError division by zero
+out o ZeroDivisionError division by zero
+got division by zero
+in r
+out r None None
+value
+in 0
+out 0 None None
+in 1
+out 1 None None
+in x
+in y
+out y KeyError 'k'
+out x KeyError 'k'
+end
+enter
+exit ValueError('body')

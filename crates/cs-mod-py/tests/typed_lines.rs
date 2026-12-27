@@ -403,3 +403,19 @@ fn a_typed_search_may_use_all_the_fuel_of_its_line() {
     let line = r#"py re.search(r"(\w+)\d", "a" * 100) is None"#;
     assert_eq!(typed(&mut b, line), "True");
 }
+
+/// The log of a server is read by more people than may know its passwords.
+#[test]
+fn a_typed_server_exec_does_not_write_a_password_into_the_log() {
+    let ((), lines) = bench::logged(|| {
+        let mut b = bench(PythonLines::Here);
+        let _ = b.server.console_command("rcon_password not-for-the-log");
+        typed(&mut b, "py mod.server_exec('rcon_password')");
+        typed(&mut b, "py mod.server_exec('sv_gravity')");
+        b.run(0.2);
+    });
+    let has = |text: &str| lines.iter().any(|l| l.contains(text));
+    assert!(has("is not shown here"), "{lines:#?}");
+    assert!(has("\"800\""), "{lines:#?}");
+    assert!(!has("not-for-the-log"));
+}

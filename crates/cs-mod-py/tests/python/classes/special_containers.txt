@@ -1,0 +1,9 @@
+o../.x. 6 True False ['.x.', 'o..'] ['.', 'x', '.'] False
+o../...
+[0, 1, 4] True (1, 2, None) (None, None, 3) (None, None, None) (0, 1, 4) [0, 1, 4]
+0 1 4
+0 1 0 {'a': 0, 'b': 1} None False
+dddd bbb Words 4 ['a', 'bbb', 'cc', 'dddd', 'e'] None True True
+HEY! heyx str 3 True 1 h
+(1, 2) 3 1 True 2
+I(5) 6 I(2) [I(1)] True I(4)

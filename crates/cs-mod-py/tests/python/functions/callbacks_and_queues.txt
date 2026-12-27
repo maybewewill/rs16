@@ -1,0 +1,6 @@
+bob hi
+al yo
+late hi
+spawned x
+spawned stop
+False True False

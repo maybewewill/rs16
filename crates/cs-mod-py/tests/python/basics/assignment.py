@@ -1,0 +1,7 @@
+a = b = c = []; a.append(1); print(b, c is a)
+x, y = 1, 2; x, y = y, x; print(x, y)
+(a, b), c = (1, 2), 3; print(a, b, c); [p, q] = "hi"; print(p, q)
+first, *rest = [1, 2, 3]; *init, last = "abc"; h, *m, t = range(6); print(first, rest, init, last, h, m, t)
+d = {}; d["k"], d["l"] = 1, 2; print(d); i = 0; l = [0, 0]; i, l[i] = 1, 5; print(i, l)
+n = 5; n += 1; n -= 2; n *= 3; n //= 2; n **= 2; n %= 7; n <<= 3; n |= 1; n ^= 3; n &= 0xFF; n >>= 1; print(n)
+s = "a"; s += "b"; s *= 3; print(s); f = 1; f /= 2; print(f)

@@ -30,12 +30,16 @@ pub(crate) fn make(
     kwargs: BTreeMap<String, PyVal>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let made = class(name).and_then(|c| Some((c.name, c.new?)));
+    let made = class(name).and_then(|c| Some((c, c.new?)));
     let Some((class, new)) = made else {
         return Err(vm.runtime_err("TypeError", format!("'{name}' cannot be made")));
     };
-    let key = new(vm, args, kwargs, host)?;
-    object(vm, class, key)
+    let args = signature::bind(vm, class.name, class.params, args, kwargs)?;
+    let key = new(vm, args, host).map_err(|e| {
+        let names: Vec<&str> = class.params.iter().map(|p| signature::plain(p)).collect();
+        by_name(e, &format!("{}(): ", class.name), 0, &names)
+    })?;
+    object(vm, class.name, key)
 }
 
 pub(super) fn object(vm: &mut PyVm, class: &'static str, key: LiveValue) -> Result<PyVal, PyError> {
@@ -43,46 +47,21 @@ pub(super) fn object(vm: &mut PyVm, class: &'static str, key: LiveValue) -> Resu
     Ok(PyVal::Handle(vm.alloc(made)?))
 }
 
-/// A class whose objects have nothing of their own.
-pub(super) fn plain(
-    vm: &mut PyVm,
-    args: Vec<PyVal>,
-    kwargs: BTreeMap<String, PyVal>,
-    _: Option<&mut HostBridge<'_>>,
-) -> Result<LiveValue, PyError> {
-    match args.is_empty() && kwargs.is_empty() {
-        true => Ok(LiveValue::None),
-        false => Err(vm.runtime_err("TypeError", "this class takes no arguments")),
-    }
-}
-
-/// The arguments of `Name(...)` in the order of `params`, which have their defaults with them.
+/// The arguments of `Name(...)` in the order of its parameters; `usual` has the values of those
+/// that were left out.
 pub(super) fn fields(
-    vm: &mut PyVm,
-    class: &str,
-    params: &[(&str, Option<&str>)],
-    args: Vec<PyVal>,
-    mut kwargs: BTreeMap<String, PyVal>,
+    vm: &PyVm,
+    args: Args<'_>,
+    usual: &[(&str, &str)],
 ) -> Result<Vec<LiveValue>, PyError> {
-    if args.len() > params.len() {
-        let why = format!("{class}() takes at most {} arguments", params.len());
-        return Err(vm.runtime_err("TypeError", why));
-    }
-    let mut args = args.into_iter();
-    let mut values = Vec::new();
-    for (name, default) in params {
-        values.push(match args.next().or_else(|| kwargs.remove(*name)) {
-            Some(value) => to_live(vm, &value)?,
-            None => default.map_or(LiveValue::None, LiveValue::from),
-        });
-    }
-    match kwargs.keys().next() {
-        None => Ok(values),
-        Some(wrong) => {
-            let why = format!("{class}() got an unexpected keyword argument '{wrong}'");
-            Err(vm.runtime_err("TypeError", why))
+    let values = args.into_values().map(|(name, value)| {
+        let usual = usual.iter().find(|(n, _)| *n == name);
+        match value.filter(|v| !matches!(v, PyVal::None)) {
+            Some(value) => to_live(vm, &value),
+            None => Ok(usual.map_or(LiveValue::None, |(_, usual)| (*usual).into())),
         }
-    }
+    });
+    values.collect()
 }
 
 /// What the live calls of an object start with.
@@ -108,7 +87,7 @@ pub(crate) fn get_attr(
     let mut args = key_values(key);
     args.push(name.into());
     let value = call(vm, host, get, &args)?;
-    from_live(vm, value)
+    data::value(vm, &args, value)
 }
 
 /// `object.name = value`
@@ -125,7 +104,11 @@ pub(crate) fn set_attr(
     };
     let mut args = key_values(key);
     args.extend([name.into(), to_live(vm, value)?]);
-    call(vm, host, set, &args).map(|_| ())
+    let at = args.len() - 1;
+    match call(vm, host, set, &args) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(by_name(e, "", at, &[name])),
+    }
 }
 
 /// `object[at]`
@@ -170,7 +153,8 @@ pub(crate) fn run_made(
         return Err(vm.runtime_err("AttributeError", format!("no method '{name}'")));
     };
     if method.1 == testing::WAIT_UNTIL {
-        return testing::wait_until(vm, args, kwargs, host);
+        let args = signature::bind(vm, name, method.2, args, kwargs)?;
+        return testing::wait_until(vm, args, host);
     }
     run(vm, method, key_values(key), args, kwargs, host)
 }
@@ -196,7 +180,7 @@ pub(super) fn with_func(
     let answer = give(vm, method, args, func_at, func.clone(), host)?;
     // `@thing.on_enter` without brackets: the name belongs to the function.
     match method.2 {
-        ["func"] => Ok(func),
+        ["func"] | ["func@", ..] => Ok(func),
         _ => Ok(answer),
     }
 }
@@ -223,30 +207,14 @@ pub(super) fn give(
     func: PyVal,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let object = match &func {
-        PyVal::Handle(id) => vm.heap.get(*id),
-        _ => None,
-    };
-    if !matches!(
-        object,
-        Some(
-            HeapObj::Function(_)
-                | HeapObj::BoundMethod { .. }
-                // `tasks.after(3, player.slay)`
-                | HeapObj::BoundNativeMethod { .. }
-        )
-    ) {
-        let why = format!(
-            "{}() needs a function, not {}",
-            method.0,
-            vm.type_name(&func)
-        );
-        return Err(vm.runtime_err("TypeError", why));
+    if !signature::is_function(vm, &func) {
+        let what = format!("{}(): func", method.0);
+        return Err(signature::not(vm, &what, "a function", &func));
     }
     let id = vm.next_callback_id();
     vm.callbacks.insert(id, func);
     args[func_at] = LiveValue::from(id);
-    let value = call(vm, host, method.1, &args).inspect_err(|_| {
+    let value = call_method(vm, host, method, &args).inspect_err(|_| {
         vm.callbacks.remove(&id);
     })?;
     let value = match value {

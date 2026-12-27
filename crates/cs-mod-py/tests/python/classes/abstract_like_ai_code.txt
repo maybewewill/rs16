@@ -1,0 +1,6 @@
+slapped al, bo
+6
+error: invalid literal for int() with base 10: 'a'
+None
+slapped nobody
+['slap', 'sum'] run Run it.

@@ -1,0 +1,6 @@
+9 0
+10
+{'a': 'aa', 'b': 'bb'}
+(1, 2, 3)
+{(3,): 9, (4,): 16} inner
+x False True False

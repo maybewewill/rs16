@@ -1,0 +1,25 @@
+skip addresses
+['a', 'b'] a-b 1 ['A', 'b'] 3 True [1, 2] ['1', '2']
+ABC ['A', [1], dict_keys(['k'])]
+[1, 2]
+TypeError | descriptor 'lower' for 'str' objects doesn't apply to a 'int' object
+TypeError | descriptor 'append' for 'list' objects doesn't apply to a 'int' object
+TypeError | unbound method str.lower() needs an argument
+TypeError | descriptor 'get' for 'dict' objects doesn't apply to a 'list' object
+TypeError | str.lower() takes no arguments (1 given)
+TypeError | must be str or None, not int
+TypeError | can only join an iterable
+TypeError | sequence item 0: expected str instance, int found
+TypeError | replace() takes at least 2 positional arguments (1 given)
+TypeError | find expected at least 1 argument, got 0
+TypeError | startswith first arg must be str or a tuple of str, not int
+TypeError | 'str' object cannot be interpreted as an integer
+AttributeError | 'str' object has no attribute 'nothing'
+TypeError | count() argument 1 must be str, not int
+TypeError | strip arg must be None or str
+ValueError | substring not found
+
+LookupError | unknown encoding: nope
+TypeError | The fill character must be exactly one character long
+IndexError | string index out of range
+TypeError | string indices must be integers, not 'str'

@@ -1,0 +1,15 @@
+global ('global', 'local') changed changed
+2 [1, 2, 3] 3 [1, 2, 3]
+UnboundLocalError cannot access local variable 'count' where it is not associated with a value
+NameError name 'undefined' is not defined
+NameError name 'later' is not defined
+cannot access local variable 'count' where it is not associated with a value
+cannot access local variable 'v' where it is not associated with a value
+[2, 2, 2]
+[0, 1, 2]
+cannot access free variable 'later' where it is not associated with a value in enclosing scope
+1
+100
+changed 1
+5 ['a', 'b']
+name 'count' is not defined

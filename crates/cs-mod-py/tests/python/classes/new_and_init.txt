@@ -1,0 +1,17 @@
+new
+init
+init
+True
+2 None
+TypeError | NoArgs() takes no arguments
+TypeError | NoArgs() takes no arguments
+TypeError | object() takes no arguments
+TypeError | __init__() should return None, not 'int'
+[('A', None), ('B', 'b')]
+1
+K K True
+TypeError | multiple bases have instance lay-out conflict
+TypeError | type 'bool' is not an acceptable base type
+TypeError | cls_kw.<locals>.X.__init_subclass__() takes no keyword arguments
+Del
+[<class '__main__.Dyn'>, <class '__main__.cls_kw.<locals>.X'>] A True

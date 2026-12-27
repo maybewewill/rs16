@@ -33,7 +33,7 @@ pub(super) const TOPIC: Topic = Topic {
         Method("armoury", "armoury", &[], |vm, all| {
             record(vm, "ArmouryInfo", &["item", "count"], all)
         }),
-        Method("set_armoury", "armoury_set", &["item", "count"], from_live),
+        Method("set_armoury", "armoury_set", &["item", "count?"], from_live),
         Method("box_weapon", "box_weapon", &[], |vm, all| {
             record(vm, "BoxWeapon", &["id", "clip"], all)
         }),

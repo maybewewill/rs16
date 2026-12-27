@@ -11,7 +11,7 @@ pub(super) const TOPIC: Topic = Topic {
     module: &[Method(
         "end_round",
         "end_round",
-        &["winner", "text"],
+        &["winner?", "text?"],
         yes_no,
     )],
     ..Topic::EMPTY

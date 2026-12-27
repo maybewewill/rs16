@@ -1,0 +1,23 @@
+1 2 b a 1 2
+2.2     a|b    |  c  |
+3.14 3.141590e+00 3.14159 1,000,000
+2 v 5
+a    |    3.14
+{} {1}
+00042 ff 0003.142 +7
+P<abc> P<> str 5 P<zz>
+IndexError | Replacement index 1 out of range for positional args tuple
+KeyError | 'a'
+ValueError | Unknown format code 'd' for object of type 'str'
+ValueError | Unknown format code 'f' for object of type 'str'
+ValueError | Negative zero coercion (z) not allowed in integer format specifier
+ValueError | Single '{' encountered in format string
+ValueError | Single '}' encountered in format string
+ValueError | cannot switch from automatic field numbering to manual field specification
+ValueError | Precision not allowed in integer format specifier
+ValueError | Unknown format code 's' for object of type 'int'
+ValueError | Cannot specify ',' with 's'.
+ValueError | Unknown format code 'd' for object of type 'float'
+TypeError | unsupported format string passed to list.__format__
+AttributeError | 'int' object has no attribute 'b'
+   5   a   3.5 None x
