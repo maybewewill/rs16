@@ -612,9 +612,9 @@ impl Live {
     }
 
     /// For a graphics card that cannot do it: stays off and says why once when it is wanted.
-    pub fn refuse(&mut self, wanted: bool) {
+    pub fn refuse(&mut self, wanted: bool, why: Trouble) {
         if wanted && !self.refused {
-            self.trouble = Some("the graphics card has too few inputs for its shaders");
+            self.trouble = Some(why);
         }
         self.refused = wanted;
     }

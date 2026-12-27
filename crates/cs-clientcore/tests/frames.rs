@@ -456,6 +456,7 @@ fn local_player_is_not_interpolated() {
     let r = rig.frames.emit(&EmitInputs {
         simorg: Some(Vec3::new(77.0, 0.0, 0.0)),
         standing_on: None,
+        carried: Vec3::ZERO,
     });
     let e = find(&r, 1);
     assert!(e.local_player);

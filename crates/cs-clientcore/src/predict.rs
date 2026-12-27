@@ -542,6 +542,44 @@ impl Prediction {
     }
 }
 
+/// Whether the entity a player stands on went sideways with the last update of the server.
+fn ground_moves(inp: &PredictInputs<'_>, ground: i32) -> bool {
+    let number = u16::try_from(ground).ok();
+    let ent = number.and_then(|n| inp.entities.and_then(|e| e.get(n)));
+    ent.is_some_and(|e| (e.curstate.origin - e.prevstate.origin).truncate().length() > 0.0)
+}
+
+/// Where a picture between two commands shows the player ([`Predictor::look_ahead`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drawn {
+    pub simorg: Vec3,
+    pub simvel: Vec3,
+    pub punchangle: Vec3,
+    pub viewheight: Vec3,
+    /// How far the train or lift he rides is on its way since the last command. It carries him.
+    pub carried: Vec3,
+}
+
+impl Drawn {
+    fn of(p: &Prediction) -> Self {
+        Self {
+            simorg: p.simorg,
+            simvel: p.simvel,
+            punchangle: p.punchangle,
+            viewheight: p.viewheight,
+            carried: Vec3::ZERO,
+        }
+    }
+}
+
+/// The player after the last command, where the next one goes on.
+#[derive(Clone)]
+struct Tip {
+    state: LocalState,
+    /// The time of the next command, in the server's clock.
+    time: f64,
+}
+
 /// A command the prediction knows: from [`Predictor::push_cmd`] until the server acknowledged
 /// the packet it went out in.
 #[derive(Debug, Clone)]
@@ -611,6 +649,12 @@ pub struct Predictor {
     /// When the last command the server acknowledged was made.
     last_acked_time: f64,
     out: Prediction,
+    /// `None` while the last prediction stands or is the server's word.
+    tip: Option<Tip>,
+    /// The last picture, when it was one between two commands.
+    drawn: Option<Drawn>,
+    /// When `out.punchangle` changed last.
+    punched_at: f64,
     /// `cl.correction_time`: what is left of the smoothing of a correction.
     correction_time: f64,
     /// `cl.local.lastorigin`: the view origin the last call left.
@@ -717,6 +761,9 @@ impl Predictor {
             movedir: Vec3::ZERO,
             last_acked_time: 0.0,
             out: Prediction::default(),
+            tip: None,
+            drawn: None,
+            punched_at: 0.0,
             correction_time: 0.0,
             last_origin: Vec3::ZERO,
             smoothtime_reset: false,
@@ -864,6 +911,12 @@ impl Predictor {
     /// What the last update computed.
     pub fn prediction(&self) -> &Prediction {
         &self.out
+    }
+
+    /// The player in the picture: between two commands where [`look_ahead`](Self::look_ahead) put
+    /// him, else where the prediction has him.
+    pub fn drawn(&self) -> Drawn {
+        self.drawn.unwrap_or_else(|| Drawn::of(&self.out))
     }
 
     /// The commands the server has not acknowledged (sent or not).
@@ -1033,6 +1086,7 @@ impl Predictor {
         };
         self.last_update = inp.now;
         self.now = inp.now;
+        self.drawn = None;
         // Without a usable frame (`!cl.validsequence`) the last prediction stands (hw.dll
         // `0x101ab760`): a lost connection does not throw the view back.
         let frame = inp.frame?;
@@ -1046,10 +1100,91 @@ impl Predictor {
     /// more. The error is found again, so `cl_showerror` prints every one twice.
     pub fn redo(&mut self, inp: &PredictInputs<'_>) -> Option<f32> {
         self.now = inp.now;
+        let shown = self.drawn.take();
         let frame = inp.frame?;
+        // A correction goes on from what the last picture showed.
+        if let Some(shown) = shown.filter(|_| self.correction_time > 0.0) {
+            self.last_origin = shown.simorg;
+        }
         // The command of this frame has its number already, unlike in `CL_Move`.
         self.predict(inp, frame, inp.outgoing_sequence.wrapping_add(1), 0.0);
         self.check_prediction_error(inp, frame, false)
+    }
+
+    /// A picture between two commands of an even clock: `cmd` is the next command, made of the
+    /// present input, and `share` how much of its time has passed (0 to 1). The movement tries it
+    /// once from the state after the last command, and [`drawn`](Self::drawn) is the point between
+    /// both. The try leaves no trace: no sound, no event, no weapon, no random number, and the
+    /// next command starts from the same state as without it. `ride` is the way of the thing he
+    /// stands on in the time of a command.
+    pub fn look_ahead(
+        &mut self,
+        inp: &PredictInputs<'_>,
+        cmd: &GoldSrcUserCmd,
+        share: f32,
+        ride: Vec3,
+    ) {
+        self.drawn = None;
+        if self.paused || !self.is_predicted(inp.intermission) || !share.is_finite() {
+            return;
+        }
+        let (Some(frame), Some(world)) = (inp.frame, self.world.clone()) else {
+            return;
+        };
+        let Some(tip) = self.tip.take() else {
+            return;
+        };
+        let physents = build_physents(inp, frame, &world, true, self.settings.solid_players);
+        let ctx = RunCtx {
+            coll: &world,
+            physents: &physents,
+            player_index: i32::from(inp.playernum),
+            multiplayer: inp.max_clients > 1,
+            movevars: inp.movevars,
+            server_origin: tip.state.origin,
+            precache: inp.precache,
+        };
+        let mut pm = setup_pmove(&ctx, &tip.state, cmd, false, tip.time, self.movedir);
+        let (mut rng, mut step, mut sounds) = (self.rng, 0, Vec::new());
+        let mut around = ClientPmWorld {
+            coll: ctx.coll,
+            physents: ctx.physents,
+            rng: &mut rng,
+            now: self.now,
+            cmd_seq: 0,
+            runfuncs: false,
+            last_step_emitted_seq: &mut step,
+            sounds: &mut sounds,
+        };
+        let jump = self.observer_jump.then(|| ctx.coll.observer_spot());
+        self.pm_shared.try_out(|shared| {
+            shared.jump_spectator = jump;
+            pm_move(&mut pm, shared, &mut around, false);
+        });
+        if !player_teleported(&tip.state, pm.origin) {
+            let share = share.clamp(0.0, 1.0);
+            let length = f64::from(cmd.msec) / 1000.0;
+            let ground = ctx.physents.physent(pm.onground).map_or(0, |p| p.info);
+            let rides = pm.onground > 0 && ground_moves(inp, ground);
+            // The command ends a correction there, as `finish` does.
+            let place = match rides {
+                true => pm.origin,
+                false => self.corrected(pm.origin, length).1,
+            };
+            // The kick goes back with every update of the server, not with every command, so it has
+            // a time of its own.
+            let since = ((inp.now - self.punched_at) / length.max(0.001)).clamp(0.0, 1.0);
+            let from = &self.out;
+            let carried = ride * share;
+            self.drawn = Some(Drawn {
+                carried,
+                simorg: from.simorg.lerp(place, share) + carried,
+                simvel: from.simvel.lerp(pm.velocity, share),
+                punchangle: from.punchangle.lerp(pm.punchangle, since as f32),
+                viewheight: from.viewheight.lerp(pm.view_ofs, share),
+            });
+        }
+        self.tip = Some(tip);
     }
 
     /// One packet of the server, when its frame is new (`CL_ParseClientdata`,
@@ -1127,6 +1262,15 @@ impl Predictor {
     /// `CL_PredictMovement` (hw.dll `0x101ab760`); `outgoing` is one more than the sequence of
     /// the last command, `frametime` what a correction loses.
     fn predict(&mut self, inp: &PredictInputs<'_>, frame: &Frame, outgoing: u32, frametime: f64) {
+        self.tip = None;
+        let punch = self.out.punchangle;
+        self.replay(inp, frame, outgoing, frametime);
+        if self.out.punchangle != punch {
+            self.punched_at = self.now;
+        }
+    }
+
+    fn replay(&mut self, inp: &PredictInputs<'_>, frame: &Frame, outgoing: u32, frametime: f64) {
         // A paused game stands still: the server runs no command, so there is nothing to
         // replay, and the prediction keeps the state it last had (`cl.paused`).
         if self.paused {
@@ -1229,6 +1373,7 @@ impl Predictor {
             self.out.lastground = lastground;
             self.finish(inp, &prev, &to, prev_time, to_time, frametime);
         }
+        self.tip = Some(Tip { state: to, time });
         self.look_along_the_slope(coll, &physents);
     }
 
@@ -1304,7 +1449,7 @@ impl Predictor {
         };
         // `(to - from) * f + from`, whose rounding shows even with a share of 1.
         let mix = |a: Vec3, b: Vec3| f.map_or(b, |f| (b - a) * f + a);
-        let teleported = player_teleported(from, to);
+        let teleported = player_teleported(from, to.origin);
         self.out.predicted = true;
         self.out.teleported = teleported;
         if teleported {
@@ -1335,15 +1480,9 @@ impl Predictor {
         if to.flags & FL_ONGROUND != 0 {
             self.out.onground = self.out.lastground;
             self.out.moving = false;
-            let ground = u16::try_from(self.out.lastground)
-                .ok()
-                .and_then(|n| inp.entities.and_then(|e| e.get(n)));
-            if let Some(ent) = ground {
-                let delta = ent.curstate.origin - ent.prevstate.origin;
-                if delta.truncate().length() > 0.0 {
-                    self.correction_time = 0.0;
-                    self.out.moving = true;
-                }
+            if ground_moves(inp, self.out.lastground) {
+                self.correction_time = 0.0;
+                self.out.moving = true;
             }
         } else {
             self.out.onground = -1;
@@ -1357,27 +1496,34 @@ impl Predictor {
     /// goes only a part of the way from where the last call left it to the predicted place, at
     /// first none of it and in the end all. The player's own movement lags with it.
     fn smooth_correction(&mut self, frametime: f64) {
-        if self.correction_time > 0.0
-            && !self.settings.nosmooth
-            && self.settings.smoothtime.is_finite()
-            && self.settings.smoothtime != 0.0
-        {
-            self.correction_time -= if frametime.is_finite() {
-                frametime.max(0.0)
-            } else {
-                0.0
-            };
-            if self.settings.smoothtime < 0.0 {
-                // `Cvar_DirectSet(&cl_smoothtime, "0.1")`.
-                self.settings.smoothtime = DEFAULT_SMOOTHTIME;
-                self.smoothtime_reset = true;
-            }
-            let smooth = f64::from(self.settings.smoothtime);
-            self.correction_time = self.correction_time.clamp(0.0, smooth);
-            let share = (1.0 - f64::from((self.correction_time / smooth) as f32)) as f32;
-            self.out.simorg = self.last_origin + (self.out.simorg - self.last_origin) * share;
+        if self.correction_time > 0.0 && self.settings.smoothtime < 0.0 && !self.settings.nosmooth {
+            // `Cvar_DirectSet(&cl_smoothtime, "0.1")`.
+            self.settings.smoothtime = DEFAULT_SMOOTHTIME;
+            self.smoothtime_reset = true;
         }
+        (self.correction_time, self.out.simorg) = self.corrected(self.out.simorg, frametime);
         self.last_origin = self.out.simorg;
+    }
+
+    /// What is left of a correction after `frametime`, and where the view is then on its way to
+    /// `place`.
+    fn corrected(&self, place: Vec3, frametime: f64) -> (f64, Vec3) {
+        let smooth = f64::from(self.settings.smoothtime);
+        if self.correction_time <= 0.0
+            || self.settings.nosmooth
+            || !smooth.is_finite()
+            || smooth == 0.0
+        {
+            return (self.correction_time, place);
+        }
+        let passed = if frametime.is_finite() {
+            frametime.max(0.0)
+        } else {
+            0.0
+        };
+        let left = (self.correction_time - passed).clamp(0.0, smooth.max(0.0));
+        let share = (1.0 - f64::from((left / smooth) as f32)) as f32;
+        (left, self.last_origin + (place - self.last_origin) * share)
     }
 
     /// Whether `cl_smoothtime` was below 0 and is 0.1 now, once.
@@ -1678,8 +1824,8 @@ struct RunCtx<'a> {
 
 /// The last command moved the player over [`TELEPORT_DISTANCE`] along an axis (hw.dll
 /// `0x101ab760`): the view does not pass through the places between.
-fn player_teleported(from: &LocalState, to: &LocalState) -> bool {
-    (to.origin - from.origin).abs().max_element() > TELEPORT_DISTANCE
+fn player_teleported(from: &LocalState, to: Vec3) -> bool {
+    (to - from.origin).abs().max_element() > TELEPORT_DISTANCE
 }
 
 /// `CL_SetupPMove`: the movement's state from the player's.
@@ -2317,8 +2463,8 @@ mod tests {
             origin: Vec3::new(x, y, 0.0),
             ..LocalState::default()
         };
-        assert!(!player_teleported(&from, &at(128.0, -128.0)));
-        assert!(player_teleported(&from, &at(0.0, -128.5)));
+        assert!(!player_teleported(&from, at(128.0, -128.0).origin));
+        assert!(player_teleported(&from, at(0.0, -128.5).origin));
     }
 
     #[test]

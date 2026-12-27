@@ -637,6 +637,7 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
         conn.frames.emit(&crate::interp::EmitInputs {
             simorg: Some(p.simorg),
             standing_on: None,
+            carried: Vec3::ZERO,
         });
         let cd = conn.client_data.as_ref();
         let target = cd

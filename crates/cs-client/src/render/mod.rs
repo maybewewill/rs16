@@ -1650,11 +1650,9 @@ impl Renderer {
     /// All light of the world by rays (`r_rtx 3`) at a quality of 1 to 4; 0 = off.
     #[cfg(feature = "rtx")]
     pub fn set_traced_light(&mut self, level: i32) {
-        let can = self.device.limits().max_storage_buffers_per_shader_stage >= 16;
-        if can {
-            self.live.set_level(level);
-        } else {
-            self.live.refuse(level > 0);
+        match self.no_traced_light() {
+            None => self.live.set_level(level),
+            Some(why) => self.live.refuse(level > 0, why),
         }
     }
 
@@ -1701,6 +1699,37 @@ impl Renderer {
     #[cfg(feature = "rtx")]
     pub fn traced_light_is_preparing(&self) -> bool {
         self.live.is_preparing()
+    }
+
+    #[cfg(feature = "rtx")]
+    fn no_graphics_card(&self) -> Option<&'static str> {
+        let kind = self.device.adapter_info().device_type;
+        (kind == wgpu::DeviceType::Cpu).then_some("there is no graphics card, the processor draws")
+    }
+
+    /// Why this graphics card cannot trace the light of any map, if so. One made of software would
+    /// need seconds for every picture.
+    #[cfg(feature = "rtx")]
+    fn no_traced_light(&self) -> Option<&'static str> {
+        let limits = self.device.limits();
+        let most = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        if let Some(why) = self.no_graphics_card() {
+            Some(why)
+        } else if limits.max_storage_buffers_per_shader_stage < 16 {
+            Some("the graphics card has too few inputs for its shaders")
+        } else if most < traced::scene::LEAST_BUFFER {
+            Some("the graphics card cannot hold it")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the graphics card can trace light at all.
+    #[cfg(feature = "rtx")]
+    pub fn can_trace_light(&self) -> bool {
+        self.no_traced_light().is_none()
     }
 
     /// Why `r_rtx 3` draws this map as always, told once for each map.
@@ -1773,6 +1802,15 @@ impl Renderer {
         {
             Some("Compiled without opt-in `rtx` feature (Tier 2)")
         }
+    }
+
+    /// Why the options offer no ray tracing on this computer, if so.
+    pub fn no_rays(&self) -> Option<&str> {
+        #[cfg(feature = "rtx")]
+        if let Some(why) = self.no_graphics_card() {
+            return Some(why);
+        }
+        (!self.rtx_supported()).then(|| self.rtx_unavailable_reason().unwrap_or("not supported"))
     }
 
     /// Actual internal 3D scene resolution rendered during the most recent frame

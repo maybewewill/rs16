@@ -189,6 +189,7 @@ impl Player {
                 .then_some(prediction.simorg)
                 .or_else(|| cd.as_ref().map(|c| c.origin)),
             standing_on: prediction.standing_on(),
+            carried: Vec3::ZERO,
         });
         r.max_entities = r.max_entities.max(emitted.entities.len());
 

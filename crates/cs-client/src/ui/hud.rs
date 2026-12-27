@@ -1235,6 +1235,9 @@ pub struct HudAnimState {
     /// `m_flTimeDelta`).
     pub time: f32,
     pub time_delta: f32,
+    /// How many steps the effects that count pictures take in the next one: one as in the
+    /// original (`None`), or as many as at 100 pictures a second.
+    pub steps: Option<u32>,
     pub last_health: Option<u8>,
     pub health_fade: f32,
     pub last_armor: Option<i16>,
@@ -1315,8 +1318,10 @@ impl HudAnimState {
     fn after_the_last_picture(&mut self) {
         let (dt, now) = (self.time_delta, self.time);
         self.ammo_fade = (self.ammo_fade - dt * 20.0).max(0.0);
-        if self.scenario_alpha > 100 {
-            self.scenario_alpha = (self.scenario_alpha as f32 * 0.9) as i32;
+        for _ in 0..self.steps.unwrap_or(1) {
+            if self.scenario_alpha > 100 {
+                self.scenario_alpha = (self.scenario_alpha as f32 * 0.9) as i32;
+            }
         }
         if self.scenario_flash_interval != 0.0 && now >= self.scenario_next_flash {
             self.scenario_alpha = self.scenario_flash_alpha;

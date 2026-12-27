@@ -264,6 +264,8 @@ fn equip_and_zoom_rifle(app: &mut Cs16App, team_cmd: &str, buy_cmd: &str, expect
             break;
         }
     }
+    // Bought right after the spawn, the gun has the animation of the pistol until the next command.
+    app.render_and_step(None);
     let vm_path = app
         .frame_view
         .viewmodel
@@ -322,7 +324,7 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
     // Capture unzoomed AUG viewmodel silhouette (`fov=90`, `viewmodel_fov=90` -> 90 deg) at frozen dt.
     app_aug.headless_fixed_dt = Some(0.0);
     app_aug.cvars.set("r_drawviewmodel", "1");
-    let unzoomed_with_vm = capture_frame_rgba(&mut app_aug);
+    let unzoomed_with_vm = capture_settled_rgba(&mut app_aug);
     app_aug.cvars.set("r_drawviewmodel", "0");
     let unzoomed_no_vm = capture_frame_rgba(&mut app_aug);
     let (unzoomed_px, unzoomed_sx, unzoomed_sy) =
@@ -392,7 +394,7 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
 
     app_sg.headless_fixed_dt = Some(0.0);
     app_sg.cvars.set("r_drawviewmodel", "1");
-    let sg_unzoomed_vm = capture_frame_rgba(&mut app_sg);
+    let sg_unzoomed_vm = capture_settled_rgba(&mut app_sg);
     app_sg.cvars.set("r_drawviewmodel", "0");
     let sg_unzoomed_no_vm = capture_frame_rgba(&mut app_sg);
     let (sg_unzoomed_px, _, _) =

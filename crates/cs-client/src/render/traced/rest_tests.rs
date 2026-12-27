@@ -58,6 +58,10 @@ impl Film {
             eprintln!("SKIPPED resting rays test: no adapter");
             return None;
         };
+        if !renderer.can_trace_light() {
+            eprintln!("SKIPPED resting rays test: a graphics card of software");
+            return None;
+        }
         let map = room();
         let sky = SkyboxTextures {
             skyname: "test".into(),

@@ -150,6 +150,9 @@ pub struct Session {
     collision: Option<Arc<WorldCollision>>,
     vfs: Option<Vfs>,
     hud_client_data: HudClientData,
+    /// When the last frame of the even clock ended, and how many there were since the last picture.
+    even_frame_at: f64,
+    even_frames: u32,
     /// The versions of the shell's and the session's cvars when their values last agreed.
     mirrored: Option<(u64, u64)>,
 }
@@ -170,6 +173,8 @@ impl Session {
             collision: None,
             vfs: None,
             hud_client_data: HudClientData::default(),
+            even_frame_at: f64::NEG_INFINITY,
+            even_frames: 0,
             mirrored: None,
         }
     }
@@ -396,10 +401,7 @@ impl Session {
     /// Steps the session by `dt` real seconds: a local game runs one frame of the
     /// server and the client, as long as the rendered one, a remote one pumps the socket.
     pub fn advance(&mut self, dt: f64) {
-        let told = with_conn!(self, c => c.client_data(), else None);
-        self.hud_client_data = told.map_or(HudClientData::default(), |d| {
-            HudClientData::new(d.weapons, d.iuser1)
-        });
+        self.note_hud_client_data();
         match &mut self.kind {
             Kind::None => {}
             Kind::Local { game } => game.frame(dt),
@@ -412,6 +414,55 @@ impl Session {
                 self.hud_client_data = player.hud_client_data();
             }
         }
+    }
+
+    /// One frame of the even clock (`cl_cmd_100hz`), `step` seconds after the last one or the last
+    /// picture: the frame of a client that runs at exactly 100 frames a second.
+    pub fn advance_command(&mut self, step: f64) {
+        self.note_hud_client_data();
+        self.even_frames += 1;
+        let at = self.now() + step;
+        // The frames are exactly as far apart as their commands are long, whatever the pictures
+        // between them add up to.
+        let even = self.even_frame_at + cs_client::input::EVEN_CMD_SECS;
+        let at = if (at - even).abs() < 1e-6 { even } else { at };
+        self.even_frame_at = at;
+        match &mut self.kind {
+            Kind::Local { game } => game.frame_until(at),
+            Kind::Remote { conn, now } => {
+                *now = at;
+                conn.pump_command(at);
+            }
+            Kind::None | Kind::Demo { .. } => {}
+        }
+    }
+
+    /// The rest of a picture after the frames of the even clock it held.
+    pub fn advance_picture(&mut self, rest: f64) {
+        if std::mem::take(&mut self.even_frames) == 0 {
+            self.note_hud_client_data();
+        }
+        match &mut self.kind {
+            Kind::Local { game } => game.picture(rest),
+            Kind::Remote { conn, now } => {
+                *now += rest;
+                conn.pump_picture(*now);
+            }
+            Kind::None | Kind::Demo { .. } => {}
+        }
+    }
+
+    /// The view between two commands of the even clock: `cmd` is the next one as the input is now,
+    /// `share` how much of its time has passed. After [`Self::advance_picture`].
+    pub fn look_ahead(&mut self, cmd: &GoldSrcUserCmd, share: f32) {
+        with_conn_mut!(self, c => c.look_ahead(cmd, share), else ());
+    }
+
+    fn note_hud_client_data(&mut self) {
+        let told = with_conn!(self, c => c.client_data(), else None);
+        self.hud_client_data = told.map_or(HudClientData::default(), |d| {
+            HudClientData::new(d.weapons, d.iuser1)
+        });
     }
 
     /// What the HUD knows of the client data in this frame.

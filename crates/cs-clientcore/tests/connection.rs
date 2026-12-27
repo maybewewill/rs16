@@ -1784,3 +1784,69 @@ fn a_finished_fragment_stream_is_read_after_the_packets_of_the_frame() {
         ["with them", "one packet later", "in fragments"]
     );
 }
+
+/// What a client puts on the wire in `seconds`: one that runs a frame every 10 ms, or, with
+/// `pictures` a second, the even clock (`cl_cmd_100hz`) with its commands at the same times.
+fn wire(cvars: &[(&str, &str)], pictures: Option<u32>, seconds: u32) -> Vec<(usize, Vec<u8>)> {
+    let (mut server, mut conn) = new_pair(config());
+    let start = up_to_spawn(&mut server, &mut conn);
+    server.recv_raw();
+    for (name, value) in cvars {
+        conn.set_cvar(name, value);
+    }
+    let mut sent = Vec::new();
+    let mut shown = 0;
+    for i in 1..=seconds as usize * 100 {
+        let at = i as f64 * 0.01;
+        let cmd = GoldSrcUserCmd {
+            msec: 10,
+            lerp_msec: 100,
+            buttons: (i / 7 % 5) as u16,
+            forwardmove: (i % 3) as f32 * 100.0,
+            ..GoldSrcUserCmd::default()
+        };
+        if let Some(rate) = pictures {
+            // Below 100 a second several commands have the time of one picture, but keep their own.
+            while f64::from(shown + 1) / f64::from(rate) < at - 1e-9 {
+                shown += 1;
+                conn.pump_picture(start + f64::from(shown) / f64::from(rate));
+                conn.look_ahead(&cmd, 0.5);
+            }
+            conn.queue_cmd(cmd);
+            conn.pump_command(start + at);
+        } else {
+            conn.queue_cmd(cmd);
+            conn.pump(start + at);
+        }
+        sent.extend(server.recv_raw().into_iter().map(|raw| (i, raw)));
+    }
+    sent
+}
+
+/// The server gets the bytes of an ordinary client at 100 frames a second, whatever the rate of the
+/// pictures is: the same packets, commands, backups and repeats after the same commands.
+#[test]
+fn the_even_clock_sends_what_a_client_at_100_frames_a_second_sends() {
+    for cvars in [
+        &[("host_limitlocal", "1"), ("cl_cmdrate", "60")][..],
+        &[("host_limitlocal", "1"), ("cl_cmdrate", "100")],
+        &[
+            ("host_limitlocal", "1"),
+            ("cl_cmdrate", "101"),
+            ("cl_cmdbackup", "4"),
+        ],
+        &[
+            ("host_limitlocal", "1"),
+            ("cl_cmdrate", "30"),
+            ("rate", "3000"),
+        ],
+    ] {
+        let ordinary = wire(cvars, None, 5);
+        assert!(ordinary.len() > 50, "{cvars:?}: {}", ordinary.len());
+        for rate in [30, 60, 144, 240, 1000] {
+            let even = wire(cvars, Some(rate), 5);
+            assert_eq!(even.len(), ordinary.len(), "{cvars:?} {rate}");
+            assert!(even == ordinary, "{cvars:?} {rate}: other bytes");
+        }
+    }
+}

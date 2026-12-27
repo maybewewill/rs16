@@ -101,6 +101,9 @@ pub struct CrosshairState {
     pub crosshair_dist: f32,
     pub alpha: i32,
     pub last_shots_fired: u32,
+    /// How often it closes in the next picture: once as in the original, or as often as at 100
+    /// pictures a second.
+    pub steps: u32,
 }
 
 impl Default for CrosshairState {
@@ -109,6 +112,7 @@ impl Default for CrosshairState {
             crosshair_dist: 0.0,
             alpha: 200,
             last_shots_fired: 0,
+            steps: 1,
         }
     }
 }
@@ -136,7 +140,8 @@ impl CrosshairState {
     }
 
     /// One drawn frame of the crosshair (`client.dll` `0x10043ff0`): the gap, the length of the
-    /// bars and their strength. It closes a little with every frame, however long that was.
+    /// bars and their strength. In the original it closes a little with every frame, however long
+    /// that was; here by [`Self::steps`].
     pub fn compute_geometry(
         &mut self,
         inputs: &CrosshairInputs,
@@ -187,21 +192,20 @@ impl CrosshairState {
             }
         }
 
+        let base_dist = distance as f32;
+        let mut steps = self.steps;
         if self.last_shots_fired < inputs.shots_fired {
             self.alpha = (self.alpha - 40).max(120);
             self.crosshair_dist = (self.crosshair_dist + delta_distance as f32).min(15.0);
-            self.last_shots_fired = inputs.shots_fired;
-        } else {
-            self.last_shots_fired = inputs.shots_fired;
+            steps = steps.saturating_sub(1);
+        }
+        self.last_shots_fired = inputs.shots_fired;
+        for _ in 0..steps {
             self.alpha = (self.alpha + 2).min(255);
             let dist = f64::from(self.crosshair_dist);
-            self.crosshair_dist = (dist - (dist * 0.013 + 0.1)) as f32;
+            self.crosshair_dist = ((dist - (dist * 0.013 + 0.1)) as f32).max(base_dist);
         }
-
-        let base_dist = distance as f32;
-        if self.crosshair_dist < base_dist {
-            self.crosshair_dist = base_dist;
-        }
+        self.crosshair_dist = self.crosshair_dist.max(base_dist);
 
         let mut bar_len = 5 - (((self.crosshair_dist - base_dist) * -0.5) as i32);
         let sw = screen_w.max(320);
@@ -505,7 +509,7 @@ pub fn draw_crosshair(ctx: &egui::Context, cvars: &CVarRegistry, dynamic_extra_g
     let mut state = CrosshairState {
         crosshair_dist: 4.0 + dynamic_extra_gap.clamp(0.0, 22.0),
         alpha: 255,
-        last_shots_fired: 0,
+        ..CrosshairState::default()
     };
     let inputs = CrosshairInputs {
         weapon_id: 16,

@@ -3,6 +3,7 @@
 //! input as a usercmd, steps the session, draws the scene and the HUD the session built, and
 //! plays the sounds it queued.
 
+mod even_clock;
 mod original;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -26,6 +27,7 @@ use cs_local::LocalOptions;
 use cs_mod_api::{ModManifestPacket, USERMSG_MOD_MANIFEST};
 use cs_mod_host::{ClientModHost, ClientModTransfer};
 use cs_pm::collision::WorldCollision;
+use cs_proto48::delta::GoldSrcUserCmd;
 use cs_vfs::{Vfs, VfsConfig};
 use glam::Vec3;
 use tracing::{error, info, warn};
@@ -51,7 +53,8 @@ use cs_client::hudtext::{
 };
 use cs_client::input::{
     CmdClock, CmdParams, ConsoleRoute, FramePacer, HostState, InputActionState, KeyboardLookParams,
-    MoveSpeeds, Pace, build_usercmd, effective_fps_limit, frame_seconds, route_unknown,
+    MoveSpeeds, Pace, build_usercmd, effective_fps_limit, even_clock_fps_limit, frame_seconds,
+    route_unknown,
 };
 use cs_client::local_servers::LocalServers;
 use cs_client::movie::{Movie, fixed_frame_seconds};
@@ -371,6 +374,7 @@ pub struct Cs16App {
     /// `g_weaponselect`: `weaponselect` of the next user command.
     pending_weaponselect: u8,
     cmd_clock: CmdClock,
+    even: even_clock::EvenClock,
     mouse_sens_scale: f32,
     view_stats: ViewStats,
     /// The clock of the game at the last picture.
@@ -684,6 +688,7 @@ impl Cs16App {
             pending_impulse: 0,
             pending_weaponselect: 0,
             cmd_clock: CmdClock::default(),
+            even: even_clock::EvenClock::default(),
             mouse_sens_scale: 1.0,
             view_stats: ViewStats::default(),
             drawn_at: 0.0,
@@ -1486,7 +1491,7 @@ impl Cs16App {
     }
 
     /// The frame limiter, after each batch of events: lets a frame start when it is due. The
-    /// cursor is read and put back only here. Windows' own move and size loop never gets here, so
+    /// cursor is put back only here, and read here and in `events_handled`. Windows' own move and size loop never gets here, so
     /// the frames it forces leave the cursor alone (retail runs none in it).
     fn after_events(&mut self, now: Instant) -> Pace {
         if let Some(look) = &mut self.cursor_look {
@@ -1499,12 +1504,32 @@ impl Cs16App {
         if pace == Pace::Run {
             self.frame_due = Some(now);
             self.take_cursor();
-            if let Some(look) = &mut self.cursor_look {
-                let (dx, dy) = look.sample();
-                self.accumulate_raw_mouse_delta(f64::from(dx), f64::from(dy));
-            }
+            self.read_cursor(self.cursor_reading());
         }
         pace
+    }
+
+    /// The original puts the cursor back in every frame, and each time Windows forgets the part of
+    /// a pixel it had on the way. With the even clock that happens no more often than at 100 frames
+    /// a second.
+    fn cursor_reading(&self) -> fn(&mut CursorLook) -> (i32, i32) {
+        if self.has_even_clock() && self.even.no_command_in_last_picture() {
+            CursorLook::take_motion
+        } else {
+            CursorLook::sample
+        }
+    }
+
+    /// The way of the cursor since it was last read, with `m_rawinput 0`.
+    fn read_cursor(&mut self, how: fn(&mut CursorLook) -> (i32, i32)) {
+        // Switched to raw motion a moment ago: the events of the mouse count already.
+        if !self.cursor_look_selected() {
+            return;
+        }
+        if let Some(look) = &mut self.cursor_look {
+            let (dx, dy) = how(look);
+            self.accumulate_raw_mouse_delta(f64::from(dx), f64::from(dy));
+        }
     }
 
     /// Loads `map_name` into the renderer and gives the session its collision.
@@ -2042,6 +2067,7 @@ impl Cs16App {
         self.pending_impulse = 0;
         self.pending_weaponselect = 0;
         self.cmd_clock.restart();
+        self.even = even_clock::EvenClock::default();
         self.weapon_menu = WeaponMenu::default();
         self.mod_transfer = ClientModTransfer::default();
         self.mod_host = ClientModHost::new();
@@ -3324,10 +3350,10 @@ impl Cs16App {
         }
     }
 
-    /// Queues this frame's usercmd(s). At default `fps_max 100` (`fps_override 0`), emits 1
-    /// command per frame; when `fps_override 1` runs above `105 FPS` with `cl_cmd_100hz 1`,
-    /// emits commands on a clean `10 ms` (`100 Hz`) cadence.
+    /// Queues this frame's usercmd, as the original does without `cl_cmd_100hz`: one for every
+    /// frame, as long as the frame.
     fn queue_usercmd(&mut self, dt: f64) {
+        self.stop_even_clock();
         if !self.session.in_game() {
             self.input_state.consume_impulses();
             return;
@@ -3335,22 +3361,31 @@ impl Cs16App {
         if !self.session.is_demo() {
             self.think_weapon_menu();
         }
-        let fps_max = finite_or(self.cvars.get_f32("fps_max"), 100.0);
-        let fps_override = self.cvars.get_bool("fps_override");
-        let cl_cmd_100hz = self.cvars.get_bool("cl_cmd_100hz");
-        let use_grid = should_use_100hz_cmd_grid(
-            fps_max,
-            fps_override,
-            cl_cmd_100hz,
-            self.host_state(),
-            self.session.max_clients(),
-        );
+        let msec = self.cmd_clock.msec(dt);
+        self.queue_command(msec, dt as f32);
+    }
+
+    /// Queues the command that takes everything pressed since the last one.
+    fn queue_command(&mut self, msec: u8, frametime: f32) {
+        let interp = self.session.interp();
+        let params = CmdParams {
+            msec,
+            lerp_msec: self.cmd_clock.lerp_msec(interp, frametime),
+            impulse: std::mem::take(&mut self.pending_impulse),
+            ..CmdParams::default()
+        };
+        let mut cmd = self.present_command(params);
+        cmd.weaponselect = std::mem::take(&mut self.pending_weaponselect);
+        self.last_move = Vec3::new(cmd.forwardmove, cmd.sidemove, cmd.upmove);
+        self.last_buttons = cmd.buttons;
+        self.session.queue_cmd(cmd);
+        self.session.set_look_yaw(self.camera.yaw_deg);
+        self.input_state.consume_impulses();
+    }
+
+    /// The command of what is held and where the view looks now.
+    fn present_command(&mut self, params: CmdParams) -> GoldSrcUserCmd {
         let view = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
-        self.session.set_look_yaw(view.y);
-        let ticks = self.cmd_clock.grid_ticks_100hz(dt, use_grid);
-        if ticks.is_empty() {
-            return;
-        }
         let health = self.session.with_hud(|h| h.health).unwrap_or(0);
         let angles = command_angles(&mut self.alive_angles, health, view);
         let speeds = MoveSpeeds {
@@ -3361,36 +3396,16 @@ impl Cs16App {
             walk_key: self.cvars.get_f32("cl_movespeedkey"),
             max: self.session.client_maxspeed(),
         };
-        let score = health == 0 || self.hud_intermission();
-        let joystick = self.cvars.get_f32("joystick") != 0.0;
-        let interp = self.session.interp();
-        for (idx, msec) in ticks.into_iter().enumerate() {
-            let mut held = self.input_state.held(true);
-            // Taken by the first command, zero for the rest.
-            held.mouse_move = std::mem::take(&mut self.mouse_move);
-            let lerp_dt = if use_grid { 0.01 } else { dt as f32 };
-            let params = CmdParams {
-                msec,
-                lerp_msec: self.cmd_clock.lerp_msec(interp, lerp_dt),
-                impulse: if idx == 0 {
-                    std::mem::take(&mut self.pending_impulse)
-                } else {
-                    0
-                },
-                score,
-                joystick,
-            };
-            let mut cmd = build_usercmd(&held, angles, params, &speeds);
-            cmd.weaponselect = std::mem::take(&mut self.pending_weaponselect);
-            cmd.lightlevel = self.frame_view.light_level;
-            self.last_move = Vec3::new(cmd.forwardmove, cmd.sidemove, cmd.upmove);
-            self.last_buttons = cmd.buttons;
-            self.session.queue_cmd(cmd);
-            self.session.set_look_yaw(view.y);
-            if idx == 0 {
-                self.input_state.consume_impulses();
-            }
-        }
+        let params = CmdParams {
+            score: health == 0 || self.hud_intermission(),
+            joystick: self.cvars.get_f32("joystick") != 0.0,
+            ..params
+        };
+        let mut held = self.input_state.held(true);
+        held.mouse_move = std::mem::take(&mut self.mouse_move);
+        let mut cmd = build_usercmd(&held, angles, params, &speeds);
+        cmd.lightlevel = self.frame_view.light_level;
+        cmd
     }
 
     fn handle_bound_key(
@@ -3651,20 +3666,44 @@ impl Cs16App {
     /// and `cl_pitchup`/`cl_pitchdown`.
     fn sample_accumulated_mouse_delta(&mut self) {
         let (raw_x64, raw_y64) = std::mem::take(&mut self.pending_mouse_delta);
-        let raw_dx = raw_x64 as f32;
-        let raw_dy = raw_y64 as f32;
-        let m_filter = self.cvars.get_bool("m_filter");
-        let (fx, fy) = if m_filter {
+        let raw = (raw_x64 as f32, raw_y64 as f32);
+        self.turn_by_mouse(raw, 1.0);
+        self.prev_mouse_delta = raw;
+    }
+
+    /// Turns the view by the way of the mouse in a frame. `m_filter` mixes it with that of the frame
+    /// before, of which `before` counts.
+    fn turn_by_mouse(&mut self, (raw_dx, raw_dy): (f32, f32), before: f32) {
+        let (fx, fy) = if self.cvars.get_bool("m_filter") {
             let (px, py) = self.prev_mouse_delta;
-            ((raw_dx + px) * 0.5, (raw_dy + py) * 0.5)
+            ((raw_dx + px * before) * 0.5, (raw_dy + py * before) * 0.5)
         } else {
             (raw_dx, raw_dy)
         };
-        self.prev_mouse_delta = (raw_dx, raw_dy);
         if fx == 0.0 && fy == 0.0 {
             return;
         }
         self.apply_processed_mouse_delta(fx, fy);
+    }
+
+    /// Turns the view by `dt` seconds of the turn keys and puts the yaw on the grid of the angles,
+    /// as every frame does before it takes the mouse.
+    fn turn_by_keys(&mut self, dt: f32) {
+        if !self.is_in_game() {
+            return;
+        }
+        let params = KeyboardLookParams {
+            dt,
+            yawspeed: finite_or(self.cvars.get_f32("cl_yawspeed"), 210.0),
+            pitchspeed: finite_or(self.cvars.get_f32("cl_pitchspeed"), 225.0),
+            anglespeedkey: finite_or(self.cvars.get_f32("cl_anglespeedkey"), 0.67),
+            pitch_up: finite_or(self.cvars.get_f32("cl_pitchup"), 89.0),
+            pitch_down: finite_or(self.cvars.get_f32("cl_pitchdown"), 89.0),
+        };
+        self.input_state.turn_by_keyboard(&mut self.camera, &params);
+        if !self.input_state.active_actions.contains("strafe") {
+            self.camera.snap_yaw_to_grid();
+        }
     }
 
     /// The move of the frame, `client.dll` `0x10035f30`: with `+strafe` (or `lookstrafe` during
@@ -3768,14 +3807,30 @@ impl Cs16App {
         if self.fixed_frame_seconds().is_some() || self.timedemo.is_some() {
             return Duration::ZERO;
         }
+        let fps_max = finite_or(self.cvars.get_f32("fps_max"), 100.0);
+        let fps_override = self.cvars.get_bool("fps_override");
+        let max_clients = self.session.max_clients();
+        if self.cvars.get_bool("cl_cmd_100hz") && self.plays_in_front() {
+            return even_clock_fps_limit(fps_max, fps_override, max_clients).map_or_else(
+                || FramePacer::no_limit(self.timescale()),
+                |fps| FramePacer::target(fps, self.timescale()),
+            );
+        }
         let fps = effective_fps_limit(
-            finite_or(self.cvars.get_f32("fps_max"), 100.0),
-            self.cvars.get_bool("fps_override"),
+            fps_max,
+            fps_override,
             self.cvars.get_bool("gl_vsync"),
             self.host_state(),
-            self.session.max_clients(),
+            max_clients,
         );
         FramePacer::target(fps, self.timescale())
+    }
+
+    /// The game is on the screen and has the focus: no main menu, no console, nothing loading.
+    fn plays_in_front(&self) -> bool {
+        self.is_in_game()
+            && !(self.menu_ui.visible || self.console_ui.open || self.loading_ui.visible)
+            && self.mouse_window().is_none_or(|(focused, _)| focused)
     }
 
     /// Scales the time of a frame. A server elsewhere keeps its own time, so it is 1 there.
@@ -3802,6 +3857,7 @@ impl Cs16App {
         };
         let dt = frame_dt as f32;
         self.last_frame = now;
+        self.even.waited |= std::mem::take(&mut self.even.live);
 
         if self.headless_fixed_dt.is_some() {
             self.headless_time_sec += dt;
@@ -3839,7 +3895,12 @@ impl Cs16App {
                 return true;
             }
         }
-        let wait_actions = self.cvars.tick_wait_queue();
+        // The even clock counts a `wait` by its commands.
+        let wait_actions = if self.has_even_clock() {
+            Vec::new()
+        } else {
+            self.cvars.tick_wait_queue()
+        };
         if !wait_actions.is_empty() && self.process_actions(wait_actions, event_loop) {
             return true;
         }
@@ -3857,33 +3918,24 @@ impl Cs16App {
         //    `dx/dy` immediately before `queue_usercmd` so this frame's motion hits same-frame!
         self.cvars.set_forward_unknown(self.session.is_active());
         self.apply_view_angle_updates();
-        if self.hud_intermission() {
+        let even = self.has_even_clock();
+        if even {
+            // Every command takes its own part of the motion, and the picture the rest.
+        } else if self.hud_intermission() {
             // The map is over: the view is the intermission camera, mouse and keyboard look
             // are frozen (the motion is dropped, not queued for after the intermission).
             self.pending_mouse_delta = (0.0, 0.0);
             self.prev_mouse_delta = (0.0, 0.0);
         } else {
-            let klook_params = KeyboardLookParams {
-                dt,
-                yawspeed: finite_or(self.cvars.get_f32("cl_yawspeed"), 210.0),
-                pitchspeed: finite_or(self.cvars.get_f32("cl_pitchspeed"), 225.0),
-                anglespeedkey: finite_or(self.cvars.get_f32("cl_anglespeedkey"), 0.67),
-                pitch_up: finite_or(self.cvars.get_f32("cl_pitchup"), 89.0),
-                pitch_down: finite_or(self.cvars.get_f32("cl_pitchdown"), 89.0),
-            };
-            if self.is_in_game() {
-                self.input_state
-                    .turn_by_keyboard(&mut self.camera, &klook_params);
-            }
-            if self.is_in_game() && !self.input_state.active_actions.contains("strafe") {
-                self.camera.snap_yaw_to_grid();
-            }
+            self.turn_by_keys(dt);
             if self.wants_mouse_capture() {
                 self.sample_accumulated_mouse_delta();
             }
         }
         self.think_third_person_camera();
-        self.queue_usercmd(frame_dt);
+        if !even {
+            self.queue_usercmd(frame_dt);
+        }
         // What the demo recorded as typed or pressed goes through the console a frame later, like
         // the text a server sends (`CL_ReadDemoMessage`): one command in each.
         if let Some(cmd) = self.session.next_demo_command().and_then(|c| tokenize(&c))
@@ -3893,7 +3945,11 @@ impl Cs16App {
         }
         let ran = self.cvars.take_client_commands();
         self.session.note_client_commands(ran);
-        self.session.advance(frame_dt);
+        if !even {
+            self.session.advance(frame_dt);
+        } else if self.advance_evenly(frame_dt, event_loop) {
+            return true;
+        }
         if self.is_in_game() {
             self.cvars.apply_joysupported();
         }
@@ -3927,6 +3983,8 @@ impl Cs16App {
             self.demo_player_ui.state = cs_client::ui::screens::DemoTransportState::Stopped;
         }
         self.drift_pitch(dt);
+        self.look_ahead();
+        self.count_effect_steps(frame_dt);
 
         for um in self.session.drain_unknown_usermsgs() {
             self.ingest_mod_usermsg(&um.name, &um.payload);
@@ -4945,6 +5003,7 @@ impl Cs16App {
         };
 
         let local_speed = self.session.local_speed();
+        let lj_dt = self.ljstats_seconds(dt);
         let map_name = self.session.loaded_map().unwrap_or("").to_string();
         if !map_name.is_empty() && self.overview_map_name != map_name {
             self.overview_map_name = map_name.clone();
@@ -5468,7 +5527,7 @@ impl Cs16App {
                 };
                 draw_showkeys(&rt.egui_ctx, &self.cvars, hud_color, &keys_disp);
                 if self.cvars.get_bool("cl_ljstats") {
-                    if let Some(s) = self.session.local_lj_sample() {
+                    if let Some((dt, s)) = lj_dt.zip(self.session.local_lj_sample()) {
                         if s.teleported {
                             self.lj_tracker.invalidate();
                         } else {
@@ -5740,10 +5799,9 @@ impl Cs16App {
         }
         self.options_ui
             .set_gpu_info(&rt.renderer.adapter_name, &rt.renderer.backend_name);
-        self.options_ui.set_rtx_capability(
-            rt.renderer.rtx_supported(),
-            rt.renderer.rtx_unavailable_reason(),
-        );
+        let no_rays = rt.renderer.no_rays();
+        self.options_ui
+            .set_rtx_capability(no_rays.is_none(), no_rays);
         if self.options_ui.open
             && self.options_ui.video_modes.is_empty()
             && let Some(monitor) = rt.window.as_ref().and_then(|win| win.current_monitor())
@@ -6870,6 +6928,16 @@ impl ApplicationHandler for Cs16App {
         event: WindowEvent,
     ) {
         self.last_cursor.watch(&event);
+        let input = matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Focused(_)
+        );
+        if input && self.input_comes(Some(event_loop)) {
+            return;
+        }
         let for_egui = always_for_egui(&event);
         if for_egui {
             self.tell_egui(&event);
@@ -6995,6 +7063,9 @@ impl ApplicationHandler for Cs16App {
         };
         let now = Instant::now();
         let pace = self.after_events(now);
+        if self.events_handled(pace, Some(event_loop)) {
+            return;
+        }
         // On Windows a redraw request is a message of its own, sent through the window procedure for
         // every frame; a minimized window gets none and so draws nothing until it is back.
         let drawn = cfg!(windows) && pace == Pace::Run && win.is_minimized() != Some(true);
@@ -7014,12 +7085,13 @@ impl ApplicationHandler for Cs16App {
 
     fn device_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.wants_mouse_capture()
+            && !self.input_comes(Some(event_loop))
         {
             self.raw_mouse_motion(dx, dy);
         }
@@ -7454,22 +7526,6 @@ fn command_angles(last_alive: &mut Option<Vec3>, health: u8, view: Vec3) -> Vec3
     } else {
         last_alive.unwrap_or(view)
     }
-}
-
-/// Returns `true` when `cl_cmd_100hz` should decouple `usercmd` emission onto a clean `10 ms`
-/// (`100 Hz`) cadence: requires `fps_override 1` running above `105 FPS`.
-fn should_use_100hz_cmd_grid(
-    fps_max: f32,
-    fps_override: bool,
-    cl_cmd_100hz: bool,
-    state: HostState,
-    max_clients: u8,
-) -> bool {
-    if !fps_override || !cl_cmd_100hz {
-        return false;
-    }
-    // `gl_vsync` has no say once `fps_override` is on.
-    effective_fps_limit(fps_max, fps_override, false, state, max_clients) > 105.0
 }
 
 /// Converts 1-based `HudState.players` entity keys to 0-based `ScoreRow.slot` and `names` keys.
@@ -8050,60 +8106,6 @@ mod tests {
         ] {
             assert_eq!(physical_key_to_goldsrc(code), Some(expected));
         }
-    }
-
-    #[test]
-    fn high_hz_cmd_grid_gating_respects_fps_override_and_cvar() {
-        assert!(!should_use_100hz_cmd_grid(
-            100.0,
-            false,
-            true,
-            HostState::Active,
-            16
-        ));
-        assert!(!should_use_100hz_cmd_grid(
-            240.0,
-            false,
-            true,
-            HostState::Active,
-            16
-        ));
-        assert!(!should_use_100hz_cmd_grid(
-            100.0,
-            true,
-            true,
-            HostState::Active,
-            16
-        ));
-        assert!(!should_use_100hz_cmd_grid(
-            240.0,
-            true,
-            false,
-            HostState::Active,
-            16
-        ));
-        assert!(should_use_100hz_cmd_grid(
-            144.0,
-            true,
-            true,
-            HostState::Active,
-            16
-        ));
-        assert!(should_use_100hz_cmd_grid(
-            240.0,
-            true,
-            true,
-            HostState::Active,
-            16
-        ));
-        // `fps_max 0` is 20 fps in multiplayer, not unlimited.
-        assert!(!should_use_100hz_cmd_grid(
-            0.0,
-            true,
-            true,
-            HostState::Active,
-            16
-        ));
     }
 
     #[test]

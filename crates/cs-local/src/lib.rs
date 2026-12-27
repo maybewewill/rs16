@@ -951,6 +951,23 @@ impl LocalGame {
         self.run_to(self.now + dt.clamp(0.0, MAX_FRAME_SECS));
     }
 
+    /// Runs one frame that ends at `now`, for the even clock of the client (`cl_cmd_100hz`): the
+    /// frames of both are then as long as the commands, whatever the pictures are, so grenades,
+    /// bots and the clocks of the game run alike at any frame rate too.
+    pub fn frame_until(&mut self, now: f64) {
+        if now.is_finite() {
+            self.run_to(now);
+        }
+    }
+
+    /// A picture `dt` seconds later, between two frames of the even clock: only the client's time
+    /// goes on.
+    pub fn picture(&mut self, dt: f64) {
+        let dt = if dt.is_finite() { dt } else { 0.0 };
+        self.now += dt.clamp(0.0, MAX_FRAME_SECS);
+        self.conn.pump_picture(self.now);
+    }
+
     /// `Host_Frame` of a listen server (hw.dll `0x101d43d0`): the client sends the command of
     /// the frame, the server runs it and answers, the client reads the answer and predicts.
     fn run_to(&mut self, now: f64) {

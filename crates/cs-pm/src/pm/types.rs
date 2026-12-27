@@ -336,6 +336,19 @@ pub struct PmShared {
     pub jump_spectator: Option<Vec3>,
 }
 
+impl PmShared {
+    /// Runs a movement that only tries something out: what `PM_Move` remembers from one command to
+    /// the next (the stuck tables, the skipped wading step, the ladder) is as before afterwards.
+    pub fn try_out<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        let stuck = (self.stuck_last, self.stuck_check_time);
+        let (skip, ladder, jump) = (self.i_skip_step, self.g_onladder, self.jump_spectator);
+        let result = run(self);
+        (self.stuck_last, self.stuck_check_time) = stuck;
+        (self.i_skip_step, self.g_onladder, self.jump_spectator) = (skip, ladder, jump);
+        result
+    }
+}
+
 /// The mutable context every `PM_*` function works on: `pmove`, the shared globals and the world.
 pub(crate) struct PmCtx<'a> {
     pub pm: &'a mut PlayerMove,

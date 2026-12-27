@@ -1856,3 +1856,98 @@ fn gap_271_a_paused_client_predicts_nothing_until_the_pause_ends() {
     ));
     assert!(p.predicted_origin(10).expect("predicted after the pause").x > 5.0);
 }
+
+/// The even clock of the client (`cl_cmd_100hz`) tries the next command out for every picture. The
+/// prediction, its sounds and steps are the same as without a picture between two commands, and so
+/// is what the server gets.
+#[test]
+fn a_look_ahead_leaves_no_trace() {
+    let (map, world) = server_map(map_entities(None));
+    let (other_map, other_world) = server_map(map_entities(None));
+    let mut plain = Loop::new(map, world);
+    let mut looks = Loop::new(other_map, other_world);
+    let (mut heard, mut moved) = (0, 0);
+    for i in 0..500 {
+        let cmd = script(i);
+        let last = looks.now;
+        let before = looks.conn.predictor().drawn();
+        for part in [0.2, 0.5, 0.9] {
+            looks.conn.pump_picture(last + 0.01 * f64::from(part));
+            looks.conn.look_ahead(&cmd, part);
+        }
+        moved += u32::from(looks.conn.predictor().drawn() != before);
+
+        for (one, even) in [(&mut plain, false), (&mut looks, true)] {
+            one.conn.queue_cmd(cmd.clone());
+            one.now += 0.01;
+            if even {
+                one.conn.pump_command(one.now);
+                one.conn.pump_picture(one.now);
+            } else {
+                one.conn.pump(one.now);
+            }
+            one.server.frame(&mut one.hub, one.now);
+        }
+        let [a, b] = [&mut plain, &mut looks].map(|one| {
+            let state = one.conn.predictor().prediction().clone();
+            let of = one.conn.predictor_mut();
+            let sounds = of.take_sounds();
+            heard += sounds.len();
+            (state, format!("{sounds:?} {:?}", of.take_steps()))
+        });
+        assert_eq!(a.0, b.0, "command {i}");
+        assert_eq!(a.1, b.1, "command {i}");
+    }
+    println!("{moved} pictures moved, {heard} sounds");
+    assert!(moved > 400 && heard > 0);
+    assert_eq!(plain.server_origin(), looks.server_origin());
+}
+
+/// The same with a gun that fires all the time: no shot more, and none other.
+#[test]
+fn a_look_ahead_fires_no_shot() {
+    let mut frame = bare::frame(1, Vec3::new(0.0, 0.0, 36.03125), vec![bare::local_state(1)]);
+    let cd = frame.clientdata.as_mut().unwrap();
+    cd.m_i_id = 28;
+    cd.iuser3 = 1;
+    frame.weapon_data.insert(
+        28,
+        GoldSrcWeaponData {
+            m_i_id: 28,
+            m_i_clip: 30,
+            ..Default::default()
+        },
+    );
+    let precache = bare::precache();
+    let run = |pictures: &[f32]| {
+        let mut p = Predictor::new();
+        p.set_world(Some(bare::world()));
+        let (mut out, mut shots) = (Vec::new(), 0);
+        for n in 1..=50_u32 {
+            let cmd = walk(10, IN_FORWARD | 1, 250.0, 0.0, 40.0);
+            let now = f64::from(n) * 0.01;
+            for share in pictures {
+                let at = now - 0.01 + 0.01 * f64::from(*share);
+                p.set_now(at);
+                let inputs = bare::inputs(at, 0, n, Some(&frame), &precache, &[], false);
+                p.look_ahead(&inputs, &cmd, *share, Vec3::ZERO);
+                assert!(n == 1 || p.drawn().simorg != p.prediction().simorg);
+            }
+            p.set_now(now);
+            p.push_cmd(cmd);
+            p.packet_sent(n, 1, None);
+            let inputs = bare::inputs(now, 0, n + 1, Some(&frame), &precache, &[], false);
+            p.update(&inputs);
+            let events = p.take_weapon_events();
+            shots += events.len();
+            let anims = p.drain_view_anims();
+            let prediction = p.prediction();
+            out.push(format!("{prediction:?} {events:?} {anims:?}"));
+        }
+        (out, shots)
+    };
+    let (plain, shots) = run(&[]);
+    assert!((4..=10).contains(&shots), "{shots}");
+    let (looks, _) = run(&[0.1, 0.4, 0.8]);
+    assert!(plain == looks);
+}

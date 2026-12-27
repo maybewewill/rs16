@@ -59,6 +59,10 @@ pub fn renderer(level: i32) -> Option<Renderer> {
         eprintln!("SKIPPED light of shots: no adapter");
         return None;
     };
+    if !renderer.can_trace_light() {
+        eprintln!("SKIPPED light of shots: a graphics card of software");
+        return None;
+    }
     renderer.load_map(&rooms(), &sky());
     renderer.set_traced_light(level);
     renderer.wait_for_traced_light(true);
@@ -700,6 +704,9 @@ fn every_shot_lights_what_is_near_its_barrel() {
     let Ok(mut renderer) = Renderer::new_headless(W, H) else {
         return;
     };
+    if !renderer.can_trace_light() {
+        return;
+    }
     renderer.set_traced_light(4);
     renderer.wait_for_traced_light(true);
     let (mut slopes, mut open, mut places) = (0, 0, 0);

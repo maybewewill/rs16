@@ -437,8 +437,7 @@ impl MainMenuUi {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut armed = self.armed_item;
                 for (row, entry) in &visible_entries {
-                    let raw_label =
-                        loc_ref.map_or(entry.label.as_str(), |l| l.resolve(&entry.label));
+                    let raw_label = words(loc_ref, &entry.label);
                     let label = raw_label.trim();
                     if label.is_empty() || *row < first_drawn {
                         // A blank `GameMenu.res` entry is a spacer of one item height.
@@ -564,7 +563,7 @@ fn menu_keys(
     let rows: Vec<&(usize, GameMenuEntry)> = entries
         .iter()
         .filter(|(_, e)| {
-            let label = loc.map_or(e.label.as_str(), |l| l.resolve(&e.label));
+            let label = words(loc, &e.label);
             !label.trim().is_empty()
         })
         .collect();
@@ -721,6 +720,22 @@ fn menu_item_vgui(
     (response.clicked(), hovered)
 }
 
+/// What a row says. Without the texts of the game, as in a browser before it was given the folder,
+/// the menu has words of its own.
+fn words<'a>(loc: Option<&'a LocalizationTable>, label: &'a str) -> &'a str {
+    let text = loc.map_or(label, |l| l.resolve(label));
+    match text.strip_prefix("#GameUI_GameMenu_") {
+        Some("ResumeGame") => "Resume game",
+        Some("Disconnect") => "Disconnect",
+        Some("PlayerList") => "Player list",
+        Some("NewGame") => "New game",
+        Some("FindServers") => "Find servers",
+        Some("Options") => "Options",
+        Some("Quit") => "Quit",
+        _ => text,
+    }
+}
+
 /// The menu when `resource/GameMenu.res` is missing (stock entries, same order).
 fn fallback_game_menu() -> Vec<GameMenuEntry> {
     let e = |label: &str, command: &str, only_in_game: bool| GameMenuEntry {
@@ -760,6 +775,15 @@ mod tests {
         "12" { "label" "#GameUI_GameMenu_Quit" "command" "Quit" }
     }
     "##;
+
+    #[test]
+    fn every_row_has_words_without_the_files_of_the_game() {
+        for entry in fallback_game_menu() {
+            let text = words(None, &entry.label);
+            assert!(!text.starts_with('#'), "{text}");
+        }
+        assert_eq!(words(None, "#GameUI_Other"), "#GameUI_Other");
+    }
 
     #[test]
     fn gap_166_quit_row_raises_the_confirmation_prompt_not_an_immediate_quit() {

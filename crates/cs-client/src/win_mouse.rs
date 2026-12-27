@@ -35,10 +35,11 @@ impl ClientArea {
     }
 
     /// How far the cursor may go from the centre before it is put back between two frames
-    /// (`hw.dll` `0x102240d0`).
+    /// (`hw.dll` `0x102240d0`). In a window below 640x480 the original's 200 are too close to the
+    /// edge or beyond it, and the cursor would stop there.
     fn recentre_radius(self) -> i32 {
         if self.height < 603 {
-            200
+            200.min(self.height.min(self.width) * 5 / 12)
         } else {
             self.height / 3
         }
@@ -101,11 +102,26 @@ impl CursorLook {
         if let Some(pos) = self.os.position() {
             delta.0 += pos.0 - self.origin.0;
             delta.1 += pos.1 - self.origin.1;
-            if delta != (0, 0) {
+            // Also when `take_motion` had all of the motion and left the cursor on its way.
+            if delta != (0, 0) || pos != area.centre() {
                 self.recentre(area, pos);
             } else {
                 self.origin = pos;
             }
+        }
+        delta
+    }
+
+    /// The motion since the last sample, in the middle of a frame: the cursor stays where it is.
+    pub fn take_motion(&mut self) -> (i32, i32) {
+        if self.area.is_none() {
+            return (0, 0);
+        }
+        let mut delta = std::mem::take(&mut self.accumulated);
+        if let Some(pos) = self.os.position() {
+            delta.0 += pos.0 - self.origin.0;
+            delta.1 += pos.1 - self.origin.1;
+            self.origin = pos;
         }
         delta
     }
@@ -235,6 +251,12 @@ pub mod tests {
             let mut s = self.0.borrow_mut();
             s.pos.0 += dx;
             s.pos.1 += dy;
+            // As Windows does it.
+            if let Some(area) = s.clip {
+                let (right, bottom) = (area.left + area.width - 1, area.top + area.height - 1);
+                s.pos.0 = s.pos.0.clamp(area.left, right);
+                s.pos.1 = s.pos.1.clamp(area.top, bottom);
+            }
         }
     }
 
@@ -289,6 +311,27 @@ pub mod tests {
         os.push(1, 1);
         assert_eq!(look.sample(), (-2, 3));
         assert_eq!(os.0.borrow().pos, CENTRE);
+    }
+
+    #[test]
+    fn motion_taken_within_a_frame_leaves_the_cursor_alone_and_counts_once() {
+        let (os, mut look) = held();
+        os.push(7, -2);
+        let pos = os.0.borrow().pos;
+        assert_eq!(look.take_motion(), (7, -2));
+        assert_eq!(os.0.borrow().pos, pos);
+        assert_eq!(look.take_motion(), (0, 0));
+        os.push(1, 0);
+        assert_eq!(look.sample(), (1, 0));
+        assert_eq!(os.0.borrow().pos, CENTRE);
+        // Nothing new, but the cursor is not left where it went.
+        os.push(0, 9);
+        assert_eq!(look.take_motion(), (0, 9));
+        assert_eq!(look.sample(), (0, 0));
+        assert_eq!(os.0.borrow().pos, CENTRE);
+        look.release();
+        os.push(5, 5);
+        assert_eq!(look.take_motion(), (0, 0));
     }
 
     #[test]

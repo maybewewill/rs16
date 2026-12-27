@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use cs_assets::bsp::BspMap;
+use cs_assets::bsp::{BspMap, LIGHTMAP_ATLAS_SIZE};
 use cs_assets::gamma::{GammaTables, build_lightmap_pixel, lightstyle_f32_to_scale};
 use cs_assets::materials::MaterialTable;
 use cs_assets::scheme::SkyboxTextures;
@@ -635,6 +635,12 @@ fn places(world: &World, map: &BspMap) -> (Vec<[f32; 12]>, Vec<[u32; 8]>) {
 /// Side of the boxes in which light is looked for that nobody explains.
 const ROOM: f32 = 128.0;
 
+/// What is kept for each place of the light map.
+const PLACE_BYTES: u64 = 96;
+
+/// The largest piece of memory that every map needs.
+pub const LEAST_BUFFER: u64 = (LIGHTMAP_ATLAS_SIZE as u64).pow(2) * PLACE_BYTES;
+
 impl Scene {
     /// Rooms that are lit in the map and stay dark with rays: the compiler of the map let light
     /// through a door or knew a lamp that the map does not tell of. Their walls give off a little
@@ -648,9 +654,9 @@ impl Scene {
     ) -> Option<bool> {
         let atlas = &map.lightmap_atlas;
         let original = light_now(map, styles);
-        // Of the 96 bytes of a place the first 12 are its light.
+        // Of the bytes of a place the first 12 are its light.
         let mut light = Vec::with_capacity((atlas.width * atlas.height) as usize);
-        let step = 96 << 18;
+        let step = PLACE_BYTES << 18;
         for first in (0..self.kept.size()).step_by(step as usize) {
             let end = (first + step).min(self.kept.size());
             let got = read_part(device, queue, &self.kept, first..end)?;
@@ -745,7 +751,7 @@ impl Scene {
             return Err("the map was made without light");
         }
         let atlas = &map.lightmap_atlas;
-        let kept = u64::from(atlas.width) * u64::from(atlas.height) * 96;
+        let kept = u64::from(atlas.width) * u64::from(atlas.height) * PLACE_BYTES;
         let largest = [&packed.nodes, &packed.geo, &packed.attr, &world.texels]
             .map(|v| v.len() as u64 * 4)
             .into_iter()

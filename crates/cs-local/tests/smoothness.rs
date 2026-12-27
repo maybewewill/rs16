@@ -199,6 +199,7 @@ fn play(fps: f64) -> Report {
         let shown = game.connection_mut().frames_mut().emit(&EmitInputs {
             simorg: Some(origin),
             standing_on: None,
+            carried: Vec3::ZERO,
         });
         let before = std::mem::take(&mut drawn);
         for e in &shown.entities {

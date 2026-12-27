@@ -766,6 +766,10 @@ pub struct TempEnts {
     frame: u8,
     /// `cl_corpsestay`.
     pub corpse_stay: f64,
+    /// Some of the original's effects take one step in every picture, however long it was: the end
+    /// of a smoke cloud, the drift of the puffs. So many the next picture takes: 1 as in the
+    /// original, or as many as a client at 100 frames a second would have drawn by then.
+    pub steps: u32,
 }
 
 impl Default for TempEnts {
@@ -792,6 +796,7 @@ impl TempEnts {
             puff_wobble: PuffWobble::default(),
             frame: 0,
             corpse_stay: 600.0,
+            steps: 1,
             effects: VecDeque::new(),
             overflows: 0,
             missing_models: 0,
@@ -2896,6 +2901,7 @@ impl TempEnts {
                 800.0
             },
             frame: self.frame,
+            steps: self.steps,
             corpse_stay: self.corpse_stay,
             world,
             rng,
@@ -2929,13 +2935,14 @@ impl TempEnts {
     /// The puffs a puff makes wait for the next frame.
     pub fn update_smoke(&mut self, clock: TempEntClock, world: &dyn FxWorld, rng: &mut FxRandom) {
         let moves = clock.frametime > 0.0;
+        let steps = self.steps;
         let mut second_rings: Vec<Vec3> = Vec::new();
         self.active.retain_mut(|t| {
             if t.smoke.is_none() {
                 return true;
             }
             t.drawn = true;
-            !moves || smoke_think(t, clock.time, clock.frametime, world, &mut second_rings)
+            !moves || smoke_think(t, clock, steps, world, &mut second_rings)
         });
         for origin in second_rings {
             self.spawn_smoke_second_ring(origin, world, rng, clock.time);
@@ -2949,6 +2956,7 @@ struct Step<'a> {
     dt: f32,
     gravity: f32,
     frame: u8,
+    steps: u32,
     corpse_stay: f64,
     world: &'a dyn FxWorld,
     rng: &'a mut FxRandom,
@@ -3027,11 +3035,13 @@ impl Step<'_> {
             }
         }
         if let Some(puff) = t.retail_puff {
-            puff_callback(t, puff, self.wobble, self.rng);
+            for _ in 0..self.steps {
+                puff_callback(t, puff, self.wobble, self.rng);
+            }
         }
         if t.render_fx == renderfx::FADE_SLOW {
             // `CL_FxBlend` takes one step of opacity in every frame it draws the entry.
-            t.render_amt = (t.render_amt - 1.0).max(0.0);
+            t.render_amt = (t.render_amt - self.steps as f32).max(0.0);
         }
         // client.dll `0x10002f50`: a body that is still there long after its time sinks.
         if let Some(c) = &t.corpse
@@ -3221,11 +3231,12 @@ fn smoke_hit(t: &mut TempEnt, s: &mut SmokePuff, dt: f32, world: &dyn FxWorld) {
 /// `0x10003840` (world hit). Returns whether the puff lives on.
 fn smoke_think(
     t: &mut TempEnt,
-    now: f64,
-    dt: f32,
+    clock: TempEntClock,
+    steps: u32,
     world: &dyn FxWorld,
     second_rings: &mut Vec<Vec3>,
 ) -> bool {
+    let (now, dt) = (clock.time, clock.frametime);
     let Some(mut s) = t.smoke.take() else {
         return true;
     };
@@ -3233,7 +3244,9 @@ fn smoke_think(
     // a puff brighter.
     let age = (now - s.start) as f32;
     if (s.die - now) <= 5.0 && s.alpha > 0.0 {
-        s.alpha -= age * 0.1;
+        for _ in 0..steps {
+            s.alpha -= age * 0.1;
+        }
     }
     if s.alpha <= 0.0 || now >= s.die {
         return false;
@@ -4691,6 +4704,36 @@ mod tests {
         assert!(ents.active().iter().map(|t| t.origin).eq(places));
         gap_118_step(&mut ents, &mut rng, 10.02, 0.01);
         assert_eq!(ents.render_list().count(), 18 + 19);
+    }
+
+    /// The end of a smoke cloud goes by steps, not by time: with one step a picture as in the
+    /// original the view is free earlier the more pictures are drawn. With the steps of a client
+    /// at 100 frames a second it is so at the same time for everybody.
+    #[test]
+    fn a_smoke_cloud_lasts_as_long_at_any_frame_rate_with_the_steps_of_100_frames() {
+        let lasts = |fps: u32, even: bool| {
+            let mut rng = FxRandom::new(3);
+            let mut ents = TempEnts::default();
+            ents.spawn_smoke_clouds(Vec3::ZERO, &NoWorld, &mut rng, 10.0);
+            let dt = 1.0 / f64::from(fps);
+            for i in 1..60 * fps {
+                if even {
+                    ents.steps = i * 100 / fps - (i - 1) * 100 / fps;
+                }
+                gap_118_step(&mut ents, &mut rng, 10.0 + f64::from(i) * dt, dt as f32);
+                if ents.active_smoke_puff_count() == 0 {
+                    return f64::from(i) * dt;
+                }
+            }
+            panic!("it never ends");
+        };
+        let wanted = lasts(100, false);
+        for fps in [30, 60, 100, 144, 240, 1000] {
+            let (original, ours) = (lasts(fps, false), lasts(fps, true));
+            println!("{fps:4} fps: {original:.2} s in the original, {ours:.2} s in steps");
+            assert!((ours - wanted).abs() < 0.035, "{fps} fps: {ours} {wanted}");
+        }
+        assert!(wanted - lasts(1000, false) > 0.5);
     }
 
     #[test]

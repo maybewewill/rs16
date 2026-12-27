@@ -295,6 +295,8 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
         return;
     };
     spawn_on_team(&mut app, "jointeam 2");
+    // The filter of the original mixes the motion of two pictures.
+    app.cvars.set("cl_cmd_100hz", "0");
     app.cvars.set("cl_cmdrate", "100");
     app.cvars.set("sensitivity", "3.0");
     app.cvars.set("m_yaw", "0.022");
@@ -674,18 +676,19 @@ fn gap_222_backend_switch_rebuilds_egui_context_and_clears_texture_caches() {
     }
 }
 
-#[test]
-fn gap_225_crosshair_opens_with_every_shot_and_closes_again() {
-    let _gpu = cs_client::render::headless_gpu_test_lock();
-    let Some(mut app) = try_new_headless_demo_app(320, 240) else {
-        return;
-    };
+/// Fires three shots with pictures of `dt` seconds and lets the crosshair close again; how far it
+/// was open with the third one.
+fn crosshair_after_three_shots(clock: &str, dt: f32) -> Option<f32> {
+    let mut app = try_new_headless_demo_app(320, 240)?;
     spawn_on_team(&mut app, "jointeam 2");
     app.cvars.set("cl_dynamiccrosshair", "1");
+    app.cvars.set("cl_cmd_100hz", clock);
+    app.headless_fixed_dt = Some(dt);
+    let pictures = |seconds: f32| (seconds / dt).ceil() as u32;
 
     // Buy an automatic rifle (M4A1) and let weapon deploy finish (~1.0s) so +attack fires cleanly.
     app.session.send_stringcmd("m4a1");
-    for _ in 0..80 {
+    for _ in 0..pictures(1.28) {
         app.render_and_step(None);
     }
     let rest = app.crosshair_state.crosshair_dist;
@@ -695,7 +698,7 @@ fn gap_225_crosshair_opens_with_every_shot_and_closes_again() {
     assert!(body.on_ground() && !body.ducking());
 
     app.input_state.active_actions.insert("attack".to_string());
-    for _ in 0..60 {
+    for _ in 0..pictures(0.96) {
         app.render_and_step(None);
         if app.session.local_crosshair_state().1 > before + 2 {
             break;
@@ -703,15 +706,35 @@ fn gap_225_crosshair_opens_with_every_shot_and_closes_again() {
     }
     let shots = app.session.local_crosshair_state().1 - before;
     assert!(shots > 2, "{shots} shots");
-    // Three units with every shot, less what it closed in between.
     let open = app.crosshair_state.crosshair_dist;
-    assert!((rest + 6.0..=15.0).contains(&open), "{open}");
 
     app.input_state.active_actions.remove("attack");
-    for _ in 0..100 {
+    for _ in 0..pictures(1.6) {
         app.render_and_step(None);
     }
     assert_eq!(app.crosshair_state.crosshair_dist, rest);
+    Some(open - rest)
+}
+
+#[test]
+fn gap_225_crosshair_opens_with_every_shot_and_closes_again() {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
+    // Three units with every shot, less what it closed in between: one step in every picture.
+    let Some(open) = crosshair_after_three_shots("0", 0.016) else {
+        return;
+    };
+    assert!((6.0..=11.0).contains(&open), "{open}");
+
+    // With the even clock it is as far open at any frame rate as in the original at 100.
+    let at_100 = crosshair_after_three_shots("0", 0.01).expect("it ran");
+    for dt in [0.016, 0.01, 0.004] {
+        let ours = crosshair_after_three_shots("1", dt).expect("it ran");
+        eprintln!("{dt} s a picture: {ours} units, the original at 100 fps {at_100}");
+        assert!((ours - at_100).abs() < 0.3, "{dt}: {ours} {at_100}");
+    }
+    let at_250 = crosshair_after_three_shots("0", 0.004).expect("it ran");
+    eprintln!("the original at 62 fps {open}, at 250 fps {at_250}");
+    assert!(at_250 < at_100 - 0.5 && at_100 < open - 0.5);
 }
 
 /// The server knows the saved camera before the player dies: the first death already ends behind a

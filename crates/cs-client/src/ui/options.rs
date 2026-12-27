@@ -165,6 +165,7 @@ const MANAGED_OPTION_CVARS: &[&str] = &[
     "gl_ansio",
     "fps_max",
     "fps_override",
+    "cl_cmd_100hz",
     "gl_lowlatency",
     "gl_use_shaders",
     "brightness",
@@ -2064,8 +2065,28 @@ mod tests {
         };
         assert_eq!(shown(&mut dialog), ["16", "4", "100", "0"]);
         choose(&mut dialog, pages::SLANTED, 2);
+        // The second line of this list lies over the check box of the clock, which gets no click.
         choose(&mut dialog, pages::EDGES, 0);
-        // 60 needs `fps_override` too: with `gl_vsync` the original draws 100 whatever it says.
+        assert_eq!(shown(&mut dialog), ["4", "1", "100", "0"]);
+        choose(&mut dialog, pages::EDGES, 1);
+        assert_eq!(shown(&mut dialog), ["4", "4", "100", "0"]);
+        let draft = dialog.opts.draft_mut().unwrap();
+        assert_eq!(draft.get_str("cl_cmd_100hz"), "1");
+        choose(&mut dialog, pages::EDGES, 0);
+        // The first line is "No limit". A wish has `fps_override` too, 100 not to be the pair in
+        // the files of the original.
+        choose(&mut dialog, pages::LIMIT, 1);
+        assert_eq!(shown(&mut dialog), ["4", "1", "60", "1"]);
+        choose(&mut dialog, pages::LIMIT, 3);
+        assert_eq!(shown(&mut dialog), ["4", "1", "100", "1"]);
+        choose(&mut dialog, pages::LIMIT, 0);
+        assert_eq!(shown(&mut dialog), ["4", "1", "100", "0"]);
+
+        // With the movement of the original its limits hold: there is always one.
+        let [x, y, ..] = pages::EVEN;
+        dialog.click_page(x + 8.0, y + 12.0);
+        let draft = dialog.opts.draft_mut().unwrap();
+        assert_eq!(draft.get_str("cl_cmd_100hz"), "0");
         choose(&mut dialog, pages::LIMIT, 0);
         assert_eq!(shown(&mut dialog), ["4", "1", "60", "1"]);
         choose(&mut dialog, pages::LIMIT, 2);
@@ -2077,14 +2098,19 @@ mod tests {
         draft.set("r_rtx", "1");
         dialog.opts.features.rays = true;
         choose(&mut dialog, pages::SLANTED, 4);
+        // The list stays closed: the click on its second line reaches the check box below it.
         choose(&mut dialog, pages::EDGES, 1);
         assert_eq!(shown(&mut dialog), ["4", "1", "100", "0"]);
+        let draft = dialog.opts.draft_mut().unwrap();
+        assert_eq!(draft.get_str("cl_cmd_100hz"), "1");
+        dialog.click_page(x + 8.0, y + 12.0);
 
         // The game has them only after Apply.
         assert_eq!(dialog.cvars.get_str("gl_msaa"), "4");
         dialog.opts.apply_changes(&mut dialog.cvars);
         assert_eq!(dialog.cvars.get_str("gl_msaa"), "1");
         assert_eq!(dialog.cvars.get_str("gl_ansio"), "4");
+        assert_eq!(dialog.cvars.get_str("cl_cmd_100hz"), "0");
     }
 
     /// Volume of the suit, echo, zoom: the original has no control for them.

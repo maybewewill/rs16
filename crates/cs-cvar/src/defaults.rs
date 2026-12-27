@@ -376,9 +376,9 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     );
     reg.register(
         "cl_cmd_100hz",
-        "0",
+        "1",
         arch,
-        "Emit usercmds on a 100 Hz (10 ms) cadence when fps_override 1 runs above 105 FPS (0 or 1)",
+        "The same movement at any frame rate: a command every 10 ms, and no fps_max of 100 (0 = one command a frame, as in the original)",
     );
     reg.register(
         "host_timescale",

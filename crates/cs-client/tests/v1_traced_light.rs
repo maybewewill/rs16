@@ -197,6 +197,10 @@ fn no_haze_lies_over_the_picture_and_thin_water_stays_thin() {
         eprintln!("SKIPPED traced light test: no adapter");
         return;
     };
+    if !renderer.can_trace_light() {
+        eprintln!("SKIPPED traced light test: a graphics card of software");
+        return;
+    }
     let vfs = build_instant_demo_pack().to_vfs();
     let map = passage(false);
     renderer.load_map(&map, &sky());
@@ -277,6 +281,10 @@ fn lamps_are_measured_right() {
         eprintln!("SKIPPED traced lamp test: no adapter");
         return;
     };
+    if !renderer.can_trace_light() {
+        eprintln!("SKIPPED traced lamp test: a graphics card of software");
+        return;
+    }
     let vfs = build_instant_demo_pack().to_vfs();
     renderer.load_map(&passage(true), &sky());
     let shot = Shot {

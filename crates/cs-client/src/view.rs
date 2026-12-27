@@ -16,7 +16,7 @@ use cs_clientcore::cvars::ClientCvars;
 use cs_clientcore::entities::{AnimState, LastMove, ef, movetype};
 use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CustomDecalInfo, evaluate_lightstyles};
-use cs_clientcore::predict::{solid_entities, solid_player};
+use cs_clientcore::predict::{Predictor, solid_entities, solid_player};
 use cs_clientcore::tempents::{
     DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, ROCKET_FLARE_SPRITE, RenderEffect,
     RenderMode, SmokeList, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
@@ -1429,6 +1429,8 @@ pub struct ViewBuilder {
     puff_wind: WallPuffWind,
     puff_rng: FxRandom,
     puff_clock: f64,
+    /// [`cs_clientcore::tempents::TempEnts::steps`] of the next picture.
+    pub effect_steps: u32,
     /// The list of the connection's effects while the walls are hit; its own only in tests.
     smoke_list: SmokeList,
     /// The view model's attachments when it was last drawn (`ClientEffects::gun_attachments`).
@@ -1679,10 +1681,24 @@ struct PredictionSnapshot {
     weapon_id: i32,
     holding_shield: bool,
     standing_on: Option<u16>,
+    carried: Vec3,
     idealpitch: f32,
 }
 
 impl PredictionSnapshot {
+    /// The player where this picture draws him, and the rest after his last command.
+    fn of(predictor: &Predictor) -> Self {
+        let drawn = predictor.drawn();
+        Self {
+            simorg: drawn.simorg,
+            viewheight: drawn.viewheight,
+            simvel: drawn.simvel,
+            punchangle: drawn.punchangle,
+            carried: drawn.carried,
+            ..Self::from_prediction(predictor.prediction())
+        }
+    }
+
     fn from_prediction(p: &Prediction) -> Self {
         Self {
             predicted: p.predicted,
@@ -1697,6 +1713,7 @@ impl PredictionSnapshot {
             weapon_id: p.weapon.weapon_id,
             holding_shield: p.holding_shield,
             standing_on: p.standing_on(),
+            carried: Vec3::ZERO,
             idealpitch: p.idealpitch,
         }
     }
@@ -2138,6 +2155,7 @@ impl ViewBuilder {
             puff_wind: WallPuffWind::default(),
             puff_rng: FxRandom::new(0x57A1_1B0F),
             puff_clock: 0.0,
+            effect_steps: 1,
             smoke_list: SmokeList::default(),
             gun_attachments: None,
             last_drawn_players: HashMap::new(),
@@ -2530,6 +2548,7 @@ impl ViewBuilder {
         let limits = EffectLimits::from_cvars(conn.cvars());
         let fx = conn.fx_mut();
         limits.apply(fx);
+        fx.tempents.steps = self.effect_steps;
         fx.gun_attachments = self.gun_attachments;
         conn.set_fx_local(weapon_state, holding_shield, inputs.right_hand);
         let fired = conn.update_effects(now);
@@ -2539,7 +2558,7 @@ impl ViewBuilder {
             ..ClientDataSnapshot::from_cd(cd)
         });
         let slot = conn.player_slot();
-        let pred_snap = PredictionSnapshot::from_prediction(conn.predictor().prediction());
+        let pred_snap = PredictionSnapshot::of(conn.predictor());
         let max_clients = conn.server_info().map_or(32, |info| info.max_clients);
         let max_edicts = goldsrc_max_edicts(max_clients);
         let server_view = ServerView::new(conn.movevars(), inputs, max_clients);
@@ -2560,6 +2579,7 @@ impl ViewBuilder {
                 .then_some(pred_snap.simorg)
                 .or_else(|| cd_snap.map(|c| c.origin)),
             standing_on: pred_snap.standing_on,
+            carried: pred_snap.carried,
         });
         self.take_solids(conn.frames(), conn.precache());
         let entities = &conn.frames().entities;
@@ -2647,6 +2667,7 @@ impl ViewBuilder {
         let cvar_snap = ViewCvarSnapshot::from_cvars(Some(player.cvars()));
         EffectLimits::from_cvars(player.cvars()).apply(player.fx_mut());
         player.fx_mut().gun_attachments = self.gun_attachments;
+        player.fx_mut().tempents.steps = self.effect_steps;
         player.set_right_hand(inputs.right_hand);
         self.choose_corpse_models(player.fx_mut(), cvar_snap);
         let mut registry_changed = self.resolve_player_model_handles(
@@ -2659,6 +2680,7 @@ impl ViewBuilder {
         let emitted = player.frames_mut().emit(&EmitInputs {
             simorg: simorg.or(cd_snap.map(|c| c.origin)),
             standing_on: None,
+            carried: Vec3::ZERO,
         });
         self.take_solids(player.frames(), player.precache());
         let entities = &player.frames_mut().entities;
@@ -4353,7 +4375,8 @@ impl ViewBuilder {
     }
 
     /// Moves the wall puffs by one frame. The smoke's update callback (`wind` variant,
-    /// `client.dll` `0x10003030`) runs once per drawn frame whatever the frame rate: after
+    /// `client.dll` `0x10003030`) runs once per drawn frame whatever the frame rate, and here
+    /// [`Self::effect_steps`] times: after
     /// frame 7 of the sprite the drift slows (`0.97`) and rises, after frame 6 the shared wind (a
     /// build-up per axis whose direction flips on a `1/11` draw once it is past 3) pushes the
     /// puff sideways.
@@ -4368,6 +4391,7 @@ impl ViewBuilder {
             puff_wind: wind,
             puff_rng: rng,
             collision,
+            effect_steps,
             ..
         } = self;
         wall_puffs.retain_mut(|p| {
@@ -4389,22 +4413,24 @@ impl ViewBuilder {
                 p.vel = wall_puff_hit_velocity(p.vel, tr.plane_normal);
                 p.origin = from + p.vel * (tr.fraction * dt);
             }
-            if p.frame > 7.0 {
-                p.vel.x *= 0.97;
-                p.vel.y *= 0.97;
-                p.vel.z = (p.vel.z * 0.97 + 0.7).min(70.0);
-            }
-            if p.frame > 6.0 {
-                for axis in 0..2 {
-                    wind.acc[axis] = (wind.acc[axis] + 0.075).min(5.0);
-                    let push = wind.acc[axis];
-                    p.vel[axis] += if wind.dir[axis] == 1 { push } else { -push };
+            for _ in 0..*effect_steps {
+                if p.frame > 7.0 {
+                    p.vel.x *= 0.97;
+                    p.vel.y *= 0.97;
+                    p.vel.z = (p.vel.z * 0.97 + 0.7).min(70.0);
                 }
-                // The y axis flips first, then x (the order of the original).
-                for axis in [1usize, 0] {
-                    if rng.long(0, 10) == 0 && wind.acc[axis] > 3.0 {
-                        wind.acc[axis] = 0.0;
-                        wind.dir[axis] = 1 - wind.dir[axis];
+                if p.frame > 6.0 {
+                    for axis in 0..2 {
+                        wind.acc[axis] = (wind.acc[axis] + 0.075).min(5.0);
+                        let push = wind.acc[axis];
+                        p.vel[axis] += if wind.dir[axis] == 1 { push } else { -push };
+                    }
+                    // The y axis flips first, then x (the order of the original).
+                    for axis in [1usize, 0] {
+                        if rng.long(0, 10) == 0 && wind.acc[axis] > 3.0 {
+                            wind.acc[axis] = 0.0;
+                            wind.dir[axis] = 1 - wind.dir[axis];
+                        }
                     }
                 }
             }
@@ -4414,9 +4440,10 @@ impl ViewBuilder {
 
     fn emit_wall_puffs(&mut self, out: &mut FrameView, now: f64, entity_time: f32) {
         self.step_wall_puffs(now);
+        let faded = u8::try_from(self.effect_steps).unwrap_or(u8::MAX);
         for i in 0..self.wall_puffs.len() {
             let p = &mut self.wall_puffs[i];
-            p.amt = p.amt.saturating_sub(1);
+            p.amt = p.amt.saturating_sub(faded);
             let p = *p;
             let Some(handle) = self.client_handle(p.sprite) else {
                 continue;

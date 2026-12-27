@@ -15,7 +15,7 @@ use super::{
     fsr_preset_idx_from_cvars, is_wide, parse_resolution_label, rtx_preset_idx_from_cvars,
     texture_style_idx_from_cvars, without_bmp,
 };
-use crate::input::{HostState, effective_fps_limit};
+use crate::input::{HostState, effective_fps_limit, even_clock_fps_limit};
 use crate::render::lighting::TextureFilterMode;
 use crate::ui::parse_rgb;
 use crate::ui::vgui2::{
@@ -33,13 +33,14 @@ const fn right(y: f32) -> [[f32; 4]; 2] {
     [[470.0, y, 118.0, 24.0], [590.0, y, 184.0, 24.0]]
 }
 
-pub(super) const PICTURE: [[f32; 4]; 2] = right(16.0);
-pub(super) const TEXTURES: [[f32; 4]; 2] = right(46.0);
-pub(super) const SLANTED: [[f32; 4]; 2] = right(76.0);
-pub(super) const EDGES: [[f32; 4]; 2] = right(106.0);
-pub(super) const LIMIT: [[f32; 4]; 2] = right(136.0);
-const LIMIT_NOTE: [f32; 4] = [470.0, 162.0, 304.0, 32.0];
-pub(super) const DETAIL: [f32; 4] = [590.0, 194.0, 184.0, 24.0];
+pub(super) const PICTURE: [[f32; 4]; 2] = right(12.0);
+pub(super) const TEXTURES: [[f32; 4]; 2] = right(38.0);
+pub(super) const SLANTED: [[f32; 4]; 2] = right(64.0);
+pub(super) const EDGES: [[f32; 4]; 2] = right(90.0);
+pub(super) const LIMIT: [[f32; 4]; 2] = right(116.0);
+pub(super) const EVEN: [f32; 4] = [470.0, 141.0, 304.0, 24.0];
+const LIMIT_NOTE: [f32; 4] = [470.0, 165.0, 304.0, 32.0];
+pub(super) const DETAIL: [f32; 4] = [590.0, 197.0, 184.0, 24.0];
 pub(super) const UPSCALING: [[f32; 4]; 2] = right(222.0);
 pub(super) const RAYS: [[f32; 4]; 2] = right(276.0);
 
@@ -136,18 +137,27 @@ pub(in crate::ui) fn canvas<'a, 'b>(
     }
 }
 
-/// The frames a second that a game with these settings draws at most.
-fn frame_limit(cvars: &CVarRegistry) -> u32 {
+/// The frames a second that a game with these settings draws at most, `None` for no limit. Only the
+/// movement with a clock of its own (`even`) goes without one.
+fn frame_limit(cvars: &CVarRegistry, even: bool) -> Option<u32> {
     let fps = cvars.get_f32("fps_max");
     let fps = if fps.is_finite() { fps } else { 100.0 };
     let [more, vsync] = ["fps_override", "gl_vsync"].map(|cvar| cvars.get_bool(cvar));
-    effective_fps_limit(fps, more, vsync, HostState::Active, 32).round() as u32
+    let limit = if even {
+        even_clock_fps_limit(fps, more, 32)?
+    } else {
+        effective_fps_limit(fps, more, vsync, HostState::Active, 32)
+    };
+    Some(limit.round() as u32)
 }
 
-/// Without `fps_override` the limit is 100 at most, and with vertical sync always 100.
-fn set_frame_limit(cvars: &mut CVarRegistry, fps: u32) {
+/// Without `fps_override` the original draws 100 at most, and with vertical sync always 100. `even`:
+/// that pair, which its own files hold, is no limit.
+fn set_frame_limit(cvars: &mut CVarRegistry, limit: Option<u32>, even: bool) {
+    let fps = limit.unwrap_or(100);
+    let wish = limit.is_some() && (even || fps != 100);
     cvars.set("fps_max", fps.to_string());
-    cvars.set("fps_override", if fps == 100 { "0" } else { "1" });
+    cvars.set("fps_override", if wish { "1" } else { "0" });
 }
 
 /// The sentences of a page.
@@ -597,20 +607,31 @@ impl OptionsUi {
         }
 
         on.label(LIMIT[0], "Frames a second");
-        let limit = frame_limit(cvars);
-        let mut known = LIMITS.to_vec();
+        // In a browser every frame is a command.
+        let browser = self.features.browser;
+        let even = !browser && cvars.get_bool("cl_cmd_100hz");
+        let limit = frame_limit(cvars, even);
+        let mut known: Vec<Option<u32>> = LIMITS.map(Some).to_vec();
+        if even {
+            known.insert(0, None);
+        }
         // A number from the console.
         if let Err(at) = known.binary_search(&limit) {
             known.insert(at, limit);
         }
-        let at = known.iter().position(|fps| *fps == limit);
-        let (mut at, limits) = (at.unwrap_or(0), known.iter().map(|fps| fps.to_string()));
-        let limits: Vec<String> = limits.collect();
+        let mut at = known.iter().position(|known| *known == limit).unwrap_or(0);
+        let name = |limit: &Option<u32>| limit.map_or("No limit".into(), |fps| fps.to_string());
+        let limits: Vec<String> = known.iter().map(name).collect();
         if form.combo(ui, rt, "limit", LIMIT[1], &rows(&limits, ROWS), &mut at) {
-            set_frame_limit(cvars, known[at]);
+            set_frame_limit(cvars, known[at], even);
         }
-        let text = "At most; the original draws 100. Vertical sync holds it to what your screen \
-                    shows.";
+        let text = if browser {
+            "At most; the original draws 100. Vertical sync holds it to what your screen shows."
+        } else {
+            let check = ("even", "Same movement at any frame rate", EVEN);
+            toggle(ui, rt, form, cvars, check, "cl_cmd_100hz");
+            "You run and jump as in the original at 100 frames a second, however many are drawn."
+        };
         notes(ui, rt, form, &[(LIMIT_NOTE, text)]);
 
         let mut detail = cvars.get_bool("r_detailtextures");

@@ -472,14 +472,24 @@ pub struct CmdParams {
     pub joystick: bool,
 }
 
+/// Seconds and milliseconds of a command of the even clock (`cl_cmd_100hz`).
+pub const EVEN_CMD_SECS: f64 = 0.01;
+pub const EVEN_CMD_MSEC: u8 = 10;
+/// Seconds two times may differ by and still be the same one: sums of many short frames.
+const SAME_TIME: f64 = 1e-7;
+
 /// The frame time of the usercmds in whole milliseconds, without drift: the part of a frame
 /// that is not a whole millisecond is carried into the next one. Also the interpolation amount
 /// the commands announce (`lerp_msec`).
+///
+/// With `cl_cmd_100hz` the commands do not follow the frames: an even clock makes one every 10 ms,
+/// as a client does that runs at exactly 100 frames a second.
 #[derive(Debug, Clone)]
 pub struct CmdClock {
     carry: f64,
     interp_amount: f32,
-    grid_accum_ms: f64,
+    /// Seconds since the last command of the even clock.
+    since_even: f64,
 }
 
 impl Default for CmdClock {
@@ -487,7 +497,7 @@ impl Default for CmdClock {
         Self {
             carry: 0.0,
             interp_amount: 0.1,
-            grid_accum_ms: 0.0,
+            since_even: 0.0,
         }
     }
 }
@@ -519,28 +529,38 @@ impl CmdClock {
         ms as u8
     }
 
-    /// Returns the `usercmd.msec` ticks to emit for this frame:
-    /// - When `grid_enabled` is `false` (default `fps_max 100` / `fps_override 0`), preserves
-    ///   exact GoldSrc 1-command-per-frame behavior via [`CmdClock::msec`].
-    /// - When `grid_enabled` is `true` (`fps_override 1` running above `105 FPS` with
-    ///   `cl_cmd_100hz 1`), accumulates `dt` and emits ticks strictly on a `10 ms` (`100 Hz`)
-    ///   cadence so high-refresh rendering never produces `0 ms` command spam or micro-friction
-    ///   drift.
-    pub fn grid_ticks_100hz(&mut self, dt: f64, grid_enabled: bool) -> Vec<u8> {
-        if !grid_enabled {
-            self.grid_accum_ms = 0.0;
-            return vec![self.msec(dt)];
+    /// The next command of the even clock within the coming `seconds`: how far away it is, and the
+    /// clock is there then. `None`, and nothing has happened, when it comes later. One that falls
+    /// on the very end is in the time only with `to_end`.
+    pub fn next_even(&mut self, seconds: f64, to_end: bool) -> Option<f64> {
+        let wait = self.even_wait();
+        let last = if to_end { SAME_TIME } else { -SAME_TIME };
+        (wait <= seconds + last).then(|| {
+            self.since_even = 0.0;
+            wait
+        })
+    }
+
+    /// Seconds to the next command of the even clock.
+    pub fn even_wait(&self) -> f64 {
+        EVEN_CMD_SECS - self.since_even
+    }
+
+    /// `seconds` without a command of the even clock go by.
+    pub fn pass_even(&mut self, seconds: f64) {
+        if seconds.is_finite() {
+            self.since_even += seconds;
         }
-        if !dt.is_finite() || dt <= 0.0 {
-            return Vec::new();
-        }
-        self.grid_accum_ms = (self.grid_accum_ms + dt * 1000.0).min(100.0);
-        let mut ticks = Vec::new();
-        while self.grid_accum_ms >= 10.0 && ticks.len() < 10 {
-            self.grid_accum_ms -= 10.0;
-            ticks.push(10);
-        }
-        ticks
+    }
+
+    /// How much of the way to the next command of the even clock is over, 0 to 1.
+    pub fn even_share(&self) -> f64 {
+        (self.since_even / EVEN_CMD_SECS).clamp(0.0, 1.0)
+    }
+
+    /// Every frame is a command again: the even clock starts over when it is next asked for.
+    pub fn stop_even(&mut self) {
+        self.since_even = 0.0;
     }
 
     /// `cmd->lerp_msec` of `CL_ComputeClientInterpolationAmount` (Xash3D FWGS
@@ -583,8 +603,11 @@ pub enum Pace {
 /// The frame time the game sees for a frame that took `elapsed` (`host_frametime`, hw.dll
 /// `0x101d43d0`): scaled first, then capped.
 pub fn frame_seconds(elapsed: Duration, timescale: f32) -> f64 {
-    (elapsed.as_secs_f64() * f64::from(timescale)).clamp(0.0001, cs_local::MAX_FRAME_SECS)
+    (elapsed.as_secs_f64() * f64::from(timescale)).clamp(SHORTEST_FRAME, cs_local::MAX_FRAME_SECS)
 }
+
+/// Seconds of the shortest frame the game sees.
+const SHORTEST_FRAME: f64 = 0.0001;
 
 /// The part of the connection state the frame rate rules look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,6 +643,19 @@ pub fn effective_fps_limit(
     fps
 }
 
+/// The frame rate limit in the game with the even clock (`cl_cmd_100hz 1`), where the movement
+/// does not need one; `None` for none. The config files of the original hold `fps_max 100` and
+/// `fps_override 0`, so that pair is nobody's wish; every other number is one, with or without
+/// `fps_override`. 0 is no limit, as people type it, and the original's floor stays. Vertical sync
+/// has no part in it: the screen holds the pictures by itself.
+pub fn even_clock_fps_limit(fps_max: f32, fps_override: bool, max_clients: u8) -> Option<f32> {
+    let no_wish = fps_max == 100.0 && !fps_override;
+    if no_wish || fps_max.is_nan() || fps_max <= 0.0 {
+        return None;
+    }
+    Some(fps_max.max(if max_clients > 1 { 20.0 } else { 0.5 }))
+}
+
 /// The frame filter of retail `Host_FilterTime` (`hw.dll` `0x101d43d0`): a frame runs once
 /// `timescale / (fps + 0.5)` has passed since the previous one started, and that start becomes
 /// "now", so lateness is not made up. Retail spins for the whole wait. This one lets the caller
@@ -644,6 +680,11 @@ impl FramePacer {
     /// The shortest frame at `fps`.
     pub fn target(fps: f32, timescale: f32) -> Duration {
         Duration::from_secs_f64(f64::from(timescale) / (f64::from(fps) + 0.5))
+    }
+
+    /// The shortest frame without a limit: under it [`frame_seconds`] counts more time than passed.
+    pub fn no_limit(timescale: f32) -> Duration {
+        Duration::from_secs_f64(SHORTEST_FRAME / f64::from(timescale))
     }
 
     /// When the frame after the one that was last let go may start.
@@ -1621,34 +1662,80 @@ mod tests {
         assert_eq!(cmd.upmove, 320.0);
     }
 
+    /// The commands of a picture of `dt` seconds, as distances from its start.
+    fn even_commands(clock: &mut CmdClock, dt: f64) -> Vec<f64> {
+        let mut at = 0.0;
+        let mut times = Vec::new();
+        while let Some(step) = clock.next_even(dt - at, true) {
+            at += step;
+            times.push(at);
+        }
+        clock.pass_even(dt - at);
+        times
+    }
+
     #[test]
-    fn cmd_clock_100hz_grid_emits_10ms_cadence_above_105fps() {
-        // Default 1-command-per-frame mode preserves GoldSrc msec behavior.
-        let mut off = CmdClock::default();
-        for _ in 0..10 {
-            assert_eq!(off.grid_ticks_100hz(1.0 / 240.0, false).len(), 1);
+    fn the_even_clock_makes_a_hundred_commands_a_second_at_any_frame_rate() {
+        for fps in [30, 60, 72, 100, 144, 165, 240, 360, 1000] {
+            let mut clock = CmdClock::default();
+            let dt = 1.0 / f64::from(fps);
+            let (mut made, mut last) = (0, 0.0);
+            for picture in 0..10 * fps {
+                let start = f64::from(picture) * dt;
+                for at in even_commands(&mut clock, dt) {
+                    let at = start + at;
+                    assert!((at - last - 0.01).abs() < 1e-6, "{fps} fps: {last} {at}");
+                    last = at;
+                    made += 1;
+                }
+                let since = start + dt - last;
+                assert!(
+                    (clock.even_share() * 0.01 - since).abs() < 1e-6,
+                    "{fps} fps"
+                );
+            }
+            assert_eq!(made, 1000, "{fps} fps");
         }
+    }
 
-        // High-Hz 100 Hz grid mode at 240 FPS emits clean 10 ms ticks (~100 cmds/sec), never 0 ms.
-        let mut clock_240 = CmdClock::default();
-        let mut ticks_240 = Vec::new();
-        for _ in 0..240 {
-            ticks_240.extend(clock_240.grid_ticks_100hz(1.0 / 240.0, true));
-        }
-        assert_eq!(ticks_240.len(), 100);
-        assert!(ticks_240.iter().all(|&ms| ms == 10));
+    #[test]
+    fn a_command_at_the_very_moment_of_an_input_has_it() {
+        let mut clock = CmdClock::default();
+        assert_eq!(clock.next_even(0.0099, false), None);
+        assert_eq!(clock.next_even(0.01, false), None);
+        assert_eq!(clock.next_even(0.01, true), Some(0.01));
+        clock.pass_even(0.004);
+        assert!((clock.even_share() - 0.4).abs() < 1e-9);
+        let step = clock.next_even(0.0061, false).expect("it is over");
+        assert!((step - 0.006).abs() < 1e-9);
+        assert_eq!(clock.even_share(), 0.0);
+    }
 
-        // 144 FPS also emits ~100 clean 10 ms ticks per second with zero sub-10ms drift.
-        let mut clock_144 = CmdClock::default();
-        let mut ticks_144 = Vec::new();
-        for _ in 0..144 {
-            ticks_144.extend(clock_144.grid_ticks_100hz(1.0 / 144.0, true));
+    #[test]
+    fn only_a_wish_limits_the_frame_rate_of_the_even_clock() {
+        for (fps_max, over, slots, limit) in [
+            (100.0, false, 32, None),
+            (100.0, true, 32, Some(100.0)),
+            (60.0, false, 32, Some(60.0)),
+            (60.0, true, 1, Some(60.0)),
+            (300.0, false, 32, Some(300.0)),
+            (300.0, true, 32, Some(300.0)),
+            (99.0, false, 32, Some(99.0)),
+            (0.0, false, 32, None),
+            (0.0, true, 1, None),
+            (5.0, false, 32, Some(20.0)),
+            (5.0, false, 1, Some(5.0)),
+            (f32::NAN, false, 32, None),
+        ] {
+            let got = even_clock_fps_limit(fps_max, over, slots);
+            assert_eq!(got, limit, "fps_max {fps_max} fps_override {over}");
         }
-        assert!(
-            (99..=100).contains(&ticks_144.len()),
-            "expected 99..=100 ticks at 144 Hz, got {}",
-            ticks_144.len()
-        );
-        assert!(ticks_144.iter().all(|&ms| ms == 10));
+        // Without a limit no picture is so short that the game's time runs ahead.
+        for timescale in [0.05, 1.0, 10.0] {
+            let shortest = FramePacer::no_limit(timescale);
+            let counted = frame_seconds(shortest, timescale);
+            let passed = shortest.as_secs_f64() * f64::from(timescale);
+            assert!((counted - passed).abs() < 1e-7, "{timescale}");
+        }
     }
 }

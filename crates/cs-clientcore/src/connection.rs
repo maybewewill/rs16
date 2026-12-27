@@ -50,8 +50,8 @@ use crate::cvars::{
     RETAIL_BUILD_NUMBER,
 };
 use crate::demo::{DemoRecorder, SignonSpool, no_picture};
-use crate::events::{EventFx, FiredEvent, FxEnv, fev, watched_player};
-use crate::frames::{ClientFrames, FrameOutcome};
+use crate::events::{EventFx, FiredEvent, FxEnv, angle_vectors, fev, watched_player};
+use crate::frames::{ClientFrames, Frame, FrameOutcome};
 use crate::hud::ClientEffects;
 use crate::interp::{MAX_UPDATERATE, MIN_UPDATERATE, interp_bounds, interp_refused};
 use crate::net_graph::NetGraphTelemetry;
@@ -638,6 +638,62 @@ impl<T: PacketTransport> Connection<T> {
         self.run_prediction(now, Pass::Move);
     }
 
+    /// A frame of the even clock (`cl_cmd_100hz`) against a remote server: [`pump`](Self::pump)
+    /// without the reading, which belongs to the picture ([`pump_picture`](Self::pump_picture)).
+    /// `now` is the time of the command, a little before the picture's.
+    pub fn pump_command(&mut self, now: f64) {
+        self.pump_send(now);
+        let frametime = std::mem::take(&mut self.frametime);
+        self.frames.clock.advance(frametime);
+    }
+
+    /// A picture between two commands of the even clock: the time goes on and what came in is
+    /// read. It is no frame of the game, so the server hears nothing of it: no command, not even
+    /// a repeated one, and the clock takes no step towards the server's.
+    pub fn pump_picture(&mut self, now: f64) {
+        self.frametime = (now - self.now).clamp(0.0, MAX_FRAMETIME);
+        self.now = now;
+        self.pump_read(now);
+    }
+
+    /// The view between two commands of the even clock ([`Predictor::look_ahead`]).
+    pub fn look_ahead(&mut self, cmd: &GoldSrcUserCmd, share: f32) {
+        let ride = self
+            .ride(f64::from(cmd.msec) / 1000.0)
+            .unwrap_or(Vec3::ZERO);
+        self.with_predictor(self.now, true, |predictor, inputs| {
+            predictor.look_ahead(inputs, cmd, share, ride);
+            None
+        });
+    }
+
+    /// How far the train or lift under the player came in the last `length` seconds. Only a server
+    /// on this machine has moved it once with every command; the news of another one come unevenly.
+    fn ride(&self, length: f64) -> Option<Vec3> {
+        if !self.frames.settings.remote_is_local || self.predict.unacked() > 0 {
+            return None;
+        }
+        let under = self.predict.prediction().standing_on()?;
+        let new = self.frames.current_frame()?;
+        let old = self.frames.ring.get(new.sequence.wrapping_sub(1))?;
+        if !old.valid || (new.time - old.time - length).abs() > length * 0.5 {
+            return None;
+        }
+        let state = |frame: &Frame| {
+            let ent = frame.entity(under)?;
+            Some((ent.state.origin, angle_vectors(ent.state.angles)))
+        };
+        let ((new, axes), (old, before)) = (state(new)?, state(old)?);
+        // A train that turns takes him round its origin.
+        let arm = self.predict.prediction().simorg - new;
+        let (forward, right, up) = before;
+        let on_it = Vec3::new(arm.dot(forward), arm.dot(right), arm.dot(up));
+        let turned = axes.0 * on_it.x + axes.1 * on_it.y + axes.2 * on_it.z;
+        let way = new - old + turned - arm;
+        // Further than that it did not drive.
+        (way.is_finite() && way.length() < 64.0).then_some(way)
+    }
+
     /// `CVoiceStatus::Frame` (client.dll `0x1006e0e0`), which `HUD_Frame` runs between the sending
     /// and the reading of a frame (hw.dll `0x10196de0`): from the first update of a map on, so at a
     /// join `VModEnable` is ahead of what the HUD's first messages set off.
@@ -720,7 +776,7 @@ impl<T: PacketTransport> Connection<T> {
             // `CL_LinkPlayers` (hw.dll `0x1019e5e0`) puts it where the prediction has the player.
             let origin = match self.view_entity {
                 Some(n) => self.frames.entities.get(n).map(|e| e.origin),
-                None if self.picture_from_outside => Some(self.predict.prediction().simorg),
+                None if self.picture_from_outside => Some(self.predict.drawn().simorg),
                 None => self.client_data.as_ref().map(|cd| cd.origin),
             };
             let data = DemoClientData {
@@ -873,6 +929,21 @@ impl<T: PacketTransport> Connection<T> {
 
     /// The prediction's part of a [`Pass`].
     fn run_prediction(&mut self, now: f64, pass: Pass) {
+        self.with_predictor(now, pass != Pass::Packet, |predictor, inputs| match pass {
+            Pass::Packet => predictor.packet(inputs),
+            Pass::Move => predictor.update(inputs),
+            Pass::Redo => predictor.redo(inputs),
+        });
+    }
+
+    /// Hands the predictor what it needs, the places of the other `players` too when it moves
+    /// among them, and takes what came of it.
+    fn with_predictor(
+        &mut self,
+        now: f64,
+        players: bool,
+        run: impl FnOnce(&mut Predictor, &PredictInputs<'_>) -> Option<f32>,
+    ) {
         if self.state != ConnState::InGame {
             return;
         }
@@ -884,10 +955,10 @@ impl<T: PacketTransport> Connection<T> {
         self.predict.set_paused(self.frames.paused);
         self.predict.set_zoom(f32::from(self.fx.hud.fov));
         self.predict.log_calls(self.recorder.is_some());
-        let poses = if pass == Pass::Packet {
-            Vec::new()
-        } else {
+        let poses = if players {
             predict::player_poses(&mut self.frames)
+        } else {
+            Vec::new()
         };
         let movevars = self
             .movevars
@@ -914,11 +985,7 @@ impl<T: PacketTransport> Connection<T> {
             remote_is_local: frames.settings.remote_is_local,
             intermission: false,
         };
-        let checked = match pass {
-            Pass::Packet => self.predict.packet(&inputs),
-            Pass::Move => self.predict.update(&inputs),
-            Pass::Redo => self.predict.redo(&inputs),
-        };
+        let checked = run(&mut self.predict, &inputs);
         // `CL_CheckPredictionError` (hw.dll `0x101ab510`).
         if let Some(error) = checked.filter(|e| *e > SHOWN_ERROR)
             && self.cvars.float("cl_showerror") != 0.0

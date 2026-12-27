@@ -168,6 +168,8 @@ pub struct EmitInputs {
     /// `cl.local.moving && cl.local.onground`: the entity the local player stands on, which is
     /// not interpolated (the player rides it, the prediction moves it).
     pub standing_on: Option<u16>,
+    /// How far that entity is on its way since the newest state ([`crate::predict::Drawn`]).
+    pub carried: Vec3,
 }
 
 /// What [`emit_entities`] produced.
@@ -540,6 +542,9 @@ fn link_packet_entities(
 
         if model == ModelKind::Brush {
             interpolate_model(ent, clock.time, max_clients, settings, inputs.standing_on);
+            if inputs.standing_on == Some(ent.index) {
+                ent.origin += inputs.carried;
+            }
         } else {
             if parametric {
                 parametric_move(ent, clock.time);
