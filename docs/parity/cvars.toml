@@ -1071,7 +1071,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "cl_cmd_100hz"
 status = "tested"
-evidence = "crates/cs-client/src/input.rs::tests::cmd_clock_100hz_grid_emits_10ms_cadence_above_105fps; crates/cs-client/src/app.rs::tests::high_hz_cmd_grid_gating_respects_fps_override_and_cvar; xtask/tests/registry_sync.rs"
+evidence = "crates/cs-client/src/input.rs::tests::{the_even_clock_makes_a_hundred_commands_a_second_at_any_frame_rate, only_a_wish_limits_the_frame_rate_of_the_even_clock}; crates/cs-client/src/app/even_clock/tests.rs::the_same_input_makes_the_same_way_at_any_frame_rate; xtask/tests/registry_sync.rs"
 
 [[item]]
 id = "cl_cmdbackup"

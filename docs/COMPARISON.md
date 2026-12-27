@@ -106,6 +106,30 @@ The original recorded 39 games. Our prediction got the same commands and had to 
 | Sounds, animations and events of own shots | 1,810 of 1,810 calls |
 | Camera, 22 maps | about 61,000 of 61,000 frames |
 
+### Jumps at different frame rates
+
+Both games ran their own server on the same flat place of cs_747, with the same keys pressed by the same script. The
+straight jump is a run of at least 1.1 seconds with a jump. The strafe jump adds `+moveleft` and `+left` with `cl_yawspeed 120` for the
+first 0.3 seconds in the air. Three to six jumps of each kind at each setting; lengths in units, from the last moment on the
+ground to the first.
+
+| Frames a second | Straight, original | Straight, ReStrike | Strafe, original | Strafe, ReStrike |
+|---:|---:|---:|---:|---:|
+| 30 | 172.00 to 172.25 | 167.50 | 176.33 to 176.92 | 173.87 |
+| 60 | 169.25 to 169.50 | 167.50 | 175.28 to 175.58 | 173.87 |
+| 100 | 166.75 to 167.25 | 167.50 | 172.84 to 173.88 | 173.81 to 173.87 |
+| 250 | 166.25 to 166.50 | 167.50 | 172.71 to 173.23 | 173.87 |
+| 1000 in the original, no limit in ReStrike (2,100 to 2,600) | 166.00 | 167.50 | 172.84 to 172.95 | 173.87 |
+| Vertical synchronisation (260) | not measured | 167.50 | not measured | 173.87 |
+
+A jump of ReStrike always has 67 steps of 10 ms. At 100 frames a second the original is in the air for 67 frames too, but its
+frames are a little shorter or longer than 10 ms, so its jumps differ by up to half a unit from each other.
+
+While the player runs, no picture is more than a quarter of a unit off an even line, at any of these rates.
+
+A key counts from the picture it arrives in, as in the original, so the moment of a jump is as exact as your frame rate.
+The frame rate no longer changes what the jump does.
+
 ## Keys and mouse
 
 Real key presses and clicks in both games, and the commands each one sent to the server.
@@ -164,7 +188,9 @@ not have, and passwords, which are not shown here.
 
 ### Frame rate limit
 
-Window in front, no vertical synchronisation, four seconds for each setting.
+Window in front, no vertical synchronisation, four seconds for each setting. ReStrike follows these rules of the
+original with `cl_cmd_100hz 0`. By default its movement does not depend on the frame rate, and `fps_max 100` with
+`fps_override 0` is no limit in the game.
 
 | `fps_max` | Original | ReStrike |
 |---:|---:|---:|

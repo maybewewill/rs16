@@ -1,0 +1,651 @@
+# What a hook carries, for the page of the events. The text, the notes and the names of AMX Mod X
+# of a hook are in its docstring at `HookId` in sdk/python/cs16.pyi, the text of a field at `Event`.
+#
+# fields   the fields of `ev` in Python; behind `=` where the other languages find the value:
+#          i0 is hook_arg_i32(0), f0 hook_arg_f32(0), s0 hook_arg_str(0). Without it only Python
+#          and the live calls have it.
+# change   the fields that a plugin may set.
+# returns  what a return value does, where the notes of the hook do not say it.
+# own      fields that `Event` in the stub does not have: [type, text].
+
+[server_activate]
+fields = ["max_clients=i0", "map_name=s0"]
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here."
+example = '''
+@mod.hook("server_activate", phase="post")
+def map_started(ev):
+    mod.log("map", ev.map_name, "slots", ev.max_clients)'''
+
+[server_deactivate]
+fields = []
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here."
+example = '''
+@mod.hook("server_deactivate", phase="pre")
+def map_ends(ev):
+    mod.log("the map ends")'''
+
+[spawn_entity]
+fields = ["ent_index=i0", "classname=s0"]
+example = '''
+@mod.hook("spawn_entity", phase="pre", only=["func_buyzone"])
+def no_buying(ev):
+    return HookAction.SUPERCEDE'''
+
+[client_connect]
+fields = ["slot=i0", "player=i0", "name=s0", "address=s1"]
+returns = "The player reads \"rejected by server mod\" after `SUPERCEDE`."
+own.address = ["str", "Holds the address the client connects from."]
+example = '''
+@mod.hook("client_connect", phase="pre")
+def connects(ev):
+    if ev.name.strip() == "":
+        return HookAction.SUPERCEDE'''
+
+[client_put_in_server]
+fields = ["slot=i0", "player=i0"]
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here, so the player does not get into the game."
+example = '''
+@mod.hook("client_put_in_server", phase="post")
+def joined(ev):
+    mod.chat_all(f"{ev.player.name} joined")'''
+
+[client_disconnect]
+fields = ["slot=i0", "player=i0"]
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here. The player leaves all the same."
+example = '''
+points = {}
+
+@mod.hook("client_disconnect", phase="post")
+def left(ev):
+    points.pop(ev.slot, None)'''
+
+[client_command]
+fields = ["slot=i0", "player=i0", "command=s0", "arg1=s1", "args=s2"]
+example = '''
+@mod.hook("client_command", phase="pre")
+def typed(ev):
+    if ev.command == "drop":
+        ev.player.chat("Dropping weapons is off")
+        return HookAction.SUPERCEDE'''
+
+[client_userinfo_changed]
+fields = ["slot=i0", "player=i0"]
+returns = "`SUPERCEDE` in pre keeps the game from acting on the change."
+example = '''
+@mod.hook("client_userinfo_changed", phase="post")
+def changed(ev):
+    mod.log(ev.slot, "is now called", ev.player.name)'''
+
+[run_usercmd]
+fields = ["slot=i0", "player=i0", "buttons=i1", "msec=i2", "fields"]
+change = ["fields"]
+example = '''
+@mod.hook("run_usercmd", phase="pre")
+def no_jumping(ev):
+    if ev.buttons & Button.JUMP:
+        ev.fields.buttons = ev.buttons & ~Button.JUMP'''
+
+[post_usercmd]
+fields = ["slot=i0", "player=i0", "buttons=i1", "msec=i2"]
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here."
+example = '''
+@mod.hook("post_usercmd", phase="post")
+def moved(ev):
+    if ev.buttons & Button.USE:
+        ev.player.center_print("You hold the use key")'''
+
+[start_frame]
+fields = ["frametime=f0"]
+example = '''
+frames = [0]
+
+@mod.hook("start_frame", phase="post")
+def frame(ev):
+    frames[0] += 1'''
+
+[think]
+fields = ["entity=i0"]
+returns = "`SUPERCEDE` in pre: the entity does nothing this time."
+example = '''
+@mod.hook("think", phase="pre", only=["my_lamp"])
+def lamp(ev):
+    ev.entity.nextthink = mod.time + 1.0
+    return HookAction.SUPERCEDE'''
+
+[touch]
+fields = ["entity=i0", "other=i1", "ent_a=i0", "ent_b=i1"]
+returns = "`SUPERCEDE` in pre: the game does not hear of the touch."
+example = '''
+@mod.hook("touch", phase="pre", only=["weaponbox"])
+def on_the_ground(ev):
+    return HookAction.SUPERCEDE  # nobody picks up dropped weapons'''
+
+[blocked]
+fields = ["entity=i0", "other=i1", "ent_a=i0", "ent_b=i1"]
+returns = "`SUPERCEDE` in pre: the game does not hear of it, so the door does not turn back."
+example = '''
+@mod.hook("blocked", phase="pre")
+def door_blocked(ev):
+    mod.log(ev.entity.classname, "is blocked by", ev.other.classname)'''
+
+[update_client_data]
+fields = ["slot=i0", "player=i0", "send_weapons=i1", "viewmodel=i2", "fov=f0", "fields"]
+change = ["viewmodel", "fov", "fields"]
+example = '''
+@mod.hook("update_client_data", phase="post")
+def wide_view(ev):
+    ev.fov = 105.0'''
+
+[get_weapon_data]
+fields = ["slot=i0", "player=i0", "send_weapons=i1", "has_data=i2"]
+change = ["has_data"]
+example = '''
+@mod.hook("get_weapon_data", phase="post")
+def weapon_data(ev):
+    if ev.player.is_bot:
+        ev.has_data = False'''
+
+[server_command]
+fields = ["command=s0", "arg1=s1", "args=s2"]
+example = '''
+@mod.hook("server_command", phase="pre")
+def console(ev):
+    if ev.command == "hello":
+        return "Hello from a plugin"'''
+
+[add_to_full_pack]
+fields = ["slot=i0", "viewer=i0", "player=i0", "ent_index=i1", "classname=s0", "hostflags=i2", "send_weapons=i2", "in_pvs=i3", "is_self=i4", "included=i5", "fields"]
+change = ["included", "fields"]
+returns = "`SUPERCEDE` in pre: the viewer is not told of the entity, so it is invisible for them."
+example = '''
+@mod.hook("add_to_full_pack", phase="post", only=["hostage_entity"])
+def glowing(ev):
+    if ev.included:
+        ev.fields.renderfx = RenderFx.GLOW_SHELL
+        ev.fields.rendercolor = (0, 200, 0)'''
+
+[map_key_values]
+fields = ["ent_index=i0", "classname=s0", "keys"]
+example = '''
+@mod.hook("map_key_values", phase="pre", only=["info_player_start"])
+def spawns(ev):
+    mod.log("a CT spawn at", ev.keys.get("origin"))'''
+
+[client_authorized]
+fields = ["slot=i0", "player=i0", "authid=s0"]
+example = '''
+@mod.hook("client_authorized", phase="post")
+def known(ev):
+    mod.log(ev.player.name, "is", ev.authid)'''
+
+[client_cvar_value]
+fields = ["slot=i0", "player=i0", "request=i1", "cvar=s0", "value=s1"]
+example = '''
+@mod.hook("client_cvar_value", phase="post")
+def answer(ev):
+    mod.log(ev.player.name, ev.cvar, "=", ev.value)'''
+
+[cvar_changed]
+fields = ["cvar=s0", "old=s1", "new=s2"]
+example = '''
+@mod.hook("cvar_changed", phase="post")
+def changed(ev):
+    mod.log(f"{ev.cvar}: {ev.old} -> {ev.new}")'''
+
+[log_event]
+fields = ["line=s0", "parts"]
+example = '''
+@mod.hook("log_event", phase="post", only="Planted_The_Bomb")
+def planted(ev):
+    mod.chat_all("The log says: " + ev.line)'''
+
+[user_message]
+fields = ["name=s0", "slot=i0", "player=i0", "place=f0", "values"]
+example = '''
+@mod.hook("user_message", phase="pre", only=["HideWeapon"])
+def keep_the_hud(ev):
+    mod.set_message_value(0, 0)'''
+
+[entity_use]
+fields = ["entity=i0", "activator=i1", "caller=i2", "player", "use_type=i3", "value=f0", "classname=s0"]
+example = '''
+@mod.hook("entity_use", phase="pre", only=["func_button"])
+def pressed(ev):
+    if ev.player and ev.player.team == Team.CT:
+        return HookAction.SUPERCEDE'''
+
+[set_model]
+fields = ["entity=i0", "classname=s0", "model=s1"]
+returns = "`SUPERCEDE` in pre: the entity keeps the model it has."
+example = '''
+@mod.hook("set_model", phase="post", only=["grenade"])
+def thrown(ev):
+    mod.log("a grenade with", ev.model)'''
+
+[player_death]
+fields = ["victim=i0", "killer=i1", "attacker=i1", "weapon_id=i2", "weapon_name=s0", "hitgroup=i3", "headshot=i4", "team_kill=i5"]
+example = '''
+@mod.hook("player_death", phase="post")
+def died(ev):
+    if ev.headshot and ev.killer:
+        ev.killer.chat("Headshot!")'''
+
+[round_start]
+fields = ["round_num=i0"]
+returns = "`SUPERCEDE` in pre: the round is not set up anew."
+example = '''
+@mod.hook("round_start", phase="post")
+def begins(ev):
+    mod.chat_all(f"Round {ev.round_num}")'''
+
+[player_spawn]
+fields = ["slot=i0", "player=i0"]
+example = '''
+@mod.hook("player_spawn", phase="post")
+def spawned(ev):
+    ev.player.armor = 100'''
+
+[player_take_damage]
+fields = ["victim=i0", "victim_slot=i0", "attacker=i1", "attacker_slot=i1", "hitgroup=i2", "weapon_id=i3", "damage_bits=i4", "team_attack=i5", "damage=f0"]
+change = ["damage"]
+example = '''
+@mod.hook("player_take_damage", phase="pre")
+def hurt(ev):
+    if ev.damage_bits & 32:
+        return HookAction.SUPERCEDE  # no damage from falling
+    if ev.weapon_id == WeaponId.KNIFE:
+        ev.damage *= 2'''
+
+[player_killed]
+fields = ["victim=i0", "killer=i1", "attacker=i1", "weapon_id=i2", "weapon_name=s0", "hitgroup=i3", "headshot=i4", "team_kill=i5"]
+example = '''
+@mod.hook("player_killed", phase="post")
+def killed(ev):
+    if ev.killer and ev.killer != ev.victim:
+        ev.killer.add_money(500)'''
+
+[player_pre_think]
+fields = ["slot=i0", "player=i0", "buttons=i1", "oldbuttons=i2"]
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here."
+example = '''
+@mod.hook("player_pre_think", phase="pre")
+def keys(ev):
+    if ev.buttons & Button.USE and not ev.oldbuttons & Button.USE:
+        ev.player.chat("You pressed the use key")'''
+
+[player_post_think]
+fields = ["slot=i0", "player=i0"]
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here."
+example = '''
+@mod.hook("player_post_think", phase="post")
+def after(ev):
+    if ev.player.on_ground:
+        ev.player.gravity = 1.0'''
+
+[player_jump]
+fields = ["slot=i0", "player=i0"]
+example = '''
+@mod.hook("player_jump", phase="post")
+def jumped(ev):
+    ev.player.center_print("Hop")'''
+
+[players_should_collide]
+fields = ["player_a=i0", "player_b=i1", "slot_a=i0", "slot_b=i1", "should_collide=i2"]
+change = ["should_collide"]
+returns = "`SUPERCEDE` without a change: the players pass through each other when `should_collide` was already False."
+example = '''
+@mod.hook("players_should_collide", phase="pre")
+def through_each_other(ev):
+    if ev.player_a.team == ev.player_b.team:
+        ev.should_collide = False'''
+
+[can_buy_item]
+fields = ["slot=i0", "player=i0", "item_id=i1", "price=i2"]
+change = ["price"]
+example = '''
+@mod.hook("can_buy_item", phase="pre")
+def prices(ev):
+    if ev.item_id == WeaponId.AWP:
+        ev.price = 2000'''
+
+[can_have_player_item]
+fields = ["slot=i0", "player=i0", "weapon_id=i1"]
+example = '''
+@mod.hook("can_have_player_item", phase="pre")
+def no_awp(ev):
+    if ev.weapon_id == WeaponId.AWP:
+        return HookAction.SUPERCEDE'''
+
+[weapon_deploy]
+fields = ["slot=i0", "player=i0", "weapon_id=i1"]
+example = '''
+@mod.hook("weapon_deploy", phase="post")
+def drawn(ev):
+    if ev.weapon_id == WeaponId.KNIFE:
+        ev.player.maxspeed = 280.0'''
+
+[weapon_primary_attack]
+fields = ["slot=i0", "player=i0", "weapon_id=i1"]
+example = '''
+@mod.hook("weapon_primary_attack", phase="pre")
+def cease_fire(ev):
+    if mod.round.freeze:
+        return HookAction.SUPERCEDE'''
+
+[weapon_reload]
+fields = ["slot=i0", "player=i0", "weapon_id=i1"]
+example = '''
+@mod.hook("weapon_reload", phase="post")
+def reloads(ev):
+    ev.player.center_print("Reloading")'''
+
+[player_say]
+fields = ["slot=i0", "player=i0", "team_only=i1", "message=s0"]
+change = ["message"]
+example = '''
+@mod.hook("player_say", phase="pre")
+def said(ev):
+    if "badword" in ev.message.lower():
+        ev.message = "I love this server"'''
+
+[menu_select]
+fields = ["slot=i0", "player=i0", "menu_id=i1", "item_index=i2", "info=s0"]
+returns = "`SUPERCEDE` in pre: the choice does nothing. The function of a plugin menu is not called."
+example = '''
+@mod.hook("menu_select", phase="pre")
+def key(ev):
+    mod.log(ev.player.name, "chose", ev.item_index, ev.info)'''
+
+[freeze_time_end]
+fields = []
+returns = "`SUPERCEDE` in pre leaves out what the game itself does here."
+example = '''
+@mod.hook("freeze_time_end", phase="post")
+def go(ev):
+    mod.center_print(None, "Go!")'''
+
+[round_end]
+fields = ["winner=i0", "reason=i1", "bonus=i2"]
+example = '''
+@mod.hook("round_end", phase="post")
+def over(ev):
+    names = {1: "The terrorists win", 2: "The counter-terrorists win"}
+    mod.chat_all(names.get(ev.winner, "Nobody wins"))'''
+
+[bomb_planting]
+fields = ["slot=i0", "player=i0", "has_kit=i1", "origin=f0"]
+example = '''
+@mod.hook("bomb_planting", phase="pre")
+def plants(ev):
+    if len(mod.players(alive_only=True, team=Team.CT)) == 0:
+        return HookAction.SUPERCEDE'''
+
+[bomb_planted]
+fields = ["slot=i0", "player=i0", "has_kit=i1", "origin=f0"]
+example = '''
+@mod.hook("bomb_planted", phase="post")
+def planted(ev):
+    mod.chat_all("The bomb is planted")'''
+
+[bomb_defusing]
+fields = ["slot=i0", "player=i0", "has_kit=i1", "origin=f0"]
+returns = "`SUPERCEDE` in pre stops the defusing."
+example = '''
+@mod.hook("bomb_defusing", phase="post")
+def defuses(ev):
+    mod.chat_all(f"{ev.player.name} defuses" + (" with a kit" if ev.has_kit else ""))'''
+
+[bomb_defused]
+fields = ["slot=i0", "player=i0", "has_kit=i1", "origin=f0"]
+returns = "`SUPERCEDE` in pre: the bomb stays armed."
+example = '''
+@mod.hook("bomb_defused", phase="post")
+def defused(ev):
+    ev.player.add_money(1000)'''
+
+[bomb_exploded]
+fields = ["slot=i0", "player=i0", "has_kit=i1", "origin=f0"]
+returns = "`SUPERCEDE` in pre: the bomb does not explode."
+example = '''
+@mod.hook("bomb_exploded", phase="post")
+def boom(ev):
+    mod.screen_shake(16.0, 3.0, 40.0)'''
+
+[hostage_touched]
+fields = ["slot=i0", "player=i0", "ent_index=i1"]
+returns = "`SUPERCEDE` in pre: the hostage does not react."
+example = '''
+@mod.hook("hostage_touched", phase="post")
+def follows(ev):
+    ev.player.chat(f"Hostage {ev.ent_index} heard you")'''
+
+[hostage_rescued]
+fields = ["slot=i0", "player=i0", "ent_index=i1"]
+returns = "`SUPERCEDE` in pre: the hostage does not count as rescued."
+example = '''
+@mod.hook("hostage_rescued", phase="post")
+def rescued(ev):
+    if ev.player:
+        ev.player.add_money(500)'''
+
+[grenade_throw]
+fields = ["slot=i0", "player=i0", "weapon_id=i1", "ent_index=i2"]
+returns = "`SUPERCEDE` in pre: the grenade is not thrown."
+example = '''
+@mod.hook("grenade_throw", phase="post")
+def thrown(ev):
+    if ev.weapon_id == WeaponId.HEGRENADE:
+        ev.player.chat("Fire in the hole!")'''
+
+[player_trace_attack]
+fields = ["victim=i0", "victim_slot=i0", "attacker=i1", "attacker_slot=i1", "hitgroup=i2", "damage_bits=i4", "damage=f0", "direction=f1"]
+change = ["damage", "hitgroup"]
+example = '''
+@mod.hook("player_trace_attack", phase="pre")
+def only_heads(ev):
+    if ev.hitgroup != 1:
+        return HookAction.SUPERCEDE'''
+
+[player_duck]
+fields = ["slot=i0", "player=i0"]
+example = '''
+@mod.hook("player_duck", phase="pre")
+def ducks(ev):
+    if ev.player.buttons & Button.DUCK:
+        ev.player.center_print("Down")'''
+
+[player_reset_max_speed]
+fields = ["slot=i0", "player=i0"]
+example = '''
+@mod.hook("player_reset_max_speed", phase="post")
+def faster(ev):
+    if not mod.round.freeze:
+        ev.player.maxspeed = 300.0'''
+
+[player_respawn]
+fields = ["slot=i0", "player=i0"]
+example = '''
+@mod.hook("player_respawn", phase="pre")
+def new_round(ev):
+    mod.log(ev.player.name, "comes back")'''
+
+[weapon_secondary_attack]
+fields = ["slot=i0", "player=i0", "weapon_id=i1"]
+example = '''
+@mod.hook("weapon_secondary_attack", phase="pre")
+def no_zoom(ev):
+    if ev.weapon_id == WeaponId.AWP:
+        return HookAction.SUPERCEDE'''
+
+[weapon_idle]
+fields = ["slot=i0", "player=i0", "weapon_id=i1"]
+example = '''
+@mod.hook("weapon_idle", phase="post")
+def idle(ev):
+    if ev.weapon_id == WeaponId.C4:
+        ev.player.center_print("Plant it!")'''
+
+[weapon_holster]
+fields = ["slot=i0", "player=i0", "weapon_id=i1"]
+example = '''
+@mod.hook("weapon_holster", phase="post")
+def put_away(ev):
+    ev.player.maxspeed = 250.0'''
+
+[weapon_animation]
+fields = ["slot=i0", "player=i0", "weapon_id=i1", "anim=i2", "predicted=i3"]
+example = '''
+@mod.hook("weapon_animation", phase="pre")
+def animation(ev):
+    if not ev.predicted:
+        mod.log("weapon", ev.weapon_id, "plays", ev.anim)'''
+
+[buy_attempt]
+fields = ["slot=i0", "player=i0", "item_id=i1"]
+example = '''
+@mod.hook("buy_attempt", phase="pre")
+def buys(ev):
+    if ev.player.team == Team.T and mod.round.number == 1:
+        ev.player.chat("No shopping in the first round")
+        return HookAction.SUPERCEDE'''
+
+[round_end_check]
+fields = []
+example = '''
+@mod.hook("round_end_check", phase="pre")
+def never_ends(ev):
+    return HookAction.SUPERCEDE'''
+
+[team_change]
+fields = ["slot=i0", "player=i0", "old_team=i1", "team=i2"]
+example = '''
+@mod.hook("team_change", phase="post")
+def moved(ev):
+    if ev.team == Team.SPECTATOR:
+        mod.chat_all(f"{ev.player.name} watches now")'''
+
+[spawn_point]
+fields = ["slot=i0", "player=i0", "team=i1", "spot"]
+change = ["spot"]
+example = '''
+@mod.hook("spawn_point", phase="pre")
+def somewhere(ev):
+    spots = mod.entities("info_player_deathmatch")
+    if spots:
+        ev.spot = random.choice(spots)'''
+
+[weapon_box_dropped]
+fields = ["entity=i0", "slot=i1", "player=i1", "weapon_id=i2"]
+example = '''
+@mod.hook("weapon_box_dropped", phase="post")
+def dropped(ev):
+    ev.entity.remove()'''
+
+[entity_take_damage]
+fields = ["entity=i0", "inflictor=i1", "attacker=i2", "damage_bits=i3", "takes_damage=i4", "damage=f0"]
+change = ["damage"]
+example = '''
+@mod.hook("entity_take_damage", phase="pre")
+def safe_hostages(ev):
+    if ev.entity.classname == "hostage_entity":
+        return HookAction.SUPERCEDE'''
+
+[bullet]
+fields = ["shooter=i0", "entity=i1", "weapon_id=i2", "hitgroup=i3", "damage=f0", "start=f1", "end=f4", "normal=f7"]
+example = '''
+@mod.hook("bullet", phase="pre")
+def flies(ev):
+    if ev.entity is None:
+        vfx.sparks(ev.end)'''
+
+[rewound]
+fields = ["seconds=f0"]
+example = '''
+@mod.hook("rewound", phase="post")
+def went_back(ev):
+    mod.chat_all(f"{ev.seconds:.1f} seconds back")'''
+
+[player_blind]
+fields = ["slot=i0", "player=i0", "attacker=i1", "attacker_slot=i1", "seconds=f0", "hold=f1", "alpha=i2"]
+example = '''
+@mod.hook("player_blind", phase="pre")
+def flashed(ev):
+    if ev.attacker and ev.attacker.team == ev.player.team:
+        return HookAction.SUPERCEDE  # no flashes from your own team'''
+
+[entity_sound]
+fields = ["entity=i0", "classname=s0", "sample=s1", "channel=i1", "pitch=i2", "flags=i3", "volume=f0", "attenuation=f1"]
+own.flags = ["int", "Holds the flags of the sound, 0 for a usual one."]
+example = '''
+@mod.hook("entity_sound", phase="pre", only=["items/"])
+def silent_pickups(ev):
+    return HookAction.SUPERCEDE'''
+
+[eng_emit_sound]
+fields = ["entity=i0", "sample=s0", "channel=i1", "pitch=i2", "volume=f0", "attenuation=f1"]
+example = '''
+@mod.hook("eng_emit_sound", phase="pre")
+def plugin_sound(ev):
+    mod.log("a plugin plays", ev.sample)'''
+
+[eng_send_usermsg]
+fields = ["arg0=i0", "str0=s0"]
+own.arg0 = ["int", "Holds the slot of the player who gets it, -1 for everybody."]
+own.str0 = ["str", "Holds the name of the message."]
+example = '''
+@mod.hook("eng_send_usermsg", phase="pre")
+def message(ev):
+    mod.log("a plugin sends", ev.str0)'''
+
+[eng_client_print]
+fields = ["arg0=i0", "str0=s0"]
+own.arg0 = ["int", "Holds the slot of the player."]
+own.str0 = ["str", "Holds the text."]
+example = '''
+@mod.hook("eng_client_print", phase="pre")
+def printed(ev):
+    mod.log("to the console of", ev.arg0, ":", ev.str0)'''
+
+[eng_center_print]
+fields = ["arg0=i0", "str0=s0"]
+own.arg0 = ["int", "Holds the slot of the player, -1 for everybody."]
+own.str0 = ["str", "Holds the text."]
+example = '''
+@mod.hook("eng_center_print", phase="pre")
+def center(ev):
+    mod.log("in the middle:", ev.str0)'''
+
+[eng_create_entity]
+fields = ["arg0=i0", "str0=s0"]
+own.arg0 = ["int", "Holds the number of the new entity in post, -1 when none was made. In pre it is 0."]
+own.str0 = ["str", "Holds the class name."]
+example = '''
+@mod.hook("eng_create_entity", phase="post")
+def made(ev):
+    mod.log("made", ev.str0, "with number", ev.arg0)'''
+
+[eng_remove_entity]
+fields = ["arg0=i0"]
+own.arg0 = ["int", "Holds the number of the entity."]
+example = '''
+@mod.hook("eng_remove_entity", phase="pre")
+def removed(ev):
+    mod.log("a plugin removes entity", ev.arg0)'''
+
+[eng_kick]
+fields = ["arg0=i0", "str0=s0"]
+own.arg0 = ["int", "Holds the slot of the player."]
+own.str0 = ["str", "Holds the reason that the player reads."]
+example = '''
+@mod.hook("eng_kick", phase="pre")
+def kicked(ev):
+    if mod.player(ev.arg0).is_bot:
+        return HookAction.SUPERCEDE'''
+
+[eng_change_level]
+fields = ["str0=s0"]
+own.str0 = ["str", "Holds the name of the next map."]
+example = '''
+@mod.hook("eng_change_level", phase="pre")
+def next_map(ev):
+    mod.chat_all("Next map: " + ev.str0)'''

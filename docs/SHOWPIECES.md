@@ -73,3 +73,22 @@ How it works:
 8. The game knows two teams. When only one is left it is split in two, until one player is left. So bots fight to the end without a word about battle royale in them. The plugin only leads them: each comes down over a weapon of its own, `bot_go` sends who has none to the nearest one and in time to where the ring will be, and `bot_free` lets them play again.
 9. Whatever is much work is done a little at a time. About fifty times a second `clock` does one thing: it steers all who fly with one call of `mod.set_entities`, or moves half of the beams, or takes the next thing from a list: a player boards or drops, a weapon is laid down, a bot is led, a crate is called. What the last battle left is cleared away in the same manner. So a battle with 32 players does not hold the server up.
 10. `PlayerData` remembers the battles won.
+
+## Dropped weapons with weight
+
+`mods/show/weapon_physics.py`, with `mods/show/physics`: a weapon that is thrown away, or falls out of the hands of who dies, tumbles, bounces off the wall, slides down the stairs and lies as it fell. A shot or a grenade sends it on.
+
+| | |
+|---|---|
+| `weapon_physics 1` | 0: they fall as always, also those that lie there now |
+| `weapon_physics_max 32` | when so many bodies move at once, the next weapons fall as always |
+| `weapon_physics_spin 1` | how much a thrown weapon tumbles, 0 to 3 |
+
+How it works:
+
+1. The hook `weapon_box_dropped` comes when a weapon leaves the hand, and `set_model` for a shield. One frame later `physics.adopt(entity, ...)` gives it a body: from then on `physics` moves it, and it stays the `weaponbox` of the game.
+2. The weapons lie askew in their models. The plugin has a table with the box of each and by how many degrees it is turned, measured on the models of the game. A model with another size gets the box of its own file.
+3. The game lets nobody pick up what is not on the ground. `physics` sets and clears that flag as the body touches the floor, so all rules about who may take what are those of the game, for players and bots.
+4. The bomb is left out, and so is everything over `weapon_physics_max`.
+
+More about bodies in your own plugin: [physics-and-portals.md](physics-and-portals.md).

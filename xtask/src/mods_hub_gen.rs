@@ -3,7 +3,7 @@
 //! Dynamically scans `mods/std/`, `mods/community/`, and `mods/gamemodes/` on disk so all
 //! built-in Standard, Community, and Gamemode plugins (including future plugins merged into
 //! those directories such as `retakes` and `multi_1v1.py`) are indexed automatically into:
-//! - `<out_dir>/mods/index.html` — Searchable Steam-2003 VGUI2 showcase cards + source viewer
+//! - `<out_dir>/mods/index.html` — the plugins with a filter and a view of their source
 //! - `<out_dir>/mods/mods.css` & `<out_dir>/mods/mods.js`
 //! - `<out_dir>/mods/plugins.json` — Cross-worker JSON catalog consumed by `/playground/?mod=<id>`
 //! - `<out_dir>/mods/downloads/*` — Ready-to-download `.py`, `.csmod`, and source bundles
@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 
 use cs_mod_api::{CsModArchive, ModManifest};
 use cs_mod_py::PySourceSyntaxCheck;
+use serde::Serialize;
 
-use crate::docs_gen::{
-    PORTAL_CSS, html_escape, json_escape, render_top_navbar, slugify, workspace_root,
-};
+use crate::docs::page::{self, escape as html_escape};
+use crate::docs::{read_text, workspace_root};
 use crate::syntax_hl::HIGHLIGHTER_JS;
 
 /// Summary metrics returned by [`generate_mods_hub`].
@@ -31,13 +31,13 @@ pub struct ModsHubStats {
     pub python_plugins: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct SourceFileEntry {
     path: String,
     content: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct DiscoveredPlugin {
     id: String,
     name: String,
@@ -91,7 +91,9 @@ pub fn generate_mods_hub_with_root(
         entries.sort();
 
         for path in entries {
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("py") {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            // `NAME_test.py` holds the tests of `NAME.py`.
+            if path.is_file() && name.ends_with(".py") && !name.ends_with("_test.py") {
                 plugins.push(load_python_file_plugin(
                     workspace_root,
                     &path,
@@ -116,13 +118,12 @@ pub fn generate_mods_hub_with_root(
     let gamemodes = plugins.iter().filter(|p| p.category == "gamemodes").count();
     let python_plugins = plugins.iter().filter(|p| p.playground_compatible).count();
 
-    let plugins_json = encode_plugins_json(&plugins);
-    let mods_css = format!("{PORTAL_CSS}\n{MODS_EXTRA_CSS}");
+    let plugins_json = encode_plugins_json(&plugins)?;
     let index_html = render_mods_index_html(&plugins, &plugins_json);
 
     let mods_js = format!("{HIGHLIGHTER_JS}\n{MODS_JS}");
     write_text(&mods_out.join("plugins.json"), &plugins_json)?;
-    write_text(&mods_out.join("mods.css"), &mods_css)?;
+    write_text(&mods_out.join("mods.css"), MODS_CSS)?;
     write_text(&mods_out.join("mods.js"), &mods_js)?;
     write_text(&mods_out.join("index.html"), &index_html)?;
 
@@ -154,7 +155,7 @@ pub fn copy_web_subdirs(web_src: &Path, out_dir: &Path) -> Result<usize, String>
         let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name == "icons" {
+        if name == "icons" || crate::site::SITE_ONLY_DIRS.contains(&name) {
             continue;
         }
         let dst = out_dir.join(name);
@@ -203,7 +204,7 @@ fn load_python_file_plugin(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("plugin");
-    let content = fs::read_to_string(py_path).map_err(|e| io_err(py_path, &e))?;
+    let content = read_text(py_path)?;
 
     let (id, name, version, summary, permissions) =
         match PySourceSyntaxCheck::check(file_name, &content) {
@@ -278,8 +279,7 @@ fn load_directory_plugin(
     downloads_out: &Path,
 ) -> Result<DiscoveredPlugin, String> {
     let manifest_path = dir.join("mod.toml");
-    let manifest_raw =
-        fs::read_to_string(&manifest_path).map_err(|e| io_err(&manifest_path, &e))?;
+    let manifest_raw = read_text(&manifest_path)?;
     let manifest = ModManifest::parse_toml(&manifest_raw)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
 
@@ -302,7 +302,7 @@ fn load_directory_plugin(
         let full = dir.join(rel);
         if full.is_file()
             && !source_files.iter().any(|s: &SourceFileEntry| s.path == rel)
-            && let Ok(text) = fs::read_to_string(&full)
+            && let Ok(text) = read_text(&full)
         {
             if rel == primary_rel {
                 primary_content = text.clone();
@@ -467,18 +467,35 @@ fn stage_or_pack_csmod(
 }
 
 fn curated_or_inferred_summary(id: &str, name: &str, src: &str) -> String {
-    match id {
-        "std_admin" => "Complete AMXX+ administration suite: amxmodmenu, kick/ban/slap/slay, admin chat, map/cvar controls, EN/RU localization, and unified RBAC.".to_string(),
-        "std_mapmanager" => "Go/WASI map cycle manager with Rock-the-Vote (/rtv), /nominate, nextmap/timeleft, end-of-map paginated vote menus, and RPC exports.".to_string(),
-        "std_restmenu" => "Freestanding C++20 weapon restriction menu (/amx_restmenu) hooking CanBuyItem & CanHavePlayerItem with persistent NVault storage.".to_string(),
-        "std_statsx" => "Real-time /rank, /top15, /me, /hp, /statsme & MiscStats multi-kill announcements powered by O(log N) LeaderboardStore.".to_string(),
-        "csdm" => "Counter-Strike Deathmatch: instant respawn with spawn protection, paginated primary/secondary weapon menus, and client VGUI2 HUD.".to_string(),
-        "gungame" => "26-level GunGame weapon escalation arena with knife-steal demotions, turbo refill, level-up shockwave VFX, and victory celebration.".to_string(),
-        "semiclip" => "Zero-jitter C++20 teammate semiclip hooking PlayersShouldCollide with proximity-based TransAlpha fade.".to_string(),
-        "zombie_plague" => "Full Biohazard infection mode: first-zombie countdown, knockback/HP scaling, zombies with a body and claws of their own, laser/shockwave VFX, and client biohazard HUD.".to_string(),
-        "retakes" => "Competitive post-plant Bombsite A/B 3T vs 4CT retakes with pistol/force/full-buy weapon allocator menus, site DHUD callouts, and team rotation.".to_string(),
-        _ => infer_summary_from_source(id, name, src),
-    }
+    let known = match id {
+        "std_admin" => {
+            "Commands and menus for admins: kick, ban, slap, slay, change the map, set cvars and write to everybody."
+        }
+        "std_mapmanager" => {
+            "Players choose the next map: /rtv, /nominate, /nextmap, and a vote at the end of each map."
+        }
+        "std_restmenu" => {
+            "A menu that forbids weapons (/restmenu), and one AWP for each team while few people play."
+        }
+        "std_statsx" => {
+            "Ranks that stay after a restart: /rank, /top15, /me, /hp, /statsme, and messages about many kills in a row."
+        }
+        "csdm" => {
+            "Deathmatch: who dies is back after 1.5 seconds, protected for a moment, with a menu of weapons (/guns)."
+        }
+        "gungame" => {
+            "26 levels with a weapon each. A kill leads to the next one, a kill with the knife steals a level."
+        }
+        "semiclip" => "Players of one team walk through each other, and fade when they are close.",
+        "zombie_plague" => {
+            "One player becomes a zombie and infects the others. Three classes of zombies, a shop, frost grenades and laser mines."
+        }
+        "retakes" => {
+            "The bomb is planted: 3 terrorists hold the place against 4 counter-terrorists. With menus of weapons, and teams that change."
+        }
+        _ => return infer_summary_from_source(id, name, src),
+    };
+    known.to_string()
 }
 
 fn infer_summary_from_source(id: &str, name: &str, src: &str) -> String {
@@ -498,7 +515,7 @@ fn infer_summary_from_source(id: &str, name: &str, src: &str) -> String {
             return comment.to_string();
         }
     }
-    format!("Built-in ReStrike ABI v2 plugin `{name}` (`{id}`).")
+    format!("The plugin {name} ({id}).")
 }
 
 fn starter_python_equivalent(id: &str, name: &str) -> String {
@@ -649,259 +666,142 @@ fn title_case_slug(raw: &str) -> String {
         .join(" ")
 }
 
+/// A name for a file: small letters and digits, everything else is `_`.
 fn slugify_underscore(raw: &str) -> String {
-    slugify(raw).replace('-', "_")
+    let words = raw.split(|c: char| !c.is_ascii_alphanumeric());
+    let words: Vec<String> = words
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if words.is_empty() {
+        "item".to_string()
+    } else {
+        words.join("_")
+    }
 }
 
-fn encode_plugins_json(plugins: &[DiscoveredPlugin]) -> String {
-    let mut out = String::with_capacity(plugins.len() * 2048);
-    out.push('[');
-    for (idx, p) in plugins.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let mut src_json = String::from("[");
-        for (si, sf) in p.source_files.iter().enumerate() {
-            if si > 0 {
-                src_json.push(',');
-            }
-            let _ = write!(
-                src_json,
-                "{{\"path\":\"{}\",\"content\":\"{}\"}}",
-                json_escape(&sf.path),
-                json_escape(&sf.content),
-            );
-        }
-        src_json.push(']');
-
-        let mut perms_json = String::from("[");
-        for (pi, perm) in p.permissions.iter().enumerate() {
-            if pi > 0 {
-                perms_json.push(',');
-            }
-            let _ = write!(perms_json, "\"{}\"", json_escape(perm));
-        }
-        perms_json.push(']');
-
-        let src_dl = match &p.source_download_url {
-            Some(u) => format!("\"{}\"", json_escape(u)),
-            None => "null".to_string(),
-        };
-
-        let _ = write!(
-            out,
-            "{{\"id\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"category_label\":\"{}\",\"lang\":\"{}\",\"lang_key\":\"{}\",\"version\":\"{}\",\"side\":\"{}\",\"summary\":\"{}\",\"permissions\":{},\"source_files\":{},\"download_url\":\"{}\",\"source_download_url\":{},\"playground_compatible\":{},\"playground_code\":\"{}\"}}",
-            json_escape(&p.id),
-            json_escape(&p.name),
-            json_escape(&p.category),
-            json_escape(&p.category_label),
-            json_escape(&p.lang),
-            json_escape(&p.lang_key),
-            json_escape(&p.version),
-            json_escape(&p.side),
-            json_escape(&p.summary),
-            perms_json,
-            src_json,
-            json_escape(&p.download_url),
-            src_dl,
-            if p.playground_compatible {
-                "true"
-            } else {
-                "false"
-            },
-            json_escape(&p.playground_code),
-        );
-    }
-    out.push(']');
-    out
+/// The list of all plugins. `<` is written as an escape, because the page has the list in a
+/// `<script>`.
+fn encode_plugins_json(plugins: &[DiscoveredPlugin]) -> Result<String, String> {
+    let json = serde_json::to_string(plugins).map_err(|e| format!("plugins.json: {e}"))?;
+    Ok(json.replace('<', "\\u003c").replace('>', "\\u003e"))
 }
 
 fn render_mods_index_html(plugins: &[DiscoveredPlugin], plugins_json: &str) -> String {
-    let total = plugins.len();
-    let std_count = plugins.iter().filter(|p| p.category == "standard").count();
-    let comm_count = plugins.iter().filter(|p| p.category == "community").count();
-    let gm_count = plugins.iter().filter(|p| p.category == "gamemodes").count();
-    let py_count = plugins.iter().filter(|p| p.lang_key == "py").count();
-    let rust_count = plugins.iter().filter(|p| p.lang_key == "rust").count();
-    let cpp_count = plugins.iter().filter(|p| p.lang_key == "cpp").count();
-    let go_count = plugins.iter().filter(|p| p.lang_key == "go").count();
-
     let mut cards = String::with_capacity(plugins.len() * 900);
     for p in plugins {
-        let perms_html: String = p
-            .permissions
-            .iter()
-            .take(6)
-            .map(|perm| {
-                format!(
-                    r#"<span class="pill pill-cap">{}</span>"#,
-                    html_escape(perm)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let extra_perms = if p.permissions.len() > 6 {
-            format!(r#" <span class="pill">+{}</span>"#, p.permissions.len() - 6)
-        } else {
-            String::new()
-        };
-        let dl_label = if p.download_url.ends_with(".csmod") {
-            "Download .csmod"
-        } else if p.download_url.ends_with(".py") {
-            "Download .py"
-        } else {
-            "Download Source"
-        };
-        let src_dl_btn = match &p.source_download_url {
-            Some(url) => format!(
-                r#"<a class="vgui-btn" href="{}" download>Source</a>"#,
-                html_escape(url)
-            ),
-            None => String::new(),
-        };
-        let pg_badge = if p.playground_compatible {
-            r#"<span class="pill pill-amber">Native Python Playground</span>"#
-        } else {
-            r#"<span class="pill">WASM + Python Starter</span>"#
-        };
-        let filter_txt = format!(
-            "{} {} {} {} {} {}",
-            p.id,
-            p.name,
-            p.category,
-            p.lang,
-            p.summary,
-            p.permissions.join(" ")
-        )
-        .to_ascii_lowercase();
-
-        let _ = write!(
-            cards,
-            r#"<article class="mod-card" data-mod-id="{id}" data-cat="{cat}" data-lang="{lang_key}" data-filter-text="{ft}">
-  <div class="mod-card-head">
-    <div>
-      <h3>{name}</h3>
-      <div class="mod-id-row"><code>{id}</code> &middot; v{ver} &middot; {side}</div>
-    </div>
-    <div class="mod-badges">
-      <span class="pill pill-id">{lang}</span>
-      <span class="pill">{cat_label}</span>
-    </div>
-  </div>
-  <p class="mod-summary">{summary}</p>
-  <div class="mod-perms">{perms_html}{extra_perms} {pg_badge}</div>
-  <div class="mod-actions">
-    <button type="button" class="vgui-btn" data-view-source="{id}">View Source ({files_cnt})</button>
-    <a class="vgui-btn" href="{dl_url}" download>{dl_label}</a>
-    {src_dl_btn}
-    <a class="vgui-btn accent" href="../playground/?mod={id}" data-open-playground="{id}">&#9654; Open in Playground</a>
-  </div>
-</article>"#,
-            id = html_escape(&p.id),
-            cat = html_escape(&p.category),
-            lang_key = html_escape(&p.lang_key),
-            ft = html_escape(&filter_txt),
-            name = html_escape(&p.name),
-            ver = html_escape(&p.version),
-            side = html_escape(&p.side),
-            lang = html_escape(&p.lang),
-            cat_label = html_escape(&p.category_label),
-            summary = html_escape(&p.summary),
-            files_cnt = p.source_files.len(),
-            dl_url = html_escape(&p.download_url),
-        );
+        cards.push_str(&card(p));
     }
-
-    let navbar = render_top_navbar("mods", "Plugin Hub · Built-in Showcase", false);
-    // Safe inline JSON script tag (json_escape already escapes `<` and `>` as `\u003c`/`\u003e`).
+    let groups = |all: &str, of: fn(&DiscoveredPlugin) -> (&str, &str), data: &str| {
+        let mut out = format!(
+            "<button type=\"button\" data-{data}-filter=\"all\" aria-pressed=\"true\">{all}</button>"
+        );
+        let names: BTreeMap<&str, &str> = plugins.iter().map(of).collect();
+        for (key, name) in names {
+            let count = plugins.iter().filter(|p| of(p).0 == key).count();
+            let _ = write!(
+                out,
+                "<button type=\"button\" data-{data}-filter=\"{}\" aria-pressed=\"false\">{} \
+                 ({count})</button>",
+                html_escape(key),
+                html_escape(name)
+            );
+        }
+        out
+    };
+    let kinds = groups("All", |p| (&p.category, &p.category_label), "cat");
+    let langs = groups("Every language", |p| (&p.lang_key, &p.lang), "lang");
+    let head = page::begin(
+        "Plugins",
+        "Plugins for a Counter-Strike 1.6 server that come with ReStrike: read their source, \
+         download them, or try them in the browser.",
+        "../",
+        "Plugins",
+    )
+    .replace(
+        "</head>",
+        "<link rel=\"stylesheet\" href=\"mods.css\">\n</head>",
+    );
+    let total = plugins.len();
+    let end = page::end("../");
     format!(
-        r##"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Plugin Hub ({total} Built-in Mods) — ReStrike</title>
-  <meta name="description" content="Browse, inspect source, download .py/.csmod bundles, and launch built-in ReStrike plugins in the live browser Playground.">
-  <link rel="icon" href="../favicon.ico" sizes="any">
-  <link rel="icon" type="image/png" sizes="32x32" href="../icons/favicon-32.png">
-  <link rel="apple-touch-icon" href="../icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="./mods.css">
-</head>
-<body>
-  {navbar}
-  <main class="mods-container">
-    <section class="hero-panel">
-      <div class="hero-kicker">POLYGLOT MODDING SHOWCASE &middot; PYTHON 3 · RUST · C++20 · GO</div>
-      <h1>ReStrike Built-in Plugin Hub</h1>
-      <p class="hero-lead">Every Standard AMXX+ replacement, Community script, and competitive Gamemode plugin shipped in the repository — inspect full syntax-highlighted source, download ready-to-run <code>.py</code> / <code>.csmod</code> packages, or launch straight into the live browser Playground in 1 click.</p>
-      <div class="stat-strip">
-        <div class="stat-tile"><span class="stat-num">{total}</span><span class="stat-label">Total Plugins</span></div>
-        <div class="stat-tile"><span class="stat-num">{std_count}</span><span class="stat-label">Standard Suite</span></div>
-        <div class="stat-tile"><span class="stat-num">{comm_count}</span><span class="stat-label">Community (.py)</span></div>
-        <div class="stat-tile"><span class="stat-num">{gm_count}</span><span class="stat-label">Gamemodes</span></div>
-      </div>
-    </section>
+        r##"{head}<main id="main" class="mods">
+<h1>Plugins</h1>
+<p>These {total} plugins come with ReStrike. Read how they are made, download them, or try them in the browser. To run one, put the file into a folder and start <code>cs-server --map de_dust2 --mods-dir FOLDER</code>.</p>
+<p><input type="search" id="mods-search" class="filter" placeholder="Search names, permissions and source, for example: menu" aria-label="Search the plugins"></p>
+<div class="langs" role="group" aria-label="Kind">{kinds}</div>
+<div class="langs" role="group" aria-label="Language">{langs}</div>
+<p><small id="mods-count">{total} plugins</small></p>
+<div class="grid">
+{cards}</div>
+<p>All of this as data: <a href="plugins.json"><code>plugins.json</code></a>. To write your own, begin with <a href="../docs/">your first plugin</a>.</p>
+</main>
+<dialog id="source-modal" aria-labelledby="modal-mod-title">
+<h2 id="modal-mod-title">Source</h2>
+<p id="modal-mod-meta"></p>
+<div class="langs" id="modal-file-tabs"></div>
+<pre class="code" id="modal-code-view"></pre>
+<p><button type="button" class="btn" id="btn-modal-copy">Copy the file</button> <a class="btn" id="btn-modal-download" href="#" download>Download</a> <a class="btn" id="btn-modal-playground" href="../playground/">Open in the playground</a> <button type="button" class="btn" id="btn-modal-close">Close</button></p>
+</dialog>
+<script id="plugins-bootstrap" type="application/json">{plugins_json}</script>
+<script src="mods.js"></script>
+{end}"##
+    )
+}
 
-    <section class="doc-section">
-      <div class="filter-bar">
-        <input type="search" id="mods-search" class="vgui-input" placeholder="Search plugins by name, ID, permission, language, or feature (e.g. vip, csdm, semiclip, retakes, vfx)...">
-        <div class="filter-chips-row">
-          <div class="filter-chips" id="mods-cat-chips">
-            <button type="button" class="cat-chip active" data-cat-filter="all">All ({total})</button>
-            <button type="button" class="cat-chip" data-cat-filter="standard">Standard ({std_count})</button>
-            <button type="button" class="cat-chip" data-cat-filter="community">Community ({comm_count})</button>
-            <button type="button" class="cat-chip" data-cat-filter="gamemodes">Gamemodes ({gm_count})</button>
-          </div>
-          <div class="filter-chips" id="mods-lang-chips">
-            <button type="button" class="cat-chip active" data-lang-filter="all">All Languages</button>
-            <button type="button" class="cat-chip" data-lang-filter="py">Python 3 ({py_count})</button>
-            <button type="button" class="cat-chip" data-lang-filter="rust">Rust ({rust_count})</button>
-            <button type="button" class="cat-chip" data-lang-filter="cpp">C++20 ({cpp_count})</button>
-            <button type="button" class="cat-chip" data-lang-filter="go">Go ({go_count})</button>
-          </div>
-        </div>
-        <span class="filter-count" id="mods-count">Showing {total} of {total} plugins</span>
-      </div>
-    </section>
-
-    <section class="mods-grid" id="mods-grid">
-      {cards}
-    </section>
-
-    <footer class="portal-footer">
-      <div>Catalog JSON: <a href="./plugins.json"><code>./plugins.json</code></a> &middot; Dynamically generated from <code>mods/</code></div>
-      <div class="footer-nav">
-        <a href="../">Play Web Client</a> &middot;
-        <a href="../docs/">Docs &amp; API</a> &middot;
-        <a href="../playground/">Live Playground</a> &middot;
-        <a href="../admin.html">Admin</a>
-      </div>
-    </footer>
-  </main>
-
-  <div class="source-modal-backdrop hidden" id="source-modal" role="dialog" aria-modal="true" aria-label="Plugin Source Viewer">
-    <div class="source-modal-dialog">
-      <div class="source-modal-head">
-        <div>
-          <strong id="modal-mod-title" style="color:var(--amber)">Plugin Source</strong>
-          <span id="modal-mod-meta" class="pill" style="margin-left:8px"></span>
-        </div>
-        <div class="pane-actions">
-          <button type="button" class="vgui-btn" id="btn-modal-copy">Copy File</button>
-          <a class="vgui-btn" id="btn-modal-download" href="#" download>Download</a>
-          <a class="vgui-btn accent" id="btn-modal-playground" href="../playground/">&#9654; Open in Playground</a>
-          <button type="button" class="vgui-btn" id="btn-modal-close">Close (Esc)</button>
-        </div>
-      </div>
-      <div class="code-tab-bar" id="modal-file-tabs"></div>
-      <pre class="source-modal-code"><code id="modal-code-view"></code></pre>
-    </div>
-  </div>
-
-  <script id="plugins-bootstrap" type="application/json">{plugins_json}</script>
-  <script src="./mods.js"></script>
-</body>
-</html>"##
+fn card(p: &DiscoveredPlugin) -> String {
+    let file = if p.download_url.ends_with(".csmod") {
+        "Download .csmod"
+    } else if p.download_url.ends_with(".py") {
+        "Download .py"
+    } else {
+        "Download the source"
+    };
+    let source = p.source_download_url.as_ref().map_or(String::new(), |url| {
+        format!(
+            "<a class=\"btn\" href=\"{}\" download>Download the source</a>",
+            html_escape(url)
+        )
+    });
+    let play = if p.playground_compatible {
+        "Open in the playground"
+    } else {
+        // The playground runs Python only.
+        "Try a small one in Python"
+    };
+    let words = [&p.id, &p.name, &p.category, &p.lang, &p.summary].map(|w| w.to_lowercase());
+    let permissions: Vec<String> = p
+        .permissions
+        .iter()
+        .map(|name| {
+            let page = name.split(':').next().unwrap_or(name);
+            format!(
+                "<a href=\"../docs/permissions.html#{}\"><code>{}</code></a>",
+                html_escape(page),
+                html_escape(name)
+            )
+        })
+        .collect();
+    format!(
+        r#"<article class="mod-card" data-mod-id="{id}" data-cat="{cat}" data-lang="{lang_key}" data-filter-text="{words} {plain}">
+<h2>{name}</h2>
+<p class="type">{lang}, <code>{id}</code> {version}</p>
+<p>{summary}</p>
+<p class="perm">Permissions: {permissions}</p>
+<p class="do"><button type="button" class="btn" data-view-source="{id}">Read the source</button> <a class="btn" href="{url}" download>{file}</a> {source} <a class="btn" href="../playground/?mod={id}" data-open-playground="{id}">{play}</a></p>
+</article>
+"#,
+        id = html_escape(&p.id),
+        cat = html_escape(&p.category),
+        lang_key = html_escape(&p.lang_key),
+        words = html_escape(&words.join(" ")),
+        plain = html_escape(&p.permissions.join(" ")),
+        name = html_escape(&p.name),
+        lang = html_escape(&p.lang),
+        version = html_escape(&p.version),
+        summary = html_escape(&p.summary),
+        permissions = permissions.join(", "),
+        url = html_escape(p.download_url.trim_start_matches("./")),
     )
 }
 
@@ -913,106 +813,22 @@ fn io_err(path: &Path, e: &std::io::Error) -> String {
     format!("{}: {e}", path.display())
 }
 
-const MODS_EXTRA_CSS: &str = r##"
-.mods-container {
-  max-width: 1360px;
-  margin: 0 auto;
-  padding: 18px 20px 36px 20px;
-}
-
-.filter-chips-row {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.mods-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
-  gap: 14px;
-}
-
-.mod-card {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 10px;
-  background: var(--panel);
-  border-top: 1px solid var(--border-light);
-  border-left: 1px solid var(--border-light);
-  border-right: 1px solid var(--border-dark);
-  border-bottom: 1px solid var(--border-dark);
-  padding: 14px;
-}
-
-.mod-card-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px;
-  border-bottom: 1px solid var(--border-dark);
-  padding-bottom: 8px;
-}
-
-.mod-card-head h3 { margin: 0 0 3px 0; color: var(--amber); font-size: 15px; }
-.mod-id-row { font-size: 11px; color: var(--muted); }
-.mod-badges { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
-.mod-summary { font-size: 12.5px; color: var(--text-bright); margin: 0; }
-.mod-perms { display: flex; flex-wrap: wrap; gap: 4px; }
-.mod-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border-dark); }
-
-/* Tabbed Source Viewer Modal */
-.source-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 220;
-  background: rgba(10, 13, 9, 0.84);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-}
-.source-modal-backdrop.hidden { display: none; }
-
-.source-modal-dialog {
-  width: 980px;
-  max-width: calc(100vw - 24px);
-  max-height: 88vh;
-  display: flex;
-  flex-direction: column;
-  background: var(--panel);
-  border-top: 2px solid var(--border-light);
-  border-left: 2px solid var(--border-light);
-  border-right: 2px solid var(--border-dark);
-  border-bottom: 2px solid var(--border-dark);
-}
-
-.source-modal-head {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  background: var(--panel-alt);
-  border-bottom: 1px solid var(--border-dark);
-  padding: 8px 12px;
-}
-
-.source-modal-code {
-  flex: 1;
-  overflow: auto;
-  background: var(--terminal);
-  color: var(--terminal-text);
-  padding: 14px 16px;
-  font-size: 12px;
-  line-height: 1.5;
-  margin: 0;
-}
-
-@media (max-width: 520px) {
-  .mods-grid { grid-template-columns: minmax(0, 1fr); }
-}
+const MODS_CSS: &str = r##"/* What only the page of the plugins has; the rest is in site.css. */
+.mods { max-width: 80rem; margin: auto; padding: 2.2rem clamp(1rem, 4vw, 3rem) 4rem; }
+.mods .langs { margin: .6rem 0; }
+.mods .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr)); gap: 1rem; margin: 1rem 0 2rem; }
+.mod-card { display: flex; flex-direction: column; padding: 1rem 1.2rem; background: var(--panel); border: 1px solid; border-color: var(--light) var(--dark) var(--dark) var(--light); }
+.docs main .mod-card h2 { margin: 0; font-size: 1.2rem; }
+.mod-card p { margin: .5rem 0 0; }
+.mod-card .perm { font-size: .875rem; color: var(--dim); }
+.mod-card .do { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: auto; padding-top: .9rem; }
+.mod-card .btn { padding: .3rem .7rem; font-size: .9375rem; }
+.mod-card[hidden] { display: none; }
+#source-modal { width: min(64rem, calc(100vw - 2rem)); padding: 1rem 1.2rem; color: var(--text); background: var(--panel); border: 1px solid; border-color: var(--light) var(--dark) var(--dark) var(--light); }
+#source-modal::backdrop { background: rgb(20 24 17 / .7); }
+#source-modal h2 { font-size: 1.3rem; }
+#source-modal p { margin: .5rem 0; }
+#source-modal .code { max-width: none; max-height: 58vh; margin: .6rem 0; background: var(--well); }
 "##;
 
 const MODS_JS: &str = r##"(function () {
@@ -1060,7 +876,10 @@ const MODS_JS: &str = r##"(function () {
   function highlightSource(raw, filePath) {
     if (window.Cs16Highlight && typeof window.Cs16Highlight.highlightCode === "function") {
       const lang = window.Cs16Highlight.detectLangFromPath(filePath || "");
-      return window.Cs16Highlight.highlightCode(raw, lang);
+      /* The classes of site.css in place of those of the highlighter. */
+      const names = { kw: "k", str: "s", cmt: "c", num: "n", ty: "d", fn: "d", mac: "d", op: "o", var: "o" };
+      return window.Cs16Highlight.highlightCode(raw, lang)
+        .replace(/<span class="tok-(\w+)">/g, (_, name) => `<span class="${names[name] || "o"}">`);
     }
     return String(raw || "")
       .replace(/&/g, "&amp;")
@@ -1089,24 +908,24 @@ const MODS_JS: &str = r##"(function () {
           }
         }
         const vis = catOk && langOk && qOk;
-        card.style.display = vis ? "" : "none";
+        card.hidden = !vis;
         if (vis) shown++;
       }
-      if (countEl) countEl.textContent = `Showing ${shown} of ${cards.length} plugins`;
+      if (countEl) countEl.textContent = `${shown} of ${cards.length} plugins`;
     }
 
     if (searchEl) searchEl.addEventListener("input", apply);
     document.querySelectorAll("[data-cat-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeCat = btn.dataset.catFilter || "all";
-        document.querySelectorAll("[data-cat-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll("[data-cat-filter]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
         apply();
       });
     });
     document.querySelectorAll("[data-lang-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeLang = btn.dataset.langFilter || "all";
-        document.querySelectorAll("[data-lang-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll("[data-lang-filter]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
         apply();
       });
     });
@@ -1131,15 +950,15 @@ const MODS_JS: &str = r##"(function () {
       const sf = currentPlugin.source_files[idx];
       currentContent = sf.content || "";
       codeEl.innerHTML = highlightSource(currentContent, sf.path);
-      tabsEl.querySelectorAll(".code-tab-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+      tabsEl.querySelectorAll("button").forEach((b, i) => b.setAttribute("aria-pressed", String(i === idx)));
     }
 
     function openSourceModal(id) {
       const p = byId.get(id);
       if (!p || !modal) return;
       currentPlugin = p;
-      titleEl.textContent = `${p.name} (${p.id})`;
-      metaEl.textContent = `${p.lang} · ${p.category_label} · v${p.version}`;
+      titleEl.textContent = p.name;
+      metaEl.textContent = `${p.lang}, ${p.id} ${p.version}`;
       dlBtn.href = p.download_url;
       pgBtn.href = "../playground/?mod=" + encodeURIComponent(p.id);
 
@@ -1147,17 +966,16 @@ const MODS_JS: &str = r##"(function () {
       (p.source_files || []).forEach((sf, idx) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "code-tab-btn" + (idx === 0 ? " active" : "");
         btn.textContent = sf.path;
         btn.addEventListener("click", () => selectFile(idx));
         tabsEl.appendChild(btn);
       });
       selectFile(0);
-      modal.classList.remove("hidden");
+      modal.showModal();
     }
 
     function closeModal() {
-      if (modal) modal.classList.add("hidden");
+      if (modal) modal.close();
     }
 
     document.addEventListener("click", (ev) => {
@@ -1179,8 +997,8 @@ const MODS_JS: &str = r##"(function () {
       copyBtn.addEventListener("click", () => {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(currentContent).then(() => {
-            copyBtn.textContent = "Copied!";
-            setTimeout(() => { copyBtn.textContent = "Copy File"; }, 1400);
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = "Copy the file"; }, 2000);
           }).catch(() => {});
         }
       });
@@ -1191,43 +1009,9 @@ const MODS_JS: &str = r##"(function () {
         if (ev.target === modal) closeModal();
       });
     }
-    document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && modal && !modal.classList.contains("hidden")) closeModal();
-    });
-  }
-
-  function initThemeToggle() {
-    const key = "cs16_portal_theme";
-    const apply = (theme, persist) => {
-      const t = theme === "light" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", t);
-      if (persist) {
-        try { localStorage.setItem(key, t); } catch (_) {}
-      }
-      const btn = document.getElementById("btn-toggle-theme");
-      if (btn) {
-        btn.textContent = t === "light" ? "Theme: Light" : "Theme: Dark";
-        btn.setAttribute("aria-pressed", t === "light" ? "true" : "false");
-      }
-    };
-    let initial = "dark";
-    try {
-      const saved = localStorage.getItem(key);
-      if (saved === "light" || saved === "dark") initial = saved;
-      else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) initial = "light";
-    } catch (_) {}
-    apply(initial, false);
-    const btn = document.getElementById("btn-toggle-theme");
-    if (btn) {
-      btn.addEventListener("click", () => {
-        const cur = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-        apply(cur === "light" ? "dark" : "light", true);
-      });
-    }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    initThemeToggle();
     loadBootstrap();
     initFilters();
     initSourceModalAndPlayground();

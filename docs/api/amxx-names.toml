@@ -1,0 +1,147 @@
+# Names in the include files of AMX Mod X for which the table in docs/dev/plugin-core.md says "all".
+# `operators` counts lines such as `operator+(...)`, which have no name a script could write.
+
+[sqlx]
+names = [
+    "SQL_MakeDbTuple", "SQL_FreeHandle", "SQL_Connect", "SQL_SetCharset", "SQL_PrepareQuery",
+    "SQL_QuoteString", "SQL_QuoteStringFmt", "SQL_ThreadQuery", "SQL_Execute", "SQL_QueryError",
+    "SQL_MoreResults", "SQL_IsNull", "SQL_ReadResult", "SQL_NextRow", "SQL_AffectedRows",
+    "SQL_NumResults", "SQL_NumColumns", "SQL_FieldNumToName", "SQL_FieldNameToNum", "SQL_Rewind",
+    "SQL_GetInsertId", "SQL_GetAffinity", "SQL_SetAffinity", "SQL_GetQueryString",
+    "SQL_NextResultSet", "sqlite_TableExists", "SQL_SimpleQuery", "SQL_SimpleQueryFmt",
+    "SQL_QueryAndIgnore", "SQL_MakeStdTuple",
+]
+
+[dbi]
+names = [
+    "dbi_connect", "dbi_query", "dbi_query2", "dbi_nextrow", "dbi_field", "dbi_result",
+    "dbi_num_rows", "dbi_free_result", "dbi_close", "dbi_error", "dbi_type", "dbi_num_fields",
+    "dbi_field_name", "sqlite_table_exists",
+]
+
+[sockets]
+names = [
+    "socket_open", "socket_close", "socket_recv", "socket_send", "socket_send2", "socket_change",
+    "socket_is_readable", "socket_is_writable",
+]
+
+[geoip]
+names = [
+    "geoip_code2_ex", "geoip_code3_ex", "geoip_code2", "geoip_code3", "geoip_country",
+    "geoip_country_ex", "geoip_city", "geoip_region_code", "geoip_region_name", "geoip_timezone",
+    "geoip_latitude", "geoip_longitude", "geoip_distance", "geoip_continent_code",
+    "geoip_continent_name",
+]
+
+[regex]
+names = [
+    "regex_compile", "regex_match_c", "regex_match", "regex_substr", "regex_free",
+    "regex_compile_ex", "regex_match_all_c", "regex_match_all", "regex_match_simple",
+    "regex_replace",
+]
+
+[json]
+names = [
+    "json_parse", "json_equals", "json_validate", "json_get_parent", "json_get_type",
+    "json_init_object", "json_init_array", "json_init_string", "json_init_number",
+    "json_init_real", "json_init_bool", "json_init_null", "json_deep_copy", "json_free",
+    "json_get_string", "json_get_number", "json_get_real", "json_get_bool",
+    "json_array_get_value", "json_array_get_string", "json_array_get_number",
+    "json_array_get_real", "json_array_get_bool", "json_array_get_count",
+    "json_array_replace_value", "json_array_replace_string", "json_array_replace_number",
+    "json_array_replace_real", "json_array_replace_bool", "json_array_replace_null",
+    "json_array_append_value", "json_array_append_string", "json_array_append_number",
+    "json_array_append_real", "json_array_append_bool", "json_array_append_null",
+    "json_array_remove", "json_array_clear", "json_object_get_value", "json_object_get_string",
+    "json_object_get_number", "json_object_get_real", "json_object_get_bool",
+    "json_object_get_count", "json_object_get_name", "json_object_get_value_at",
+    "json_object_has_value", "json_object_set_value", "json_object_set_string",
+    "json_object_set_number", "json_object_set_real", "json_object_set_bool",
+    "json_object_set_null", "json_object_remove", "json_object_clear", "json_serial_size",
+    "json_serial_to_string", "json_serial_to_file",
+]
+
+[float]
+operators = 33
+names = [
+    "float", "floatstr", "floatfract", "floatround", "floatcmp", "floatsqroot", "floatpower",
+    "floatlog", "floatsin", "floatcos", "floattan", "floatsinh", "floatcosh", "floattanh",
+    "floatabs", "floatatan", "floatacos", "floatasin", "floatatan2", "floatmul", "floatdiv",
+    "floatadd", "floatsub", "floatmin", "floatmax", "floatclamp",
+]
+
+[string]
+names = [
+    "strlen", "contain", "containi", "replace", "replace_string", "replace_stringex", "add",
+    "format", "formatex", "fmt", "vformat", "vdformat", "format_args", "num_to_str", "str_to_num",
+    "strtol", "strtof", "float_to_str", "str_to_float", "equal", "equali", "copy", "copyc",
+    "setc", "parse", "strtok", "strtok2", "trim", "strtolower", "mb_strtolower", "strtoupper",
+    "mb_strtoupper", "ucfirst", "mb_ucfirst", "mb_strtotitle", "is_string_category", "isdigit",
+    "isalpha", "isspace", "isalnum", "is_char_mb", "is_char_upper", "is_char_lower",
+    "get_char_bytes", "strcat", "strfind", "strcmp", "strncmp", "argparse", "split_string",
+]
+
+[string_stocks]
+names = [
+    "is_str_num", "char_to_upper", "char_to_lower", "strbreak", "argbreak", "split",
+    "remove_filepath", "replace_all", "explode_string", "implode_strings",
+]
+
+[sorting]
+names = [
+    "SortIntegers", "SortFloats", "SortStrings", "SortCustom1D", "SortCustom2D", "SortADTArray",
+]
+
+[cellarray]
+names = [
+    "ByteCountToCells", "ArrayCreate", "ArrayClone", "ArrayClear", "ArraySize", "ArrayResize",
+    "ArrayGetArray", "ArrayGetCell", "ArrayGetString", "ArraySetArray", "ArraySetCell",
+    "ArraySetString", "ArrayPushArray", "ArrayPushCell", "ArrayPushString",
+    "ArrayInsertArrayAfter", "ArrayInsertCellAfter", "ArrayInsertStringAfter",
+    "ArrayInsertArrayBefore", "ArrayInsertCellBefore", "ArrayInsertStringBefore", "ArraySwap",
+    "ArrayDeleteItem", "ArrayFindString", "ArrayFindValue", "ArrayGetStringHandle",
+    "ArrayDestroy", "ArraySort", "ArraySortEx",
+]
+
+[cellstack]
+names = [
+    "CreateStack", "PushStackCell", "PushStackString", "PushStackArray", "PopStackCell",
+    "PopStackString", "PopStackArray", "IsStackEmpty", "PopStack", "DestroyStack",
+]
+
+[celltrie]
+names = [
+    "TrieCreate", "TrieClear", "TrieSetCell", "TrieSetString", "TrieSetArray", "TrieGetCell",
+    "TrieGetString", "TrieGetArray", "TrieDeleteKey", "TrieKeyExists", "TrieDestroy",
+    "TrieGetSize", "TrieSnapshotCreate", "TrieSnapshotLength", "TrieSnapshotKeyBufferSize",
+    "TrieSnapshotGetKey", "TrieSnapshotDestroy", "TrieIterCreate", "TrieIterEnded",
+    "TrieIterNext", "TrieIterGetKey", "TrieIterGetSize", "TrieIterGetCell", "TrieIterGetString",
+    "TrieIterGetArray", "TrieIterDestroy",
+]
+
+[datapack]
+names = [
+    "CreateDataPack", "WritePackCell", "WritePackFloat", "WritePackString", "ReadPackCell",
+    "ReadPackFloat", "ReadPackString", "ResetPack", "GetPackPosition", "SetPackPosition",
+    "IsPackEnded", "DestroyDataPack",
+]
+
+[xs]
+names = [
+    "xs_log", "xs_assertfunc", "xs_sign", "xs_fsign", "xs_abs", "xs_is_2power", "xs_deg2rad",
+    "xs_rad2deg", "xs_gra2rad", "xs_rad2gra", "xs_rsqrt", "xs_sqrt", "xs_fabs", "xs_asin",
+    "xs_sin", "xs_acos", "xs_cos", "xs_atan", "xs_atan2", "xs_tan", "xs_seed", "xs_irand",
+    "xs_frand", "xs_irand_range", "xs_vec_set", "xs_vec_add", "xs_vec_sub", "xs_vec_add_scaled",
+    "xs_vec_sub_scaled", "xs_vec_equal", "xs_vec_nearlyequal", "xs_vec_mul_scalar",
+    "xs_vec_div_scalar", "xs_vec_len", "xs_vec_len_2d", "xs_vec_distance", "xs_vec_distance_2d",
+    "xs_vec_sqdistance", "xs_vec_sqdistance_2d", "xs_vec_normalize", "xs_vec_cross", "xs_vec_dot",
+    "xs_vec_neg", "xs_vec_copy", "xs_vec_angle", "xs_vec_reflect", "xs_vec_make2d",
+    "xs_plane_set", "xs_plane_3p", "xs_plane_equal", "xs_plane_nearlyequal", "xs_plane_dst2point",
+    "xs_plane_rayintersect", "xs_point_onplane", "xs_projpoint_onplane", "xs_plane_copy",
+    "xs_anglevectors", "xs_strchr", "xs_strtrim", "xs_strmid", "xs_explode", "xs_implode",
+    "xs_replace", "xs_replace_char", "xs_concmd_name", "xs_freevisibleslots", "xs_get_maxnum",
+    "xs_get_minnum", "xs_get_maxmessages", "xs_is_msg_valid", "xs_find_freetaskid",
+    "xs_task_begin", "xs_task_pushint", "xs_task_pushfl", "xs_task_pushstr", "xs_task_end",
+    "xs__task_setup", "xs_task_readid", "xs_task_paramcount", "xs_task_paramtype",
+    "xs_task_paramint", "xs_task_paramfl", "xs_task_paramstr",
+]

@@ -147,21 +147,6 @@ pub fn highlight_str(lang: &str, code: &str) -> String {
     highlight(Lang::parse(lang), code)
 }
 
-/// Builds a matching HTML line-number gutter (`1..=N`) for multi-line code blocks.
-pub fn render_line_gutter(code: &str) -> String {
-    let lines = code.lines().count().max(1);
-    if lines < 2 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(lines * 16 + 48);
-    out.push_str(r#"<div class="code-gutter" aria-hidden="true">"#);
-    for n in 1..=lines {
-        let _ = write!(out, "<span>{n}</span>");
-    }
-    out.push_str("</div>");
-    out
-}
-
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }

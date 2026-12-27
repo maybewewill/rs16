@@ -1,4 +1,4 @@
-# Modding Guide (ABI v2)
+# Modding guide
 
 Online portals: [Docs & API (`/docs/`)](https://maybewewill.github.io/rs16/docs/) · [Python Playground (`/playground/`)](https://maybewewill.github.io/rs16/playground/) · [Plugin Hub (`/mods/`)](https://maybewewill.github.io/rs16/mods/)
 
@@ -25,9 +25,9 @@ Build and validate all 16 plugins with `cargo xtask mod build`. It also replaces
 | Community | `mods/community/afk_control.py` | Python 3 | Idle detection, bomb transfer, spec/kick |
 | Community | `mods/community/damager_and_parachute.py` | Python 3 | HUD hit-damage indicator and `+use` parachute |
 | Community | `mods/community/antiflood_admanager.py` | Python 3 | Chat flood protection and timed announcements |
-| Gamemode | `mods/gamemodes/semiclip` | Rust WASM | Teammate pass-through + fade |
+| Gamemode | `mods/gamemodes/semiclip` | C++20 WASM | Teammate pass-through + fade |
 | Gamemode | `mods/gamemodes/csdm` | Rust WASM | Deathmatch instant respawn, weapon menu, spawn protection |
-| Gamemode | `mods/gamemodes/gungame` | Rust WASM | 24-level weapon ladder, knife steal, turbo |
+| Gamemode | `mods/gamemodes/gungame` | Rust WASM | 26-level weapon ladder, knife steal, turbo |
 | Gamemode | `mods/gamemodes/zombie_plague` | Rust WASM | Infection rounds, three classes of zombies, frost grenades, laser mines, shop |
 | Gamemode | `mods/gamemodes/retakes` | Rust WASM | 3T vs 4CT A/B post-plant scenarios, `/guns`, AWP cap, scramble |
 | Gamemode | `mods/gamemodes/multi_1v1.py` | Python 3 | Multi-arena 1v1 ladder, `/guns`, Elo `/top1v1` & `!rank` |
@@ -39,7 +39,7 @@ Build and validate all 16 plugins with `cargo xtask mod build`. It also replaces
 
 ## 1. Python 3 (`mods/*.py`)
 
-Zero-compile pure-Rust interpreter (`cs-mod-py`). Put `.py` files into a folder and start the server with `--mods-dir <folder>`, or name them in `configs/plugins.toml`. A server you build yourself needs `--features mod-py`. Edits hot-reload in `< 5 ms` with `sv_mod_autoreload 1` while keeping `mod.storage`. Type stubs: [`sdk/python/cs16.pyi`](../sdk/python/cs16.pyi).
+The server has its own Python (`cs-mod-py`): nothing to install, nothing to compile. Put `.py` files into a folder and start the server with `--mods-dir <folder>`, or name them in `configs/plugins.toml`. A server you build yourself needs `--features mod-py`. Edits hot-reload in `< 5 ms` with `sv_mod_autoreload 1` while keeping `mod.storage`. Type stubs: [`sdk/python/cs16.pyi`](../sdk/python/cs16.pyi).
 
 ```python
 from cs16 import mod, vfx, Color, HookAction
@@ -62,6 +62,8 @@ def on_damage(ev):
 ```
 
 An error ends the callback it is in, and what the callback did before it stays done. The plugin goes on, with its other callbacks and its timers. The server's console shows the file, the line and the message; the same place once in five seconds, with the number of errors left out. A call without the permission it needs is an error too, and so is a name that does not exist (`player.is_bto`). 100 errors within ten seconds pause the plugin (a call that used up its fuel counts as ten); `mod_reload <id>` starts it again. An error in `on_init`, or outside of all functions, means that the plugin does not start. `player.is_bot` tells bots from people.
+
+The language is Python 3.12, with classes, `match`, generators, closures, decorators and type hints, and these modules: `abc`, `bisect`, `collections`, `contextlib`, `copy`, `dataclasses`, `datetime`, `enum`, `functools`, `heapq`, `itertools`, `json`, `math`, `operator`, `random`, `re`, `statistics`, `string`, `textwrap`, `time`, `types` and `typing`. It is our own, written in Rust, because a plugin must not reach the files or the network of your computer, nor stop the server. So `open`, `eval`, `time.sleep`, `async` and modules such as `os`, `socket` or `threading` are not there, and the error says what to use instead. What else differs from the Python of python.org is in [differences.txt](../crates/cs-mod-py/tests/python/differences.txt).
 
 ---
 
@@ -152,7 +154,7 @@ All hooks are listed in the generated documentation and in `cs16.pyi`. The newer
 
 | Hook | Phase | Event | Can be |
 |---|---|---|---|
-| `player_trace_attack` | both | `victim_slot`, `attacker_slot` (-1 none), `hitgroup`, unused, `damage_bits`; `damage`, `direction` | stopped, `damage` changed |
+| `player_trace_attack` | both | `victim_slot`, `attacker_slot` (-1 none), `hitgroup`, unused, `damage_bits`; `damage`, `direction` | stopped, `damage` and `hitgroup` changed |
 | `player_duck`, `player_reset_max_speed`, `player_respawn` (for a new round) | both | `slot` | stopped |
 | `weapon_secondary_attack`, `weapon_idle`, `weapon_holster` | both | `slot`, `weapon_id` | stopped |
 | `weapon_animation` | both | `slot`, `weapon_id`, `anim`, `predicted` | stopped |
@@ -992,7 +994,8 @@ def buy(player, args):
 |---|---|
 | `name` | what the plugin calls it |
 | `v_model`, `p_model`, `w_model` | in the hands, as the others see it, on the ground |
-| `damage`, `recoil`, `spread`, `knockback` | factors against the base weapon |
+| `damage`, `recoil`, `spread` | factors against the base weapon |
+| `knockback` | 0 to 1: part of the base weapon's push. Above 1 a hit also pushes by damage × 4 × `knockback` units per second; below 0 it pulls |
 | `fire_rate` | factor: 2.0 shoots twice as often |
 | `clip`, `reserve` | rounds in a magazine, spare rounds that come with it |
 | `reload_time` | seconds; the two pump shotguns load as their base does |
@@ -1119,8 +1122,8 @@ cargo xtask mod replay logs/mod_faults/<dump>.json --mod-path mods/community/my_
 ```
 
 Console / RCON commands:
-- `mod_list` / `amx_plugins` — loaded plugins, language, status, CPU `us/tick`, memory KB
-- `mod_stats` — live `resmon` sorted by CPU (`AVG`, `P99`, `MAX`, fuel, calls, faults)
+- `mod_list` / `amx_plugins`: loaded plugins, language, status, CPU `us/tick`, memory KB
+- `mod_stats`: live `resmon` sorted by CPU (`AVG`, `P99`, `MAX`, fuel, calls, faults)
 - `mod_pause <id>` / `mod_unpause <id>` / `mod_reload <id|all>`
 
-Web Admin (`/admin` → **Mods & ResMon Studio**) provides live CPU bars, Pause/Resume/Reload, fault dump downloads, and a sandboxed editor for `mods/*.py` and `configs/*.{toml,cfg,txt}` with `< 5 ms` hot-reload. It is there only on a server started with `--admin`, and then whoever knows the rcon password can change and load plugins.
+Web Admin (`/admin` → **Mods & ResMon Studio**) provides live CPU bars, Pause/Resume/Reload, fault dump downloads, and a sandboxed editor for `mods/*.py` and `configs/*.{toml,cfg,txt}` that reloads them without a restart. It is there only on a server started with `--admin`, and then whoever knows the rcon password can change and load plugins.

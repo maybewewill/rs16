@@ -80,6 +80,7 @@ cs-server --test-plugin shop.py          # with a released server, nothing else 
 ```
 
 - No window, no network, none of the files of the game: the map is an empty room, and seconds of the game pass much faster than real ones. `--map de_dust2 --gamedir DIR` takes a real map.
+- A plugin that calls another one needs it there: `--with mods/show/physics`, once for each. Or the file with the tests names it, as seen from there, in a line of its own: `# --with physics`. The milliseconds in the report are what the tested plugin adds.
 - The end code is 0 only when every test passed (1: one failed, 2: none could run), so a build server can use it.
 - A failed test says the line, both sides of `==`, and for `t.expect` what the player saw instead. An error anywhere in the plugin while a test runs fails that test. A test that never ends is stopped and says so.
 - At the end the plugin runs with 32 bots and is loaded anew once; that must go without an error, too. The report says how many milliseconds of a frame the plugin takes. Those are true only with `--release` or on a released server.

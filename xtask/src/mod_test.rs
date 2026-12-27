@@ -7,7 +7,8 @@ use std::process::{Command, ExitCode};
 use crate::mod_cli::build_mods_in;
 
 const USAGE: &str = "\
-usage: cargo xtask mod test PLUGIN [--release] [--test NAME] [--map NAME] [--gamedir DIR]
+usage: cargo xtask mod test PLUGIN [--release] [--with PLUGIN] [--test NAME] [--map NAME]
+                                    [--gamedir DIR]
   PLUGIN    a file .py, .csmod or .amxx, or the folder of a plugin in any language
   --release builds the server as players get it: slow to build, but the milliseconds are real";
 
@@ -32,7 +33,14 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
         // The package that was built lies elsewhere, the tests stay in the folder of the plugin.
         line.extend(["--tests".into(), given.into_os_string()]);
     }
-    line.extend(more.into_iter().map(Into::into));
+    let mut more = more.into_iter();
+    while let Some(arg) = more.next() {
+        let other = (arg == "--with").then(|| more.next()).flatten();
+        line.push(arg.into());
+        if let Some(other) = other {
+            line.push(built(Path::new(&other), &root)?.into_os_string());
+        }
+    }
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut server = Command::new(cargo);

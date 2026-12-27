@@ -13,7 +13,7 @@ const USAGE: &str = "usage: cargo xtask parity [--dir <path>] [--min <pct>]\n   
                      cargo xtask golden <ip:port> <name>\n       \
                      cargo xtask visual-diff [--map de_dust2] [--brightness <f32>] [--out target/visual-diff] [--reference-dir <dir>] [--resolution 1280x720] [--port 27099] [--ui none] [--build]\n       \
                      cargo xtask bench [--suite all|server|delta|client|gpu] [--gpu] [--ticks <n>] [--players <1..=32>] [--map <name>] [--gamedir <path>] [--stub] [--json]\n       \
-                     cargo xtask web-build|build-web [--out <dir>] [--release] [--allow-missing]\n       \
+                     cargo xtask web-build|build-web [--out <dir>] [--release] [--site] [--allow-missing]\n       \
                      cargo xtask docs-build|build-docs [--out <dir>]\n       \
                      cargo xtask mod new <id> --lang rust|cpp|go|py [--kind weapon|gamemode|menu|entity|command] [--dir <parent>] [--name <title>] [--side server|client|both]\n       \
                      cargo xtask mod build [dir] [--out <dir>]\n       \
@@ -179,6 +179,8 @@ fn main() -> ExitCode {
 struct WebBuildOptions {
     out_dir: PathBuf,
     release: bool,
+    /// The public website: landing page at the top, the game at `play/`.
+    site: bool,
     allow_missing: bool,
 }
 
@@ -186,11 +188,13 @@ impl WebBuildOptions {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut out_dir = PathBuf::from(DEFAULT_WEB_OUT);
         let mut release = false;
+        let mut site = false;
         let mut allow_missing = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--out" => out_dir = args.next().ok_or("--out needs a value")?.into(),
                 "--release" => release = true,
+                "--site" => site = true,
                 "--allow-missing" => allow_missing = true,
                 other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
             }
@@ -198,6 +202,7 @@ impl WebBuildOptions {
         Ok(Self {
             out_dir,
             release,
+            site,
             allow_missing,
         })
     }
@@ -297,6 +302,7 @@ fn run_web_build(args: impl Iterator<Item = String>) -> Result<ExitCode, String>
         let dst = icons_dir.join(file);
         std::fs::copy(&src, &dst).map_err(|e| io_error(&src, &e))?;
     }
+    xtask::site::stage_site(web_src, &out_dir, opts.site)?;
     let subdir_files = xtask::mods_hub_gen::copy_web_subdirs(web_src, &out_dir)?;
     if subdir_files > 0 {
         println!(
@@ -305,19 +311,7 @@ fn run_web_build(args: impl Iterator<Item = String>) -> Result<ExitCode, String>
         );
     }
 
-    let docs_stats = xtask::docs_gen::generate_docs_portal(&out_dir)?;
-    let mods_stats = xtask::mods_hub_gen::generate_mods_hub(&out_dir)?;
-    println!(
-        "Generated /docs/ ({} pages, {} hooks, {} API methods, {} CVars, {} AMXX natives, {} search entries) & /mods/ ({} plugins) in {}",
-        docs_stats.pages,
-        docs_stats.hooks,
-        docs_stats.api_methods,
-        docs_stats.cvars,
-        docs_stats.amxx_natives,
-        docs_stats.search_entries,
-        mods_stats.total_plugins,
-        out_dir.display(),
-    );
+    build_docs_and_plugins(&out_dir)?;
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build_cmd = std::process::Command::new(cargo);
@@ -365,7 +359,26 @@ fn run_web_build(args: impl Iterator<Item = String>) -> Result<ExitCode, String>
     finish_wasm_bindgen_result(bindgen, &wasm_path, &pkg_dir, &out_dir, allow_missing)
 }
 
-/// Generates only the static `/docs/` Developer Portal and `/mods/` Plugin Hub into `--out`.
+/// The pages below `docs/` and `mods/`.
+fn build_docs_and_plugins(out_dir: &Path) -> Result<(), String> {
+    let docs = xtask::docs::generate_docs_portal(out_dir)?;
+    let mods = xtask::mods_hub_gen::generate_mods_hub(out_dir)?;
+    println!(
+        "Wrote docs/ ({} pages: {} functions, {} hooks, {} console names, {} AMX Mod X names, {} \
+         search entries) and mods/ ({} plugins) into {}",
+        docs.pages,
+        docs.functions,
+        docs.hooks,
+        docs.cvars,
+        docs.amxx_names,
+        docs.search_entries,
+        mods.total_plugins,
+        out_dir.display(),
+    );
+    Ok(())
+}
+
+/// Writes only the documentation and the page of the plugins into `--out`.
 fn run_docs_build(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     let mut out_dir = PathBuf::from(DEFAULT_WEB_OUT);
     while let Some(arg) = args.next() {
@@ -375,19 +388,8 @@ fn run_docs_build(mut args: impl Iterator<Item = String>) -> Result<ExitCode, St
         }
     }
     std::fs::create_dir_all(&out_dir).map_err(|e| io_error(&out_dir, &e))?;
-    let docs_stats = xtask::docs_gen::generate_docs_portal(&out_dir)?;
-    let mods_stats = xtask::mods_hub_gen::generate_mods_hub(&out_dir)?;
-    println!(
-        "Generated /docs/ ({} pages, {} hooks, {} API methods, {} CVars, {} AMXX natives, {} search entries) & /mods/ ({} plugins) in {}",
-        docs_stats.pages,
-        docs_stats.hooks,
-        docs_stats.api_methods,
-        docs_stats.cvars,
-        docs_stats.amxx_natives,
-        docs_stats.search_entries,
-        mods_stats.total_plugins,
-        out_dir.display(),
-    );
+    xtask::docs::copy_look(Path::new("web"), &out_dir)?;
+    build_docs_and_plugins(&out_dir)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -563,18 +565,26 @@ mod tests {
     #[test]
     fn gap_214_web_build_fails_when_wasm_bindgen_missing_unless_allow_missing() {
         let parsed = WebBuildOptions::parse(
-            ["--out", "custom/web", "--release", "--allow-missing"]
-                .into_iter()
-                .map(String::from),
+            [
+                "--out",
+                "custom/web",
+                "--release",
+                "--site",
+                "--allow-missing",
+            ]
+            .into_iter()
+            .map(String::from),
         )
         .expect("parse web-build flags");
         assert_eq!(parsed.out_dir, PathBuf::from("custom/web"));
         assert!(parsed.release);
+        assert!(parsed.site);
         assert!(parsed.allow_missing);
 
         let default_opts =
             WebBuildOptions::parse(std::iter::empty()).expect("parse default web-build flags");
         assert!(!default_opts.allow_missing);
+        assert!(!default_opts.site);
         assert!(!default_opts.release);
 
         let tmp = std::env::temp_dir().join(format!("cs16_gap214_wbg_{}", std::process::id()));

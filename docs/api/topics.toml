@@ -1,0 +1,235 @@
+# The topics of the function reference (docs/api/ on the website), in the order of the side
+# column. A class takes all its members with it, except for the ones that another topic names.
+# The members of `Mod` and `Player` are always named: alone, or by the part of the stub they are
+# in (`_ModFiles`). A test fails when a name of sdk/python/cs16.pyi is in no topic.
+
+[[topic]]
+id = "plugin"
+group = "Basics"
+title = "Plugin and server"
+intro = "`mod` is the server, seen from your plugin. This page has its most general parts: the plugin itself, the log and the time a plugin needs."
+names = ["Mod", "Mod.id", "Mod.info", "Mod.on_pause", "Mod.on_unpause", "Mod.log", "Mod.log_event", "Mod.max_clients", "Mod.is_dedicated_server", "Mod.call_times", "CallTime"]
+
+[[topic]]
+id = "hooks"
+group = "Basics"
+title = "Hooks"
+intro = "A hook runs a function of yours when something happens in the game. This page shows how to register one and what it gets. All hooks with their fields are on the page [Events](../events.html)."
+names = ["Mod.hook", "HookId", "HookPhase", "HookAction", "Event", "Fields"]
+
+[[topic]]
+id = "commands"
+group = "Basics"
+title = "Commands and admins"
+intro = "Commands that players write in the chat or in their console, commands of the server console, and the rights of admins."
+names = ["Mod.chat_command", "Mod.console_command", "Mod.commands", "Mod.find_target", "Mod.show_activity", "Mod.server_exec", "Mod.client_cmd", "Player.client_cmd", "Player.run_command", "Player.has_flag", "Player.has_access", "Player.admin_flags", "Mod.add_admin", "Mod.flush_admins"]
+
+[[topic]]
+id = "timers"
+group = "Basics"
+title = "Timers and time"
+intro = "Run something later or again and again, and read the clock of the game and of the computer."
+names = ["Mod.timer", "Mod.set_timer", "Mod.cancel_timer", "Scheduler", "Task", "Mod.time", "Mod.frametime", "_ModClock", "Moment"]
+
+[[topic]]
+id = "plugins"
+group = "Basics"
+title = "Other plugins and the web"
+intro = "Plugins can call each other and send each other events, whatever language they are written in. A plugin can also send data to a web address."
+names = ["Mod.export_fn", "Mod.call_fn", "Mod.on_event", "Mod.emit_event", "Plugin", "Mod.plugins", "PluginInfo", "Mod.http_post_json"]
+
+[[topic]]
+id = "tests"
+group = "Basics"
+title = "Tests"
+intro = "A function whose name begins with `test_` is a test of your plugin. `cs-server --test-plugin FILE.py` runs it on a small empty map, without a game and without a network."
+names = ["Test"]
+
+[[topic]]
+id = "players"
+group = "Players"
+title = "Players"
+intro = "Find players and read who they are. A player is also an entity: `player.entity` has everything of the page [Entities](entities.html)."
+names = ["Mod.players", "Mod.all_players", "Mod.player", "Player", "Player.slot", "Player.index", "Player.ent_index", "Player.entity", "Player.active", "Player.name", "Player.steamid", "Player.userid", "Player.authorized", "Player.ip", "Player.ping", "Player.loss", "Player.connecting", "Player.time_connected", "Player.time_in_game", "Player.last_activity", "Player.is_bot", "Player.is_hltv", "Player.info", "Player.set_info", "Player.query_cvar", "Player.kick"]
+
+[[topic]]
+id = "player-state"
+group = "Players"
+title = "Health, money and teams"
+intro = "What a player has and is: health, armor, money, score, team and equipment."
+names = ["Player.alive", "Player.is_alive", "Player.health", "Player.set_health", "Player.max_health", "Player.set_max_health", "Player.armor", "Player.armor_kind", "Player.set_armor", "Player.money", "Player.set_money", "Player.add_money", "Player.frags", "Player.deaths", "Player.score", "Player.set_score", "Player.reset_score", "Player.team", "Player.set_team", "Player.respawn", "Player.slay", "Player.slap", "Player.damage", "Player.godmode", "Player.set_godmode", "Player.last_attacker", "Player.can_hit", "Player.has_defuser", "Player.set_defuser", "Player.has_nvg", "Player.set_nvg", "Player.has_bomb", "Player.can_plant", "Player.in_buyzone", "Player.vip", "Player.team_killer", "Player.set_team_killer", "Player.hostage_kills"]
+
+[[topic]]
+id = "movement"
+group = "Players"
+title = "Movement, keys and looks"
+intro = "Where a player is and how the player moves, which keys are down, and what the player looks like to others."
+names = ["Player.origin", "Player.set_origin", "Player.velocity", "Player.set_velocity", "Player.set_angles", "Player.leap", "Player.on_ground", "Player.gravity", "Player.set_gravity", "Player.maxspeed", "Player.set_maxspeed", "Player.noclip", "Player.set_noclip", "Player.footsteps", "Player.set_footsteps", "Player.buttons", "Player.old_buttons", "Player.take_buttons", "Player.taken_buttons", "Button", "Player.flags", "Player.set_flags", "Player.add_flags", "Player.remove_flags", "Player.model", "Player.submodel", "Player.set_model", "Player.reset_model", "Player.rendering", "Player.set_rendering"]
+
+[[topic]]
+id = "view"
+group = "Players"
+title = "View, camera and hearing"
+intro = "Where a player looks, what the player sees and who hears whom."
+names = ["Player.aim_origin", "Player.aiming_at", "Player.view_angles", "Player.look_dir", "Player.can_see", "Player.in_view_cone", "Player.sees", "Player.set_sees", "Player.fov", "Player.zoom", "Player.set_zoom", "Player.camera", "Player.view_entity", "Player.observe", "Camera", "Player.hears", "Player.set_hears", "Player.voice", "Player.let_hear"]
+
+[[topic]]
+id = "weapons"
+group = "Players"
+title = "Weapons and items"
+intro = "Give weapons, change the ones a player carries, and make weapons of your own."
+names = ["Player.give_item", "Player.strip_weapons", "Player.has_weapon", "Player.weapon", "Weapon", "Player.active_weapon", "Player.clip", "Player.bpammo", "Player.weapon_clip", "Player.set_weapon_clip", "Player.bpammo_of", "Player.set_bpammo", "Player.drop_slot", "Player.has_primary", "Player.has_shield", "Player.hold_fire", "CustomWeapon", "Mod.register_custom_weapon", "Player.give_custom_weapon", "Player.buy_custom_weapon", "Mod.item", "ItemInfo", "Mod.knives_given", "Mod.give_knives", "WeaponId"]
+
+[[topic]]
+id = "stats"
+group = "Players"
+title = "Stats and ranks"
+intro = "What players hit and with what, and lists of the best that stay when the server restarts."
+names = ["Player.stats", "Player.stats_against", "Player.stats_from", "Player.reset_stats", "Stats", "Mod.leaderboard", "Leaderboard"]
+
+[[topic]]
+id = "bots"
+group = "Players"
+title = "Bots"
+intro = "Tell a bot of the server where to go, whom to attack and what to buy."
+names = ["_PlayerBots"]
+
+[[topic]]
+id = "entities"
+group = "World"
+title = "Entities"
+intro = "Everything in the map that is not a wall is an entity: players, doors, grenades, hostages and what your plugin makes."
+names = ["Mod.create_entity", "Mod.entity", "Mod.entities", "Mod.entities_in_sphere", "Mod.set_entities", "Mod.remove_entity", "Mod.precache_model", "Mod.precache_generic", "Entity", "Mod.bomb", "HostageInfo", "ArmouryInfo", "BoxWeapon"]
+
+[[topic]]
+id = "traces"
+group = "World"
+title = "Traces and damage"
+intro = "Ask what is on a line or at a place of the map, hurt what is near, and steer bullets."
+names = ["Mod.trace_line", "Mod.trace_lines", "Mod.trace_hull", "Mod.trace_fraction", "Mod.trace_texture", "Trace", "Mod.contents_at", "Mod.stand_spot", "Mod.walk_area", "Mod.radius_damage", "Mod.let_hit", "Mod.redirect_bullet"]
+
+[[topic]]
+id = "map"
+group = "World"
+title = "Map and round"
+intro = "The map that runs, the round and its score."
+names = ["Mod.map_name", "Mod.is_map_valid", "Mod.change_level", "Mod.time_left", "Mod.objectives", "Mod.set_map_key", "Mod.set_lights", "Mod.round", "Round", "Mod.end_round"]
+
+[[topic]]
+id = "places"
+group = "World"
+title = "Named places"
+intro = "Points and boxes of a map that have a name, such as spawns of a zombie mode or a start line. They are kept in a file for each map, and all plugins can use them."
+names = ["_ModPlaces", "Place"]
+
+[[topic]]
+id = "effects"
+group = "World"
+title = "Effects"
+intro = "Beams, sparks, explosions and lights that players see for a short time. The [effect designer](../tools.html) shows them in the browser and writes the call for you."
+names = ["Mod.vfx", "Vfx"]
+
+[[topic]]
+id = "sounds"
+group = "World"
+title = "Sounds"
+intro = "Play sounds to one player, to all, or at a place of the map."
+names = ["Mod.precache_sound", "Mod.emit_sound", "Player.emit_sound"]
+
+[[topic]]
+id = "messages"
+group = "Screen"
+title = "Chat, texts and languages"
+intro = "Write to players in the chat, in the console, in the middle of the screen or in a window, in the language of each player."
+names = ["Player.chat", "Mod.chat_all", "Color", "Player.print", "Mod.print_all", "Player.center_print", "Mod.center_print", "Player.show_motd", "Player.lang", "Player.set_lang", "Player.tr", "Mod.tr", "Mod.load_lang_toml", "Mod.load_lang_amxx", "Mod.send_message", "Mod.set_message_value"]
+
+[[topic]]
+id = "hud"
+group = "Screen"
+title = "HUD"
+intro = "Texts and bars on the screen of a player, and effects on the whole screen."
+names = ["Hud", "Player.hud", "Mod.hud", "Player.dhud", "Mod.dhud", "Player.plain_hud", "Player.bar_time", "Player.screen_fade", "Mod.screen_fade", "Player.screen_shake", "Mod.screen_shake"]
+
+[[topic]]
+id = "menus"
+group = "Screen"
+title = "Menus"
+intro = "Menus that players use with the number keys."
+names = ["Mod.menu", "Menu", "Player.show_menu", "Player.open_menu", "Player.close_menu", "OpenMenu"]
+
+[[topic]]
+id = "storage"
+group = "Data"
+title = "Saved data"
+intro = "Keep values for each player or for the whole server, also when the map changes or the server restarts."
+names = ["PlayerData", "Mod.storage", "Storage", "Vault"]
+
+[[topic]]
+id = "files"
+group = "Data"
+title = "Files"
+intro = "Read and write files in the folder of your plugin, and read files of the game."
+names = ["Mod.read_file", "Mod.write_file", "Mod.read_binary", "Mod.write_binary", "Mod.delete_file", "Mod.rename_file", "Mod.list_files", "Mod.file_info", "Mod.read_game_file", "Mod.read_game_binary", "Mod.list_game_files", "Mod.game_file_info", "Mod.hash", "Mod.hash_file", "Mod.hash_game_file"]
+
+[[topic]]
+id = "cvars"
+group = "Data"
+title = "Console variables"
+intro = "Settings that a server owner can change while the game runs. The page [Console](../cvars.html) lists the ones of the game."
+names = ["Mod.register_cvar", "Mod.get_cvar", "Cvar", "Mod.cvar", "Mod.cvar_float", "Mod.cvar_int", "Mod.set_cvar", "Mod.server_info", "Mod.set_server_info", "Mod.local_info", "Mod.set_local_info", "Mod.game_name", "Mod.set_game_name"]
+
+[[topic]]
+id = "zones"
+group = "Whole features"
+title = "Zones"
+intro = "Parts of the map that notice who goes in and out: healing places, safe zones, start and finish of a run."
+names = ["Zone", "Player.zones"]
+
+[[topic]]
+id = "shop"
+group = "Whole features"
+title = "Shop"
+intro = "A shop with a menu, prices, limits and your own currency."
+names = ["Shop"]
+
+[[topic]]
+id = "skins"
+group = "Whole features"
+title = "Skins"
+intro = "Skins for weapons that players choose in a menu and keep."
+names = ["Skins"]
+
+[[topic]]
+id = "player-classes"
+group = "Whole features"
+title = "Player classes"
+intro = "Classes with their own health, speed, model, weapons and abilities."
+names = ["PlayerClass"]
+
+[[topic]]
+id = "game-modes"
+group = "Whole features"
+title = "Game modes"
+intro = "A game mode with sides, rounds, a countdown and a winner, such as zombies or gun game."
+names = ["GameMode"]
+
+[[topic]]
+id = "props"
+group = "Whole features"
+title = "Props"
+intro = "Things in the map with a model that players can touch or use and that can move along a path."
+names = ["Prop"]
+
+[[topic]]
+id = "rewind"
+group = "Whole features"
+title = "Rewind"
+intro = "Set the game back in time by some seconds, or show a player what just happened."
+names = ["Rewind"]
+
+[[topic]]
+id = "constants"
+group = "Reference"
+title = "Teams, armor and drawing"
+intro = "Numbers with names. The ones that belong to one topic are there: [WeaponId](weapons.html#weaponid), [Button](movement.html#button), [Color](messages.html#color), [HookAction](hooks.html#hookaction)."
+names = ["Team", "Armor", "RenderFx", "RenderMode"]

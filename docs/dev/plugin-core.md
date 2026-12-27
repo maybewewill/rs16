@@ -239,7 +239,7 @@ the original that a plugin can hook. A script has put them beside the hooks here
 
 | | names | a hook here | a hook that hears a part | another way | missing | nothing to hook |
 |---|---|---|---|---|---|---|
-| `FM_` | 131 | 36 | 7 | 8 | 14 | 66 |
+| `FM_` | 131 | 37 | 7 | 8 | 14 | 65 |
 | `Ham_`, not for other games | 162 | 31 | 0 | 0 | 14 | 117 |
 
 319 more names of `Ham_` are for other games, 11 are fields of a weapon (`mod.item`).
@@ -258,6 +258,7 @@ the original that a plugin can hook. A script has put them beside the hooks here
 | `client_disconnect` | ClientDisconnect |
 | `client_put_in_server` | ClientPutInServer |
 | `client_command` | ClientCommand, ClientKill |
+| `server_activate` | ServerActivate |
 | `server_deactivate` | ServerDeactivate |
 | `player_pre_think` | PlayerPreThink |
 | `player_post_think` | PlayerPostThink |

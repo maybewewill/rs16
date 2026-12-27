@@ -1,0 +1,118 @@
+# Which entry of the reference does what a name of AMX Mod X does. Only the names that are not
+# found from the docstrings (`AMXX:` in sdk/python/cs16.pyi) or from docs/dev/plugin-core.md
+# stand here: "key of the entry" = ["names"]. A test fails when either side is unknown.
+
+"Cvar.flags" = ["get_cvar_flags"]
+"Cvar.remove_flags" = ["remove_cvar_flags"]
+"Cvar.set_flags" = ["set_cvar_flags"]
+"Entity.__getattr__" = ["get_entity_visibility"]
+"Entity.__setattr__" = [
+    "set_pev_string",
+    "set_rendering",
+    "fm_set_rendering",
+    "set_entity_visibility",
+    "fm_set_entity_visibility",
+    "set_ent_rendering",
+]
+"Entity.bounds" = ["get_brush_entity_origin", "fm_get_brush_entity_origin", "entity_intersects"]
+"Entity.box_weapon" = ["fm_get_weaponbox_type"]
+"Entity.can_see" = ["fm_is_ent_visible"]
+"Entity.classname" = ["cs_set_ent_class", "fm_is_ent_classname"]
+"Entity.drop_to_floor" = ["EF_DropToFloor"]
+"Entity.explode_time" = ["get_grenade"]
+"Entity.flags" = ["set_entity_flags", "fm_set_entity_flags", "EF_EntIsOnFloor", "get_entity_flags"]
+"Entity.key_value" = ["fm_set_kvd", "EF_SetKeyValue"]
+"Entity.model" = ["EF_SetModel"]
+"Entity.model_box" = ["GetModelBoundingBox"]
+"Entity.origin" = ["EF_SetOrigin"]
+"Entity.remove" = ["remove_entity_name", "fm_remove_entity_name", "fm_kill_entity"]
+"Entity.set_hostage_leader" = ["cs_set_hostage_foll"]
+"Entity.set_size" = ["set_size", "EF_SetSize"]
+"Entity.spawn" = ["DF_Spawn", "spawn", "fm_spawn"]
+"Entity.think" = ["DF_Think"]
+"Entity.touch" = ["DF_Touch"]
+"Entity.use" = ["DF_Use"]
+"Entity.valid" = ["pev_serial"]
+"Entity.walk" = ["EF_WalkMove", "EF_MoveToOrigin"]
+"HookId.ADD_TO_FULL_PACK" = ["DF_AddToFullPack"]
+"HookId.BLOCKED" = ["DF_Blocked"]
+"HookId.CLIENT_COMMAND" = ["DF_ClientCommand"]
+"HookId.CLIENT_CONNECT" = ["client_connectex", "DF_ClientConnect"]
+"HookId.CLIENT_DISCONNECT" = ["client_remove", "DF_ClientDisconnect"]
+"HookId.CLIENT_PUT_IN_SERVER" = ["DF_ClientPutInServer"]
+"HookId.CLIENT_USERINFO_CHANGED" = ["DF_ClientUserInfoChanged"]
+"HookId.PLAYER_POST_THINK" = ["DF_PlayerPostThink"]
+"HookId.PLAYER_PRE_THINK" = ["DF_PlayerPreThink"]
+"HookId.POST_USERCMD" = ["DF_CmdEnd"]
+"HookId.RUN_USERCMD" = ["DF_CmdStart"]
+"HookId.SERVER_ACTIVATE" = ["OnConfigsExecuted", "OnAutoConfigsBuffered"]
+"HookId.SERVER_DEACTIVATE" = ["DF_ServerDeactivate"]
+"HookId.START_FRAME" = ["DF_StartFrame"]
+"HookId.UPDATE_CLIENT_DATA" = ["DF_UpdateClientData"]
+"Mod.change_level" = ["EF_ChangeLevel"]
+"Mod.chat_command" = ["read_argv", "read_argv_int", "read_argv_float", "read_args", "read_argc"]
+"Mod.commands" = [
+    "get_clcmdsnum",
+    "get_srvcmd",
+    "get_srvcmdsnum",
+    "get_concmd_plid",
+    "get_concmdsnum",
+]
+"Mod.contents_at" = ["ViewContents", "PointContents", "fm_ViewContents", "EF_PointContents"]
+"Mod.create_entity" = ["EF_CreateEntity", "EF_CreateNamedEntity"]
+"Mod.cvar" = ["get_cvar_pointer"]
+"Mod.emit_sound" = ["EF_EmitSound"]
+"Mod.entities" = [
+    "entity_count",
+    "find_ent",
+    "find_ent_by_target",
+    "find_ent_by_tname",
+    "get_grenade_id",
+    "cs_find_ent_by_owner",
+    "fm_find_ent_by_owner",
+    "fm_find_ent_by_model",
+    "fm_find_ent_by_integer",
+    "fm_find_ent_by_flags",
+    "fm_get_grenade_id",
+    "EF_FindEntityByString",
+    "EF_NumberOfEntities",
+    "find_ent_by_model",
+    "find_ent_by_owner",
+]
+"Mod.entities_in_sphere" = ["find_sphere_class", "EF_FindEntityInSphere"]
+"Mod.file_info" = ["filesize", "dir_exists"]
+"Mod.item" = ["get_weaponname", "cs_get_weapon_info"]
+"Mod.load_lang_toml" = ["lang_exists"]
+"Mod.log" = ["EF_ServerPrint"]
+"Mod.players" = ["get_playersnum_ex"]
+"Mod.precache_generic" = ["EF_PrecacheGeneric"]
+"Mod.precache_model" = ["plugin_precache", "EF_PrecacheModel", "EF_ModelIndex"]
+"Mod.precache_sound" = ["EF_PrecacheSound"]
+"Mod.radius_damage" = ["RadiusDamage"]
+"Mod.remove_entity" = ["EF_RemoveEntity"]
+"Mod.send_message" = ["EF_MessageBegin", "EF_WriteCoord", "EF_WriteAngle"]
+"Mod.set_game_name" = ["DF_GetGameDescription"]
+"Mod.set_lights" = ["EF_LightStyle"]
+"Mod.set_timer" = ["set_task_ex"]
+"Mod.time" = ["EF_Time"]
+"Mod.trace_hull" = ["EF_TraceHull"]
+"Mod.trace_line" = ["EF_TraceLine", "fm_trace_normal", "fm_distance_to_floor"]
+"Mod.write_binary" = ["fwrite_raw", "FileWriteInt8", "FileWriteInt16", "FileWriteInt32"]
+"Mod.write_file" = ["fprintf", "fputc", "mkdir"]
+"Player.aim_origin" = ["fm_get_aim_origin"]
+"Player.chat" = ["client_printex"]
+"Player.deaths" = ["cs_get_user_deaths"]
+"Player.has_weapon" = ["get_user_weapons"]
+"Player.hears" = ["EF_GetClientListening"]
+"Player.info" = ["get_info_keybuffer", "EF_InfoKeyValue", "EF_GetInfoKeyBuffer"]
+"Player.print" = ["EF_ClientPrintf"]
+"Player.set_hears" = ["EF_SetClientListening"]
+"Player.set_info" = ["EF_SetClientKeyValue", "FM_SetClientKeyValue"]
+"Player.set_maxspeed" = ["EF_SetClientMaxspeed"]
+"Player.slay" = ["DF_ClientKill"]
+"Player.team" = ["cs_get_user_team"]
+"Player.velocity" = ["get_user_velocity"]
+"Player.view_entity" = ["EF_SetView", "FM_SetView"]
+"Player.weapon" = ["cs_get_user_weapon"]
+"Vault.get" = ["nvault_close"]
+"Vfx.world_decal" = ["EF_DecalIndex", "EF_StaticDecal"]

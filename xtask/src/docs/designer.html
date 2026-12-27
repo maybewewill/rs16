@@ -1,0 +1,90 @@
+<h1>Menu, HUD and effect designer</h1>
+<p>Set it up here, see roughly what players see, and copy the plugin. Each plugin below is complete: save it as a <code>.py</code> file, or try it in the playground.</p>
+<style>
+.tool { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.2rem; align-items: start; }
+.tool label { display: block; margin: 0 0 .7rem; }
+.tool :is(input, select, textarea) { background: var(--well); color: var(--text); border: 1px solid var(--dark); font: inherit; }
+.tool :is(input:not([type=checkbox]), select, textarea) { display: block; width: 100%; padding: .35rem .5rem; }
+.tool input[type=color] { height: 2.2rem; padding: .1rem; }
+.tool textarea { font: .875rem/1.5 var(--mono); }
+.screen { position: relative; aspect-ratio: 16 / 9; overflow: hidden; background: #161a13; color: #fff; font: .8125rem/1.35 var(--body); }
+.screen.menu { aspect-ratio: auto; padding: 1.2rem 1rem; }
+.screen pre { margin: 0; font: inherit; white-space: pre; }
+.screen pre span { cursor: pointer; }
+.screen pre :is(i, u) { font-style: normal; text-decoration: none; }
+.screen .text { position: absolute; margin: 0; white-space: pre; font-weight: bold; }
+.screen .text.big { font-size: 1.25rem; }
+.screen canvas { display: block; width: 100%; height: 100%; }
+@media (max-width: 64rem) { .tool { grid-template-columns: minmax(0, 1fr); } }
+</style>
+
+<h2 id="menu">Menu</h2>
+<div class="tool">
+<div>
+<label>Title <input id="menu-title" value="Weapons"></label>
+<label>Lines: <code>text | what your function gets</code>, <code># text</code> without a number, <code>---</code> for an empty line
+<textarea id="menu-items" rows="9" spellcheck="false">AK-47 \y$2500 | weapon_ak47
+M4A1 \y$3100 | weapon_m4a1
+AWP \y$4750 | weapon_awp
+---
+# \dGrenades
+HE grenade | weapon_hegrenade
+Flashbang | weapon_flashbang
+Smoke grenade | weapon_smokegrenade
+Deagle | weapon_deagle
+Knife | weapon_knife</textarea></label>
+<label>Lines with a number on a page <input id="menu-per" type="number" min="1" max="7" value="7"></label>
+<label>Seconds until it goes away, -1 for never <input id="menu-time" type="number" min="-1" max="127" value="-1"></label>
+<label><input id="menu-exit" type="checkbox" checked> With "0. Exit"</label>
+<p class="note">Colours: <code>\y</code> yellow, <code>\r</code> red, <code>\d</code> grey, <code>\w</code> white. <code>\R</code> moves the rest to the right.</p>
+</div>
+<div>
+<div class="screen menu"><pre id="menu-view"></pre></div>
+<p id="menu-told">Click a line, as a player presses its key.</p>
+</div>
+</div>
+<p><button type="button" class="btn main" data-copy="menu-code">Copy the plugin</button> <button type="button" class="btn" data-play="menu">Open in the playground</button></p>
+<pre class="code" data-lang="python" id="menu-code"></pre>
+<p>More: <a href="api/menus.html">menus</a>, in Python, Rust, C++ and Go.</p>
+
+<h2 id="hud">Text on the screen</h2>
+<div class="tool">
+<div>
+<label>Kind <select id="hud-kind"><option value="dhud">Large text (dhud)</option><option value="hud">Small text (hud)</option></select></label>
+<label>Text <textarea id="hud-text" rows="2">Headshot! +20 health</textarea></label>
+<label>From left to right, -1 for the middle <input id="hud-x" type="number" min="-1" max="1" step="0.01" value="-1"></label>
+<label>From top to bottom, -1 for the middle <input id="hud-y" type="number" min="-1" max="1" step="0.01" value="0.24"></label>
+<label>Colour <input id="hud-color" type="color" value="#ffb000"></label>
+<label>How it comes <select id="hud-effect"><option value="0">Fades in and out</option><option value="1">Flickers</option><option value="2">Letter by letter</option></select></label>
+<label>Seconds it stays <input id="hud-hold" type="number" min="0.1" max="60" step="0.1" value="2.5"></label>
+<label>Channel of the small text, 0 to 4 <input id="hud-channel" type="number" min="0" max="4" value="1"></label>
+</div>
+<div>
+<div class="screen" id="hud-screen"><p class="text" id="hud-view"></p></div>
+<p>Click the picture to put the text there.</p>
+</div>
+</div>
+<p><button type="button" class="btn main" data-copy="hud-code">Copy the plugin</button> <button type="button" class="btn" data-play="hud">Open in the playground</button></p>
+<pre class="code" data-lang="python" id="hud-code"></pre>
+<p>More: <a href="api/hud.html">HUD</a>, also for texts that stay and change.</p>
+
+<h2 id="effect">Effect</h2>
+<div class="tool">
+<div>
+<label>Effect <select id="fx-kind"><option value="ring">Ring that grows</option><option value="beam">Beam to where the player looks</option><option value="light">Light</option><option value="implosion">Sparks that fly together</option><option value="fade">Colour over the screen</option><option value="shake">Shaking screen</option></select></label>
+<label>Colour <input id="fx-color" type="color" value="#00dcff"></label>
+<label>Strength of the colour <input id="fx-alpha" type="range" min="10" max="255" value="230"></label>
+<label>Size <input id="fx-size" type="range" min="10" max="400" value="200"></label>
+<label>Width, or how many sparks <input id="fx-width" type="range" min="1" max="100" value="14"></label>
+<label>Time <input id="fx-life" type="range" min="1" max="50" value="10"></label>
+<label>How jagged a beam is <input id="fx-noise" type="range" min="0" max="60" value="6"></label>
+</div>
+<div>
+<div class="screen"><canvas id="fx-view" width="640" height="360"></canvas></div>
+<p>A sketch, not the picture of the game.</p>
+</div>
+</div>
+<p><button type="button" class="btn main" data-copy="fx-code">Copy the plugin</button> <button type="button" class="btn" data-play="fx">Open in the playground</button></p>
+<pre class="code" data-lang="python" id="fx-code"></pre>
+<p>More: <a href="api/effects.html">effects</a>.</p>
+<script src="designer.js" defer></script>
