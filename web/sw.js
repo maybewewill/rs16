@@ -1,7 +1,8 @@
-const CACHE_NAME = 'rs16-shell-v8';
+const CACHE_NAME = 'rs16-shell-v9';
 const SHELL_ASSETS = [
   './',
   './index.html',
+  './play/',
   './app.js',
   './admin.html',
   './admin.js',
@@ -46,6 +47,8 @@ self.addEventListener('activate', (event) => {
 
 function isPortalSubpath(pathname) {
   return (
+    pathname.endsWith('/site.css') ||
+    pathname.endsWith('/landing.js') ||
     pathname.includes('/playground/') ||
     pathname.endsWith('/playground') ||
     pathname.includes('/docs/') ||
@@ -61,7 +64,8 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   // Never intercept API calls or return stale root fallbacks for /playground/, /docs/, /mods/.
-  if (url.pathname.includes('/api/')) return;
+  // Films are asked for in pieces, which a cache cannot hold.
+  if (url.pathname.includes('/api/') || url.pathname.includes('/media/')) return;
 
   const networkFirst =
     event.request.mode === 'navigate' ||

@@ -1,7 +1,7 @@
 {
   "name": "ReStrike",
   "short_name": "ReStrike",
-  "start_url": "./index.html",
+  "start_url": "./play/",
   "display": "standalone",
   "background_color": "#1d211a",
   "theme_color": "#4c5844",

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReStrike: Counter-Strike 1.6 rewritten in Rust</title>
+<meta name="description" content="Game client, server, bots and plugins for Counter-Strike 1.6, rewritten in Rust. It feels like the original, runs faster, and works with original clients and servers.">
+<meta property="og:title" content="ReStrike: Counter-Strike 1.6 rewritten in Rust">
+<meta property="og:description" content="Feels like the original, runs faster, plugins in Python, Rust, C++ and Go.">
+<meta property="og:image" content="https://maybewewill.github.io/rs16/media/play.jpg">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#4c5844">
+<link rel="icon" href="icons/favicon-32.png">
+<link rel="stylesheet" href="site.css">
+<script>
+/* Invitations of the browser game made for the old address still lead into the game. */
+(function (l) { var q = l.search + l.hash; if (/[?&#](join|room|connect|server|ws|signal|offer|map)=/.test(q)) l.replace('play/' + q); })(location);
+</script>
+</head>
+<body>
+<a class="skip" href="#more">Skip to the text</a>
+<header class="top">
+  <a class="brand" href="./"><img src="icons/icon-192.png" alt="">ReStrike</a>
+  <nav aria-label="Pages">
+    <a href="docs/">Docs</a>
+    <a href="docs/api/">Functions</a>
+    <a href="docs/ai.html">AI prompt</a>
+    <a href="mods/">Plugins</a>
+    <a href="play/">Play</a>
+    <a href="https://github.com/maybewewill/rs16">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<section class="menu" id="film" aria-label="The film">
+  <picture><source media="(max-width: 60rem)" srcset="media/poster-small.jpg"><img class="shot" src="media/poster.jpg" width="1920" height="1080" alt="An AK-47 firing across a yard of de_inferno in ReStrike"></picture>
+  <video controls playsinline preload="none" poster="media/poster.jpg" src="media/film.mp4"></video>
+  <div class="front">
+    <div class="words">
+      <h1>ReStrike</h1>
+      <p>Counter-Strike 1.6, rewritten in Rust. It moves, shoots and looks like the original, draws up to 83&nbsp;% more frames, and plays together with Steam's own game.</p>
+      <ul>
+        <li><a href="#get">Download</a></li>
+        <li><a href="play/">Play in the browser</a></li>
+        <li><a href="docs/">Write a plugin</a></li>
+        <li><a href="docs/ai.html">Let an AI write it</a></li>
+        <li><a href="https://github.com/maybewewill/rs16">Read the source</a></li>
+      </ul>
+    </div>
+    <button class="play" type="button" aria-label="Play the film, 4 minutes 21 seconds, with sound">
+      <svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="58" fill="#ffb01c"/><circle cx="60" cy="60" r="56" fill="none" stroke="#ffdc8f" stroke-width="2"/><path d="M48 36v48l38-24z" fill="#1d211a"/></svg>
+      <span>Play the film<br>4:21, with sound</span>
+    </button>
+  </div>
+</section>
+
+<section class="part" id="more">
+  <h2>Type a command, see what it does</h2>
+  <p class="lead">Every new thing is off until you switch it on, each with its own command. Pick one, or type it. The pictures are filmed in the running game.</p>
+  <div class="tryit" id="tryit">
+    <div class="view" aria-live="off"></div>
+    <div class="win con">
+      <div class="bar"><img src="icons/favicon-32.png" alt="">Console</div>
+      <div class="well log" role="log" aria-label="Console output" tabindex="0"></div>
+      <form autocomplete="off"><input class="well" name="line" aria-label="Command" placeholder="r_rtx 3" spellcheck="false" autocapitalize="off"><button class="btn">Submit</button></form>
+    </div>
+    <div class="cmds" role="group" aria-label="Commands"></div>
+  </div>
+</section>
+
+<section class="wide"><div class="part">
+  <h2>Drag the line. Find the original.</h2>
+  <p class="lead">Left is Steam's Counter-Strike 1.6, right is ReStrike, playing the same recording on the same PC.</p>
+  <div class="same">
+    <div class="slide" id="slide">
+      <video muted loop playsinline preload="none" poster="media/same-original.jpg" src="media/same-original.mp4"></video>
+      <video class="right" muted loop playsinline preload="none" poster="media/same-restrike.jpg" src="media/same-restrike.mp4"></video>
+      <span class="l">Original <b>1396</b> fps</span><span class="r">ReStrike <b>2537</b> fps</span>
+      <input type="range" min="0" max="100" value="50" step="0.5" aria-label="Where the line between both games is">
+    </div>
+    <div>
+      <table>
+        <thead><tr><th>Recording</th><th class="n">Original</th><th class="n">ReStrike</th><th class="n"></th></tr></thead>
+        <tbody>
+          <tr><td>de_dust2</td><td class="n">2349</td><td class="n">3651</td><td class="up">+55 %</td></tr>
+          <tr><td>de_aztec, rain</td><td class="n">1884</td><td class="n">3034</td><td class="up">+61 %</td></tr>
+          <tr><td>de_inferno</td><td class="n">2272</td><td class="n">3336</td><td class="up">+47 %</td></tr>
+          <tr><td>Rifles</td><td class="n">1756</td><td class="n">3216</td><td class="up">+83 %</td></tr>
+          <tr><td>Pistols</td><td class="n">2041</td><td class="n">3390</td><td class="up">+66 %</td></tr>
+          <tr><td>Grenades</td><td class="n">1966</td><td class="n">3353</td><td class="up">+71 %</td></tr>
+          <tr><td>Bomb</td><td class="n">2124</td><td class="n">3418</td><td class="up">+61 %</td></tr>
+        </tbody>
+      </table>
+      <p class="fine">Pictures per second, RTX 5070 Laptop, 1280 × 800, middle of four runs each. <a href="https://github.com/maybewewill/rs16/blob/main/docs/COMPARISON.md">How everything was measured</a>, and <a href="https://github.com/maybewewill/rs16#what-still-differs">what still differs</a>.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="part jumps" id="movement">
+  <div>
+  <h2>Jump the same at any frame rate</h2>
+  <p class="lead">In the original your frame rate decides how far you jump, so everybody caps it at 100. ReStrike moves you 100 times a second however many pictures it draws. The cap is gone, and the movement stays.</p>
+  </div>
+  <div>
+    <table>
+      <thead><tr><th class="n">Frames per second</th><th class="n">Original</th><th class="n">ReStrike</th></tr></thead>
+      <tbody>
+        <tr><td class="n">30</td><td class="n">172.1</td><td class="n">167.5</td></tr>
+        <tr><td class="n">60</td><td class="n">169.4</td><td class="n">167.5</td></tr>
+        <tr><td class="n">100</td><td class="n">166.9</td><td class="n">167.5</td></tr>
+        <tr><td class="n">250</td><td class="n">166.4</td><td class="n">167.5</td></tr>
+        <tr><td class="n">1000</td><td class="n">166.0</td><td class="n">167.5</td></tr>
+      </tbody>
+    </table>
+    <p class="fine">Length of a running jump in units, measured in both games with the same keys on the same spot. <code>cl_cmd_100hz 0</code> brings the original's behaviour back. <a href="https://github.com/maybewewill/rs16/blob/main/docs/COMPARISON.md#jumps-at-different-frame-rates">All jumps</a>.</p>
+  </div>
+</section>
+
+<section class="part" id="plugins">
+  <h2>A zombie mode is this long</h2>
+  <p class="lead">Save the file, and half a second later it runs on the server. Players with the normal Steam game play it too.</p>
+  <div class="make">
+    <div class="win">
+      <div class="bar"><img src="icons/favicon-32.png" alt="">my_zombies.py</div>
+      <pre class="well code"><span class="k">from</span> cs16 <span class="k">import</span> mod, GameMode, PlayerClass
+
+mod.info(id=<span class="s">"my_zombies"</span>, permissions=[<span class="s">"entities"</span>])
+
+zombie = PlayerClass(<span class="s">"Zombie"</span>, health=<span class="n">1500</span>, speed=<span class="n">275</span>,
+                     model=<span class="s">"zombie"</span>, weapons=[])
+
+mode = GameMode(<span class="s">"Zombies"</span>, infect=<span class="k">True</span>, respawn=<span class="n">5</span>, auto=<span class="k">True</span>)
+mode.side(<span class="s">"humans"</span>, team=<span class="s">"ct"</span>)
+mode.side(<span class="s">"zombies"</span>, zombie, team=<span class="s">"t"</span>, first=<span class="n">0.4</span>)
+
+<span class="d">@zombie.ability</span>(<span class="s">"Leap"</span>, key=<span class="s">"use"</span>)
+<span class="k">def</span> leap(player):
+    <span class="k">return</span> player.leap(<span class="n">650</span>, up=<span class="n">320</span>)</pre>
+    </div>
+    <video class="lazy" muted loop playsinline preload="none" poster="media/leap.jpg" src="media/leap.mp4" width="960" height="540" aria-label="A zombie leaps at the counter-terrorists on de_dust2"></video>
+  </div>
+
+  <form class="win ask" id="ask">
+    <div class="bar"><img src="icons/favicon-32.png" alt="">Let an AI write it</div>
+    <div class="in">
+      <label for="wish">What should your plugin do?</label>
+      <textarea class="well" id="wish" placeholder="Every tenth kill in a row gives the player a gold AK-47 and tells everyone in the chat."></textarea>
+      <div class="row">
+        <button class="btn main" type="submit">Copy the prompt</button>
+        <span class="said" role="status">Then paste it into Claude, ChatGPT, Gemini or any other AI.</span>
+      </div>
+    </div>
+  </form>
+
+  <div class="doors">
+    <div><a href="docs/api/">All functions</a><p>What each one does, its parameters and an example, in Python, Rust, C++ and Go.</p></div>
+    <div><a href="docs/events.html">All events</a><p>78 moments of the game a plugin can listen to, and what it may change in them.</p></div>
+    <div><a href="docs/amxx.html">Coming from AMX Mod X</a><p>Your compiled .amxx files run as they are. Look up any old function to find the new one.</p></div>
+    <div><a href="mods/">Ready plugins</a><p>Gravity gun, portals, battle royale, zombies, admin tools, with their source.</p></div>
+  </div>
+</section>
+
+<section class="wide" id="get"><div class="part">
+  <h2>Get it</h2>
+  <div class="get">
+    <div class="files">
+      <a class="btn main" href="https://github.com/maybewewill/rs16/releases/download/v1.0.2/rs16-v1.0.2-windows-x86_64.zip">Windows <small>zip, 64 bit</small></a>
+      <a class="btn" href="https://github.com/maybewewill/rs16/releases/download/v1.0.2/rs16-v1.0.2-linux-x86_64.tar.gz">Linux <small>tar.gz, 64 bit</small></a>
+      <a class="btn" href="https://github.com/maybewewill/rs16/releases/download/v1.0.2/rs16-v1.0.2-macos-arm64.tar.gz">macOS <small>tar.gz, Apple chips</small></a>
+      <a class="btn" href="play/">Play in the browser</a>
+      <p class="fine">Client, server, bots and plugins are all in one archive. Version 1.0.2, free, GPL&nbsp;3.</p>
+    </div>
+    <div>
+      <ol>
+        <li>You need Counter-Strike 1.6 from Steam. ReStrike uses its maps, models and sounds, and brings none of them.</li>
+        <li>Unpack the archive and start <code>restrike</code>.</li>
+        <li>It finds your Steam folder by itself. Press Play.</li>
+      </ol>
+      <p>To run a server: <code>cs-server --map de_dust2 --maxplayers 16 --bots 9</code>. Players join it with ReStrike or with the normal Steam game.</p>
+    </div>
+  </div>
+</div></section>
+</main>
+
+<footer class="foot">
+  <nav aria-label="More">
+    <a href="docs/">Docs</a><a href="docs/api/">Functions</a><a href="docs/ai.html">AI prompt</a><a href="mods/">Plugins</a><a href="playground/">Playground</a>
+    <a href="https://github.com/maybewewill/rs16">Source</a><a href="https://github.com/maybewewill/rs16/releases">All versions</a>
+  </nav>
+  <p>Free software under the GNU General Public License 3 or later. Not made by or connected with Valve. Counter-Strike and Half-Life are trademarks of Valve Corporation.</p>
+</footer>
+<script src="landing.js"></script>
+</body>
+</html>

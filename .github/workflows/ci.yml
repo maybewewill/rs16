@@ -22,6 +22,8 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    # The workspace tests alone take half an hour on Linux. Without a limit a test that hangs is stopped after six hours.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 

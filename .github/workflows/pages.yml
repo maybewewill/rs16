@@ -65,9 +65,16 @@ jobs:
 
       - name: Build Web PWA bundle
         run: |
-          cargo xtask web-build --release
+          cargo xtask web-build --release --site
           touch dist/web/.nojekyll
-          ls -la dist/web dist/web/pkg dist/web/icons dist/web/docs dist/web/mods
+          ls -la dist/web dist/web/play dist/web/pkg dist/web/icons dist/web/docs dist/web/mods
+
+      # Too large for the repository. The browser needs it from the same address to jump inside it.
+      - name: Fetch the film of the first page
+        run: |
+          curl --fail --location --retry 5 --output dist/web/media/film.mp4 \
+            https://github.com/maybewewill/rs16/releases/download/v1.0.1/film-web.mp4
+          ls -la dist/web/media
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
