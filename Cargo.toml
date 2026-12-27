@@ -31,7 +31,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.100"
@@ -58,6 +58,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wasmi = { version = "2.0", features = ["deterministic"] }
+web-time = "1.1.0"
 wgpu = "30"
 winit = "0.30"
 

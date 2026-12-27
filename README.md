@@ -10,10 +10,10 @@
 Counter-Strike 1.6 rewritten in Rust: game client, dedicated server, bots and plugins.
 It uses the game files of your own Counter-Strike 1.6 and talks to original clients and servers.
 
+### [Website](https://maybewewill.github.io/rs16/) | [Plugin docs](https://maybewewill.github.io/rs16/docs/) | [AI prompt for plugins](https://maybewewill.github.io/rs16/docs/ai.html) | [Play in the browser](https://maybewewill.github.io/rs16/play/)
+
 [![CI](https://github.com/maybewewill/rs16/actions/workflows/ci.yml/badge.svg)](https://github.com/maybewewill/rs16/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/maybewewill/rs16?include_prereleases&color=c4b550)](https://github.com/maybewewill/rs16/releases)
-[![Play in Browser](https://img.shields.io/badge/Play%20in%20Browser-WebGPU%2FWebGL2-4c5844?logo=webassembly&logoColor=c4b550)](https://maybewewill.github.io/rs16/)
-[![Docs](https://img.shields.io/badge/Docs-%2Fdocs%2F-4c5844?logo=readthedocs&logoColor=c4b550)](https://maybewewill.github.io/rs16/docs/)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-3e4637.svg)](LICENSE)
 [![Rust 1.100](https://img.shields.io/badge/Rust-1.100-dea584?logo=rust)](rust-toolchain.toml)
 [![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-2e7d32.svg)](Cargo.toml)
@@ -22,9 +22,9 @@ It uses the game files of your own Counter-Strike 1.6 and talks to original clie
 
 <div align="center">
 
-<a href="https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1080p.mp4"><img src=".github/assets/promo.webp" alt="Short cut of the promo film: both games side by side, new radar, crosshair, buy menu, plugins and ray traced light" width="100%"></a>
+<a href="https://maybewewill.github.io/rs16/#film"><img src="web/media/play.jpg" alt="Play the film: 4 minutes 21 seconds, with sound" width="100%"></a>
 
-Whole film with sound, a little over four minutes: [1080p, 209 MB](https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1080p.mp4) or [1440p, 392 MB](https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1440p.mp4)
+The film plays on the website. To keep it: [1080p, 209 MB](https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1080p.mp4) or [1440p, 392 MB](https://github.com/maybewewill/rs16/releases/download/v1.0.1/promo-1440p.mp4)
 
 </div>
 
@@ -78,6 +78,7 @@ The longest single frame changes from run to run in both games: 1.2 to 109.9 ms 
 ### What still differs
 
 - The options menu looks like the original's, but has its own pages and texts: it also holds the settings that are new here.
+- The movement no longer depends on the frame rate, and 100 frames a second are no longer the limit ([numbers](#same-movement-at-any-frame-rate)). `cl_cmd_100hz 0` brings the original's behaviour back.
 - Bots are our own. Steam's Counter-Strike 1.6 has none to compare with.
 - The original changes the mouse acceleration of Windows while it runs. The rewrite never touches it, so compare with `hl.exe -noforcemparms`.
 - Things that are random in the original (muzzle flash angle, sparks, blood, smoke puffs, rain) are random here too and never match picture by picture.
@@ -89,7 +90,7 @@ The longest single frame changes from run to run in both games: 1.2 to 109.9 ms 
 
 ## What it adds
 
-Everything here is off until you switch it on, except the bots, which the original does not have. Without it the game looks and plays like the original.
+Everything here is off until you switch it on, except the bots, which the original does not have, and the movement that is the same at any frame rate. Without it the game looks and plays like the original.
 
 | | |
 |---|---|
@@ -123,6 +124,23 @@ Everything here is off until you switch it on, except the bots, which the origin
   ([how fast, and from a web address](docs/DEPLOYMENT.md#maps-made-by-players)).
 - **Server** with web admin page, replays of rounds and a browser client.
 - **Practice**: bullet impacts, grenade paths, hitboxes, checkpoints for climbing maps.
+
+### Same movement at any frame rate
+
+In the original your frame rate decides how far you jump and how fast you get, which is why everybody plays at 100.
+ReStrike runs the movement 100 times a second however many pictures it draws. It plays like 100 frames a second at 60, 144 or
+360 Hz, the picture in between stays smooth, and nothing caps your frame rate in the game any more.
+
+| Frames a second | Running jump, original | Running jump, ReStrike |
+|---:|---:|---:|
+| 30 | 172.1 units | 167.5 units |
+| 60 | 169.4 units | 167.5 units |
+| 100 | 166.9 units | 167.5 units |
+| 250 | 166.4 units | 167.5 units |
+| 1000 | 166.0 units | 167.5 units (no limit: over 2,000 frames) |
+
+Measured in both games with the same keys on the same spot ([more](docs/COMPARISON.md#jumps-at-different-frame-rates)).
+A limit of your own still works: `fps_max 144`, or Options, Video.
 
 ### Ray traced light in numbers
 
@@ -217,7 +235,9 @@ def cmd_rs(player, args):
 cargo run --release -p cs-server --features mod-py -- --map de_dust2 --mods-dir my_plugins
 ```
 
-More: [docs/MODDING.md](docs/MODDING.md).
+Every function with its parameters and an example: [plugin docs](https://maybewewill.github.io/rs16/docs/).
+You don't write code? [Copy the AI prompt](https://maybewewill.github.io/rs16/docs/ai.html) into Claude, ChatGPT or Gemini and say what
+the plugin should do. The guide as one text: [docs/MODDING.md](docs/MODDING.md).
 
 ### Whole features in a few lines
 
@@ -264,6 +284,7 @@ They come with the server, switched off. All of them work for players with the n
 | | |
 |---|---|
 | `/tower 32`, `/pyramid`, `/dominoes`, `/boom` | Crates, barrels and dominoes that fall, tumble and pile up. A physics engine as a plugin, other plugins can use it |
+| `weapon_physics 1` | Dropped weapons with weight: they tumble, bounce off walls, slide down stairs and pile up. Shots and grenades send them on |
 | `/gravity` | A gravity gun: pull, carry and throw crates, grenades and dropped weapons |
 | `/portal` | Two holes in the walls. Players, bullets, grenades and crates go into one and come out of the other |
 | `/rewind 4` | The last seconds run backwards for everybody: players, grenades, bomb, doors, money and score. Then the game goes on from there |

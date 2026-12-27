@@ -8,6 +8,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.0.2] - 2026-12-27
+
+### Before you update
+
+- **Python plugins: what real Python refuses is an error now,** and some old plugins did it: deleting from a `dict` or `set` while a loop goes over it (write `for key in list(d):`), `d.items()[0]` (`list(d.items())[0]`), going twice through the same `map`, `zip` or generator (`list(...)` first), `x.sort(lambda a, b: ...)` (`x.sort(key=...)`), `"%s" % (1, 2)`, changing a global variable in a function without `global`, `e` after its `except` block, `print "a"` and `0777`. `--test-plugin FILE` shows such lines before your players do.
+
+### Added
+
+- **Dropped weapons with real physics** (`mods/show/weapon_physics.py`, switched off): they tumble, bounce, slide down stairs and pile up, and shots and grenades send them on. Who may pick up what stays as it was. Works for players with the original game. `weapon_physics`, `weapon_physics_max` and `weapon_physics_spin` set it. See [docs/SHOWPIECES.md](docs/SHOWPIECES.md).
+- **Physics for other plugins:** `physics.adopt` gives any thing of the game a body, `physics.release` takes it back, `physics.moving` counts what moves.
+- **Python for plugins is Python 3.12 now:** classes with everything that belongs to them, `match`, generators, closures, decorators, big whole numbers, all of the formatting, and 22 modules, among them `dataclasses`, `enum`, `itertools`, `datetime` and `typing`. Its results are compared with those of the Python of python.org by several hundred programs. What is left out names what to use instead ([docs/MODDING.md](docs/MODDING.md#1-python-3-modspy)).
+- **Tests of plugins that need others:** `--test-plugin` runs more plugins beside the tested one with `--with PLUGIN`, or with a line `# --with PLUGIN` in the file with the tests. With `--gamedir` the models of the game are there, too. Each player of a test has a Steam id of their own now.
+- **Website** at <https://maybewewill.github.io/rs16/>: the whole film with sound, what the game can do to try out in a console, downloads, and the game in the browser under `play/`.
+- **Documentation for plugins like the one of AMX Mod X:** a page for every topic with all functions, hooks and constants in Python, Rust, C++ and Go, each with parameters, the permission it needs and an example that was run. A search for everything, and a table that says for each name of AMX Mod X what does the same here. `cargo xtask docs-build --out DIR` makes the pages from the source.
+- **Let an AI write your plugin:** `docs/ai-prompt.txt` on the website holds the rules, three working plugins and the whole interface. Copy it into any AI and say what you want.
+
+### Changed
+
+- **The movement no longer depends on the frame rate.** It runs 100 times a second at any frame rate, and the picture in between stays smooth. A running jump is 167.5 units long at 30, 60, 100, 250 and over 2,000 frames a second; in the original it goes from 172.1 down to 166.0 ([numbers](docs/COMPARISON.md#jumps-at-different-frame-rates)). Smoke clouds and the crosshair keep the pace of 100 frames a second too. `cl_cmd_100hz 0`, or the check box on the Video page, brings the original's behaviour back.
+- **No limit of 100 frames a second in the game.** `fps_max 100`, which the config files of the original hold, is no longer a limit while you play. Any other number above 0 still is, and so is 100 with `fps_override 1`.
+- **Ray traced light says no without a graphics card.** On a computer where the processor draws, every picture would take seconds. `r_rtx 3` now draws the map as always there and says why in the console, and the options do not offer it.
+
+### Fixed
+
+- **Functions for plugins take every argument by its name**, as the documentation shows them. A wrong name, a wrong type, an unknown item, model, team or permission is an error that says what is right; before, many calls did nothing without a word. A test compares all functions with `sdk/python/cs16.pyi`.
+- **Two plugins that want the same command** are named in the list of errors.
+- **`hitgroup` can be changed** in the hook `player_trace_attack`, fields that cannot be changed say so, and `None` stands for what is not known before the game acted.
+- **Knockback** set by a plugin works for every weapon, and players can be keys of a `dict`.
+- **`radius_damage` of a plugin spares the teammates** of the attacker while `mp_friendlyfire` is 0.
+- **Long menus** of plugins go on to a next page instead of losing their end in the original client.
+- **The screen shakes as in the original:** the frequency of `env_shake` was sent 16 times too high.
+
+---
+
 ## [1.0.1] - 2026-12-27
 
 The project is called **ReStrike** now, `rs16` for short. It was `cs16-rs` up to 1.0.0.
